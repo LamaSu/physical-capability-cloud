@@ -231,7 +231,7 @@ function testJob(headers: Headers, extra: Record<string, unknown> = {}) {
 }
 
 async function accepted(headers: Headers, extra: Record<string, unknown> = {}) {
-  const response = await submit(headers, extra);
+  const response = await submit(headers, { gcodeHash: `sha256:${"ab".repeat(32)}`, ...extra });
   expect(response.statusCode).toBe(200);
   expect(response.json()).toEqual({ jobId: expect.any(String), deviceId: DEVICE, status: "accepted" });
   await vi.waitFor(() => expect(commands()).toEqual(["load_gcode", "start"]));
@@ -393,9 +393,9 @@ describe("POST /api/setup/test-job retains ownership and requires local decide",
   });
   it("T13: the operator's minted session key runs and passes on its real bench", async () => {
     const response = await testJob(ownerHeaders);
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ deviceId: DEVICE, ran: true, passed: true, simulated: false, status: "completed" });
-    expect(commands()).toEqual(["load_gcode", "start"]);
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "program_hash_required", message: `Nothing was sent to device "${DEVICE}" on kernel "${KERNEL}": a job runs on this gateway only with a program hash of the form sha256: followed by 64 lowercase hex digits, and this test job carries none.`, kernelId: KERNEL, deviceId: DEVICE, ran: false, passed: false });
+    expect(commands()).toEqual([]);
   });
   it("T13b: admin still needs the existing claimed-owner check", async () => {
     const refused = await testJob({ ...claimed(stranger.address), "x-admin-key": admin });
@@ -404,9 +404,9 @@ describe("POST /api/setup/test-job retains ownership and requires local decide",
     expect(rowCount()).toBe(0);
     expect(commands()).toEqual([]);
     const accepted = await testJob({ ...claimed(owner.address), "x-admin-key": admin });
-    expect(accepted.statusCode).toBe(200);
-    expect(accepted.json()).toMatchObject({ ran: true, passed: true });
-    expect(commands()).toEqual(["load_gcode", "start"]);
+    expect(accepted.statusCode).toBe(409);
+    expect(accepted.json()).toEqual({ error: "program_hash_required", message: `Nothing was sent to device "${DEVICE}" on kernel "${KERNEL}": a job runs on this gateway only with a program hash of the form sha256: followed by 64 lowercase hex digits, and this test job carries none.`, kernelId: KERNEL, deviceId: DEVICE, ran: false, passed: false });
+    expect(commands()).toEqual([]);
   });
   it("T13c: wallet proof does not replace the setup route's claimed-owner check", async () => {
     const response = await testJob(await selfLink(claimed(stranger.address)));

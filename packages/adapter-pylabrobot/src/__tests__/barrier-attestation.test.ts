@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * astra pack 194, under steward #5413's rule (no success without proven, job-bound evidence).
  * The sidecar's recording window is attested: it names the job and the sidecar process (its
@@ -245,12 +246,12 @@ describe("astra pack 194 HIGH 2: JobRunner's job id is the one PyLabRobot record
     const bundles: EvidenceBundle[] = [];
     emitter.onBundle((bundle) => bundles.push(bundle));
 
-    const result = await new JobRunner(adapter, [], null, emitter).run({
+    const result = await new JobRunner(adapter, [], null, emitter, { gate: testGate() }).run({
       jobId: "job-A",
       stepId: "step-1",
       gcodeHash: `sha256:${"ab".repeat(32)}`,
       assuranceTier: 0,
-    });
+     grant: testGrant(adapter, "job-A", `sha256:${"ab".repeat(32)}`!) });
 
     expect.soft(result.success, "the run").toBe(true);
     expect.soft(fake.params("evidence.startRecording").map((p) => p.jobId), "the window's job").toEqual(["job-A"]);

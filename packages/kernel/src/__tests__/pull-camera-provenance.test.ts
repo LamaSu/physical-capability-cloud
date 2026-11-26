@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * LO-SE-1 provenance at the assurance boundary (astra pack 155, gpt-5.6-sol).
  * Each describe reproduces one finding at #489 @b76a2545 before any fix:
@@ -109,7 +110,7 @@ function emptyPayloadCamera(): CameraAdapter {
 }
 
 const TIER1 = [
-  event("gcode_hash_verified", { gcodeHash: "sha256:00" }),
+  event("gcode_hash_verified", { gcodeHash: "sha256:0000000000000000000000000000000000000000000000000000000000000000" }),
   event("execution_completed", { durationMs: 1 }),
   event("power_profile_summary", { avgWatts: 90 }, "power_monitor"),
 ];
@@ -122,13 +123,13 @@ describe("astra pack 155 HIGH 1: a camera event counts toward Tier 2 only as an 
   });
 
   it("a JobRunner at Tier 2 fails when its only camera evidence is a plugin's empty-payload events", async () => {
-    const runner = new JobRunner(machineEmitting(TIER1), [], emptyPayloadCamera(), new EvidenceEmitter(KERNEL_ID));
+    const runner = new JobRunner(machineEmitting(TIER1), [], emptyPayloadCamera(), new EvidenceEmitter(KERNEL_ID), { gate: testGate() });
     const r = await runner.run({
       jobId: JOB,
       stepId: "step-1",
       gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
       assuranceTier: 2,
-    });
+     grant: testGrant(machineEmitting(TIER1), JOB, "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
     expect(r.success).toBe(false);
   });
 });
@@ -412,13 +413,13 @@ const JOB_CONFIG = {
 
 describe("Fix A: the JobRunner checks the tier against its own jobId", () => {
   it("a camera emitting complete captures for this job meets Tier 2", async () => {
-    const r = await new JobRunner(machineEmitting(TIER1), [], captureCamera((c) => c?.jobId ?? ""), new EvidenceEmitter(KERNEL_ID)).run(JOB_CONFIG);
+    const r = await new JobRunner(machineEmitting(TIER1), [], captureCamera((c) => c?.jobId ?? ""), new EvidenceEmitter(KERNEL_ID), { gate: testGate() }).run({ ...JOB_CONFIG, grant: testGrant(machineEmitting(TIER1), (JOB_CONFIG).jobId, (JOB_CONFIG).gcodeHash!) });
     expect(r.error).toBeUndefined();
     expect(r.success).toBe(true);
   });
 
   it("a camera emitting complete captures for ANOTHER job fails the run, naming why", async () => {
-    const r = await new JobRunner(machineEmitting(TIER1), [], captureCamera(() => "job-other"), new EvidenceEmitter(KERNEL_ID)).run(JOB_CONFIG);
+    const r = await new JobRunner(machineEmitting(TIER1), [], captureCamera(() => "job-other"), new EvidenceEmitter(KERNEL_ID), { gate: testGate() }).run({ ...JOB_CONFIG, grant: testGrant(machineEmitting(TIER1), (JOB_CONFIG).jobId, (JOB_CONFIG).gcodeHash!) });
     expect(r.success).toBe(false);
     // The emitter refuses an event that names another job (LO-EV-9, #341), so the run fails
     // before its tier check. That check's own refusal of such a capture is the "a capture for
@@ -467,7 +468,7 @@ describe("Fix A end to end: a JobRunner with a PullCameraAdapter (fake grabber) 
     const emitter = new EvidenceEmitter(KERNEL_ID);
     const bundles: EvidenceBundle[] = [];
     emitter.onBundle((b) => bundles.push(b));
-    const r = await new JobRunner(machineEmitting(TIER1), [], settled(pull), emitter).run(JOB_CONFIG);
+    const r = await new JobRunner(machineEmitting(TIER1), [], settled(pull), emitter, { gate: testGate() }).run({ ...JOB_CONFIG, grant: testGrant(machineEmitting(TIER1), (JOB_CONFIG).jobId, (JOB_CONFIG).gcodeHash!) });
     expect(r.error).toBeUndefined();
     expect(r.success).toBe(true);
     const camera = bundles[0]!.events.filter((e) => e.type === "camera_snapshot" || e.type === "cv_inspection_result");

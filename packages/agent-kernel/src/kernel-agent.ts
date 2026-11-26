@@ -17,7 +17,7 @@ import type { MessageBus, A2AMessage, Intent, RequestQuoteIntent, JobCompletedIn
 import type { Capability, AssuranceTier, EvidenceBundle } from "@pcc/spec";
 import { ids } from "@pcc/spec";
 import { EvidenceEmitter } from "@pcc/kernel";
-import { JobRunner } from "@pcc/kernel";
+import { JobRunner, createRunGate, createLocalStop, initSafetyGateway, CERTIFIED_COMMANDS, acceptRun, RUN_GRANT_TTL_MS, type RunGate, type RunGrant, type StopReader } from "@pcc/kernel";
 import { MockFDMAdapter } from "@pcc/kernel";
 import { MockPowerMonitorAdapter } from "@pcc/kernel";
 import { MockCameraAdapter } from "@pcc/kernel";
@@ -28,6 +28,7 @@ import type { MachineProfile, OperatorPolicy } from "@pcc/spec";
 import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 
 export interface KernelAgentConfig {
+  stop?: StopReader;
   kernelId: string;
   name: string;
   location: { lat: number; lng: number };
@@ -57,6 +58,8 @@ export interface KernelAgentConfig {
 }
 
 interface ActiveJob {
+  gcodeHash: string;
+  grant: RunGrant;
   jobId: string;
   stepId: string;
   requesterId: string;
@@ -72,6 +75,10 @@ export class KernelAgent extends BaseAgent {
   readonly capabilities: Capability[];
   readonly location: { lat: number; lng: number };
   readonly machineProfiles: MachineProfile[];
+
+  private readonly runStop = createLocalStop();
+  private readonly gate: RunGate;
+  private readonly externalStop: boolean;
 
   private activeJobs: Map<string, ActiveJob> = new Map();
   private evidenceEmitter: EvidenceEmitter;
@@ -97,6 +104,8 @@ export class KernelAgent extends BaseAgent {
       bus,
     });
 
+    this.externalStop = config.stop !== undefined;
+    this.gate = createRunGate({ safety: initSafetyGateway(), stop: config.stop ?? this.runStop.read, certified: CERTIFIED_COMMANDS });
     this.kernelId = config.kernelId;
     this.capabilities = config.capabilities;
     this.location = config.location;
@@ -140,6 +149,16 @@ export class KernelAgent extends BaseAgent {
 
     this.setupIntentHandlers();
     this.setupTools();
+  }
+
+  emergencyStop(): void {
+    if (this.externalStop) throw new Error("This agent reads its stop from config.stop.");
+    this.runStop.engage();
+  }
+
+  clearEmergencyStop(): void {
+    if (this.externalStop) throw new Error("This agent reads its stop from config.stop.");
+    this.runStop.clear();
   }
 
   /** Get advertised capabilities (for broker registration) */
@@ -303,7 +322,19 @@ export class KernelAgent extends BaseAgent {
     }
 
     // ── Approved — queue the job ────────────────────────────────
+    if (typeof intent.gcodeHash !== "string" || !/^sha256:[0-9a-f]{64}$/.test(intent.gcodeHash)) {
+      return { type: "error", code: "bad_hash", message: "Job rejected: gcodeHash must be sha256: followed by 64 lowercase hex digits.", retryable: false };
+    }
+    let grant: RunGrant;
+    try {
+      grant = acceptRun({ jobId, machineId: this.machine.id, inputHash: intent.gcodeHash, requester: msg.from, ttlMs: RUN_GRANT_TTL_MS });
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      return { type: "error", code: "bad_ids", message: "Job rejected: jobId, the sender's id and this machine's id must each be a non-empty string.", retryable: false };
+    }
     const activeJob: ActiveJob = {
+      gcodeHash: intent.gcodeHash,
+      grant,
       jobId,
       stepId,
       requesterId: msg.from,
@@ -403,11 +434,12 @@ export class KernelAgent extends BaseAgent {
       job.startedAt = new Date().toISOString();
 
       try {
-        const runner = new JobRunner(this.machine, this.sensors, this.camera, this.evidenceEmitter);
+        const runner = new JobRunner(this.machine, this.sensors, this.camera, this.evidenceEmitter, { gate: this.gate });
         const result = await runner.run({
           jobId: job.jobId,
           stepId: job.stepId,
-          gcodeHash: `sha256_mock_${job.jobId.slice(0, 8)}` as any,
+          gcodeHash: job.gcodeHash as `sha256:${string}`,
+          grant: job.grant,
           assuranceTier: 1 as AssuranceTier,
         });
 
