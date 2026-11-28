@@ -9,8 +9,8 @@ BASE=$(cat .pcc/base)
 ## 1. The kernel (the site)
 Choose the kernel's id, and write down what the kernel says about itself. Nothing is sent yet: step 2 creates the kernel and registers its signing key in one call. If `.pcc/kernel-id` already holds an id, it is kept.
 ```bash
-[ -s .pcc/kernel-id ] || python3 -c "import secrets; print('kernel-' + secrets.token_hex(6))" > .pcc/kernel-id
-cat > .pcc/kernel-fields.json <<'JSON'
+[ -s .pcc/kernel-id ] || python3 -c "import secrets; print('kernel-' + secrets.token_hex(6))" >| .pcc/kernel-id
+cat >| .pcc/kernel-fields.json <<'JSON'
 {
   "name": "Bench plate reader",
   "description": "Veriswell SIM-PR1 absorbance plate reader, 96-well, 405/450/600 nm",
@@ -67,7 +67,7 @@ curl -s -X POST "$BASE/api/capabilities" -H @.pcc/auth.header -H 'Content-Type: 
   \"name\": \"96-well absorbance read (SIM-PR1)\",
   \"description\": \"read_absorbance: wavelengthNm one of 405, 450, 600; wells A1-H12 (1-96 of them); 96-well plates. Returns per-well absorbance (AU).\",
   \"pricing\": $PRICING
-}" > .pcc/capability.json
+}" >| .pcc/capability.json
 ```
 **Check:** HTTP 201, and `GET $BASE/api/capabilities/search?q=absorbance` finds it.
 
