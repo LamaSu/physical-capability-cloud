@@ -212,6 +212,78 @@ describe("IA1 message shape", () => {
   it("accepts null-prototype envelopes", () => {
     expect(isInterventionMessage(Object.assign(Object.create(null), message()))).toBe(true);
   });
+
+  it("rejects an extended-year timestamp", () => {
+    expect(isInterventionMessage(message({ issuedAt: "+010000-01-01T00:00:00.000Z" }))).toBe(false);
+  });
+
+  it("rejects choices behind a changing getter", () => {
+    let reads = 0;
+    const input = message();
+    const many = Array.from({ length: 40 }, (_, index) => ({ key: `key_${String(index).padStart(2, "0")}`, value: "1" }));
+    Object.defineProperty(input, "choices", {
+      enumerable: true,
+      get: () => ++reads <= 3 ? [{ key: "a", value: "1" }] : many,
+    });
+    expect(isInterventionMessage(input)).toBe(false);
+  });
+
+  it("rejects a message getter that throws", () => {
+    const input = message();
+    Object.defineProperty(input, "jobId", { enumerable: true, get: () => { throw new Error("unreadable"); } });
+    expect(isInterventionMessage(input)).toBe(false);
+  });
+
+  it("rejects a revoked message proxy", () => {
+    const input = Proxy.revocable(message(), {});
+    input.revoke();
+    expect(isInterventionMessage(input.proxy)).toBe(false);
+  });
+
+  it("rejects a valid job identifier behind a getter", () => {
+    const input = message();
+    Object.defineProperty(input, "jobId", { enumerable: true, get: () => "job-print-vector" });
+    expect(isInterventionMessage(input)).toBe(false);
+  });
+
+  it("rejects a choice value behind a getter", () => {
+    const choice = { key: "a", value: "1" };
+    Object.defineProperty(choice, "value", { enumerable: true, get: () => "1" });
+    expect(isInterventionMessage(message({ choices: [choice] }))).toBe(false);
+  });
+
+  it("reads choice indexes instead of their iterator", () => {
+    const choices = [{ key: "a", value: 1 }];
+    Object.defineProperty(choices, Symbol.iterator, {
+      value: function* () { yield { key: "a", value: "1" }; },
+    });
+    expect(isInterventionMessage({ ...message(), choices })).toBe(false);
+  });
+
+  it("rejects an oversized choice list on its first descriptor read", () => {
+    let reads = 0;
+    const input = message();
+    const many = Array.from({ length: 40 }, (_, index) => ({ key: `key_${String(index).padStart(2, "0")}`, value: "1" }));
+    const choices = () => ++reads === 1 ? many : input.choices;
+    const proxy = new Proxy(input, {
+      get: (target, key, receiver) => key === "choices" ? choices() : Reflect.get(target, key, receiver),
+      getOwnPropertyDescriptor: (target, key) => key === "choices"
+        ? { ...Reflect.getOwnPropertyDescriptor(target, key), value: choices() }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    expect(isInterventionMessage(proxy)).toBe(false);
+  });
+
+  it("uses the first choice length through every index", () => {
+    let reads = 0;
+    const choices = new Proxy([{ key: "a", value: "1" }, { key: "b", value: 1 }], {
+      get: (target, key, receiver) => key === "length" ? (++reads === 1 ? 2 : 1) : Reflect.get(target, key, receiver),
+      getOwnPropertyDescriptor: (target, key) => key === "length"
+        ? { ...Reflect.getOwnPropertyDescriptor(target, key), value: ++reads === 1 ? 2 : 1 }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    expect(isInterventionMessage({ ...message(), choices })).toBe(false);
+  });
 });
 
 describe("IA2 signed data", () => {
@@ -388,6 +460,92 @@ describe("IA3 records and reasons", () => {
 
   it.each([null, undefined, 1, {}, "", "unavailable", "refused:shared"])("rejects another failure shape %j", (reason) => {
     expect(isInterventionFailureReason(reason)).toBe(false);
+  });
+
+  it("rejects an unknown read boundary on a refused entry", () => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), readAt: "during_run", verdict: "refused:wrong_job" }] })).toBe(false);
+  });
+
+  it("rejects repeated bad-shape identity regardless of identifier case", () => {
+    expect(isInterventionRecord(record({ entries: [
+      { message: { messageId: `0x${"ab".repeat(32)}`, signature: GOLDEN_SIGNATURE }, readAt: "before_run", verdict: "refused:bad_shape" },
+      { message: { messageId: `0x${"AB".repeat(32)}`, signature: GOLDEN_SIGNATURE }, readAt: "report", verdict: "refused:bad_shape" },
+    ] }))).toBe(false);
+  });
+
+  it("rejects an entry message behind a changing getter", () => {
+    let reads = 0;
+    const first = message();
+    const second = message({ messageId: `0x${"32".repeat(32)}` });
+    const entry = { message: second, readAt: "report", verdict: "late" };
+    Object.defineProperty(entry, "message", { enumerable: true, get: () => ++reads === 1 ? first : second });
+    expect(isInterventionRecord({ ...record(), entries: [record().entries[0], entry] })).toBe(false);
+  });
+
+  it("rejects a record getter that throws", () => {
+    const input = record();
+    Object.defineProperty(input, "lateRead", { enumerable: true, get: () => { throw new Error("unreadable"); } });
+    expect(isInterventionRecord(input)).toBe(false);
+  });
+
+  it("rejects a revoked record proxy", () => {
+    const input = Proxy.revocable(record(), {});
+    input.revoke();
+    expect(isInterventionRecord(input.proxy)).toBe(false);
+  });
+
+  it("rejects a revoked entry proxy", () => {
+    const input = Proxy.revocable(record().entries[0], {});
+    input.revoke();
+    expect(isInterventionRecord(record({ entries: [input.proxy] }))).toBe(false);
+  });
+
+  it("rejects a revoked bad-shape message proxy", () => {
+    const input = Proxy.revocable({}, {});
+    input.revoke();
+    expect(isInterventionRecord(record({ entries: [{ message: input.proxy, readAt: "report", verdict: "refused:bad_shape" }] }))).toBe(false);
+  });
+
+  it("rejects a valid late read behind a getter", () => {
+    const input = record();
+    Object.defineProperty(input, "lateRead", { enumerable: true, get: () => "ok" });
+    expect(isInterventionRecord(input)).toBe(false);
+  });
+
+  it("reads entry indexes instead of their iterator", () => {
+    const entries = [null];
+    Object.defineProperty(entries, Symbol.iterator, {
+      value: function* () { yield record().entries[0]; },
+    });
+    expect(isInterventionRecord({ ...record(), entries })).toBe(false);
+  });
+
+  it("deduplicates the identifier from its first descriptor read", () => {
+    let reads = 0;
+    const first = message();
+    const second = message({ messageId: `0x${"32".repeat(32)}` });
+    const identifier = () => ++reads === 1 ? first.messageId : second.messageId;
+    const proxy = new Proxy(second, {
+      get: (target, key, receiver) => key === "messageId" ? identifier() : Reflect.get(target, key, receiver),
+      getOwnPropertyDescriptor: (target, key) => key === "messageId"
+        ? { ...Reflect.getOwnPropertyDescriptor(target, key), value: identifier() }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    expect(isInterventionRecord(record({ entries: [
+      { message: first, readAt: "before_run", verdict: "applied" },
+      { message: proxy, readAt: "report", verdict: "late" },
+    ] }))).toBe(false);
+  });
+
+  it("uses the first entry length through every index", () => {
+    let reads = 0;
+    const entries = new Proxy([record().entries[0], null], {
+      get: (target, key, receiver) => key === "length" ? (++reads === 1 ? 2 : 1) : Reflect.get(target, key, receiver),
+      getOwnPropertyDescriptor: (target, key) => key === "length"
+        ? { ...Reflect.getOwnPropertyDescriptor(target, key), value: ++reads === 1 ? 2 : 1 }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    expect(isInterventionRecord({ ...record(), entries })).toBe(false);
   });
 });
 
@@ -581,6 +739,137 @@ describe("IA4 declaration validation", () => {
   it.each([["true", true], ["false", true], ["True", false], ["0", false], ["1", false], ["", false]] as const)("checks boolean value %j", (value, allowed) => {
     expect(interventionValueAllowed({ paramKey: "supports", form: "boolean" }, value)).toBe(allowed);
   });
+
+  it.each([
+    ["small extra number", 0.00005],
+    ["large extra number", 1e16],
+    ["extra lone surrogate", "\ud800"],
+    ["plain extra property", true],
+  ])("rejects a point with %s", (_name, extra) => {
+    expect(checkInterventionDeclaration([{ ...point(), extra }], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it.each([
+    ["boolean values", { paramKey: "supports", form: "boolean", values: ["\ud800"] }],
+    ["range small extra number", { paramKey: "infill", form: "range", min: 10, max: 20, step: 1, extra: 0.00005 }],
+    ["list extra property", { paramKey: "finish", form: "list", values: ["matte"], extra: true }],
+    ["range extra property", { paramKey: "infill", form: "range", min: 10, max: 20, step: 1, extra: true }],
+    ["boolean extra property", { paramKey: "supports", form: "boolean", extra: true }],
+    ["list range property", { paramKey: "finish", form: "list", values: ["matte"], min: 0 }],
+    ["range list property", { paramKey: "infill", form: "range", min: 10, max: 20, step: 1, values: ["10"] }],
+  ])("rejects a choice with %s", (_name, choice) => {
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([{ code: "bad_choices", point: 0, paramKey: choice.paramKey }]);
+  });
+
+  it("reports an extra property on the second point", () => {
+    expect(checkInterventionDeclaration([point(), { ...point({ id: "second" }), extra: true }], params)).toEqual([{ code: "bad_point", point: 1 }]);
+  });
+
+  const invalidContainers: [string, () => unknown][] = [
+    ["plain object", () => ({ first: point() })],
+    ["valid point map", () => new Map([["prepare", point()]])],
+    ["invalid point map", () => new Map([["k0", { invalid: true }]])],
+    ["invalid point set", () => new Set([{ invalid: true }])],
+    ["entries method", () => ({ entries: () => [["prepare", point()]] })],
+    ["string", () => "points"],
+    ["null", () => null],
+    ["undefined", () => undefined],
+    ["number", () => 1],
+    ["valid point set", () => new Set([point()])],
+    ["named array property", () => Object.assign([point()], { extra: true })],
+    ["symbol array property", () => Object.assign([point()], { [Symbol("extra")]: true })],
+    ["array subclass", () => { class Points extends Array<InterventionPoint> {} const input = new Points(); input.push(point()); return input; }],
+    ["array without a prototype", () => Object.setPrototypeOf([point()], null)],
+    ["revoked proxy", () => { const input = Proxy.revocable([point()], {}); input.revoke(); return input.proxy; }],
+    ["revoked point proxy", () => { const input = Proxy.revocable(point(), {}); input.revoke(); return [input.proxy]; }],
+    ["array keys trap", () => new Proxy([point()], { ownKeys: () => { throw new Error("unreadable"); } })],
+  ];
+  it.each(invalidContainers)("rejects the top-level %s", (_name, build) => {
+    expect(checkInterventionDeclaration(build() as readonly unknown[], params)).toEqual([{ code: "bad_point", point: -1 }]);
+  });
+
+  it("rejects a class-instance point", () => {
+    class DeclaredPoint {}
+    expect(checkInterventionDeclaration([Object.assign(new DeclaredPoint(), point())], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects a point with a custom prototype", () => {
+    const input = Object.assign(Object.create({ inherited: true }), point());
+    expect(checkInterventionDeclaration([input], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects an accessor label", () => {
+    const input = point();
+    Object.defineProperty(input, "label", { enumerable: true, get: () => "Print settings" });
+    expect(checkInterventionDeclaration([input], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects a non-enumerable label", () => {
+    const input = point();
+    Object.defineProperty(input, "label", { enumerable: false });
+    expect(checkInterventionDeclaration([input], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects an accessor parameter key", () => {
+    const choice = { paramKey: "supports", form: "boolean" };
+    Object.defineProperty(choice, "paramKey", { enumerable: true, get: () => "supports" });
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects a named property on list values", () => {
+    const values = Object.assign(["matte"], { extra: true });
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "finish", form: "list", values }), params)).toEqual([{ code: "bad_list", point: 0, paramKey: "finish" }]);
+  });
+
+  it("rejects a named property on choices", () => {
+    const choices = Object.assign([{ paramKey: "supports", form: "boolean" }], { extra: true });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects an accessor list element", () => {
+    const values = ["matte"];
+    Object.defineProperty(values, "0", { enumerable: true, get: () => "matte" });
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "finish", form: "list", values }), params)).toEqual([{ code: "bad_list", point: 0, paramKey: "finish" }]);
+  });
+
+  it("rejects a symbol property on a point", () => {
+    expect(checkInterventionDeclaration([{ ...point(), [Symbol("extra")]: true }], params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects a hole in choices without a parameter key", () => {
+    expect(checkInterventionDeclaration([{ ...point(), choices: new Array(1) }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects choices from an array subclass", () => {
+    class Choices extends Array<InterventionPointChoice> {}
+    const choices = new Choices();
+    choices.push({ paramKey: "supports", form: "boolean" });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects list values without a prototype", () => {
+    const values = Object.setPrototypeOf(["matte"], null);
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "finish", form: "list", values }), params)).toEqual([{ code: "bad_list", point: 0, paramKey: "finish" }]);
+  });
+
+  it("accepts a null-prototype point", () => {
+    expect(checkInterventionDeclaration([Object.assign(Object.create(null), point())], params)).toEqual([]);
+  });
+
+  it("rejects a declaration while an inherited serializer is present", () => {
+    let answer: ReturnType<typeof checkInterventionDeclaration> = [];
+    try {
+      Object.defineProperty(Object.prototype, "toJSON", { configurable: true, value: () => ({}) });
+      answer = checkInterventionDeclaration(declaration, params);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "toJSON");
+    }
+    expect(answer).toEqual([{ code: "bad_point", point: -1 }]);
+  });
+
+  it("accepts the declaration after the inherited serializer is removed", () => {
+    expect(checkInterventionDeclaration(declaration, params)).toEqual([]);
+  });
 });
 
 describe("IA5 declaration hash", () => {
@@ -595,5 +884,13 @@ describe("IA5 declaration hash", () => {
   it("uses canonical object key order", async () => {
     const points = declaration.map((entry) => ({ choices: entry.choices, label: entry.label, at: entry.at, id: entry.id }));
     expect(await interventionDeclarationHash(points)).toBe(GOLDEN_DECLARATION_HASH);
+  });
+
+  it("returns a rejecting promise when canonicalization refuses the declaration", async () => {
+    let result: Promise<unknown> | undefined;
+    const points = [{ ...point(), extra: 1e16 }];
+    expect(() => { result = interventionDeclarationHash(points); }).not.toThrow();
+    expect(result).toBeInstanceOf(Promise);
+    await expect(result).rejects.toThrow();
   });
 });
