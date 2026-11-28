@@ -15,6 +15,7 @@ export * from "./settlement.js";
 export * from "./verifier.js";
 export * from "./payments.js";
 export * from "./contract-builder.js";
+export * from "./intervention.js";
 export * from "./onboarding.js";
 export * from "./marketplace.js";
 export * from "./sensor.js";

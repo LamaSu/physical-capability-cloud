@@ -1,0 +1,599 @@
+import { describe, expect, it } from "vitest";
+import { hashTypedData, recoverTypedDataAddress } from "viem";
+import type { InterventionPoint, InterventionPointChoice, ParamDef, ResolvedParam } from "./contract-builder.js";
+import {
+  INTERVENTION_EIP712_DOMAIN,
+  INTERVENTION_EIP712_TYPES,
+  INTERVENTION_FAILURE_CODES,
+  INTERVENTION_ISSUE_CODES,
+  INTERVENTION_RECORD_SCHEMA,
+  INTERVENTION_REFUSAL_CODES,
+  INTERVENTION_SCHEMA,
+  checkInterventionDeclaration,
+  interventionDeclarationHash,
+  interventionTypedData,
+  interventionValueAllowed,
+  isInterventionFailureReason,
+  isInterventionMessage,
+  isInterventionRecord,
+} from "./intervention.js";
+import type {
+  InterventionIssueCode,
+  InterventionMessage,
+  InterventionRecord,
+  InterventionVerdict,
+} from "./intervention.js";
+
+const GOLDEN_DIGEST = "0x94c1917b297cc38c48f6880e9e96bae177a7902e8919cd8953cce1d4c084092c";
+const GOLDEN_SIGNATURE = "0x5d7c5993ba7f2905d6ddf17c4fb6e815bdce19b8ca78812fb294c9ac70c07a105b16a420cf202ab679e24a5578a2715b0bec47676fc6b40e4e4f60c2bf8930e61c";
+const GOLDEN_ADDRESS = "0xc98809e93f76C56D4b5a1ad32e3859ba6b4a6B30";
+const GOLDEN_DECLARATION_HASH = "sha256:88a724ceb6907af0f593abd947c5933c343b8984e9f6f3416ed1d4271801929f";
+
+function message(overrides: Partial<InterventionMessage> = {}): InterventionMessage {
+  return {
+    schema: INTERVENTION_SCHEMA,
+    jobId: "job-print-vector",
+    pointId: "before_print",
+    choices: [{ key: "infill", value: "25.5" }, { key: "material", value: "PLA" }],
+    messageId: `0x${"31".repeat(32)}`,
+    issuedAt: "2026-01-02T03:04:05.006Z",
+    signer: GOLDEN_ADDRESS,
+    signature: GOLDEN_SIGNATURE,
+    ...overrides,
+  };
+}
+
+const declaration: InterventionPoint[] = [
+  {
+    id: "prepare",
+    at: "before_run",
+    label: "Print settings",
+    choices: [
+      { paramKey: "material", form: "list", values: ["PLA", "PETG"] },
+      { paramKey: "infill", form: "range", min: 10, max: 50, step: 0.25 },
+      { paramKey: "supports", form: "boolean" },
+    ],
+  },
+  {
+    id: "finish",
+    at: "before_run",
+    label: "Finish choice",
+    choices: [{ paramKey: "finish", form: "list", values: ["matte", "gloss"] }],
+  },
+];
+
+const paramBase = { label: "Setting", required: true, order: 0, group: "Print" };
+const definitions: ParamDef[] = [
+  { ...paramBase, key: "material", type: "enum", options: [{ value: "PLA", label: "PLA" }, { value: "PETG", label: "PETG" }] },
+  { ...paramBase, key: "infill", type: "number", min: 0, max: 100, step: 0.1 },
+  { ...paramBase, key: "supports", type: "boolean" },
+  { ...paramBase, key: "finish", type: "string" },
+  { ...paramBase, key: "extras", type: "enum", multi: true, options: [{ value: "polish", label: "Polish" }] },
+];
+const params: ResolvedParam[] = definitions.map((def) => ({ def, visible: true, restricted: false }));
+
+function point(overrides: Partial<InterventionPoint> = {}): InterventionPoint {
+  return {
+    id: "prepare",
+    at: "before_run",
+    label: "Print settings",
+    choices: [{ paramKey: "supports", form: "boolean" }],
+    ...overrides,
+  };
+}
+
+function withChoice(choice: unknown): unknown[] {
+  return [{ ...point(), choices: [choice] }];
+}
+
+function expectIssue(points: readonly unknown[], code: InterventionIssueCode, paramKey?: string): void {
+  const issue = paramKey === undefined ? { code, point: 0 } : { code, point: 0, paramKey };
+  expect(checkInterventionDeclaration(points, params)).toContainEqual(issue);
+}
+
+function record(overrides: Partial<InterventionRecord> = {}): InterventionRecord {
+  return {
+    schema: INTERVENTION_RECORD_SCHEMA,
+    declarationHash: GOLDEN_DECLARATION_HASH,
+    lateRead: "ok",
+    entries: [{ message: message(), readAt: "before_run", verdict: "applied" }],
+    ...overrides,
+  };
+}
+
+describe("IA1 message shape", () => {
+  it("accepts a valid message", () => {
+    expect(isInterventionMessage(message())).toBe(true);
+  });
+
+  const fields: (keyof InterventionMessage)[] = ["schema", "jobId", "pointId", "choices", "messageId", "issuedAt", "signer", "signature"];
+  it.each(fields)("rejects missing %s", (field) => {
+    const input: Partial<InterventionMessage> = message();
+    delete input[field];
+    expect(isInterventionMessage(input)).toBe(false);
+  });
+
+  it("rejects an extra field", () => {
+    expect(isInterventionMessage({ ...message(), extra: true })).toBe(false);
+  });
+
+  const malformed: [keyof InterventionMessage, unknown][] = [
+    ["schema", "pcc.intervention.v2"],
+    ["jobId", ""],
+    ["pointId", "Before_print"],
+    ["choices", []],
+    ["messageId", `0x${"AB".repeat(32)}`],
+    ["issuedAt", "2026-01-02T03:04:05Z"],
+    ["signer", "0x1234"],
+    ["signature", "0x1234"],
+  ];
+  it.each(malformed)("rejects malformed %s", (field, value) => {
+    expect(isInterventionMessage({ ...message(), [field]: value })).toBe(false);
+  });
+
+  it("rejects unsorted choice keys", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "z", value: "1" }, { key: "a", value: "2" }] }))).toBe(false);
+  });
+
+  it("rejects repeated choice keys", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "a", value: "1" }, { key: "a", value: "2" }] }))).toBe(false);
+  });
+
+  it("rejects a lone surrogate in a choice value", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "a", value: "\ud800" }] }))).toBe(false);
+  });
+
+  it.each([null, [], "message", 5])("rejects a non-object envelope %j", (input) => {
+    expect(isInterventionMessage(input)).toBe(false);
+  });
+
+  it("counts job and value lengths in code points", () => {
+    expect(isInterventionMessage(message({ jobId: "\ud83d\ude80".repeat(128), choices: [{ key: "a", value: "\ud83d\ude80".repeat(256) }] }))).toBe(true);
+  });
+
+  it("rejects a job longer than the limit", () => {
+    expect(isInterventionMessage(message({ jobId: "\ud83d\ude80".repeat(129) }))).toBe(false);
+  });
+
+  it("rejects a value longer than the limit", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "a", value: "\ud83d\ude80".repeat(257) }] }))).toBe(false);
+  });
+
+  it("accepts an empty choice value", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "a", value: "" }] }))).toBe(true);
+  });
+
+  it("orders keys by code units", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "Z", value: "1" }, { key: "_", value: "2" }, { key: "a", value: "3" }] }))).toBe(true);
+  });
+
+  it("uses code units for supplementary keys", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "\ud800\udc00", value: "1" }, { key: "\ue000", value: "2" }] }))).toBe(true);
+  });
+
+  it.each([
+    ["empty key", [{ key: "", value: "1" }]],
+    ["extra choice key", [{ key: "a", value: "1", extra: true }]],
+    ["missing choice value", [{ key: "a" }]],
+    ["non-string choice value", [{ key: "a", value: 1 }]],
+    ["array choice", [["a", "1"]]],
+    ["null choice", [null]],
+  ])("rejects %s", (_name, choices) => {
+    expect(isInterventionMessage({ ...message(), choices })).toBe(false);
+  });
+
+  it("accepts exactly thirty-two choices", () => {
+    const choices = Array.from({ length: 32 }, (_, index) => ({ key: `key_${String(index).padStart(2, "0")}`, value: "1" }));
+    expect(isInterventionMessage(message({ choices }))).toBe(true);
+  });
+
+  it("rejects thirty-three choices", () => {
+    const choices = Array.from({ length: 33 }, (_, index) => ({ key: `key_${String(index).padStart(2, "0")}`, value: "1" }));
+    expect(isInterventionMessage(message({ choices }))).toBe(false);
+  });
+
+  it.each(["2026-02-30T03:04:05.006Z", "2026-01-02T03:04:05.006+00:00", "2026-01-02T03:04:60.006Z", "2026-13-02T03:04:05.006Z"])("rejects invalid timestamp %s", (issuedAt) => {
+    expect(isInterventionMessage(message({ issuedAt }))).toBe(false);
+  });
+
+  it.each(["jobId", "pointId", "signer", "signature", "messageId", "issuedAt", "schema"] as const)("rejects a lone surrogate in %s", (field) => {
+    expect(isInterventionMessage({ ...message(), [field]: "\udfff" })).toBe(false);
+  });
+
+  it.each(["pointId", "messageId", "signer", "signature"] as const)("rejects a final newline in %s", (field) => {
+    const input = message();
+    expect(isInterventionMessage({ ...input, [field]: `${input[field]}\n` })).toBe(false);
+  });
+
+  it("rejects a lone surrogate in a choice key", () => {
+    expect(isInterventionMessage(message({ choices: [{ key: "a\ud800", value: "1" }] }))).toBe(false);
+  });
+
+  it("accepts null-prototype envelopes", () => {
+    expect(isInterventionMessage(Object.assign(Object.create(null), message()))).toBe(true);
+  });
+});
+
+describe("IA2 signed data", () => {
+  it("matches the fixed digest and recovers the public address", async () => {
+    const data = interventionTypedData(message());
+    expect(hashTypedData(data)).toBe(GOLDEN_DIGEST);
+    const address = await recoverTypedDataAddress({ ...data, signature: GOLDEN_SIGNATURE });
+    expect(address.toLowerCase()).toBe(GOLDEN_ADDRESS.toLowerCase());
+  });
+
+  const changes: [string, Partial<InterventionMessage>][] = [
+    ["schema", { schema: "pcc.intervention.v2" as typeof INTERVENTION_SCHEMA }],
+    ["jobId", { jobId: "job-print-other" }],
+    ["pointId", { pointId: "other_point" }],
+    ["choices", { choices: [{ key: "infill", value: "26" }, { key: "material", value: "PLA" }] }],
+    ["messageId", { messageId: `0x${"32".repeat(32)}` }],
+    ["issuedAt", { issuedAt: "2026-01-02T03:04:05.007Z" }],
+  ];
+  it.each(changes)("binds the signed field %s", (_field, change) => {
+    expect(hashTypedData(interventionTypedData(message(change)))).not.toBe(GOLDEN_DIGEST);
+  });
+
+  it("pins the domain and ordered type fields", () => {
+    expect(INTERVENTION_EIP712_DOMAIN).toEqual({ name: "PCC Intervention", version: "1" });
+    expect(INTERVENTION_EIP712_TYPES).toEqual({
+      Intervention: [
+        { name: "schema", type: "string" },
+        { name: "jobId", type: "string" },
+        { name: "pointId", type: "string" },
+        { name: "choices", type: "Choice[]" },
+        { name: "messageId", type: "bytes32" },
+        { name: "issuedAt", type: "string" },
+      ],
+      Choice: [{ name: "key", type: "string" }, { name: "value", type: "string" }],
+    });
+  });
+
+  it("copies all signed objects and leaves out the envelope fields", () => {
+    const input = message();
+    const data = interventionTypedData(input);
+    expect(Object.keys(data).sort()).toEqual(["domain", "message", "primaryType", "types"]);
+    expect(data.primaryType).toBe("Intervention");
+    expect(Object.keys(data.message).sort()).toEqual(["choices", "issuedAt", "jobId", "messageId", "pointId", "schema"]);
+    expect(data.message).not.toBe(input);
+    expect(data.message.choices).not.toBe(input.choices);
+    expect(data.message.choices[0]).not.toBe(input.choices[0]);
+    expect(data.message.choices[1]).not.toBe(input.choices[1]);
+    input.choices[0].value = "99";
+    expect(hashTypedData(data)).toBe(GOLDEN_DIGEST);
+  });
+
+  it("keeps signer and signature outside the digest", () => {
+    const input = message({ signer: `0x${"11".repeat(20)}`, signature: `0x${"22".repeat(65)}` });
+    expect(hashTypedData(interventionTypedData(input))).toBe(GOLDEN_DIGEST);
+  });
+});
+
+describe("IA3 records and reasons", () => {
+  it("accepts a valid record", () => {
+    expect(isInterventionRecord(record())).toBe(true);
+  });
+
+  const verdicts: [InterventionVerdict, "before_run" | "report"][] = [
+    ["applied", "before_run"],
+    ["late", "report"],
+    ["refused:bad_shape", "before_run"],
+    ["refused:wrong_job", "before_run"],
+    ["refused:bad_signature", "report"],
+    ["refused:not_buyer", "report"],
+    ["refused:shared", "before_run"],
+  ];
+  it.each(verdicts)("accepts verdict %s", (verdict, readAt) => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), verdict, readAt }] })).toBe(true);
+  });
+
+  it.each([
+    "intervention_unavailable",
+    "intervention_refused:undeclared_point",
+    "intervention_refused:undeclared_key",
+    "intervention_refused:value_not_allowed",
+    "intervention_refused:duplicate_point",
+  ])("accepts failure reason %s", (reason) => {
+    expect(isInterventionFailureReason(reason)).toBe(true);
+  });
+
+  it("rejects an unknown verdict", () => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), readAt: "before_run", verdict: "refused:unknown" }] })).toBe(false);
+  });
+
+  it("rejects an unknown failure reason", () => {
+    expect(isInterventionFailureReason("intervention_refused:unknown")).toBe(false);
+  });
+
+  it("pins the closed code lists", () => {
+    expect(INTERVENTION_REFUSAL_CODES).toEqual(["bad_shape", "wrong_job", "bad_signature", "not_buyer", "shared"]);
+    expect(INTERVENTION_FAILURE_CODES).toEqual(["undeclared_point", "undeclared_key", "value_not_allowed", "duplicate_point"]);
+  });
+
+  it.each(["schema", "declarationHash", "lateRead", "entries"] as const)("rejects a record missing %s", (field) => {
+    const input: Partial<InterventionRecord> = record();
+    delete input[field];
+    expect(isInterventionRecord(input)).toBe(false);
+  });
+
+  it.each([
+    ["schema", "pcc.intervention-record.v2"],
+    ["declarationHash", `sha256:${"AB".repeat(32)}`],
+    ["lateRead", "failed"],
+    ["entries", {}],
+  ])("rejects malformed record %s", (field, value) => {
+    expect(isInterventionRecord({ ...record(), [String(field)]: value })).toBe(false);
+  });
+
+  it("rejects an extra record field", () => {
+    expect(isInterventionRecord({ ...record(), extra: true })).toBe(false);
+  });
+
+  it.each([null, [], "record"])("rejects a non-object record %j", (value) => {
+    expect(isInterventionRecord(value)).toBe(false);
+  });
+
+  it("accepts no entries and an unavailable late read", () => {
+    expect(isInterventionRecord(record({ entries: [], lateRead: "unavailable" }))).toBe(true);
+  });
+
+  it.each(["message", "readAt", "verdict"] as const)("rejects an entry missing %s", (field) => {
+    const entry: Partial<InterventionRecord["entries"][number]> = { message: message(), readAt: "before_run", verdict: "applied" };
+    delete entry[field];
+    expect(isInterventionRecord({ ...record(), entries: [entry] })).toBe(false);
+  });
+
+  it("rejects an extra entry field", () => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), readAt: "before_run", verdict: "applied", extra: true }] })).toBe(false);
+  });
+
+  it("rejects an unknown read boundary", () => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), readAt: "during_run", verdict: "applied" }] })).toBe(false);
+  });
+
+  it.each([["applied", "report"], ["late", "before_run"]])("rejects %s at %s", (verdict, readAt) => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: message(), readAt, verdict }] })).toBe(false);
+  });
+
+  it.each([null, 1, "invalid", [], { malformed: true }])("accepts any bad-shape message %j", (input) => {
+    expect(isInterventionRecord(record({ entries: [{ message: input, readAt: "report", verdict: "refused:bad_shape" }] }))).toBe(true);
+  });
+
+  it.each(["applied", "late", "refused:wrong_job", "refused:bad_signature", "refused:not_buyer", "refused:shared"])("requires a shaped message for %s", (verdict) => {
+    expect(isInterventionRecord({ ...record(), entries: [{ message: null, readAt: verdict === "late" ? "report" : "before_run", verdict }] })).toBe(false);
+  });
+
+  it("rejects repeated message identity regardless of signature case", () => {
+    const first = message();
+    const second = message({ signature: `0x${first.signature.slice(2).toUpperCase()}` });
+    expect(isInterventionRecord(record({ entries: [
+      { message: first, readAt: "before_run", verdict: "applied" },
+      { message: second, readAt: "report", verdict: "late" },
+    ] }))).toBe(false);
+  });
+
+  it("allows one identifier with distinct signatures", () => {
+    expect(isInterventionRecord(record({ entries: [
+      { message: message(), readAt: "before_run", verdict: "applied" },
+      { message: message({ signature: `0x${"11".repeat(65)}` }), readAt: "report", verdict: "late" },
+    ] }))).toBe(true);
+  });
+
+  it("allows one signature with distinct identifiers", () => {
+    expect(isInterventionRecord(record({ entries: [
+      { message: message(), readAt: "before_run", verdict: "applied" },
+      { message: message({ messageId: `0x${"32".repeat(32)}` }), readAt: "report", verdict: "late" },
+    ] }))).toBe(true);
+  });
+
+  it.each([null, undefined, 1, {}, "", "unavailable", "refused:shared"])("rejects another failure shape %j", (reason) => {
+    expect(isInterventionFailureReason(reason)).toBe(false);
+  });
+});
+
+describe("IA4 declaration validation", () => {
+  it("accepts a complete declaration", () => {
+    expect(checkInterventionDeclaration(declaration, params)).toEqual([]);
+  });
+
+  it("accepts an empty declaration", () => {
+    expect(checkInterventionDeclaration([], params)).toEqual([]);
+  });
+
+  it("pins the ordered issue codes", () => {
+    expect(INTERVENTION_ISSUE_CODES).toEqual([
+      "bad_point", "bad_point_id", "duplicate_point_id", "bad_choices", "duplicate_param_key", "bad_range", "bad_list", "unknown_param", "form_mismatch", "range_outside_bounds", "value_not_an_option",
+    ]);
+  });
+
+  it.each([null, [], "point", 3])("rejects a non-object point %j", (input) => {
+    expectIssue([input], "bad_point");
+  });
+
+  it("rejects another read boundary", () => {
+    expectIssue([{ ...point(), at: "report" }], "bad_point");
+  });
+
+  it.each(["", 4, null, "bad\ud800"])("rejects invalid label %j", (label) => {
+    expectIssue([{ ...point(), label }], "bad_point");
+  });
+
+  it.each(["", "Prepare", "1prepare", "a-b", "a".repeat(65), "a\udfff", null])("rejects point id %j", (id) => {
+    expectIssue([{ ...point(), id }], "bad_point_id");
+  });
+
+  it("rejects a point id with a final newline", () => {
+    expectIssue([point({ id: "prepare\n" })], "bad_point_id");
+  });
+
+  it("reports a hole in the points array", () => {
+    expectIssue(new Array(1), "bad_point");
+  });
+
+  it("accepts a point id at its maximum length", () => {
+    expect(checkInterventionDeclaration([point({ id: `a${"0_".repeat(31)}z` })], params)).toEqual([]);
+  });
+
+  it("reports a repeated point id at the later index", () => {
+    expect(checkInterventionDeclaration([point(), point()], params)).toContainEqual({ code: "duplicate_point_id", point: 1 });
+  });
+
+  it.each([null, {}, [], Array.from({ length: 33 }, () => ({ paramKey: "supports", form: "boolean" }))])("rejects invalid choices %j", (choices) => {
+    expectIssue([{ ...point(), choices }], "bad_choices");
+  });
+
+  it.each([null, [], "choice", { paramKey: 5, form: "boolean" }, { paramKey: "bad\ud800", form: "boolean" }, { paramKey: "supports", form: "text" }])("rejects malformed choice %j", (choice) => {
+    const key = choice !== null && typeof choice === "object" && "paramKey" in choice && typeof choice.paramKey === "string" ? choice.paramKey : undefined;
+    expectIssue(withChoice(choice), "bad_choices", key);
+  });
+
+  it("reports the key of a malformed choice when available", () => {
+    expectIssue(withChoice({ paramKey: "supports", form: "text" }), "bad_choices", "supports");
+  });
+
+  it("reports a repeated parameter key", () => {
+    expectIssue([point({ choices: [{ paramKey: "supports", form: "boolean" }, { paramKey: "supports", form: "boolean" }] })], "duplicate_param_key", "supports");
+  });
+
+  const badRanges: [string, unknown, unknown, unknown][] = [
+    ["reversed bounds", 20, 10, 1],
+    ["zero step", 10, 20, 0],
+    ["negative step", 10, 20, -1],
+    ["excess precision", 0, 20, 0.1234567],
+    ["small magnitude", 0.00001, 20, 1],
+    ["small negative magnitude", -0.00001, 20, 1],
+    ["unsafe integer", 0, Number.MAX_SAFE_INTEGER + 1, 1],
+    ["infinite bound", 0, Infinity, 1],
+    ["not a number", NaN, 20, 1],
+    ["string number", "0", 20, 1],
+  ];
+  it.each(badRanges)("rejects range %s", (_name, min, max, step) => {
+    expectIssue(withChoice({ paramKey: "infill", form: "range", min, max, step }), "bad_range", "infill");
+  });
+
+  it("accepts the smallest allowed magnitude", () => {
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "infill", form: "range", min: 0, max: 0.001, step: 0.0001 }), params)).toEqual([]);
+  });
+
+  it.each([
+    ["missing values", undefined],
+    ["empty values", []],
+    ["too many values", Array.from({ length: 65 }, (_, index) => `value_${index}`)],
+    ["duplicate values", ["PLA", "PLA"]],
+    ["non-string value", [5]],
+    ["too long value", ["x".repeat(257)]],
+    ["lone surrogate", ["bad\udfff"]],
+  ])("rejects list %s", (_name, values) => {
+    expectIssue(withChoice({ paramKey: "finish", form: "list", values }), "bad_list", "finish");
+  });
+
+  it("accepts sixty-four distinct list options", () => {
+    const values = Array.from({ length: 64 }, (_, index) => `value_${index}`);
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "finish", form: "list", values }), params)).toEqual([]);
+  });
+
+  it("rejects a hole in list values", () => {
+    expectIssue(withChoice({ paramKey: "finish", form: "list", values: new Array(1) }), "bad_list", "finish");
+  });
+
+  it("counts list option length in code points", () => {
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "finish", form: "list", values: ["\ud83d\ude80".repeat(256), ""] }), params)).toEqual([]);
+  });
+
+  it("reports an unknown parameter", () => {
+    expectIssue(withChoice({ paramKey: "missing", form: "boolean" }), "unknown_param", "missing");
+  });
+
+  it.each([
+    { paramKey: "infill", form: "boolean" },
+    { paramKey: "supports", form: "range", min: 0, max: 1, step: 1 },
+    { paramKey: "supports", form: "list", values: ["true"] },
+    { paramKey: "extras", form: "list", values: ["polish"] },
+  ])("rejects form mismatch for $paramKey", (choice) => {
+    expectIssue(withChoice(choice), "form_mismatch", choice.paramKey);
+  });
+
+  it.each([[-1, 50], [10, 101]])("rejects a range outside bounds %s to %s", (min, max) => {
+    expectIssue(withChoice({ paramKey: "infill", form: "range", min, max, step: 1 }), "range_outside_bounds", "infill");
+  });
+
+  it("rejects a value outside an enum's options", () => {
+    expectIssue(withChoice({ paramKey: "material", form: "list", values: ["ABS"] }), "value_not_an_option", "material");
+  });
+
+  it("uses only resolved definitions", () => {
+    const resolved = params.map(({ def }) => ({ def })) as ResolvedParam[];
+    expect(checkInterventionDeclaration(declaration, resolved)).toEqual([]);
+  });
+
+  it("reports independent issues across points and choices", () => {
+    const issues = checkInterventionDeclaration([
+      { ...point(), at: "report", id: "Bad", choices: [{ paramKey: "missing", form: "boolean" }] },
+      point({ id: "second", choices: [{ paramKey: "infill", form: "range", min: -1, max: 101, step: 0 }] }),
+    ], params);
+    expect(issues).toEqual(expect.arrayContaining([
+      { code: "bad_point", point: 0 },
+      { code: "bad_point_id", point: 0 },
+      { code: "unknown_param", point: 0, paramKey: "missing" },
+      { code: "bad_range", point: 1, paramKey: "infill" },
+      { code: "range_outside_bounds", point: 1, paramKey: "infill" },
+    ]));
+  });
+
+  const decimalRange: InterventionPointChoice = { paramKey: "infill", form: "range", min: 0.1, max: 0.3, step: 0.1 };
+  it.each(["0.1", "0.2", "0.3", "0.300000"])("accepts in-step value %s", (value) => {
+    expect(interventionValueAllowed(decimalRange, value)).toBe(true);
+  });
+
+  it.each(["0.15", "0.25", "0", "0.4"])("rejects off-step or out-of-range value %s", (value) => {
+    expect(interventionValueAllowed(decimalRange, value)).toBe(false);
+  });
+
+  it.each(["01", "+1", "1.", ".2", "2e-1", " 0.2", "0.2 ", "0.2\n", "0.2000000", "NaN", "Infinity", ""])("rejects non-decimal value %j", (value) => {
+    expect(interventionValueAllowed(decimalRange, value)).toBe(false);
+  });
+
+  it("calculates negative ranges in exact millionths", () => {
+    const choice: InterventionPointChoice = { paramKey: "infill", form: "range", min: -0.3, max: 0.3, step: 0.2 };
+    expect(interventionValueAllowed(choice, "-0.1")).toBe(true);
+    expect(interventionValueAllowed(choice, "0.1")).toBe(true);
+    expect(interventionValueAllowed(choice, "0.3")).toBe(true);
+    expect(interventionValueAllowed(choice, "0")).toBe(false);
+  });
+
+  it("calculates safely at the maximum integer bound", () => {
+    const choice: InterventionPointChoice = { paramKey: "infill", form: "range", min: Number.MAX_SAFE_INTEGER - 1, max: Number.MAX_SAFE_INTEGER, step: 0.5 };
+    expect(interventionValueAllowed(choice, "9007199254740990.5")).toBe(true);
+    expect(interventionValueAllowed(choice, "9007199254740991.000000")).toBe(true);
+    expect(interventionValueAllowed(choice, "9007199254740990.25")).toBe(false);
+    expect(interventionValueAllowed(choice, "9007199254740991.000001")).toBe(false);
+  });
+
+  it.each(badRanges)("refuses values against invalid range %s", (_name, min, max, step) => {
+    const choice = { paramKey: "infill", form: "range", min, max, step } as InterventionPointChoice;
+    expect(interventionValueAllowed(choice, "10")).toBe(false);
+  });
+
+  it.each([["PLA", true], ["PETG", true], ["pla", false], ["ABS", false]] as const)("checks list value %s", (value, allowed) => {
+    expect(interventionValueAllowed({ paramKey: "material", form: "list", values: ["PLA", "PETG"] }, value)).toBe(allowed);
+  });
+
+  it.each([["true", true], ["false", true], ["True", false], ["0", false], ["1", false], ["", false]] as const)("checks boolean value %j", (value, allowed) => {
+    expect(interventionValueAllowed({ paramKey: "supports", form: "boolean" }, value)).toBe(allowed);
+  });
+});
+
+describe("IA5 declaration hash", () => {
+  it("matches the fixed declaration golden", async () => {
+    expect(await interventionDeclarationHash(declaration)).toBe(GOLDEN_DECLARATION_HASH);
+  });
+
+  it("preserves declaration order", async () => {
+    expect(await interventionDeclarationHash([...declaration].reverse())).not.toBe(GOLDEN_DECLARATION_HASH);
+  });
+
+  it("uses canonical object key order", async () => {
+    const points = declaration.map((entry) => ({ choices: entry.choices, label: entry.label, at: entry.at, id: entry.id }));
+    expect(await interventionDeclarationHash(points)).toBe(GOLDEN_DECLARATION_HASH);
+  });
+});
