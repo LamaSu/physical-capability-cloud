@@ -284,9 +284,44 @@ describe("IA1 message shape", () => {
     });
     expect(isInterventionMessage({ ...message(), choices })).toBe(false);
   });
+
+  it("rejects a choice index behind a getter", () => {
+    const choices = [{ key: "a", value: "1" }];
+    Object.defineProperty(choices, "0", { enumerable: true, get: () => ({ key: "a", value: "1" }) });
+    expect(isInterventionMessage(message({ choices }))).toBe(false);
+  });
+
+  it("uses the descriptor length behind a steady choice proxy", () => {
+    const choices = new Proxy([{ key: "a", value: "1" }, { key: "b", value: 5 }], {
+      get: (target, key, receiver) => key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expect(isInterventionMessage({ ...message(), choices })).toBe(false);
+  });
 });
 
 describe("IA2 signed data", () => {
+  function signedFields(input: InterventionMessage) {
+    return {
+      schema: input.schema,
+      jobId: input.jobId,
+      pointId: input.pointId,
+      choices: input.choices,
+      messageId: input.messageId,
+      issuedAt: input.issuedAt,
+    };
+  }
+
+  function expectTypedCopy(input: InterventionMessage, choices: InterventionMessage["choices"], expected = message()): void {
+    expect(isInterventionMessage(input)).toBe(true);
+    const typed = interventionTypedData(input).message;
+    expect(typed).toEqual(signedFields(expected));
+    expect(typed).not.toBe(input);
+    expect(typed.choices).not.toBe(choices);
+    for (let index = 0; index < expected.choices.length; index += 1) {
+      expect(typed.choices[index]).not.toBe(Reflect.getOwnPropertyDescriptor(choices, String(index))?.value);
+    }
+  }
+
   it("matches the fixed digest and recovers the public address", async () => {
     const data = interventionTypedData(message());
     expect(hashTypedData(data)).toBe(GOLDEN_DIGEST);
@@ -338,6 +373,154 @@ describe("IA2 signed data", () => {
   it("keeps signer and signature outside the digest", () => {
     const input = message({ signer: `0x${"11".repeat(20)}`, signature: `0x${"22".repeat(65)}` });
     expect(hashTypedData(interventionTypedData(input))).toBe(GOLDEN_DIGEST);
+  });
+
+  it("ignores an own map and iterator while copying choices", () => {
+    const input = message();
+    const choices = input.choices;
+    Object.defineProperty(choices, "map", { value: () => [{ key: "other", value: "other" }] });
+    Object.defineProperty(choices, Symbol.iterator, {
+      value: function* () { yield { key: "other", value: "other" }; },
+    });
+    expectTypedCopy(input, choices);
+  });
+
+  it("ignores an own map returning its choices", () => {
+    const input = message();
+    const choices = input.choices;
+    Object.defineProperty(choices, "map", { value: () => choices });
+    expectTypedCopy(input, choices);
+  });
+
+  it("ignores an own species constructor while copying choices", () => {
+    const input = message();
+    const choices = input.choices;
+    class ReplacedChoices extends Array<InterventionMessage["choices"][number]> {
+      constructor() {
+        super();
+        this.push({ key: "other", value: "other" });
+        Object.freeze(this);
+      }
+    }
+    Object.defineProperty(choices, "constructor", { value: { [Symbol.species]: ReplacedChoices } });
+    expectTypedCopy(input, choices);
+  });
+
+  it("copies choice indexes and length from descriptors behind a steady proxy", () => {
+    const choices = new Proxy(message().choices, {
+      get: (target, key, receiver) => key === "0" ? { key: "other", value: "other" }
+        : key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expectTypedCopy(message({ choices }), choices);
+  });
+
+  it("copies choice fields from descriptors despite a different key and surrogate", () => {
+    const source = message();
+    const first = new Proxy(source.choices[0], {
+      get: (target, key, receiver) => key === "key" ? "other"
+        : key === "value" ? "\ud800" : Reflect.get(target, key, receiver),
+    });
+    const choices = [first, source.choices[1]];
+    expectTypedCopy(message({ choices }), choices);
+  });
+
+  it("copies the descriptor value despite a longer value from a steady proxy", () => {
+    const source = message();
+    const first = new Proxy(source.choices[0], {
+      get: (target, key, receiver) => key === "value" ? "x".repeat(300) : Reflect.get(target, key, receiver),
+    });
+    const choices = [first, source.choices[1]];
+    expectTypedCopy(message({ choices }), choices);
+  });
+
+  it("copies signed fields from descriptors behind a steady message proxy", () => {
+    const source = message();
+    const other = new Map<PropertyKey, unknown>([
+      ["schema", "pcc.intervention.v2"],
+      ["jobId", "x".repeat(200)],
+      ["pointId", "other_point"],
+      ["choices", [{ key: "other", value: "other" }]],
+      ["messageId", `0x${"32".repeat(32)}`],
+      ["issuedAt", "2026-01-02T03:04:05.007Z"],
+    ]);
+    const input = new Proxy(source, {
+      get: (target, key, receiver) => other.has(key) ? other.get(key) : Reflect.get(target, key, receiver),
+    });
+    expectTypedCopy(input, source.choices);
+  });
+
+  it("throws for every signed field without an own data value", () => {
+    const fields = ["schema", "jobId", "pointId", "choices", "messageId", "issuedAt"] as const;
+    for (const field of fields) {
+      const accessor = message();
+      const value = accessor[field];
+      Object.defineProperty(accessor, field, { enumerable: true, get: () => value });
+      expect(isInterventionMessage(accessor)).toBe(false);
+      expect(() => interventionTypedData(accessor)).toThrow(TypeError);
+      const missing: Partial<InterventionMessage> = message();
+      delete missing[field];
+      expect(isInterventionMessage(missing)).toBe(false);
+      expect(() => interventionTypedData(missing as InterventionMessage)).toThrow(TypeError);
+    }
+    for (const field of ["key", "value"] as const) {
+      const accessor = message();
+      const value = accessor.choices[0][field];
+      Object.defineProperty(accessor.choices[0], field, { enumerable: true, get: () => value });
+      expect(isInterventionMessage(accessor)).toBe(false);
+      expect(() => interventionTypedData(accessor)).toThrow(TypeError);
+      const choice: Partial<InterventionMessage["choices"][number]> = { key: "a", value: "1" };
+      delete choice[field];
+      const missing = { ...message(), choices: [choice] } as InterventionMessage;
+      expect(isInterventionMessage(missing)).toBe(false);
+      expect(() => interventionTypedData(missing)).toThrow(TypeError);
+    }
+    for (const choices of [{ 0: { key: "a", value: "1" }, length: 1 }, [undefined], new Array(1)]) {
+      const input = { ...message(), choices } as InterventionMessage;
+      expect(isInterventionMessage(input)).toBe(false);
+      expect(() => interventionTypedData(input)).toThrow(TypeError);
+    }
+  });
+
+  it("reads each signed descriptor once without a get call", () => {
+    const gets: string[] = [];
+    const descriptors: string[] = [];
+    function counted<T extends object>(target: T, name: string): T {
+      return new Proxy(target, {
+        get: (value, key, receiver) => {
+          gets.push(`${name}:${String(key)}`);
+          return Reflect.get(value, key, receiver);
+        },
+        getOwnPropertyDescriptor: (value, key) => {
+          descriptors.push(`${name}:${String(key)}`);
+          return Reflect.getOwnPropertyDescriptor(value, key);
+        },
+      });
+    }
+    const source = message();
+    const choices = counted([
+      counted(source.choices[0], "first"),
+      counted(source.choices[1], "second"),
+    ], "choices");
+    const input = counted(message({ choices }), "message");
+    expect(interventionTypedData(input).message).toEqual(signedFields(source));
+    expect(gets).toEqual([]);
+    expect(descriptors.sort()).toEqual([
+      "message:schema", "message:jobId", "message:pointId", "message:choices", "message:messageId", "message:issuedAt",
+      "choices:length", "choices:0", "choices:1", "first:key", "first:value", "second:key", "second:value",
+    ].sort());
+  });
+
+  it("copies signed values without judging them or requiring envelope fields", () => {
+    const changed = message({ schema: "pcc.intervention.v2" as typeof INTERVENTION_SCHEMA });
+    expect(interventionTypedData(changed).message).toEqual(signedFields(changed));
+    const partial: Partial<InterventionMessage> = message();
+    delete partial.signer;
+    delete partial.signature;
+    expect(interventionTypedData(partial as InterventionMessage).message).toEqual(signedFields(message()));
+    for (const value of ["x".repeat(300), "\ud800"]) {
+      const input = message({ choices: [{ key: "a", value }] });
+      expect(interventionTypedData(input).message).toEqual(signedFields(input));
+    }
   });
 });
 
@@ -547,6 +730,43 @@ describe("IA3 records and reasons", () => {
     });
     expect(isInterventionRecord({ ...record(), entries })).toBe(false);
   });
+
+  it("rejects an entry read boundary behind a getter", () => {
+    const entry = record().entries[0];
+    Object.defineProperty(entry, "readAt", { enumerable: true, get: () => "before_run" });
+    expect(isInterventionRecord(record({ entries: [entry] }))).toBe(false);
+  });
+
+  it("rejects an entry index behind a getter", () => {
+    const entries = record().entries;
+    Object.defineProperty(entries, "0", { enumerable: true, get: () => record().entries[0] });
+    expect(isInterventionRecord(record({ entries }))).toBe(false);
+  });
+
+  it("uses the descriptor length behind a steady entry proxy", () => {
+    const entries = new Proxy([record().entries[0], null], {
+      get: (target, key, receiver) => key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expect(isInterventionRecord({ ...record(), entries })).toBe(false);
+  });
+
+  it("allows repeated bad-shape identifiers behind getters", () => {
+    const entries = Array.from({ length: 2 }, () => {
+      const input = { messageId: message().messageId, signature: GOLDEN_SIGNATURE };
+      Object.defineProperty(input, "messageId", { enumerable: true, get: () => message().messageId });
+      return { message: input, readAt: "report", verdict: "refused:bad_shape" };
+    });
+    expect(isInterventionRecord({ ...record(), entries })).toBe(true);
+  });
+
+  it("allows repeated bad-shape signatures behind getters", () => {
+    const entries = Array.from({ length: 2 }, () => {
+      const input = { messageId: message().messageId, signature: GOLDEN_SIGNATURE };
+      Object.defineProperty(input, "signature", { enumerable: true, get: () => GOLDEN_SIGNATURE });
+      return { message: input, readAt: "report", verdict: "refused:bad_shape" };
+    });
+    expect(isInterventionRecord({ ...record(), entries })).toBe(true);
+  });
 });
 
 describe("IA4 declaration validation", () => {
@@ -740,6 +960,107 @@ describe("IA4 declaration validation", () => {
     expect(interventionValueAllowed({ paramKey: "supports", form: "boolean" }, value)).toBe(allowed);
   });
 
+  it("checks all descriptor list values behind a steady proxy", () => {
+    const values = new Proxy(["PLA", "PETG"], {
+      get: (target, key, receiver) => key === "0" ? "ABS"
+        : key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    const choice: InterventionPointChoice = { paramKey: "material", form: "list", values };
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([]);
+    expect(interventionValueAllowed(choice, "ABS")).toBe(false);
+    expect(interventionValueAllowed(choice, "PLA")).toBe(true);
+    expect(interventionValueAllowed(choice, "PETG")).toBe(true);
+  });
+
+  it("checks descriptor range numbers and form behind a steady proxy", () => {
+    const source: InterventionPointChoice = { paramKey: "infill", form: "range", min: 10, max: 50, step: 0.25 };
+    const other = new Map<PropertyKey, unknown>([["form", "boolean"], ["min", -10], ["max", 1000], ["step", 0.05]]);
+    const choice = new Proxy(source, {
+      get: (target, key, receiver) => other.has(key) ? other.get(key) : Reflect.get(target, key, receiver),
+    });
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([]);
+    for (const value of ["500", "5", "10.1", "true"]) {
+      expect(interventionValueAllowed(choice, value)).toBe(false);
+    }
+    expect(interventionValueAllowed(choice, "10.25")).toBe(true);
+    const negativeStep = new Proxy({ paramKey: "infill", form: "range", min: 0, max: 50, step: -5 } as InterventionPointChoice, {
+      get: (target, key, receiver) => key === "step" ? 5 : Reflect.get(target, key, receiver),
+    });
+    expect(interventionValueAllowed(negativeStep, "10")).toBe(false);
+  });
+
+  it("checks descriptor list values even when the declaration refuses an option", () => {
+    const values = new Proxy(["ABS"], {
+      get: (target, key, receiver) => key === "0" ? "PLA" : Reflect.get(target, key, receiver),
+    });
+    const choice: InterventionPointChoice = { paramKey: "material", form: "list", values };
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([{ code: "value_not_an_option", point: 0, paramKey: "material" }]);
+    expect(interventionValueAllowed(choice, "PLA")).toBe(false);
+    expect(interventionValueAllowed(choice, "ABS")).toBe(true);
+  });
+
+  it("refuses every value when list values are a string", () => {
+    const choice = { paramKey: "material", form: "list", values: "pla,petg" } as unknown as InterventionPointChoice;
+    for (const value of ["pla", "petg", "pla,petg", "a,p"]) {
+      expect(interventionValueAllowed(choice, value)).toBe(false);
+    }
+  });
+
+  it("checks descriptor list form and values behind a steady choice proxy", () => {
+    const choice = new Proxy({ paramKey: "material", form: "list", values: ["PLA"] } as InterventionPointChoice, {
+      get: (target, key, receiver) => key === "form" ? "boolean"
+        : key === "values" ? ["ABS"] : Reflect.get(target, key, receiver),
+    });
+    expect(interventionValueAllowed(choice, "true")).toBe(false);
+    expect(interventionValueAllowed(choice, "ABS")).toBe(false);
+    expect(interventionValueAllowed(choice, "PLA")).toBe(true);
+  });
+
+  const unreadableChoices: [string, () => InterventionPointChoice, string][] = [
+    ["another prototype", () => Object.assign(Object.create({ inherited: true }), { paramKey: "material", form: "list", values: ["PLA"] }), "PLA"],
+    ["non-enumerable values", () => {
+      const choice: InterventionPointChoice = { paramKey: "material", form: "list", values: ["PLA"] };
+      Object.defineProperty(choice, "values", { enumerable: false });
+      return choice;
+    }, "PLA"],
+    ["accessor values", () => {
+      const choice: InterventionPointChoice = { paramKey: "material", form: "list", values: ["PLA"] };
+      Object.defineProperty(choice, "values", { enumerable: true, get: () => ["PLA"] });
+      return choice;
+    }, "PLA"],
+    ["named list property", () => ({ paramKey: "material", form: "list", values: Object.assign(["PLA"], { extra: true }) }), "PLA"],
+    ["symbol list property", () => ({ paramKey: "material", form: "list", values: Object.assign(["PLA"], { [Symbol("extra")]: true }) }), "PLA"],
+    ["list array subclass", () => {
+      class Values extends Array<string> {}
+      const values = new Values();
+      values.push("PLA");
+      return { paramKey: "material", form: "list", values };
+    }, "PLA"],
+    ["accessor list element", () => {
+      const values = ["PLA"];
+      Object.defineProperty(values, "0", { enumerable: true, get: () => "PLA" });
+      return { paramKey: "material", form: "list", values };
+    }, "PLA"],
+    ["accessor after a matching list element", () => {
+      const values = ["PLA", "PETG"];
+      Object.defineProperty(values, "1", { enumerable: true, get: () => "PETG" });
+      return { paramKey: "material", form: "list", values };
+    }, "PLA"],
+    ["accessor range maximum", () => {
+      const choice: InterventionPointChoice = { paramKey: "infill", form: "range", min: 10, max: 50, step: 0.25 };
+      Object.defineProperty(choice, "max", { enumerable: true, get: () => 50 });
+      return choice;
+    }, "10.25"],
+    ["revoked choice proxy", () => {
+      const choice = Proxy.revocable({ paramKey: "supports", form: "boolean" } as InterventionPointChoice, {});
+      choice.revoke();
+      return choice.proxy;
+    }, "true"],
+  ];
+  it.each(unreadableChoices)("refuses a value without throwing for %s", (_name, build, value) => {
+    expect(interventionValueAllowed(build(), value)).toBe(false);
+  });
+
   it.each([
     ["small extra number", 0.00005],
     ["large extra number", 1e16],
@@ -869,6 +1190,95 @@ describe("IA4 declaration validation", () => {
 
   it("accepts the declaration after the inherited serializer is removed", () => {
     expect(checkInterventionDeclaration(declaration, params)).toEqual([]);
+  });
+
+  it("rejects a choice with another prototype", () => {
+    const choice = Object.assign(Object.create({ inherited: true }), { paramKey: "supports", form: "boolean" });
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects a non-enumerable parameter key", () => {
+    const choice = { paramKey: "supports", form: "boolean" };
+    Object.defineProperty(choice, "paramKey", { enumerable: false });
+    expect(checkInterventionDeclaration(withChoice(choice), params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects a point index behind a getter", () => {
+    const points = [point()];
+    Object.defineProperty(points, "0", { enumerable: true, get: () => point() });
+    expect(checkInterventionDeclaration(points, params)).toEqual([{ code: "bad_point", point: 0 }]);
+  });
+
+  it("rejects a choice index behind a getter", () => {
+    const choices = [{ paramKey: "supports", form: "boolean" }];
+    Object.defineProperty(choices, "0", { enumerable: true, get: () => ({ paramKey: "supports", form: "boolean" }) });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  const invalidPointsWithBadLabels: [string, () => unknown[]][] = [
+    ["array subclass", () => {
+      class Points extends Array<InterventionPoint> {}
+      const points = new Points();
+      points.push(point({ label: "" }));
+      return points;
+    }],
+    ["named property", () => Object.assign([point({ label: "" })], { extra: true })],
+    ["symbol key", () => Object.assign([point({ label: "" })], { [Symbol("extra")]: true })],
+  ];
+  it.each(invalidPointsWithBadLabels)("rejects top-level %s before an invalid point", (_name, build) => {
+    expect(checkInterventionDeclaration(build(), params)).toEqual([{ code: "bad_point", point: -1 }]);
+  });
+
+  it("rejects a symbol key on choices", () => {
+    const choices = Object.assign([{ paramKey: "supports", form: "boolean" }], { [Symbol("extra")]: true });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects a negative index key on choices", () => {
+    const choices = Object.assign([{ paramKey: "supports", form: "boolean" }], { "-1": true });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it.each(["01", "1.5"])("rejects a non-index choice key %s below the length", (key) => {
+    const choices = Object.assign([
+      { paramKey: "material", form: "list", values: ["PLA"] },
+      { paramKey: "supports", form: "boolean" },
+    ], { [key]: true });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0 }]);
+  });
+
+  it("rejects a symbol key on list values", () => {
+    const values = Object.assign(["PLA"], { [Symbol("extra")]: true });
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "material", form: "list", values }), params)).toEqual([{ code: "bad_list", point: 0, paramKey: "material" }]);
+  });
+
+  it("rejects the largest unsigned index key on list values", () => {
+    const values = Object.assign(["PLA"], { "4294967295": true });
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "material", form: "list", values }), params)).toEqual([{ code: "bad_list", point: 0, paramKey: "material" }]);
+  });
+
+  it("checks the second point despite a shorter length from a steady proxy", () => {
+    const points = new Proxy([point(), point({ id: "second", label: "" })], {
+      get: (target, key, receiver) => key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expect(checkInterventionDeclaration(points, params)).toEqual([{ code: "bad_point", point: 1 }]);
+  });
+
+  it("checks all list values despite a shorter length from a steady proxy", () => {
+    const values = new Proxy(["PLA", "PETG"], {
+      get: (target, key, receiver) => key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expect(checkInterventionDeclaration(withChoice({ paramKey: "material", form: "list", values }), params)).toEqual([]);
+  });
+
+  it("checks the second choice despite a shorter length from a steady proxy", () => {
+    const choices = new Proxy([
+      { paramKey: "material", form: "list", values: ["PLA"] },
+      { paramKey: "supports", form: "boolean", extra: true },
+    ], {
+      get: (target, key, receiver) => key === "length" ? 1 : Reflect.get(target, key, receiver),
+    });
+    expect(checkInterventionDeclaration([{ ...point(), choices }], params)).toEqual([{ code: "bad_choices", point: 0, paramKey: "supports" }]);
   });
 });
 

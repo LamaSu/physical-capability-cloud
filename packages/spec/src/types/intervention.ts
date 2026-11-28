@@ -115,6 +115,12 @@ function ownDataValue(value: object, key: PropertyKey): unknown {
   return descriptorValue(Reflect.getOwnPropertyDescriptor(value, key));
 }
 
+function requiredDataValue<T extends object, K extends keyof T>(value: T, key: K): T[K] {
+  const member = ownDataValue(value, key);
+  if (member === NO_VALUE) throw new TypeError("Expected an own data property");
+  return member as T[K];
+}
+
 /** Read own data properties into a private copy */
 function readObject(value: unknown, dataOnly = false): Record<string, unknown> | undefined {
   if (!isPlainObject(value)) return undefined;
@@ -219,17 +225,26 @@ export function isInterventionMessage(value: unknown): value is InterventionMess
 
 /** Copy only the signed fields into typed data */
 export function interventionTypedData(message: InterventionMessage) {
+  const source = requiredDataValue(message, "choices");
+  if (!Array.isArray(source)) throw new TypeError("Expected choices to be an array");
+  const length = requiredDataValue(source, "length");
+  const choices: InterventionChoice[] = [];
+  for (let index = 0; index < length; index++) {
+    const choice = requiredDataValue(source, index);
+    if (choice === null || typeof choice !== "object") throw new TypeError("Expected a choice object");
+    choices.push({ key: requiredDataValue(choice, "key"), value: requiredDataValue(choice, "value") });
+  }
   return {
     domain: INTERVENTION_EIP712_DOMAIN,
     types: INTERVENTION_EIP712_TYPES,
     primaryType: "Intervention" as const,
     message: {
-      schema: message.schema,
-      jobId: message.jobId,
-      pointId: message.pointId,
-      choices: message.choices.map(({ key, value }) => ({ key, value })),
-      messageId: message.messageId,
-      issuedAt: message.issuedAt,
+      schema: requiredDataValue(message, "schema"),
+      jobId: requiredDataValue(message, "jobId"),
+      pointId: requiredDataValue(message, "pointId"),
+      choices,
+      messageId: requiredDataValue(message, "messageId"),
+      issuedAt: requiredDataValue(message, "issuedAt"),
     },
   };
 }
@@ -306,14 +321,30 @@ function validRange(choice: Record<string, unknown>): boolean {
 
 /** Check a value against its declared choices */
 export function interventionValueAllowed(choice: InterventionPointChoice, value: string): boolean {
-  if (choice.form === "list") return choice.values.includes(value);
-  if (choice.form === "boolean") return value === "true" || value === "false";
-  if (choice.form !== "range" || !validRange(choice) || !matches(value, DECIMAL)) return false;
-  const min = millionths(String(choice.min));
-  const max = millionths(String(choice.max));
-  const step = millionths(String(choice.step));
-  const actual = millionths(value);
-  return actual >= min && actual <= max && (actual - min) % step === 0n;
+  try {
+    const data = readObject(choice, true);
+    if (!data) return false;
+    if (data.form === "list") {
+      const values = readArray(data.values, true);
+      if (!values) return false;
+      let allowed = false;
+      for (let index = 0; index < values.length; index++) {
+        const item = ownDataValue(values.value, String(index));
+        if (item === NO_VALUE) return false;
+        if (item === value) allowed = true;
+      }
+      return allowed;
+    }
+    if (data.form === "boolean") return value === "true" || value === "false";
+    if (data.form !== "range" || !validRange(data) || !matches(value, DECIMAL)) return false;
+    const min = millionths(String(data.min));
+    const max = millionths(String(data.max));
+    const step = millionths(String(data.step));
+    const actual = millionths(value);
+    return actual >= min && actual <= max && (actual - min) % step === 0n;
+  } catch {
+    return false;
+  }
 }
 
 /** Check declared points against resolved parameter definitions */
