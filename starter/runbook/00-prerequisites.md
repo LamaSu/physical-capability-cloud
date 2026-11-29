@@ -13,7 +13,7 @@ pcc-node talks to a gateway only over **https**, or over plain http to **127.0.0
 
 ```bash
 umask 077 && mkdir -p .pcc && chmod 700 .pcc    # chmod repairs a .pcc made earlier with looser modes
-printf '%s\n' "http://127.0.0.1:4310" > .pcc/base    # the gateway you were given
+printf '%s\n' "http://127.0.0.1:4310" >| .pcc/base    # the gateway you were given
 curl -sf "$(cat .pcc/base)/api/health" && echo " gateway OK"
 ```
 **Check:** `/api/health` answers 200 with JSON. If not, stop and report `prerequisites blocked`. Don't guess another address.
@@ -46,7 +46,7 @@ Key persistence is supported on **Linux only**, where pcc-node can check the fil
 Passing the path explicitly keeps phases 0 and 5 on the same key file; this flow never creates `./pcc-keys.json`. A refused location can leave an empty `0700` directory.
 ```bash
 umask 077
-python3 - <<'EOF' > .pcc/node-public-key
+python3 - <<'EOF' >| .pcc/node-public-key
 import os
 import nacl.signing                                 # refuses here if the crypto extra is missing
 from pcc_node.crypto import load_or_create_keys
@@ -71,7 +71,7 @@ The response contains your **API key**. Write it straight to a private file, and
 
 ```bash
 umask 077
-python3 - <<'EOF' > .pcc/provision-request.json
+python3 - <<'EOF' >| .pcc/provision-request.json
 import json
 operator = json.load(open(".pcc/operator.json"))
 print(json.dumps({"publicKey": open(".pcc/node-public-key").read().strip(),

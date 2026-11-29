@@ -29,7 +29,7 @@ It answers 409 with error `feature_paused` when PCC has paused device identifica
 ## 3. Record what you found
 Later phases read it from `.pcc/device.json`. Write only what the device, manual or label told you. **Never invent a serial number or firmware version:** unknown is `null`.
 ```bash
-cat > .pcc/device.json <<'EOF'
+cat >| .pcc/device.json <<'EOF'
 {"make": "Veriswell Instruments", "model": "SIM-PR1", "serial": "SIM-0001",
  "firmware": "1.4.2", "url": "http://127.0.0.1:8765", "protocol": "generic-http",
  "class": "lab_instrument", "sources": ["GET /info", "DEVICE_MANUAL.md"]}
