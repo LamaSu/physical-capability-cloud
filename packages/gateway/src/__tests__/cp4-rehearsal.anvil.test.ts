@@ -43,6 +43,9 @@ const ADMIN = "cp4-local-rehearsal-admin";
 const KERNEL = "kernel-nyc";
 const TOKEN_ABI = parseAbi(["function mint(address,uint256)"]);
 const FUNDED_ABI = parseAbi(["event UnitFunded(bytes32 indexed unitId,uint256 g,uint256 f,uint256 n)"]);
+const CLAIM_CREATED_ABI = parseAbi([
+  "event ClaimCreated(bytes32 indexed claimId,bytes32 indexed unitId,uint256 legIndex,uint8 class,address recipient,uint256 amount)",
+]);
 const MIRROR_ABI = parseAbi([
   "event O5Mirrored(bytes32 indexed settlementUnitId,bytes32 indexed assertionId,bytes32 indexed easUid,uint64 cohort,address escrow,bytes32 verdictHash,uint256 escrowUnitState)",
 ]);
@@ -93,8 +96,8 @@ function json(value: string, field: string): unknown {
 }
 function word(value: unknown, field: string): Hex {
   const s = text(value, field);
-  expect(s, `${field}: expected a 0x 32-byte value`).toMatch(/^0x[0-9a-f]{64}$/);
-  return s as Hex;
+  expect(s, `${field}: expected a 0x 32-byte value`).toMatch(/^0x[0-9a-fA-F]{64}$/);
+  return s.toLowerCase() as Hex;
 }
 function address(value: unknown, field: string): Address {
   const s = text(value, field);
@@ -203,6 +206,8 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     const fundReceipt = await pub.getTransactionReceipt({ hash: funding.fundTx });
     expect(fundReceipt.status, `R3 ${label} funding transaction status`).toBe("success");
     await finalized();
+    const fundingPin = await pub.getBlock({ blockTag: "finalized" });
+    expect(fundingPin.number, `R3 ${label} finalized funding pin must be past the funding transaction`).toBeGreaterThan(fundReceipt.blockNumber);
     expect(await runBuyerFundingSweepOnce({ record: record(), reads, gatewaySigner: () => null }),
       `R3 ${label} finalized funding sweep`).toEqual({ passA: {}, passB: { recorded: 1 } });
     const row = fundingPrepareRow(scopeId)!;
@@ -211,7 +216,7 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     const unitId = word(unitIds[0], `R3 ${label} prepare.unitIds[0]`);
     expect(prepared.unitIds, `R3 ${label} SDK unitIds`).toEqual([unitId]);
     return { label, jobId, scopeId, prepared, unitId, payload, servedBytes,
-      fundTx: funding.fundTx, fundReceipt, row };
+      fundTx: funding.fundTx, fundReceipt, fundingPinNumber: fundingPin.number, fundingPinHash: fundingPin.hash, row };
   }
 
   async function issue(unit: typeof u) {
@@ -298,7 +303,7 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     vi.stubEnv("RAILWAY_VOLUME_MOUNT_PATH", "");
     delete process.env.RAILWAY_VOLUME_MOUNT_PATH;
     vi.stubEnv("PCC_VNEXT_RPC_URL", rpc);
-    vi.stubEnv("PCC_GATEWAY_RECEIPT_SEED", randomBytes(32).toString("hex"));
+    vi.stubEnv("PCC_GATEWAY_RECEIPT_SEED", "57".repeat(32));
     vi.stubEnv("PCC_GATEWAY_RECEIPT_VALID_FROM", "0");
     const { createGateway } = await import("../server.js");
     ({ app } = await createGateway(0));
@@ -407,7 +412,7 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     expect(dto.asOfBlock, `${cell} ${kind}.asOfBlock`).toBe(snapshot.number.toString());
     expect(dto.chainId, `${cell} ${kind}.chainId`).toBe(31337);
     expect(text(dto.escrow, `${cell} ${kind}.escrow`).toLowerCase(), `${cell} ${kind}.escrow mismatch`).toBe(u.prepared.escrow.toLowerCase());
-    expect(dto.unitId, `${cell} ${kind}.unitId`).toBe(u.unitId);
+    expect(dto.unitId, `${cell} ${kind}.unitId echoes the URL's unitId`).toBe(u.unitId);
     return dto;
   }
   async function checkSnapshot(cell: string) {
@@ -450,6 +455,16 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     const verification = object(scope.verification, "C3 verification");
     expect(text(verification.escrowAddress, "C3 verification.escrowAddress").toLowerCase(), "C3 verification clone vs U").toBe(u.prepared.escrow.toLowerCase());
     expect(verification.chainId, "C3 verification.chainId").toBe(31337);
+    const vResponse = await app.inject({ url: `/api/jobs/${v.jobId}/funding`, headers: { cookie: buyerCookie } });
+    expect(vResponse.statusCode, `C3 V funding read status: ${vResponse.body}`).toBe(200);
+    const vScopes = array(object(vResponse.json<unknown>(), "C3 V funding read").scopes, "C3 V funding.scopes");
+    expect(vScopes, "C3 V funding.scopes must contain only V's scope").toHaveLength(1);
+    const vScope = object(vScopes[0], "C3 V funding.scopes[0]");
+    expect(vScope.scopeId, "C3 V scopeId vs V").toBe(v.scopeId);
+    expect(vScope.binding, "C3 V funding binding").toBe("bound");
+    const vVerification = object(vScope.verification, "C3 V verification");
+    expect(text(vVerification.escrowAddress, "C3 V verification.escrowAddress").toLowerCase(), "C3 V verification clone vs V").toBe(v.prepared.escrow.toLowerCase());
+    expect(vVerification.chainId, "C3 V verification.chainId").toBe(31337);
     const deployment = object(scope.deployment, "C3 deployment");
     expect(deployment.basis, "C3 deployment.basis").toBe("configured");
     expect(deployment.chainId, "C3 deployment.chainId").toBe(31337);
@@ -485,6 +500,8 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     }
     const pin = word(verification.blockHash, "C3 verification.blockHash");
     expect((await pub.getBlock({ blockHash: pin })).number, "C3 verification block number/hash").toBe(uint(verification.blockNumber, "C3 verification.blockNumber"));
+    expect(uint(verification.blockNumber, "C3 verification.blockNumber"), "C3 verification block number vs R3 U finalized funding pin").toBe(u.fundingPinNumber);
+    expect(word(verification.blockHash, "C3 verification.blockHash"), "C3 verification block hash vs R3 U finalized funding pin").toBe(u.fundingPinHash);
     const call = (name: string, args: readonly unknown[]) => reads.call(u.prepared.escrow, ESCROW_READ_ABI, name, args, pin);
     expect(await call("unitCount", []), "C3 pinned unitCount").toBe(1n);
     expect(await call("unitIdAt", [0n]), "C3 pinned unitIdAt(0) vs U").toBe(u.unitId);
@@ -513,7 +530,7 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     const matching = logs.filter(log => log.args.escrow.toLowerCase() === u.prepared.escrow.toLowerCase() && log.args.easUid === uid);
     expect(matching, "C4 O5Mirrored for U clone and authorizationId").toHaveLength(1);
     const mirror = matching[0]!;
-    expect(mirror.address.toLowerCase(), "C4 O5Mirrored emitter vs authorizedOracle").toBe(oracle.toLowerCase());
+    expect(mirror.address.toLowerCase(), "C4 O5Mirrored emitter confirms getLogs' address filter").toBe(oracle.toLowerCase());
     expect(mirror.args.verdictHash, "C4 O5Mirrored.verdictHash vs read").toBe(verdictHash);
     expect(mirror.args.cohort, "C4 O5Mirrored.cohort vs oracleAuthEpoch").toBe(BigInt(epoch));
     const assertion = object(await reads.call(oracle, ASSERTION_ABI, "assertionOf", [u.unitId], snapshot.hash), "C4 assertionOf(U)");
@@ -553,6 +570,26 @@ describe.skipIf(!RUN)("CP-4 labelled anvil rehearsal", () => {
     expect(receipt.blockNumber, "C5 finalizedTxHash receipt block vs finalizedBlock").toBe(finalizedBlock);
     expect(receipt.blockNumber, "C5 finalized transaction must be at or before H").toBeLessThanOrEqual(snapshot.number);
     expect((await pub.getBlock({ blockNumber: receipt.blockNumber })).hash, "C5 finalized transaction canonical blockHash").toBe(receipt.blockHash);
+    const cloneLogs = receipt.logs.filter(log => log.address.toLowerCase() === u.prepared.escrow.toLowerCase());
+    const allocations = parseEventLogs({ abi: VNextSettlementEscrowABI, eventName: "ReleaseAllocated", logs: cloneLogs });
+    const inlineRelease = allocations.some(log => log.args.unitId === u.unitId && log.args.claimCount === 0n);
+    const discharges = parseEventLogs({ abi: VNextSettlementEscrowABI, eventName: "ClaimDischarged", logs: cloneLogs })
+      .filter(log => log.args.unitId === u.unitId);
+    let lastJobClaimDischarged = false;
+    if (!inlineRelease) {
+      const history = await pub.getLogs({ address: u.prepared.escrow, fromBlock: 0n, toBlock: snapshot.number });
+      const jobClaims = parseEventLogs({ abi: CLAIM_CREATED_ABI, logs: history })
+        .filter(log => log.args.unitId === u.unitId && log.args.class <= 2);
+      const jobDischarges = parseEventLogs({ abi: VNextSettlementEscrowABI, eventName: "ClaimDischarged", logs: history })
+        .filter(log => log.args.unitId === u.unitId && jobClaims.some(claim => claim.args.claimId === log.args.claimId));
+      expect(jobClaims.every(claim => jobDischarges.some(log => log.args.claimId === claim.args.claimId)),
+        "C5 every U job-class ClaimCreated through H must have a ClaimDischarged through H").toBe(true);
+      lastJobClaimDischarged = discharges.some(log => jobClaims.some(claim => claim.args.claimId === log.args.claimId)
+        && jobDischarges.every(discharge => discharge.blockNumber < log.blockNumber
+          || (discharge.blockNumber === log.blockNumber && discharge.logIndex <= log.logIndex)));
+    }
+    expect(inlineRelease || lastJobClaimDischarged,
+      "C5 finalizedTxHash must release U with zero claims or discharge U's last job-class claim by block and log index").toBe(true);
     const transfers = await pub.getLogs({ address: deployed.TOKEN,
       event: parseAbi(["event Transfer(address indexed from,address indexed to,uint256 value)"])[0],
       args: { from: u.prepared.escrow }, fromBlock: 0n, toBlock: snapshot.number, strict: true });
