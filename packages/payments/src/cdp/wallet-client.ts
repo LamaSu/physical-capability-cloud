@@ -1,5 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { CdpConfig, CdpNetwork, CdpWallet } from "./types.js";
+
+export const CDP_MOCK_ADDRESS_PREFIX = "0x000000000000000000000000";
+
+export function isCdpMockAddress(address: string): boolean {
+  return /^0x[0-9a-fA-F]{40}$/.test(address) && address.toLowerCase().startsWith(CDP_MOCK_ADDRESS_PREFIX);
+}
 
 /**
  * CdpWalletClient — creates/reads CDP smart wallets (self-custodial, server-managed).
@@ -112,6 +118,5 @@ export class CdpWalletClient {
 
 /** Deterministic-shape mock EVM address (20 bytes). */
 function mockAddress(): `0x${string}` {
-  const hex = (randomUUID() + randomUUID()).replace(/-/g, "");
-  return ("0x" + hex.slice(0, 40)) as `0x${string}`;
+  return (CDP_MOCK_ADDRESS_PREFIX + randomBytes(8).toString("hex")) as `0x${string}`;
 }

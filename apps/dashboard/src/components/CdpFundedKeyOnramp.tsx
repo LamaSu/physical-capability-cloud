@@ -44,6 +44,7 @@ async function api(path: string, method: string, body?: unknown): Promise<any> {
 }
 
 const BTN = "px-4 py-2 rounded-lg text-sm font-medium transition-all disabled:opacity-40";
+const MOCK_CARD_NOTICE = "Card funding is not available for a mock wallet.";
 const INPUT =
   "w-full bg-white/[0.03] border border-white/[0.08] rounded-lg px-3 py-2 text-sm text-white/90 outline-none focus:border-teal-400/40";
 
@@ -169,7 +170,9 @@ export function CdpFundedKeyOnramp() {
             <div className="text-[11px] uppercase tracking-wide text-white/30">
               Step 2 · Add funds (optional — only to spend)
             </div>
-            {!onrampUrl ? (
+            {wallet.mock ? (
+              <div>{MOCK_CARD_NOTICE}</div>
+            ) : !onrampUrl ? (
               <button
                 onClick={fund}
                 disabled={funding}
