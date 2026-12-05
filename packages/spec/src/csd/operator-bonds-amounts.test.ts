@@ -106,6 +106,19 @@ it("B4 every tier and kind uses its table amount and seals decimal amounts and l
   expect(bonded.acceptedDealDigest).toBe(`0x${Array.from(sha256(new TextEncoder().encode(preimage)), (x) => x.toString(16).padStart(2, "0")).join("")}`);
   expect(bonded.totalObligationBaseUnits).toBe(zero.totalObligationBaseUnits);
 });
+it("B4 preimage preserves canonical covered order and funding order when both differ from sorted order", () => {
+  const plan = success(input([["b", 2], ["a", 3], ["z", 1]], [["b", "a"], ["a", "z"]]));
+  const bonds = plan.bonds!;
+  const z = bonds.entries.find((e) => e.nodeId === "z")!;
+  expect(z.covered).toEqual(["b", "a"]);
+  expect(z.amountBaseUnits).toBe(100n);
+  expect(bonds.entries.filter((e) => e.kind === "unit").map((e) => e.amountBaseUnits)).toEqual([10n, 10n]);
+  expect(plan.jobs.map((j) => j.jobId)).toEqual([1, 2, 3].map((i) => `bond-plan:${addr(i)}`));
+  expect(bonds.fundingOrder).toEqual([2, 3, 1].map((i) => `bond-plan:${addr(i)}`));
+  const preimage = JSON.parse(acceptedDealPreimage(plan));
+  expect(preimage.bonds.fundingOrder).toEqual(bonds.fundingOrder);
+  expect(preimage.bonds.entries.find((e: { nodeId: string }) => e.nodeId === "z").covered).toEqual(z.covered);
+});
 it("B4 unit-only bonds impose no constraints even on the two-lead cycle", () => {
   amounts(0n, 19n);
   for (const p of [twoCycle(), twoSinks()]) {
@@ -133,7 +146,7 @@ it.each([["two", twoCycle, [1, 2]], ["three", threeCycle, [1, 2, 3]]] as const)(
   expect(compile(p)).toEqual(refusal);
   expect(compile(shuffled(p))).toEqual(refusal);
 });
-it("B5 chooses one cycle by smallest unordered predecessor and excludes a downstream tail", () => {
+it("B5 chooses one cycle and excludes a downstream tail", () => {
   const p = input([["tail", 1], ["a1", 2], ["a2", 2], ["b1", 3], ["b2", 3], ["x1", 4], ["x2", 4], ["y1", 5], ["y2", 5]],
     [["a1", "b2"], ["b1", "a2"], ["a1", "tail"], ["x1", "y2"], ["y1", "x2"]]);
   expect(compile(p)).toEqual({ ok: false, violations: [{ code: "bond-funding-cycle", leads: [addr(2), addr(3)] }] });

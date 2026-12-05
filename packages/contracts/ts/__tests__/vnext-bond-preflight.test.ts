@@ -254,6 +254,30 @@ async function refuses(over: Partial<Chain>, reason: string, b = terms()) {
   expect(r.checks.filter((x) => !x.ok)).toEqual([check]);
 }
 
+async function judgedFirstUnit(fundBy: bigint, policy = compiled) {
+  const firstUnitId = policy.unitIds[0]!;
+  const b: VNextBondTerms = { vault: VAULT, expected: [{ unitId: firstUnitId, amount: 77n, covered: coverage() }] };
+  const s = chain({ predicted: policy.escrow, bonds: {
+    [vnextBondId(policy.escrow, firstUnitId, policy.identity.operator)]: {
+      ...goodBond(), escrow: policy.escrow, unitId: firstUnitId, policyKey: policy.policyKey, fundBy,
+    },
+  } });
+  const request = s.request;
+  s.request = (async (args: { method: string; params?: readonly unknown[] }) => {
+    const tx = args.params?.[0] as { data?: Hex } | undefined;
+    if (args.method === "eth_call" && tx?.data === toFunctionSelector("policy()")) {
+      const id = policy.identity;
+      return encodeFunctionResult({ abi: VNextSettlementEscrowABI, functionName: "policy",
+        result: [id.operator, id.policyNonce, id.prePolicyRoot, zeroHash, id.acceptedPolicyDigest] });
+    }
+    return request(args as never);
+  }) as PublicClient["request"];
+  const r = await preflightVNextFunding(s, {
+    compiled: policy, acceptance: { ...signed, expiry: policy.expiry }, sender: policy.identity.payer, bonds: b,
+  });
+  return { r, check: r.checks.find((x) => x.name === "operator bond units[0]")! };
+}
+
 describe("P1 no bond terms preserve the base checks", () => {
   it("P1 absent bonds preserve names and order and never read the vault", async () => {
     const s = chain();
@@ -332,6 +356,34 @@ describe("P2 missing and closed bonds", () => {
 });
 
 describe("P3 exact bond terms", () => {
+  it("P3 units[0] fundBy equal to its own reclaimAt passes with a later units[1] deadline", async () => {
+    expect(compiled.configs[1]!.reclaimAt).toBeGreaterThan(compiled.configs[0]!.reclaimAt);
+    const { r, check } = await judgedFirstUnit(compiled.configs[0]!.reclaimAt);
+    expect(check).toEqual({ name: "operator bond units[0]", ok: true, detail: "operator bond matches" });
+    expect(r.ok).toBe(true);
+  });
+  it("P3 units[0] fundBy one second before its own reclaimAt refuses fundBy", async () => {
+    expect(compiled.configs[1]!.reclaimAt).toBeGreaterThan(compiled.configs[0]!.reclaimAt);
+    const { r, check } = await judgedFirstUnit(compiled.configs[0]!.reclaimAt - 1n);
+    expect(r.ok).toBe(false);
+    expect(r.simulation.ok).toBe(true);
+    expect(check).toEqual({ name: "operator bond units[0]", ok: false, detail: "fundBy" });
+    expect(r.checks.filter((x) => !x.ok)).toEqual([check]);
+  });
+  it("P3 units[0] fundBy one second before its own reclaimAt refuses fundBy despite an earlier units[1] deadline", async () => {
+    const policy = compileVNextPolicy({
+      ...compiled, ...compiled.identity,
+      units: compiled.configs.map((u, i) => ({ ...u, reclaimAt: compiled.configs[1 - i]!.reclaimAt })),
+    });
+    const fundBy = policy.configs[0]!.reclaimAt - 1n;
+    expect(policy.configs[0]!.reclaimAt).toBeGreaterThan(policy.configs[1]!.reclaimAt);
+    expect(fundBy).toBeGreaterThanOrEqual(policy.configs[1]!.reclaimAt);
+    const { r, check } = await judgedFirstUnit(fundBy, policy);
+    expect(r.ok).toBe(false);
+    expect(r.simulation.ok).toBe(true);
+    expect(check).toEqual({ name: "operator bond units[0]", ok: false, detail: "fundBy" });
+    expect(r.checks.filter((x) => !x.ok)).toEqual([check]);
+  });
   it("P3 higher amount refuses amount", async () => { await refuses(withBond({ amount: 78n }), "amount"); });
   it("P3 lower amount refuses amount", async () => { await refuses(withBond({ amount: 76n }), "amount"); });
   it("P3 different payer refuses payer", async () => { await refuses(withBond({ payer: addr(99) }), "payer"); });
