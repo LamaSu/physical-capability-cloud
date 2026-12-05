@@ -287,6 +287,7 @@ describe("/install.html photo sending and status", () => {
       boot();
       await pickPhoto();
 
+      if (cause === "decode rejection") expect(photo.decode).toHaveBeenCalledTimes(2);
       expect(photo.bitmap.close).toHaveBeenCalledTimes(cause === "decode rejection" ? 0 : 1);
       await expectRefusal(UNREADABLE);
     },
@@ -475,7 +476,7 @@ describe("/install.html photo sending and status", () => {
     expectPhotoPost(DATA_URL);
   });
 
-  it("L8a: an orientation-option rejection retries once without options and sends the closed bitmap", async () => {
+  it("L8a: an orientation-option rejection retries once without options and sends the retried photo as a JPEG", async () => {
     const photo = stubPhoto();
     photo.decode.mockRejectedValueOnce(new TypeError("unsupported orientation"));
     boot();
@@ -501,7 +502,7 @@ describe("/install.html photo sending and status", () => {
     await expectRefusal(UNREADABLE);
   });
 
-  it("L8c: a successful first decode never makes a second decode", async () => {
+  it("L8c: a successful first decode sends its photo after one decode", async () => {
     const photo = stubPhoto();
     boot();
     const file = await pickPhoto();
@@ -511,7 +512,7 @@ describe("/install.html photo sending and status", () => {
     expectPhotoPost(DATA_URL);
   });
 
-  it("L9a: without createImageBitmap the reader's data URL loads an image and shares JPEG scaling", async () => {
+  it("L9a: without createImageBitmap the page sends the photo it loads from the reader's data URL, scaled as one JPEG", async () => {
     const photo = stubImagePhoto();
     boot();
     const file = await pickPhoto();
@@ -613,6 +614,27 @@ describe("/install.html photo sending and status", () => {
     expectPhotoPost(second.dataUrl);
   });
 
+  it("P7: Enter sends nothing after pick 1, then sends the text with pick 2 and shows pick 2 attached", async () => {
+    const { first, second } = stubPendingPhotos();
+    boot();
+    await pickPhoto();
+    await pickPhoto();
+    (document.getElementById("device-text") as HTMLInputElement).value = "Prusa MK4";
+    first.resolve(first.bitmap);
+    await vi.advanceTimersByTimeAsync(0);
+    await pressEnter();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    second.resolve(second.bitmap);
+    await vi.advanceTimersByTimeAsync(0);
+    await pressEnter();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/onboard/identify-device");
+    expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string))
+      .toEqual({ text: "Prusa MK4", photoBase64: second.dataUrl });
+    expect(document.getElementById("photo-status")!.textContent).toBe(second.status);
+  });
+
   it("L10c: an earlier unreadable pick cannot clear the newest photo, input, status or request button", async () => {
     const { photo, first, second } = stubPendingPhotos();
     const request = deferred<Awaited<ReturnType<typeof fetchMock>>>();
@@ -665,11 +687,13 @@ describe("/install.html photo sending and status", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.getElementById("resolver-err")!.style.display).toBe("none");
     expect(document.body.innerHTML).toBe(before);
+    expect((document.getElementById("device-text") as HTMLInputElement).value).toBe("Prusa MK4");
 
     second.resolve(second.bitmap);
     await vi.advanceTimersByTimeAsync(0);
     expect(button.disabled).toBe(false);
-    await pressIdentify("Prusa MK4");
+    button.click();
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string))
       .toEqual({ text: "Prusa MK4", photoBase64: second.dataUrl });
@@ -731,6 +755,7 @@ describe("/install.html photo sending and status", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(document.body.innerHTML).toBe(before);
+    expect((document.getElementById("device-text") as HTMLInputElement).value).toBe("Prusa MK4");
     expect(vi.getTimerCount()).toBe(timers);
     request.resolve({ ok: true, status: 200, json: async () => ({ candidates: [] }) });
     await vi.advanceTimersByTimeAsync(0);
@@ -775,6 +800,7 @@ describe("/install.html photo sending and status", () => {
     expect(error.style.display).toBe("");
     expect(error.textContent).toBe(message);
     expect(document.body.innerHTML).toBe(before);
+    expect((document.getElementById("device-text") as HTMLInputElement).value).toBe("Prusa MK4");
     first.resolve(first.bitmap);
     await vi.advanceTimersByTimeAsync(0);
   });
@@ -795,5 +821,36 @@ describe("/install.html photo sending and status", () => {
     expect(document.body.innerHTML).toBe(before);
     request.resolve({ ok: true, status: 200, json: async () => ({ candidates: [] }) });
     await vi.advanceTimersByTimeAsync(0);
+  });
+});
+
+
+describe("/install.html identification replies", () => {
+  const paused = { error: "feature_paused", feature: "device_identify", message: "Device identification is paused." };
+  it.each([
+    { name: "the pause message alone", status: 409, body: paused, text: paused.message },
+    { name: "the missing-message fallback", status: 409, body: { error: paused.error, feature: paused.feature }, text: "Identification failed: feature_paused" },
+    { name: "the empty-message fallback", status: 409, body: { ...paused, message: "" }, text: "Identification failed: feature_paused" },
+    { name: "the non-string-message fallback", status: 409, body: { ...paused, message: 42 }, text: "Identification failed: feature_paused" },
+    { name: "another 409's existing error", status: 409, body: { ...paused, error: "other_error" }, text: "Identification failed: other_error" },
+    { name: "a 502's existing error", status: 502, body: paused, text: "Identification failed: feature_paused" },
+    { name: "literal message characters", status: 409, body: { ...paused, message: "<b>x</b>" }, text: "<b>x</b>" },
+    { name: "the whole long message", status: 409, body: { ...paused, message: "x".repeat(400) }, text: "x".repeat(400) },
+  ])("C1-1: Identify sends the device name and shows $name", async ({ status, body, text }) => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status, json: async () => body });
+    boot();
+    await pressIdentify("Prusa MK4");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/onboard/identify-device");
+    expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({ text: "Prusa MK4" });
+    const error = document.getElementById("resolver-err")!;
+    expect(error.style.display).toBe("");
+    expect(error.textContent).toBe(text);
+    expect(error.querySelector("b")).toBeNull();
+    expect(document.getElementById("results")!.innerHTML).toBe("");
+    const button = document.getElementById("identify-btn") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("Identify →");
   });
 });
