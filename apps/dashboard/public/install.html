@@ -356,6 +356,12 @@ async function identify() {
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
+      if (res.status === 409 && body && typeof body === 'object' && !Array.isArray(body) &&
+          body.error === 'feature_paused' && typeof body.message === 'string' && body.message.length > 0) {
+        resultsEl.innerHTML = '';
+        showErr(body.message);
+        return;
+      }
       throw new Error(body.error || ('HTTP ' + res.status));
     }
     data = await res.json();

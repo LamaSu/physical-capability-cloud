@@ -469,6 +469,20 @@
     );
   }
 
+  function pausedMessage(body) {
+    return body && typeof body === "object" && !Array.isArray(body) && body.error === "feature_paused" &&
+      typeof body.message === "string" && body.message.length > 0 ? body.message : null;
+  }
+
+  function showPaused(message) {
+    ensurePlaceholderHidden();
+    const div = document.createElement("div");
+    div.className = "placeholder";
+    div.style.borderColor = "rgba(255, 170, 0, 0.5)";
+    div.textContent = message;
+    els.narration.appendChild(div);
+  }
+
   function enqueueVoice(text) {
     if (!("speechSynthesis" in window)) return;
     state.voiceQueue.push(text);
@@ -488,7 +502,7 @@
   }
 
   function handleChunk(chunk) {
-    if (state.paused) return;
+    if (state.paused && !(chunk.type === "error" && pausedMessage(chunk) !== null)) return;
     switch (chunk.type) {
       case "ready":
         setLive("live", "live");
@@ -515,7 +529,12 @@
         // Nothing to render, keep the indicator live
         break;
       case "error":
-        setLive("error", "error");
+        if (pausedMessage(chunk) !== null) {
+          setLive("error", "paused");
+          showPaused(chunk.message);
+        } else {
+          setLive("error", "error");
+        }
         console.warn("[commentary] error:", chunk.message);
         break;
     }
@@ -550,9 +569,20 @@
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        setLive("error", "http " + res.status);
-        showNeedsKey("Gateway returned " + res.status + ". " + text.slice(0, 300));
-        stopStream();
+        let body;
+        if (res.status === 409) {
+          try { body = JSON.parse(text); } catch (_) {}
+        }
+        const message = pausedMessage(body);
+        if (message !== null) {
+          stopStream();
+          setLive("error", "paused");
+          showPaused(message);
+        } else {
+          setLive("error", "http " + res.status);
+          showNeedsKey("Gateway returned " + res.status + ". " + text.slice(0, 300));
+          stopStream();
+        }
         return;
       }
 
