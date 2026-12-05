@@ -502,7 +502,7 @@
   }
 
   function handleChunk(chunk) {
-    if (state.paused) return;
+    if (state.paused && !(chunk.type === "error" && pausedMessage(chunk) !== null)) return;
     switch (chunk.type) {
       case "ready":
         setLive("live", "live");

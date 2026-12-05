@@ -188,6 +188,32 @@ describe("/commentary.html replies", () => {
       }
     },
   );
+
+  it("C1-4: Start sends the stream request, and after the viewer presses Pause its paused event shows the pause message alone", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const chunk = { type: "error", ts: "2026-12-05T00:00:00.000Z", ...paused("commentary", STREAM_MESSAGE) };
+    const bytes = new TextEncoder().encode("event: error\ndata: " + JSON.stringify(chunk) + "\n\n");
+    const ready = new TextEncoder().encode('event: ready\ndata: {"type":"ready"}\n\n');
+    let sendPaused!: () => void;
+    const read = vi.fn().mockResolvedValueOnce({ value: ready, done: false })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        sendPaused = () => resolve({ value: bytes, done: false });
+      })).mockResolvedValue({ done: true });
+    fetchMock.mockResolvedValue({ ok: true, status: 200, body: { getReader: () => ({ read }) } });
+    boot("commentary.html");
+    $("#btn-start").click();
+    await settle();
+    expect($("#live-text").textContent).toBe("live");
+    $("#btn-pause").click();
+    expect($("#btn-pause").textContent).toBe("Resume");
+    sendPaused();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(fetchMock.mock.calls[0][0], location.href).pathname).toBe("/api/commentary/stream");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(read).toHaveBeenCalledTimes(3);
+    expectNarration(STREAM_MESSAGE);
+  });
 });
 
 const pizzaCallers = [
