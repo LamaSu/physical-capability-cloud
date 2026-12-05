@@ -875,10 +875,10 @@ class TestStoredStopDrill(unittest.TestCase):
     CHECK = "# Stored-stop check"
 
     def test_t1_the_drill_never_sends_a_resume_or_device_reset(self):
-        section = between(phase_text("06-verify.md"), "## 1.", "## 2.")
+        section = between(phase_text("06-verify.md"), "## 1.", "## 2.").replace("\\\n", " ")
         for line in section.splitlines():
             if "curl" in line:
-                self.assertNotRegex(line, r"emergency-resume|\$DEV/reset")
+                self.assertNotRegex(line, r"emergency-resume|\$\{?DEV\}?/reset")
 
     def test_t2_a_failed_stored_stop_check_blocks_verify_and_the_ask_names_admin(self):
         verify = phase_text("06-verify.md")
