@@ -73,6 +73,14 @@ function defaultIndex(): ReadonlyMap<string, EvidencePrimitiveDef> {
 }
 
 /**
+ * `value[key]` when it is an own property of `value`; an inherited value reads as
+ * undefined. Null and undefined throw, as a plain read does.
+ */
+function ownValue(value: unknown, key: string): unknown {
+  return Object.hasOwn(value as object, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/**
  * Evaluate one tier's structured `primitives[]` against the rule. `priorIds` is
  * the set of primitive ids present in strictly-lower tiers (for same-or-lower
  * dependency closure).
@@ -86,7 +94,7 @@ function evaluateTier(
 ): TierEligibility {
   const reasons: string[] = [];
   const stubVerifierPrimitives: string[] = [];
-  const refs = tier.primitives ?? [];
+  const refs = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
 
   // Legacy free-text-only tier (no structured primitives[]).
   if (refs.length === 0) {
@@ -100,7 +108,7 @@ function evaluateTier(
 
   // same-or-lower id set for dependency closure.
   const availableIds = new Set(priorIds);
-  for (const ref of refs) availableIds.add(ref.id);
+  for (const ref of refs) availableIds.add(ownValue(ref, "id") as string);
 
   let hasNonDecl = false;
   let hasHumanAttestation = false;
@@ -109,32 +117,33 @@ function evaluateTier(
     : `caps the CSD below tier ${k}`;
 
   for (const ref of refs) {
-    const def = index.get(ref.id);
+    const id = ownValue(ref, "id") as string;
+    const def = index.get(id);
     if (!def) {
-      reasons.push(`tier${k}: unknown primitive "${ref.id}" — ${capEffect}`);
+      reasons.push(`tier${k}: unknown primitive "${id}" — ${capEffect}`);
       continue;
     }
     if (def.status !== "active") {
       reasons.push(
-        `tier${k}: primitive "${ref.id}" is status:${def.status} — ${capEffect}`,
+        `tier${k}: primitive "${id}" is status:${def.status} — ${capEffect}`,
       );
       continue;
     }
     if (!def.tierSupport.some((t) => t.tier === k)) {
-      reasons.push(`tier${k}: primitive "${ref.id}" does not support tier ${k}`);
+      reasons.push(`tier${k}: primitive "${id}" does not support tier ${k}`);
     }
     if (def.verifierStatus !== "live") {
-      stubVerifierPrimitives.push(ref.id);
+      stubVerifierPrimitives.push(id);
       if (requireVerifier) {
         reasons.push(
-          `tier${k}: primitive "${ref.id}" verifier not implemented (${def.verifierStatus})`,
+          `tier${k}: primitive "${id}" verifier not implemented (${def.verifierStatus})`,
         );
       }
     }
     for (const dep of def.dependsOn ?? []) {
       if (!availableIds.has(dep)) {
         reasons.push(
-          `tier${k}: primitive "${ref.id}" depends on "${dep}" absent from tier ≤ ${k}`,
+          `tier${k}: primitive "${id}" depends on "${dep}" absent from tier ≤ ${k}`,
         );
       }
     }
@@ -161,6 +170,7 @@ function evaluateTier(
  *
  * Only needs `url` + `evidence`, so it works on partial CSDs and CSD drafts.
  * It reads options only as own properties, so an inherited one never counts.
+ * It reads evidence only as own properties, so an inherited value never counts.
  */
 export function computeCsdEligibility(
   csd: Pick<CSD, "url" | "evidence">,
@@ -169,7 +179,7 @@ export function computeCsdEligibility(
   const index = (Object.hasOwn(options, "index") ? options.index : undefined) ?? defaultIndex();
   const requireVerifier =
     (Object.hasOwn(options, "requireImplementedVerifier") ? options.requireImplementedVerifier : undefined) ?? false;
-  const evidence = csd.evidence ?? {};
+  const evidence = (ownValue(csd, "evidence") ?? {}) as NonNullable<CSD["evidence"]>;
 
   const declaredTiers: number[] = [];
   for (const key of Object.keys(evidence)) {
@@ -183,10 +193,11 @@ export function computeCsdEligibility(
   const cumulativeIds = new Set<string>();
   const perTier: TierEligibility[] = [];
   for (let k = 0; k <= 3; k++) {
-    const tier = evidence[`tier${k}`] as CsdEvidenceTier | undefined;
+    const tier = ownValue(evidence, `tier${k}`) as CsdEvidenceTier | undefined;
     if (!tier) continue;
     perTier.push(evaluateTier(k, tier, index, cumulativeIds, requireVerifier));
-    for (const ref of tier.primitives ?? []) cumulativeIds.add(ref.id);
+    const primitives = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
+    for (const ref of primitives) cumulativeIds.add(ownValue(ref, "id") as string);
   }
 
   // eligibleTier: highest N such that tiers 0..N all exist and are eligible.
