@@ -81,6 +81,27 @@ function ownValue(value: unknown, key: string): unknown {
 }
 
 /**
+ * The elements of a tier's primitives, one at a time. An array's `length` is read
+ * once, each index below it is checked once as an own property, and each element
+ * the array owns is read once, when the loop reaches it. At the first index the
+ * array doesn't own, a TypeError is thrown and no later index is read, so no
+ * prototype can fill a hole. A primitive string yields its characters, as for...of
+ * does. Any other value throws a TypeError before an element is read.
+ */
+function* ownElements(values: unknown): Generator<unknown, void, undefined> {
+  if (typeof values === "string") {
+    yield* values;
+    return;
+  }
+  if (!Array.isArray(values)) throw new TypeError("a tier's primitives is neither an array nor a string");
+  const length = values.length;
+  for (let i = 0; i < length; i++) {
+    if (!Object.hasOwn(values, i)) throw new TypeError(`a tier's primitives has no own element at index ${i}`);
+    yield values[i];
+  }
+}
+
+/**
  * Evaluate one tier's structured `primitives[]` against the rule. `priorIds` is
  * the set of primitive ids present in strictly-lower tiers (for same-or-lower
  * dependency closure).
@@ -108,7 +129,7 @@ function evaluateTier(
 
   // same-or-lower id set for dependency closure.
   const availableIds = new Set(priorIds);
-  for (const ref of refs) availableIds.add(ownValue(ref, "id") as string);
+  for (const ref of ownElements(refs)) availableIds.add(ownValue(ref, "id") as string);
 
   let hasNonDecl = false;
   let hasHumanAttestation = false;
@@ -116,7 +137,7 @@ function evaluateTier(
     ? "blocks ascent above the listable tier-0 floor"
     : `caps the CSD below tier ${k}`;
 
-  for (const ref of refs) {
+  for (const ref of ownElements(refs)) {
     const id = ownValue(ref, "id") as string;
     const def = index.get(id);
     if (!def) {
@@ -197,7 +218,7 @@ export function computeCsdEligibility(
     if (!tier) continue;
     perTier.push(evaluateTier(k, tier, index, cumulativeIds, requireVerifier));
     const primitives = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
-    for (const ref of primitives) cumulativeIds.add(ownValue(ref, "id") as string);
+    for (const ref of ownElements(primitives)) cumulativeIds.add(ownValue(ref, "id") as string);
   }
 
   // eligibleTier: highest N such that tiers 0..N all exist and are eligible.

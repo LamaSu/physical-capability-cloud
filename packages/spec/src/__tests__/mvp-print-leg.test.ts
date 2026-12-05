@@ -191,6 +191,22 @@ function withInherited<T>(name: string, value: unknown, run: () => T): T {
   return out.result as T;
 }
 
+/** Runs `run` while `proto` holds index `i`, set by plain assignment, and deletes it before any expectation. */
+function withInheritedIndex<T>(proto: object, i: number, value: unknown, run: () => T): T {
+  const holder = proto as Record<number, unknown>;
+  const out: { seen: boolean; result?: T } = { seen: false };
+  holder[i] = value;
+  try {
+    out.seen = new Array(i + 1)[i] === value;
+    out.result = run();
+  } finally {
+    delete holder[i];
+  }
+  expect(out.seen).toBe(true);
+  expect(Object.hasOwn(proto, i)).toBe(false);
+  return out.result as T;
+}
+
 describe("MVP PRINT unit — A: fresh inputs reproduce the cross-lane goldens", () => {
   it("A1: parses and resolves the built-in print-leg base without inheritance", () => {
     const csd = freshCsd();
@@ -571,9 +587,28 @@ describe("MVP PRINT unit — C: the #349 production gate", () => {
     expect(() => computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: throwingTier } })).toThrow("read primitives");
     expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, throwingTier)).toThrow("read primitives");
     expect(() => requiredRegistryPins({ tier0: { ...plain, primitives: [throwingRef] } as unknown as CsdEvidenceTier }, 0)).toThrow("read id");
+    expect(() => requiredRegistryPins({ tier0: throwingTier }, 0)).toThrow("read primitives");
+    const throwingParams = Object.defineProperty({ id: printLegRef.id, bind: printLegRef.bind }, "params", { get: () => { throw new Error("read params"); } });
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, { ...plain, primitives: [throwingParams] } as unknown as CsdEvidenceTier)).toThrow("read params");
+    const tierReads = { tier1: 0 };
+    const tier1Getter = Object.defineProperty({}, "tier1", { get: () => { tierReads.tier1 += 1; return plain; } }) as Record<string, CsdEvidenceTier>;
+    computeCsdEligibility({ url: PRINT_LEG_URL, evidence: tier1Getter });
+    expect(tierReads.tier1).toBe(1);
     const inheritsPrimitives = Object.create({ primitives: tierOf(freshCsd(), 1).primitives }) as CsdEvidenceTier;
     expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, inheritsPrimitives)).toEqual(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, { description: "", required: [] }));
+    class IdOnPrototype { get id(): string { return "receipt.kernel_signed"; } }
+    expect(computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: { ...plain, primitives: [new IdOnPrototype()] } as unknown as CsdEvidenceTier } })).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, declaredTier: 1, cappedReason: expect.stringMatching(/^tier1: unknown primitive "undefined" /) });
     expect([e.reads, p.reads, r.reads]).toEqual([{ id: 3, primitives: 2 }, { id: 0, primitives: 1 }, { id: 1, primitives: 1 }]);
+    const element = { eligibility: 0, check: 0, pins: 0, gate: 0 };
+    const readAt0 = (key: keyof typeof element, ref: unknown) =>
+      Object.defineProperty([], 0, { get: () => { element[key] += 1; return ref; }, enumerable: true }) as unknown as CsdEvidenceTier["primitives"];
+    computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: { ...plain, primitives: readAt0("eligibility", plain.primitives[0]) } as unknown as CsdEvidenceTier } });
+    checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, { ...plain, primitives: readAt0("check", printLegRef) } as unknown as CsdEvidenceTier);
+    requiredRegistryPins({ tier0: { ...plain, primitives: readAt0("pins", { id: "ident.registered_key", params: { registryId: "reg-1" } }) } as unknown as CsdEvidenceTier }, 0);
+    const gateCsd = freshCsd();
+    tierOf(gateCsd, 1).primitives = readAt0("gate", printLegRef);
+    assertAcceptedProgramForTier(gateInput(gateCsd));
+    expect(element).toEqual({ eligibility: 3, check: 1, pins: 1, gate: 1 });
   });
 
   it("C20: null where a ref or tier is read plainly still throws a TypeError, and the optional reads still take null", () => {
@@ -589,6 +624,183 @@ describe("MVP PRINT unit — C: the #349 production gate", () => {
     expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, nullParams)).toEqual({ violations: [], unenforcedTierEvidence: [] });
     expect(requiredRegistryPins({ tier0: null } as unknown as Record<string, CsdEvidenceTier>, 0)).toEqual({ ok: true, pins: [] });
     expect(requiredRegistryPins({ tier0: { description: "", required: [], primitives: [{ id: "ident.registered_key", params: null }] } } as unknown as Record<string, CsdEvidenceTier>, 0)).toEqual({ ok: false, reasons: ['tier0: "ident.registered_key" names no registryId, so the deal cannot pin its registry'] });
+  });
+
+  it("C21: a hole in a tier's primitives gives the same result whether or not Object.prototype or Array.prototype holds its index", () => {
+    const outcome = (run: () => unknown): { returned: unknown } | { threw: string } => {
+      try {
+        return { returned: run() };
+      } catch (error) {
+        return { threw: String(error) };
+      }
+    };
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const identRef = { id: "ident.registered_key", params: { registryId: "reg-1" } };
+    const holeAt0 = freshCsd();
+    tierOf(holeAt0, 1).primitives = new Array(1);
+    const holeAt1 = freshCsd();
+    const tier0Refs = [tierOf(holeAt1, 0).primitives![0]!];
+    tier0Refs.length = 2;
+    tierOf(holeAt1, 0).primitives = tier0Refs;
+    const tier1Input = gateInput(holeAt0);
+    const tier0Input = { ...gateInput(holeAt1), tierKey: "tier0", committedProgramHash: null };
+    const holeTier = tierOf(holeAt0, 1);
+    const holeEvidence = holeAt1.evidence!;
+    const calls: [string, number, unknown, () => unknown][] = [
+      ["the gate at tier 1", 0, printLegRef, () => assertAcceptedProgramForTier(tier1Input)],
+      ["the gate at tier 0", 1, identRef, () => assertAcceptedProgramForTier(tier0Input)],
+      ["eligibility", 0, printLegRef, () => computeCsdEligibility(holeAt0)],
+      ["the program check", 0, printLegRef, () => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, holeTier)],
+      ["the registry pins", 1, identRef, () => requiredRegistryPins(holeEvidence, 0)],
+    ];
+    const got = calls.map(([name, i, ref, run]) => ({
+      name,
+      none: outcome(run),
+      objectPrototype: withInheritedIndex(Object.prototype, i, ref, () => outcome(run)),
+      arrayPrototype: withInheritedIndex(Array.prototype, i, ref, () => outcome(run)),
+    }));
+    expect(got).toEqual(got.map(({ name, none }) => ({ name, none: { threw: expect.stringMatching(/^TypeError: /) }, objectPrototype: none, arrayPrototype: none })));
+  });
+
+  it("C-a: each reader throws a TypeError at the first index its tier's primitives doesn't own and reads no later element; the gate reads that element once", () => {
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const reads = { x: 0 };
+    const withHole = () => {
+      const csd = freshCsd();
+      const refs: unknown[] = [printLegRef];
+      refs.length = 2;
+      Object.defineProperty(refs, 2, { get: () => { reads.x += 1; return printLegRef; }, enumerable: true });
+      tierOf(csd, 1).primitives = refs as CsdEvidenceTier["primitives"];
+      return csd;
+    };
+    expect(() => computeCsdEligibility(withHole())).toThrow(TypeError);
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(withHole(), 1))).toThrow(TypeError);
+    expect(() => requiredRegistryPins(withHole().evidence!, 1)).toThrow(TypeError);
+    expect(reads.x).toBe(0);
+    expect(() => assertAcceptedProgramForTier(gateInput(withHole()))).toThrow(TypeError);
+    expect(reads.x).toBe(1);
+  });
+
+  it("C-b: each walk of a tier's primitives reads its length once", () => {
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const grows: unknown[] = [];
+    let appended = false;
+    Object.defineProperty(grows, 0, {
+      get: () => {
+        if (!appended) {
+          appended = true;
+          grows.push({ id: "unknown.n508" });
+        }
+        return printLegRef;
+      },
+      enumerable: true,
+    });
+    const growing = freshCsd();
+    tierOf(growing, 1).primitives = grows as CsdEvidenceTier["primitives"];
+    expect(assertAcceptedProgramForTier(gateInput(growing))).toEqual(assertAcceptedProgramForTier(gateInput()));
+    const cut = () => {
+      const csd = freshCsd();
+      const refs: unknown[] = [];
+      let first = true;
+      Object.defineProperty(refs, 0, { get: () => { if (first) { first = false; refs.length = 1; } return printLegRef; }, enumerable: true });
+      refs[1] = printLegRef;
+      tierOf(csd, 1).primitives = refs as CsdEvidenceTier["primitives"];
+      return csd;
+    };
+    expect(() => computeCsdEligibility(cut())).toThrow(TypeError);
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(cut(), 1))).toThrow(TypeError);
+    expect(() => requiredRegistryPins(cut().evidence!, 1)).toThrow(TypeError);
+  });
+
+  it("C-d: a tier's primitives that is a string reads as before: each character is a ref with no own id", () => {
+    const csd = freshCsd();
+    tierOf(csd, 1).primitives = "ab" as unknown as CsdEvidenceTier["primitives"];
+    expect(computeCsdEligibility(csd)).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, declaredTier: 1, cappedReason: expect.stringMatching(/^tier1: unknown primitive "undefined" /) });
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(csd, 1))).toEqual({ violations: [{ code: "positive-stage-not-bound-by-tier", stageId: "print-ok", eventType: "execution_completed" }], unenforcedTierEvidence: [] });
+    expect(requiredRegistryPins(csd.evidence!, 1)).toEqual({ ok: true, pins: [] });
+    expect(assertAcceptedProgramForTier(gateInput(csd))).toMatchObject({ ok: false, code: "tier-not-eligible" });
+  });
+
+  it("C-e: a tier's primitives that is neither an array nor a primitive string makes each reader throw a TypeError, and the gate answers as before", () => {
+    const outcome = (run: () => unknown): { returned: unknown } | { threw: string } => {
+      try {
+        return { returned: run() };
+      } catch (error) {
+        return { threw: String(error) };
+      }
+    };
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const argumentsWithout0 = (function (_ref: unknown) { return arguments; })(printLegRef);
+    delete argumentsWithout0[0];
+    const cases: [string, unknown, object | null][] = [
+      ["S2a: Object.create([ref])", Object.create([printLegRef]), null],
+      ["S2c: {length: 1} on Array.prototype, with Array.prototype[0] = ref", Object.setPrototypeOf({ length: 1 }, Array.prototype), Array.prototype],
+      ["S2d: {length: 1} on Array.prototype, with Object.prototype[0] = ref", Object.setPrototypeOf({ length: 1 }, Array.prototype), Object.prototype],
+      ["S2e: arguments without index 0, with Object.prototype[0] = ref", argumentsWithout0, Object.prototype],
+      ["S11: new Uint8Array(1)", new Uint8Array(1), null],
+      ["a Set holding ref", new Set([printLegRef]), null],
+      ['new String("ab")', new String("ab"), null],
+    ];
+    const asString = freshCsd();
+    tierOf(asString, 1).primitives = "ab" as unknown as CsdEvidenceTier["primitives"];
+    const gateOnString = outcome(() => assertAcceptedProgramForTier(gateInput(asString)));
+    const got = cases.map(([name, primitives, proto]) => {
+      const csd = freshCsd();
+      tierOf(csd, 1).primitives = primitives as CsdEvidenceTier["primitives"];
+      const tier = tierOf(csd, 1);
+      const evidence = csd.evidence!;
+      const input = gateInput(csd);
+      const run = () => [
+        outcome(() => computeCsdEligibility(csd)),
+        outcome(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tier)),
+        outcome(() => requiredRegistryPins(evidence, 1)),
+        outcome(() => assertAcceptedProgramForTier(input)),
+      ];
+      return { name, outcomes: proto === null ? run() : withInheritedIndex(proto, 0, printLegRef, run) };
+    });
+    const typeError = { threw: expect.stringMatching(/^TypeError: /) };
+    expect(gateOnString).toMatchObject({ returned: { ok: false, code: "tier-not-eligible" } });
+    expect(got).toEqual(cases.map(([name]) => ({ name, outcomes: [typeError, typeError, typeError, name === 'new String("ab")' ? gateOnString : typeError] })));
+  });
+
+  it("C-f: the gate copies an array that two tiers share once, so it reads the array's element getter once", () => {
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const reads = { element: 0 };
+    const shared = Object.defineProperty([], 0, { get: () => { reads.element += 1; return printLegRef; }, enumerable: true }) as unknown as CsdEvidenceTier["primitives"];
+    const csd = freshCsd();
+    tierOf(csd, 0).primitives = shared;
+    tierOf(csd, 1).primitives = shared;
+    expect(assertAcceptedProgramForTier(gateInput(csd))).toMatchObject({ ok: false, code: "tier-not-eligible" });
+    expect(reads.element).toBe(1);
+  });
+
+  it("C-g: an own Symbol.iterator on a tier's primitives steers no reader and not the gate", () => {
+    const csd = freshCsd();
+    Object.defineProperty(tierOf(csd, 1).primitives!, Symbol.iterator, { value: function* () {} });
+    const fresh = freshCsd();
+    expect(computeCsdEligibility(csd)).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1, declaredTier: 1 });
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(csd, 1))).toEqual({ violations: [], unenforcedTierEvidence: [] });
+    expect(requiredRegistryPins(csd.evidence!, 1)).toEqual(requiredRegistryPins(fresh.evidence!, 1));
+    expect(assertAcceptedProgramForTier(gateInput(csd))).toEqual(assertAcceptedProgramForTier(gateInput(fresh)));
+  });
+
+  it("C-h: a null-prototype array of primitives reads as an array at each reader and at the gate", () => {
+    const csd = freshCsd();
+    tierOf(csd, 1).primitives = Object.setPrototypeOf([...tierOf(csd, 1).primitives!], null) as CsdEvidenceTier["primitives"];
+    const fresh = freshCsd();
+    expect(computeCsdEligibility(csd)).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1, declaredTier: 1 });
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(csd, 1))).toEqual({ violations: [], unenforcedTierEvidence: [] });
+    expect(requiredRegistryPins(csd.evidence!, 1)).toEqual(requiredRegistryPins(fresh.evidence!, 1));
+    expect(assertAcceptedProgramForTier(gateInput(csd))).toEqual(assertAcceptedProgramForTier(gateInput(fresh)));
+  });
+
+  it("C-j: a tier's primitives of one element with length 2 ** 16 makes each reader throw a TypeError at index 1, and the gate answers as before", () => {
+    const csd = freshCsd();
+    tierOf(csd, 1).primitives!.length = 2 ** 16;
+    expect(() => computeCsdEligibility(csd)).toThrow(TypeError);
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(csd, 1))).toThrow(TypeError);
+    expect(() => requiredRegistryPins(csd.evidence!, 1)).toThrow(TypeError);
+    expect(() => assertAcceptedProgramForTier(gateInput(csd))).toThrow(TypeError);
   });
 });
 

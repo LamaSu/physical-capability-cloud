@@ -251,6 +251,39 @@ function ownValue(value: unknown, key: string): unknown {
   return Object.hasOwn(value as object, key) ? (value as Record<string, unknown>)[key] : undefined;
 }
 
+/**
+ * The elements of a tier's primitives, one at a time. An array's `length` is read
+ * once, each index below it is checked once as an own property, and each element
+ * the array owns is read once, when the loop reaches it. At the first index the
+ * array doesn't own, a TypeError is thrown and no later index is read, so no
+ * prototype can fill a hole. A primitive string yields its characters, as for...of
+ * does. Any other value throws a TypeError before an element is read.
+ */
+function* ownElements(values: unknown): Generator<unknown, void, undefined> {
+  if (typeof values === "string") {
+    yield* values;
+    return;
+  }
+  if (!Array.isArray(values)) throw new TypeError("a tier's primitives is neither an array nor a string");
+  const length = values.length;
+  for (let i = 0; i < length; i++) {
+    if (!Object.hasOwn(values, i)) throw new TypeError(`a tier's primitives has no own element at index ${i}`);
+    yield values[i];
+  }
+}
+
+/**
+ * The gate snapshot's copy of the array `values`: its `length` read once, each index
+ * below it checked once as an own property, each element it owns read once, and
+ * null at each index it doesn't own, so no prototype can fill a hole.
+ */
+function ownCopy(values: readonly unknown[]): unknown[] {
+  const length = values.length;
+  const out: unknown[] = [];
+  for (let i = 0; i < length; i++) out.push(Object.hasOwn(values, i) ? values[i] : null);
+  return out;
+}
+
 function isSupporting(params: unknown): boolean {
   return params !== undefined && params !== null && ownValue(params, "role") === "supporting";
 }
@@ -286,7 +319,7 @@ export function checkCommittedProgramForTier(
   const primitives = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
   const bound = new Set<string>();
   const boundSupportingOnly = new Set<string>();
-  for (const p of primitives) {
+  for (const p of ownElements(primitives)) {
     const bind = ownValue(p, "bind") as string | undefined;
     if (bind === undefined) continue;
     if (isSupporting(ownValue(p, "params"))) boundSupportingOnly.add(bind);
@@ -424,7 +457,7 @@ export function requiredRegistryPins(
   for (let t = 0; t <= k; t++) {
     const tier = ownValue(evidence, `tier${t}`);
     const primitives = ((tier === undefined || tier === null ? undefined : ownValue(tier, "primitives")) ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
-    for (const p of primitives) {
+    for (const p of ownElements(primitives)) {
       const id = ownValue(p, "id") as string;
       if (!REGISTRY_BACKED_PRIMITIVES.includes(id)) continue;
       const params = ownValue(p, "params");
@@ -617,6 +650,11 @@ interface GateSnapshot {
  * a getter, proxy or toJSON can answer once and no later read can disagree. A
  * non-JSON input (undefined, a function, a cycle, a BigInt, a throwing getter)
  * or a result that is not a plain object returns null.
+ * Each array is copied once, by ownCopy, when JSON first reaches it, and JSON gets
+ * that copy at every visit. The copy reads the array's `length` once, checks each
+ * index below it once as an own property, and reads each element the array owns
+ * once. An index the array doesn't own becomes null without a read, so no
+ * prototype can fill a hole.
  */
 function snapshotGateInput(input: AcceptedProgramGateInput): GateSnapshot | null {
   try {
@@ -627,7 +665,13 @@ function snapshotGateInput(input: AcceptedProgramGateInput): GateSnapshot | null
     const rawEvidence: unknown = input.evidence;
     // A string, not an object with a stateful toString, so no later coercion can disagree either.
     if (typeof csd !== "string" || typeof tierKey !== "string") return null;
-    const text: unknown = JSON.stringify(rawEvidence);
+    // One copy per array, so a shared array is read once and a cycle fails at once.
+    const copies = new Map<unknown[], readonly unknown[]>();
+    const text: unknown = JSON.stringify(rawEvidence, (_key: string, value: unknown) => {
+      if (!Array.isArray(value)) return value;
+      if (!copies.has(value)) copies.set(value, ownCopy(value));
+      return copies.get(value);
+    });
     if (typeof text !== "string") return null;
     const evidence: unknown = JSON.parse(text);
     if (!isPlainObject(evidence)) return null;
