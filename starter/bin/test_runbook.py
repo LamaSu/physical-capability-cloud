@@ -874,8 +874,8 @@ class TestRound5(unittest.TestCase):
 class TestNoclobberRunbook(unittest.TestCase):
     """N444 cells A, C and D execute or count the runbook's actual bash blocks."""
 
-    def bash_block(self, marker):
-        blocks = [block for block in re.findall(r"```bash\n(.*?)\n```", phase_text("06-verify.md"), re.S)
+    def bash_block(self, marker, page="06-verify.md"):
+        blocks = [block for block in re.findall(r"```bash\n(.*?)\n```", phase_text(page), re.S)
                   if marker in block]
         self.assertEqual(len(blocks), 1, "expected one bash block containing " + marker)
         return blocks[0]
@@ -899,7 +899,13 @@ class TestNoclobberRunbook(unittest.TestCase):
             "    assert source.startswith('@')\n"
             "    pathlib.Path('sent-body.json').write_bytes(pathlib.Path(source[1:]).read_bytes())\n"
             "if not code and '-o' in args:\n"
-            "    pathlib.Path(args[args.index('-o') + 1]).write_bytes(pathlib.Path('body.json').read_bytes())\n"
+            "    body = pathlib.Path('body.json').read_bytes()\n"
+            "    try:\n"
+            "        pathlib.Path(args[args.index('-o') + 1]).write_bytes(body)\n"
+            "    except OSError:\n"
+            "        code = 23\n"
+            "elif not code and os.environ.get('PCC_TEST_CURL_REPLY'):\n"
+            "    sys.stdout.buffer.write(pathlib.Path(os.environ['PCC_TEST_CURL_REPLY']).read_bytes())\n"
             "if '-w' in args:\n"
             "    sys.stdout.write(os.environ['PCC_TEST_HTTP_STATUS'])\n"
             "sys.exit(code)\n", encoding="utf-8")
@@ -917,14 +923,22 @@ class TestNoclobberRunbook(unittest.TestCase):
     def stored_policy(stopped):
         return {"source": "stored", "updatedAt": "2026-11-28T00:00:00Z", "policy": {"emergencyStop": stopped}}
 
-    def run_stop_read(self, body, status=200, transport_exit=0, *, noclobber=False, previous_clear=False):
+    def run_stop_read(self, body, status=200, transport_exit=0, *, noclobber=False, previous_clear=False,
+                      status_mode=None, body_mode=None, raw_body=None):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             state, environment = self.prepare_verify(root)
             if previous_clear:
                 (state / "policy.status").write_text("200", encoding="utf-8")
                 (state / "policy.json").write_text(json.dumps(self.stored_policy(False)), encoding="utf-8")
-            (root / "body.json").write_text(json.dumps(body), encoding="utf-8")
+            if status_mode is not None:
+                (state / "policy.status").chmod(status_mode)
+            if body_mode is not None:
+                (state / "policy.json").chmod(body_mode)
+            if raw_body is None:
+                (root / "body.json").write_text(json.dumps(body), encoding="utf-8")
+            else:
+                (root / "body.json").write_bytes(raw_body)
             environment.update(PCC_TEST_CURL_EXIT=str(transport_exit), PCC_TEST_HTTP_STATUS=str(status))
             return self.run_verify_block(root, TestRound4.CHECK, environment, noclobber=noclobber)
 
@@ -955,11 +969,45 @@ class TestNoclobberRunbook(unittest.TestCase):
         self.assert_stop_prints(
             self.run_stop_read({"source": "default", "policy": {"emergencyStop": False}}), "STOPPED")
 
+    @unittest.skipIf(os.geteuid() == 0, "file modes don't bind root")
+    def test_stop_read_prints_stopped_when_the_status_file_cannot_be_written_after_clear(self):
+        for noclobber in (False, True):
+            with self.subTest(noclobber=noclobber):
+                result = self.run_stop_read(
+                    self.stored_policy(True), noclobber=noclobber, previous_clear=True, status_mode=0o400)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "STOPPED\n")
+                self.assertIn(".pcc/policy.status", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "file modes don't bind root")
+    def test_stop_read_prints_stopped_when_the_body_file_cannot_be_written_after_clear(self):
+        for noclobber in (False, True):
+            with self.subTest(noclobber=noclobber):
+                result = self.run_stop_read(
+                    self.stored_policy(True), noclobber=noclobber, previous_clear=True, body_mode=0o400)
+                self.assert_stop_prints(result, "STOPPED")
+
+    @unittest.skipIf(os.geteuid() == 0, "file modes don't bind root")
+    def test_stop_read_prints_stopped_when_the_body_file_cannot_be_read(self):
+        result = self.run_stop_read(
+            self.stored_policy(False), noclobber=True, previous_clear=True, body_mode=0o200)
+        self.assert_stop_prints(result, "STOPPED")
+
+    def test_stop_read_prints_stopped_for_a_body_that_is_not_json(self):
+        self.assert_stop_prints(self.run_stop_read(None, raw_body=b"<html>"), "STOPPED")
+
     def test_blocks_print_to_files_with_nine_forced_redirects_and_one_removed_status_file(self):
+        redirects = re.compile(r"""(?<![<>])(>\|?)\s*['"]?(\.pcc/[^\s;'"]+)""")
+        for sample, operator in (
+                ('cat .pcc/kernel-id > ".pcc/kernel-id.copy"', ">"),
+                ("cat .pcc/kernel-id >| '.pcc/kernel-id.copy'", ">|")):
+            with self.subTest(sample=sample):
+                self.assertEqual(redirects.findall(sample), [(operator, ".pcc/kernel-id.copy")])
         forced, removed = 0, 0
         for page in sorted(RUNBOOK.glob("*.md")):
             for block in re.findall(r"```bash\n(.*?)\n```", page.read_text(encoding="utf-8"), re.S):
-                for redirect in re.finditer(r"(?<![<>])(>\|?)\s*(\.pcc/[^\s;]+)", block):
+                for redirect in redirects.finditer(block):
                     operator, target = redirect.groups()
                     if page.name == "00-prerequisites.md" and target == ".pcc/provision.status":
                         self.assertEqual(operator, ">", page.name + ": " + target)
@@ -1000,6 +1048,40 @@ class TestNoclobberRunbook(unittest.TestCase):
             body = json.loads((root / "sent-body.json").read_text(encoding="utf-8"))
             self.assertEqual(body["status"], "failed")
             self.assertEqual(body["metadata"]["reason"], "evidence_not_stored")
+
+    def test_final_status_sends_failed_with_evidence_not_stored_when_the_receipt_is_not_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            state, environment = self.prepare_verify(root)
+            (state / "evidence.json").write_text(json.dumps({"jobId": "job-n444"}), encoding="utf-8")
+            (state / "run.json").write_text(json.dumps({"status": "succeeded"}), encoding="utf-8")
+            (state / "evidence-receipt.json").write_bytes(b"<html>")
+            result = self.run_verify_block(root, ".pcc/final-status.json", environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            body = json.loads((root / "sent-body.json").read_text(encoding="utf-8"))
+            self.assertEqual(body["status"], "failed")
+            self.assertEqual(body["metadata"]["reason"], "evidence_not_stored")
+
+    def test_capability_block_writes_the_second_reply_to_its_file_when_run_twice_under_noclobber(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            state, environment = self.prepare_verify(root)
+            (state / "intake.json").write_text(
+                json.dumps({"price": {"value": {"currency": "USD", "amount": 5}}}), encoding="utf-8")
+            reply = root / "reply.json"
+            environment["PCC_TEST_CURL_REPLY"] = str(reply)
+            script = "set -C\n" + self.bash_block("BASE=$(cat .pcc/base)", "05-register.md")
+            script += "\n" + self.bash_block(".pcc/capability.json", "05-register.md")
+            for body in (b'{"id":"cap-1"}', b'{"id":"cap-2"}'):
+                with self.subTest(reply=body):
+                    reply.write_bytes(body)
+                    result = subprocess.run(["bash"], input=script, text=True, capture_output=True,
+                                            cwd=str(root), env=environment, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, "")
+            self.assertEqual((state / "capability.json").read_bytes(), b'{"id":"cap-2"}')
 
 
 if __name__ == "__main__":
