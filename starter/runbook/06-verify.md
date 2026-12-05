@@ -11,14 +11,18 @@ BASE=$(cat .pcc/base); KID=$(cat .pcc/kernel-id); DEV=http://127.0.0.1:8765
 ## 1. Read the stop, and drill it, before anything runs
 **How to read the stop.** The gateway answers HTTP 200 with its built-in default policy (`"source": "default"`, `emergencyStop: false`) both when it has no stored policy for your kernel and when it cannot read its store. So the stop reads **clear only for a stored policy** (it has `updatedAt` and no `"source": "default"`) whose `emergencyStop` is `false`. Anything else counts as stopped: a default policy, any answer but 200, an unreadable body. This is the check every later step means by "read the stop":
 ```bash
-if curl -s -o .pcc/policy.json -w '%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header >| .pcc/policy.status; then
+if command cp /dev/null .pcc/policy.json 2>/dev/null && curl -s -o .pcc/policy.json -w '%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header >| .pcc/policy.status; then
 python3 - <<'EOF'
 import json
 try:
     body = json.load(open(".pcc/policy.json"))
 except (OSError, ValueError):
     body = {}
-stored = (open(".pcc/policy.status").read().strip() == "200" and isinstance(body, dict)
+try:
+    status = open(".pcc/policy.status").read().strip()
+except OSError:
+    status = ""
+stored = (status == "200" and isinstance(body, dict)
           and body.get("source") != "default" and "updatedAt" in body and isinstance(body.get("policy"), dict))
 print("CLEAR" if stored and body["policy"].get("emergencyStop") is False else "STOPPED")
 EOF
