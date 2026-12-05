@@ -62,3 +62,21 @@ jobs:
             echo "::error::a pcc-node test was skipped, deselected, xfailed, xpassed or errored; every test must run and pass in this job"
             exit 1
           fi
+
+  pcc-node-wheel:
+    name: pcc-node wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and check the wheel from a clean export
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          package_export=$(mktemp -d "$RUNNER_TEMP/pcc-node-wheel.XXXXXX")
+          git archive HEAD packages/pcc-node | tar -x -C "$package_export"
+          python scripts/ci/pcc-node-wheel-check.py "$package_export/packages/pcc-node"

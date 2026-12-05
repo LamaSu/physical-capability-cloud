@@ -24,6 +24,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.packages.find]
+include = ["pcc_node", "pcc_node.*"]
+
 [tool.setuptools.package-data]
 pcc_node = ["ui_templates/*.html"]
 
