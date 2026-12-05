@@ -228,6 +228,9 @@ export function interventionTypedData(message: InterventionMessage) {
   const source = requiredDataValue(message, "choices");
   if (!Array.isArray(source)) throw new TypeError("Expected choices to be an array");
   const length = requiredDataValue(source, "length");
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+    throw new TypeError("Expected a safe choices length");
+  }
   const choices: InterventionChoice[] = [];
   for (let index = 0; index < length; index++) {
     const choice = requiredDataValue(source, index);

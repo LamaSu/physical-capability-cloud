@@ -522,6 +522,54 @@ describe("IA2 signed data", () => {
       expect(interventionTypedData(input).message).toEqual(signedFields(input));
     }
   });
+
+  it("rejects an object choice length without calling valueOf", () => {
+    let calls = 0;
+    const length = { valueOf: () => { calls += 1; return 2; } };
+    const choices = new Proxy(message().choices, {
+      getOwnPropertyDescriptor: (target, key) => key === "length"
+        ? { value: length, writable: true, enumerable: false, configurable: false }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    const input = message({ choices });
+    expect(isInterventionMessage(input)).toBe(false);
+    expect(() => interventionTypedData(input)).toThrow(TypeError);
+    expect(calls).toBe(0);
+  });
+
+  it("rejects invalid choice lengths before reading any index", () => {
+    for (const length of ["2", 1.5, -1, 2 ** 53]) {
+      const descriptors: PropertyKey[] = [];
+      const choices = new Proxy(message().choices, {
+        getOwnPropertyDescriptor: (target, key) => {
+          descriptors.push(key);
+          return key === "length"
+            ? { value: length, writable: true, enumerable: false, configurable: false }
+            : Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      const input = message({ choices });
+      expect(isInterventionMessage(input)).toBe(false);
+      descriptors.length = 0;
+      expect(() => interventionTypedData(input)).toThrow(TypeError);
+      expect(descriptors).toEqual(["length"]);
+    }
+  });
+
+  it("rejects a function choice with own key and value properties", () => {
+    const input = message();
+    input.choices[0] = Object.assign(function choice() {}, input.choices[0]);
+    expect(isInterventionMessage(input)).toBe(false);
+    expect(() => interventionTypedData(input)).toThrow(TypeError);
+  });
+
+  it("copies an empty choice array without judging its length as a message", () => {
+    const input = message({ choices: [] });
+    expect(isInterventionMessage(input)).toBe(false);
+    const typed = interventionTypedData(input).message;
+    expect(typed).toEqual(signedFields(input));
+    expect(typed.choices).not.toBe(input.choices);
+  });
 });
 
 describe("IA3 records and reasons", () => {
