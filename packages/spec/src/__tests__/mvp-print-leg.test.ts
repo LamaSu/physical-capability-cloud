@@ -25,6 +25,7 @@ import {
   type CommittedProgram,
   type TierAssuranceViolation,
 } from "../evidence/committed-program.js";
+import { computeCsdEligibility } from "../evidence/eligibility.js";
 import { EVIDENCE_PRIMITIVES } from "../evidence/primitives.js";
 import {
   PINNED_TIER_LADDER_DIGESTS,
@@ -34,6 +35,7 @@ import {
   type TierLadderV1,
 } from "../evidence/tier-ladder.js";
 import { PRINT_UNIT_THURSDAY_V1 } from "../funding/print-unit.js";
+import { evidenceIsExecutable } from "../types/opportunity.js";
 import { canonicalize } from "../util/canonical.js";
 
 const PRINT_LEG_URL = "pcc://capabilities/document-print-leg/v1";
@@ -331,6 +333,91 @@ describe("MVP PRINT unit — C: the #349 production gate", () => {
     expect(smuggle(gateInput(), { primitiveIndex })).toEqual({ ok: true, registryPins: [] });
     expect(smuggle(gateInput(), COMMITTED_PROGRAM_REGISTRY, { primitiveIndex })).toEqual({ ok: true, registryPins: [] });
     expect(smuggle({ ...gateInput(), primitiveIndex })).toEqual({ ok: true, registryPins: [] });
+  });
+
+  it("C6: the production gate ignores a primitive index inherited from Object.prototype", () => {
+    const input = gateInput();
+    const proto = Object.prototype as unknown as Record<string, unknown>;
+    const inheritedIndex = restoredDependencyIndex();
+    let seen = false;
+    let gateResult: unknown;
+    proto.primitiveIndex = inheritedIndex;
+    try {
+      seen = ({} as Record<string, unknown>).primitiveIndex === inheritedIndex;
+      gateResult = assertAcceptedProgramForTier(input);
+    } finally {
+      delete proto.primitiveIndex;
+    }
+    expect(seen).toBe(true);
+    expect(Object.hasOwn(Object.prototype, "primitiveIndex")).toBe(false);
+    expect(gateResult).toEqual({ ok: true, registryPins: [] });
+  });
+
+  it("C7: evidenceIsExecutable ignores an index inherited from Object.prototype", () => {
+    const refs = [{ id: "receipt.kernel_signed" }];
+    const proto = Object.prototype as unknown as Record<string, unknown>;
+    const inheritedIndex = restoredDependencyIndex();
+    let seen = false;
+    let executable: unknown;
+    proto.index = inheritedIndex;
+    try {
+      seen = ({} as Record<string, unknown>).index === inheritedIndex;
+      executable = evidenceIsExecutable(1, refs);
+    } finally {
+      delete proto.index;
+    }
+    expect(seen).toBe(true);
+    expect(Object.hasOwn(Object.prototype, "index")).toBe(false);
+    expect(executable).toBe(true);
+  });
+
+  it("C8: eligibility ignores requireImplementedVerifier inherited from Object.prototype, and an own one still caps", () => {
+    const csd: Pick<CSD, "url" | "evidence"> = {
+      url: PRINT_LEG_URL,
+      evidence: { tier1: { description: "", required: [], primitives: [{ id: "receipt.kernel_signed" }, { id: "ident.registered_key" }] } },
+    };
+    const reportOnly = computeCsdEligibility(csd);
+    const enforcing = computeCsdEligibility(csd, { requireImplementedVerifier: true });
+    const proto = Object.prototype as unknown as Record<string, unknown>;
+    let seen = false;
+    let inheritedFlagReport: unknown;
+    proto.requireImplementedVerifier = true;
+    try {
+      seen = ({} as Record<string, unknown>).requireImplementedVerifier === true;
+      inheritedFlagReport = computeCsdEligibility(csd);
+    } finally {
+      delete proto.requireImplementedVerifier;
+    }
+    expect(seen).toBe(true);
+    expect(Object.hasOwn(Object.prototype, "requireImplementedVerifier")).toBe(false);
+    expect(reportOnly).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1, declaredTier: 1 });
+    expect(enforcing).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, declaredTier: 1, cappedReason: 'tier1: primitive "ident.registered_key" verifier not implemented (stub)' });
+    expect(inheritedFlagReport).toEqual(reportOnly);
+  });
+
+  it("C9: an own option still counts when it is a getter that is not enumerable; each is read once, and a throw from it propagates", () => {
+    let reads = 0;
+    const ownGetter = (key: string, value: unknown) =>
+      Object.defineProperty({}, key, { get: () => { reads += 1; return value; } });
+    const throwing = (key: string) =>
+      Object.defineProperty({}, key, { get: () => { throw new Error(`read ${key}`); } });
+    const receiptOnly: Pick<CSD, "url" | "evidence"> = {
+      url: PRINT_LEG_URL,
+      evidence: { tier1: { description: "", required: [], primitives: [{ id: "receipt.kernel_signed" }] } },
+    };
+    const stubOnly: Pick<CSD, "url" | "evidence"> = {
+      url: PRINT_LEG_URL,
+      evidence: { tier1: { description: "", required: [], primitives: [{ id: "ident.registered_key" }] } },
+    };
+    expect(assertAcceptedProgramForTierWith(gateInput(), COMMITTED_PROGRAM_REGISTRY, ownGetter("primitiveIndex", restoredDependencyIndex()))).toEqual({ ok: false, code: "tier-not-eligible", reasons: [KNOWN_GAP] });
+    expect(computeCsdEligibility(receiptOnly)).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1 });
+    expect(computeCsdEligibility(receiptOnly, ownGetter("index", restoredDependencyIndex()))).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, cappedReason: KNOWN_GAP });
+    expect(computeCsdEligibility(stubOnly)).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1 });
+    expect(computeCsdEligibility(stubOnly, ownGetter("requireImplementedVerifier", true))).toMatchObject({ verdict: "CAPPED", eligibleTier: 0 });
+    expect(reads).toBe(3);
+    expect(() => assertAcceptedProgramForTierWith(gateInput(), COMMITTED_PROGRAM_REGISTRY, throwing("primitiveIndex"))).toThrow("read primitiveIndex");
+    expect(() => computeCsdEligibility(stubOnly, throwing("index"))).toThrow("read index");
+    expect(() => computeCsdEligibility(stubOnly, throwing("requireImplementedVerifier"))).toThrow("read requireImplementedVerifier");
   });
 });
 

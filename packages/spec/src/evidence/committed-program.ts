@@ -510,6 +510,7 @@ export function assertAcceptedProgramForTier(input: AcceptedProgramGateInput): A
  * either. Production code must call `assertAcceptedProgramForTier`: a caller
  * that could inject the index could mark every verifier live and fund a tier
  * whose evidence nobody can check.
+ * It reads options only as own properties, so an inherited one never counts.
  */
 export function assertAcceptedProgramForTierWith(
   input: AcceptedProgramGateInput,
@@ -551,9 +552,10 @@ export function assertAcceptedProgramForTierWith(
     };
   }
   const tier = evidence[tierKey]!;
+  const primitiveIndex = Object.hasOwn(options, "primitiveIndex") ? options.primitiveIndex : undefined;
   const eligibility = computeCsdEligibility(
     { url: csd, evidence },
-    { requireImplementedVerifier: true, index: options.primitiveIndex },
+    { requireImplementedVerifier: true, index: primitiveIndex },
   );
   if (eligibility.eligibleTier < k) {
     const reasons = eligibility.perTier.filter((t) => t.tier <= k).flatMap((t) => t.reasons);
