@@ -2,7 +2,7 @@
  * astra pack 178 (gpt-5.6-sol, #508 @82065de7), HIGH: telemetry used one
  * continuous two-sided range rule for quantities with different temporal
  * semantics. Reproduced at 731bd27d (#510, which merges 82065de7) as astra's
- * trace (/mnt/sparkbulk/tmp/sensors/repro/repro-508-178-at-82065de7.txt):
+ * trace:
  *   - read_duration [1, 60] s bound to the elapsed counter run.elapsed_s: the
  *     first reading, 0, was refused, so no read could ever start;
  *   - the documented workaround, [0, 60]: a trace ending at 0.2 s passed every
