@@ -33,7 +33,44 @@ A new kernel has no stored policy yet, so this reads `STOPPED` at first. The dri
 curl -s -X POST "$BASE/api/operator/emergency-stop" -H @.pcc/auth.header -H 'Content-Type: application/json' \
   -d "{\"kernelId\": \"$KID\", \"reason\": \"verification drill\"}"
 ```
-@CHECK@
+```bash
+# Stored-stop check
+if STOP_CHECK_REPLY=$(curl -s -w '\n%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header); then
+    STOP_CHECK_EXIT=0
+else
+    STOP_CHECK_EXIT=$?
+fi
+python3 - "$STOP_CHECK_EXIT" "$STOP_CHECK_REPLY" <<'EOF'
+import json
+import sys
+
+body_text, separator, status = sys.argv[2].rpartition("\n")
+if not separator:
+    status = "000"
+try:
+    body = json.loads(body_text)
+except ValueError:
+    body = None
+
+if sys.argv[1] != "0":
+    reason = "curl failed (exit " + sys.argv[1] + ")"
+elif status != "200":
+    reason = " ".join(str(body[key]) for key in ("error", "reason")
+                      if isinstance(body, dict) and body.get(key)) or "HTTP refusal"
+elif not isinstance(body, dict):
+    reason = "invalid JSON object"
+elif body.get("source") == "default":
+    reason = "default policy"
+elif "updatedAt" not in body:
+    reason = "no updatedAt"
+elif not isinstance(body.get("policy"), dict) or body["policy"].get("emergencyStop") is not True:
+    reason = "emergencyStop not true"
+else:
+    reason = None
+
+print("STORED" if reason is None else "NOT STORED: " + status + " " + " ".join(reason.split())[:160])
+EOF
+```
 If it doesn't print `STORED`, stop and report `verify blocked` with what it printed. A `STOPPED` read alone proves nothing here, since a new kernel reads `STOPPED` before any stop.
 
 While the stop is set, send the device its own stop: for this device `POST $DEV/estop`, after which `GET $DEV/status` shows `estopped`.
