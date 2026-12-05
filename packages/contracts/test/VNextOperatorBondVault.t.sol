@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {stdStorage} from "forge-std/StdStorage.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {VNextSettlementEscrowTest, MockToken, MockOracleAttester} from "./VNextSettlementEscrow.t.sol";
 import {VNextOperatorBondVault} from "../src/VNextOperatorBondVault.sol";
 import {VNextSettlementEscrow} from "../src/VNextSettlementEscrow.sol";
@@ -406,6 +408,36 @@ contract VNextOperatorBondVaultTest is VNextSettlementEscrowTest {
         assertTrue(vault.bondOf(b).closed);
     }
 
+    function test_V02_uncreatedGenerationWithdrawsWhenAnotherGenerationIsFunded() public {
+        Plan memory p;
+        p.cfg = _oneUnitConfig(G, F, BPS, 0);
+        p.p = _identity(JOB, 1, p.cfg);
+        address predicted = factory.predictEscrow(p.p);
+        p.e = VNextSettlementEscrow(predicted);
+        p.id = VNextSettlementLib.computeSettlementUnitId(
+            block.chainid, predicted, JOB, p.cfg[0].milestoneIndex, p.cfg[0].stepId
+        );
+        assertEq(predicted.code.length, 0);
+        bytes32 b = _post(p, G, _empty());
+        assertEq(predicted.code.length, 0);
+
+        PolicyIdentity memory newer = _identity(JOB, 2, p.cfg);
+        VNextSettlementEscrow e = VNextSettlementEscrow(factory.createEscrow(newer));
+        _fund(e, p.cfg);
+        assertTrue(address(e) != predicted);
+        assertEq(factory.fundedEscrowOf(vault.bondOf(b).policyKey), address(e));
+        assertEq(predicted.code.length, 0);
+
+        vm.warp(vault.bondOf(b).fundBy);
+        vm.expectCall(predicted, bytes(""), uint64(0));
+        vm.prank(stranger);
+        vault.withdrawUnfunded(b);
+        assertEq(usdc.balanceOf(depositor), G);
+        assertEq(usdc.balanceOf(address(vault)), 0);
+        assertTrue(vault.bondOf(b).closed);
+        assertEq(predicted.code.length, 0);
+    }
+
     function test_V03_reclaimAtFundingRaceRejectsFundAndAllowsWithdrawal() public {
         Plan memory p = _plan(JOB, 0);
         bytes32 b = _post(p, G, _empty());
@@ -442,6 +474,30 @@ contract VNextOperatorBondVaultTest is VNextSettlementEscrowTest {
 
     function test_V04_settledReleasedReturnsWholeLeadDespiteLoss() public {
         _releaseLead(false);
+    }
+
+    function test_V04_releaseSkipsZeroPayerTransferAndEmitsNoOwed() public {
+        _useRecipientToken();
+        Plan memory p = _plan(JOB, 0);
+        bytes32 b = _post(p, 2 * G, _empty());
+        _fund(p.e, p.cfg);
+        _buyerRelease(p);
+        recipientToken.resetLog();
+
+        vm.expectCall(address(usdc), abi.encodeCall(IERC20.transfer, (payer, 0)), uint64(0));
+        vm.recordLogs();
+        _assertDistribution(b, 0, 2 * G, 0);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(vault) && logs[i].topics.length != 0) {
+                assertTrue(logs[i].topics[0] != keccak256("Owed(address,uint256)"), "no Owed event");
+            }
+        }
+        assertEq(recipientToken.logLength(), 1);
+        assertEq(recipientToken.recipients(0), depositor);
+        assertEq(recipientToken.amounts(0), 2 * G);
+        assertEq(vault.owedOf(payer), 0);
+        assertEq(vault.owedOf(depositor), 0);
     }
 
     function test_V05_lossBelowBondPaysGrossAndReturnsRest() public {
@@ -624,6 +680,23 @@ contract VNextOperatorBondVaultTest is VNextSettlementEscrowTest {
         _assertOrderedBurn(c);
     }
 
+    function test_V06_realAppealBeforeDisableInsideAppealWindowBurnsRest() public {
+        Case memory c = _realLead(true);
+        uint256 challengedAt = c.main.e.challengedAtOf(c.main.id);
+        vm.warp(challengedAt + 1);
+        O5AdjudicationRecord memory r = _realAdjudicate(c.main, O5_ADJ_ROLE_APPEAL, O5_ADJ_OVERTURN);
+        assertGe(r.decidedAt, challengedAt);
+        vm.warp(uint256(r.decidedAt) + 1);
+        uint64 d = _disableReal();
+        assertLt(r.decidedAt, d);
+        assertLt(d, challengedAt + AW);
+        assertEq(c.main.e.emergencyAnchorOf(c.main.id), d);
+
+        c.main.e.resolveEscalation(c.main.id, O5_ADJ_ROLE_APPEAL);
+        assertEq(uint256(c.main.e.unitState(c.main.id)), uint256(UnitState.SETTLED_REFUNDED));
+        _assertOrderedBurn(c);
+    }
+
     function test_V07_realEmergencyOverturnPaysPayerFirstThenBurnsRest() public {
         Case memory c = _realLead(false);
         vm.warp(block.timestamp + 10);
@@ -632,6 +705,29 @@ contract VNextOperatorBondVaultTest is VNextSettlementEscrowTest {
         _realAdjudicate(c.main, O5_ADJ_ROLE_EMERGENCY, O5_ADJ_OVERTURN);
         c.main.e.resolveEscalation(c.main.id, O5_ADJ_ROLE_EMERGENCY);
         assertEq(uint256(c.main.e.unitState(c.main.id)), 9);
+        _assertOrderedBurn(c);
+    }
+
+    function test_V07_realEmergencyOnChallengedUnitInsideAppealWindowBurnsRest() public {
+        Case memory c = _realLead(true);
+        uint64 challengedAt = uint64(c.main.e.challengedAtOf(c.main.id));
+        assertEq(uint256(c.main.e.unitState(c.main.id)), uint256(UnitState.CHALLENGED));
+        vm.warp(uint256(challengedAt) + 1);
+        uint64 d = _disableReal();
+        assertGt(d, challengedAt);
+        assertLt(d, uint256(challengedAt) + AW);
+        assertLe(uint256(d) + EW, c.main.cfg[0].reclaimAt);
+        assertEq(c.main.e.emergencyAnchorOf(c.main.id), d);
+        O5AdjudicationRecord memory appeal =
+            realEscalation.adjudicationOf(c.main.id, O5_ADJ_ROLE_APPEAL, address(c.main.e), challengedAt);
+        assertEq(appeal.adjudicationId, bytes32(0), "no earlier appeal");
+
+        vm.warp(uint256(d) + 1);
+        O5AdjudicationRecord memory r = _realAdjudicate(c.main, O5_ADJ_ROLE_EMERGENCY, O5_ADJ_OVERTURN);
+        assertGe(r.decidedAt, d);
+        assertLt(r.decidedAt, uint256(d) + EW);
+        c.main.e.resolveEscalation(c.main.id, O5_ADJ_ROLE_EMERGENCY);
+        assertEq(uint256(c.main.e.unitState(c.main.id)), uint256(UnitState.SETTLED_REFUNDED));
         _assertOrderedBurn(c);
     }
 
@@ -1623,6 +1719,24 @@ contract VNextOperatorBondVaultTest is VNextSettlementEscrowTest {
         recipientToken.setMode(0);
         vault.discharge(depositor);
         assertEq(vault.owedOf(depositor), 0);
+    }
+
+    function test_V23_dischargeRejectsVaultRecipientBeforeTokenTransfer() public {
+        _ensureVault();
+        // No entry point can create this debt to the vault itself.
+        stdStorage.target(stdstore, address(vault));
+        stdStorage.sig(stdstore, vault.owedOf.selector);
+        stdStorage.with_key(stdstore, address(vault));
+        stdStorage.checked_write(stdstore, G);
+        usdc.mint(address(vault), G);
+        uint256 balanceBefore = usdc.balanceOf(address(vault));
+        assertEq(vault.owedOf(address(vault)), G);
+
+        vm.expectCall(address(usdc), abi.encodeCall(IERC20.transfer, (address(vault), G)), uint64(0));
+        vm.expectRevert(bytes4(keccak256("InvalidRecipient()")));
+        vault.discharge(address(vault));
+        assertEq(vault.owedOf(address(vault)), G);
+        assertEq(usdc.balanceOf(address(vault)), balanceBefore);
     }
 
     function test_V23_paidLegNeverBecomesOwedAndRepeatedDebtsAccumulate() public {

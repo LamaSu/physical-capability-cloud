@@ -105,6 +105,7 @@ contract VNextOperatorBondVault {
     error ContradictoryTokenState();
     error NonCanonicalTransferReturn();
     error WrongTransferDelta();
+    error InvalidRecipient();
     error NothingOwed();
     error ClaimStillUnpayable();
 
@@ -321,6 +322,7 @@ contract VNextOperatorBondVault {
 
     /// @dev Frozen escrow transfer classifier: only a revert with no movement creates a claim.
     function _tryTransferExact(address recipient, uint256 amount) private returns (TransferResult) {
+        if (recipient == address(this)) revert InvalidRecipient();
         uint256 vaultBefore = _safeBalanceOf(address(this));
         if (vaultBefore < amount) revert InsufficientLocalBalance();
         uint256 recipientBefore = _safeBalanceOf(recipient);
