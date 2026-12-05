@@ -20,6 +20,7 @@ import fastifySwaggerUi from "@fastify/swagger-ui";
 import { createOperationIdTransform } from "./openapi/operation-id.js";
 import websocket from "@fastify/websocket";
 import { initStore, closeStore, getRepos, getStore } from "./db.js";
+import { stopJobClaimSweeper } from "./services/job-claims.js";
 import { resolveListenHost } from "./config/listen-host.js";
 import { isAdminCaller } from "./auth/admin-caller.js";
 import { isTenantEnforceOn } from "./config/tenant-enforce.js";
@@ -312,6 +313,7 @@ export async function createGateway(port = 3200) {
 
   // Close the DB, IPFS node, and batch settlement when the server shuts down
   app.addHook("onClose", async () => {
+    stopJobClaimSweeper();
     closeStore();
     const { stopEvidenceStorage } = await import("./services.js");
     await stopEvidenceStorage();
@@ -1123,6 +1125,14 @@ export async function createGateway(port = 3200) {
         );
       } catch (err) {
         console.warn("[gateway] kernel-ttl-sweeper start failed:", err);
+      }
+
+      try {
+        const { startJobClaimSweeper } = await import("./services/job-claims.js");
+        const handle = startJobClaimSweeper();
+        console.log(`[gateway] job-claim-sweeper started (interval=${handle.intervalSec}s)`);
+      } catch (err) {
+        console.warn("[gateway] job-claim-sweeper start failed:", err);
       }
 
       // Start the settlement keeper (settlement pivot Step 2). OPT-IN via

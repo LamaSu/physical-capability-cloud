@@ -2389,6 +2389,24 @@ export function migrateDatabase(sqlite: Database.Database): void {
         SELECT RAISE(ABORT, 'machine_registrations_creator_key_set_once');
       END;
   `);
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS job_claims (
+      job_id TEXT PRIMARY KEY,
+      kernel_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL,
+      claimed_at TEXT NOT NULL,
+      lease_expires_at TEXT NOT NULL,
+      ended_at TEXT,
+      end_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS job_claims_lease_expires_at_idx
+      ON job_claims(lease_expires_at);
+    CREATE TABLE IF NOT EXISTS kernel_accepting_jobs (
+      kernel_id TEXT PRIMARY KEY,
+      accepting INTEGER NOT NULL CHECK (accepting IN (0, 1)),
+      updated_at TEXT NOT NULL
+    );
+  `);
   scrubOperatorWalletPrivateKeys(sqlite);
 }
 
