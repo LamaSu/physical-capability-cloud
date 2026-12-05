@@ -16,7 +16,7 @@ import unittest
 STARTER = pathlib.Path(__file__).resolve().parents[1]
 RUNBOOK = STARTER / "runbook"
 PHASES = ["prerequisites", "identify", "intake", "research", "build", "register", "verify", "operate", "publish", "session"]
-PIN = "700dcfe9581bb75dad9206b8db49ae6f68ebe6e6"
+PIN = "4212785f20ce8cebb564d257bc8a2ae34e848eff"
 PINNED = f"pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@{PIN}#subdirectory=packages/pcc-node"
 INSTALL = re.compile(r"\b(?:pip3?|pipx|uv\s+pip|uv\s+tool)\b[^\n`;&|]*?\binstall\b[^\n`;&|]*pcc-node[^\n`;&|]*", re.I)
 SPEC = re.compile(r"pcc-node(?:\[[^\]]*\])?\s*[<>=!~]")
@@ -495,11 +495,11 @@ class TestOneCallRegistration(unittest.TestCase):
 
     def test_the_install_check_finds_the_one_call(self):
         install = between(phase_text("00-prerequisites.md"), "## 2.", "## 3.")
-        self.assertIn('python3 -c "from pcc_node.register import register_kernel_signed" && echo "pcc-node OK"', install)
+        self.assertIn('python3 -c "from pcc_node.register import register_kernel_signed, is_feature_paused" && echo "pcc-node OK"', install)
         self.assertNotIn("pcc-node --version", install)
         book = json.loads((RUNBOOK / "runbook.json").read_text(encoding="utf-8"))
         prerequisites = next(phase for phase in book["phases"] if phase["id"] == "prerequisites")
-        self.assertTrue(any("register_kernel_signed" in entry for entry in prerequisites["doneWhen"]))
+        self.assertTrue(any("register_kernel_signed" in entry and "is_feature_paused" in entry for entry in prerequisites["doneWhen"]))
 
 
 class TestRound3(unittest.TestCase):

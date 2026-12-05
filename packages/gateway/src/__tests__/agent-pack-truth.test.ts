@@ -22,7 +22,7 @@ import { dirname, join } from "node:path";
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const PKG_PATH = join(REPO, "apps/dashboard/public/agent-package.json");
 const SKILLS = ["apps/dashboard/public/skills/pcc.md", "skills/pcc/SKILL.md", ".claude/skills/pcc/SKILL.md"];
-const PIN = "700dcfe9581bb75dad9206b8db49ae6f68ebe6e6";
+const PIN = "4212785f20ce8cebb564d257bc8a2ae34e848eff";
 const PINNED = `pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@${PIN}#subdirectory=packages/pcc-node`;
 const INSTALL = /\b(?:pip3?|pipx|uv\s+pip|uv\s+tool)\b[^\n`;&|]*?\binstall\b[^\n`;&|]*pcc-node[^\n`;&|]*/gi;
 const SPEC = /pcc-node(?:\[[^\]]*\])?\s*[<>=!~]/;
