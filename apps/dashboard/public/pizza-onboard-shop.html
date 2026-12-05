@@ -460,7 +460,15 @@ async function runLive(){
     try{const r=await fn();finishRow(el,"ok");return r;}
     catch(e){finishRow(el,critical?"fail":"warn",e&&e.message);if(critical)throw e;return null;}
   }
-  async function post(path,body){const r=await fetch(base+path,{method:"POST",headers:{"content-type":"application/json",...auth()},body:JSON.stringify(body)});if(!r.ok)throw new Error(path+" → "+r.status);return r.json().catch(()=>({}));}
+  async function post(path,body){const r=await fetch(base+path,{method:"POST",headers:{"content-type":"application/json",...auth()},body:JSON.stringify(body)});if(!r.ok){
+    if(r.status===409){
+      const j=await r.json().catch(()=>({}));
+      if(j&&typeof j==="object"&&!Array.isArray(j)&&j.error==="feature_paused"&&typeof j.message==="string"&&j.message.length>0){
+        const error=new Error(j.message);error.featurePaused=true;throw error;
+      }
+    }
+    throw new Error(path+" → "+r.status);
+  }return r.json().catch(()=>({}));}
   async function get(path){const r=await fetch(base+path,{headers:{...auth()}});if(!r.ok)throw new Error(path+" → "+r.status);return r.json().catch(()=>({}));}
 
   try{
@@ -549,7 +557,7 @@ function showLiveSuccess(){
 function showLiveError(e){
   $("#liveTitle").textContent="Hit a snag.";
   $("#liveSub").style.display="none";
-  $("#liveResult").innerHTML=`<div class="err-box">✕ ${esc(e&&e.message||"something went wrong")}<br><br>Your menu is safe — nothing was lost. Tap retry to run the live steps again.</div>
+  $("#liveResult").innerHTML=`<div class="err-box">✕ ${esc(e&&e.message||"something went wrong")}${e&&e.featurePaused?"":"<br><br>Your menu is safe — nothing was lost. Tap retry to run the live steps again."}</div>
     <div class="nav"><span></span><button class="btn primary" id="retryBtn">Retry go-live →</button></div>`;
   $("#retryBtn").onclick=()=>{liveStarted=false;renderStep();};
 }
