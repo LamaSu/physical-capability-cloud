@@ -7,6 +7,7 @@ import { TextDecoder, TextEncoder } from "util";
 const PUBLIC = resolve(__dirname, "../../../public");
 const KEY_MESSAGE = "Creating API keys is paused.";
 const STREAM_MESSAGE = "Live commentary is paused.";
+const NEEDS_KEY_BORDER = "rgba(255, 170, 0, 0.5)";
 const provision = "/api/auth/provision";
 const machinePaths = [provision, "/api/onboard/analyze", "/api/kernels", "/api/setup/register-device", "/api/capabilities", "/api/setup/test-job"];
 const paused = (feature: string, message: string) => ({ error: "feature_paused", feature, message });
@@ -91,6 +92,7 @@ describe("/onboard.html plan replies", () => {
       await runPlan();
       expect(fetchMock.mock.calls.map(([url]) => new URL(url, location.href).pathname)).toEqual([provision]);
       expect($("#toast").textContent).toBe(message === null ? `✕ stopped at ${provision} (${status})` : "✕ " + message);
+      expect($("#toast").classList.contains("on")).toBe(true);
       expect($("#toast").querySelector("b")).toBeNull();
       expect($("#console").children[0].getAttribute("style")).toContain("var(--danger)");
     },
@@ -100,6 +102,7 @@ describe("/onboard.html plan replies", () => {
     { path: "/api/onboard/analyze", feature: "onboard_analysis", message: "Onboarding analysis is paused.", optional: true },
     { path: "/api/kernels", feature: "signups", message: "Sign-up is paused.", optional: false },
     { path: "/api/setup/register-device", feature: "signups", message: "Sign-up is paused.", optional: false },
+    // No feature switch covers POST /api/capabilities. This row pins the runner's rule for a required step.
     { path: "/api/capabilities", feature: "signups", message: "Sign-up is paused.", optional: false },
     { path: "/api/setup/test-job", feature: "job_submission", message: "Job submission is paused.", optional: false },
   ])("C1-2: the runner sends $path and shows its pause while following the step's continuation rule", async ({ path, feature, message, optional }) => {
@@ -110,6 +113,7 @@ describe("/onboard.html plan replies", () => {
     expect(fetchMock.mock.calls.map(([url]) => new URL(url, location.href).pathname))
       .toEqual(optional ? machinePaths : machinePaths.slice(0, index + 1));
     expect($("#toast").textContent).toBe("✕ " + message);
+    expect($("#toast").classList.contains("on")).toBe(true);
     expect($("#console").children[index].getAttribute("style")).toContain("var(--danger)");
     if (optional) expect($("#console").children[index + 1].getAttribute("style")).toContain("var(--lime)");
   });
@@ -141,6 +145,8 @@ function expectNarration(message: string) {
   expect(boxes[0].querySelector("b")).toBeNull();
   expect(boxes[0].querySelector("code")).toBeNull();
   expect($("#live-text").textContent).toBe("paused");
+  expect($("#live-indicator").classList.contains("is-error")).toBe(true);
+  expect((boxes[0] as HTMLElement).style.borderColor).toBe(NEEDS_KEY_BORDER);
 }
 
 describe("/commentary.html replies", () => {
@@ -160,6 +166,7 @@ describe("/commentary.html replies", () => {
           "The raw event feed on the left continues to update. To enable narration, set ANTHROPIC_API_KEY on the gateway and reload.",
         );
         expect($("#live-text").textContent).toBe("stopped");
+        expect($("#narration .placeholder").style.borderColor).toBe(NEEDS_KEY_BORDER);
       }
       expect(($("#btn-start") as HTMLButtonElement).disabled).toBe(false);
       expect(($("#btn-stop") as HTMLButtonElement).disabled).toBe(true);
@@ -212,6 +219,46 @@ describe("/commentary.html replies", () => {
     expect(new URL(fetchMock.mock.calls[0][0], location.href).pathname).toBe("/api/commentary/stream");
     expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
     expect(read).toHaveBeenCalledTimes(3);
+    expectNarration(STREAM_MESSAGE);
+  });
+
+  it("C1-4: while the viewer has pressed Pause, the stream's other chunks change nothing, and its paused event still shows the pause message alone", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const chunk = { type: "error", ts: "2026-12-05T00:00:00.000Z", ...paused("commentary", STREAM_MESSAGE) };
+    const bytes = new TextEncoder().encode("event: error\ndata: " + JSON.stringify(chunk) + "\n\n");
+    const ready = new TextEncoder().encode('event: ready\ndata: {"type":"ready"}\n\n');
+    const other = new TextEncoder().encode(
+      'event: error\ndata: {"type":"error","message":"Narration failed for window: w1"}\n\n' +
+      'event: window\ndata: {"type":"window","window_id":"w1","raw_events":[{"type":"job.started","timestamp":"2026-12-05T00:00:00.000Z","topic":{"type":"job","id":"test-job"},"payload":{"jobId":"test-job"}}]}\n\n' +
+      'data: {not json\n\n',
+    );
+    let sendOther!: () => void;
+    let sendPaused!: () => void;
+    const read = vi.fn().mockResolvedValueOnce({ value: ready, done: false })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        sendOther = () => resolve({ value: other, done: false });
+      })).mockImplementationOnce(() => new Promise(resolve => {
+        sendPaused = () => resolve({ value: bytes, done: false });
+      })).mockResolvedValue({ done: true });
+    fetchMock.mockResolvedValue({ ok: true, status: 200, body: { getReader: () => ({ read }) } });
+    boot("commentary.html");
+    $("#btn-start").click();
+    await settle();
+    $("#btn-pause").click();
+    expect($("#live-text").textContent).toBe("paused");
+    expect($("#live-indicator").classList.contains("is-warn")).toBe(true);
+    expect($("#live-indicator").classList.contains("is-error")).toBe(false);
+    sendOther();
+    await settle();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect($("#live-text").textContent).toBe("paused");
+    expect($("#live-indicator").classList.contains("is-warn")).toBe(true);
+    expect($("#live-indicator").classList.contains("is-error")).toBe(false);
+    expect(document.querySelectorAll("#events .evt")).toHaveLength(0);
+    expect(console.warn).not.toHaveBeenCalled();
+    sendPaused();
+    await settle();
+    expect(read).toHaveBeenCalledTimes(4);
     expectNarration(STREAM_MESSAGE);
   });
 });
