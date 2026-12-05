@@ -1,7 +1,7 @@
 /**
  * Tests for OpentronOperator — A2A handlers, job lifecycle, queue integration.
  */
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { OpentronOperator, type OperatorConfig } from "../opentrons/operator.js";
 
 const MOCK_CONFIG: OperatorConfig = {
@@ -200,18 +200,13 @@ describe("OpentronOperator", () => {
   // ── Mutual Exclusion ────────────────────────────────────────
 
   it("should prevent concurrent execution", async () => {
-    // Submit two jobs
-    operator.submitProtocol("def run(p): pass", "agent-1", 60000);
-    operator.submitProtocol("def run(p): pass", "agent-2", 60000);
-
-    // Wait a tick for queue processing
+    const execute = vi.spyOn(operator.getAdapter(), "execute");
+    const first = operator.submitProtocol("def run(p): pass", "agent-1", 60000);
+    const second = operator.submitProtocol("def run(p): pass", "agent-2", 60000);
     await new Promise((r) => setTimeout(r, 50));
-
-    const status = operator.getQueueStatus();
-    // One should be active, one pending
-    expect(status.locked).toBe(true);
-    expect(status.pending.length).toBeGreaterThanOrEqual(0);
-    // Total should be 2
-    expect(status.depth).toBeGreaterThanOrEqual(1);
+    expect(operator.getJob(first.jobId)).toMatchObject({ status: "failed", error: "refused: no_gate" });
+    expect(operator.getJob(second.jobId)).toMatchObject({ status: "failed", error: "refused: no_gate" });
+    expect(execute).not.toHaveBeenCalled();
+    expect(operator.getQueueStatus().locked).toBe(false);
   });
 });
