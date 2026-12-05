@@ -160,13 +160,15 @@ function evaluateTier(
  * Compute the tier-eligibility report for a CSD's evidence map.
  *
  * Only needs `url` + `evidence`, so it works on partial CSDs and CSD drafts.
+ * It reads options only as own properties, so an inherited one never counts.
  */
 export function computeCsdEligibility(
   csd: Pick<CSD, "url" | "evidence">,
   options: EligibilityOptions = {},
 ): CsdEligibilityReport {
-  const index = options.index ?? defaultIndex();
-  const requireVerifier = options.requireImplementedVerifier ?? false;
+  const index = (Object.hasOwn(options, "index") ? options.index : undefined) ?? defaultIndex();
+  const requireVerifier =
+    (Object.hasOwn(options, "requireImplementedVerifier") ? options.requireImplementedVerifier : undefined) ?? false;
   const evidence = csd.evidence ?? {};
 
   const declaredTiers: number[] = [];
