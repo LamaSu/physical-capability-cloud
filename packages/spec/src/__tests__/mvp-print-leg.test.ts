@@ -20,6 +20,7 @@ import {
   assertAcceptedProgramForTierWith,
   checkCommittedProgramForTier,
   computeCommittedProgramHash,
+  requiredRegistryPins,
   resolveAcceptedProgram,
   type AcceptedProgramGateInput,
   type CommittedProgram,
@@ -173,6 +174,22 @@ const KNOWN_GAP = 'tier1: primitive "receipt.kernel_signed" depends on "ident.re
 /** A copy of the vocabulary with receipt.kernel_signed's pre-v3 ident.registered_key dependency restored. */
 const restoredDependencyIndex = () =>
   new Map(EVIDENCE_PRIMITIVES.map((p) => [p.id, p.id === "receipt.kernel_signed" ? { ...p, dependsOn: ["ident.registered_key"] } : p]));
+
+/** Runs `run` while Object.prototype holds `name`, set by plain assignment, and deletes it before any expectation. */
+function withInherited<T>(name: string, value: unknown, run: () => T): T {
+  const proto = Object.prototype as unknown as Record<string, unknown>;
+  const out: { seen: boolean; result?: T } = { seen: false };
+  proto[name] = value;
+  try {
+    out.seen = ({} as Record<string, unknown>)[name] === value;
+    out.result = run();
+  } finally {
+    delete proto[name];
+  }
+  expect(out.seen).toBe(true);
+  expect(Object.hasOwn(Object.prototype, name)).toBe(false);
+  return out.result as T;
+}
 
 describe("MVP PRINT unit — A: fresh inputs reproduce the cross-lane goldens", () => {
   it("A1: parses and resolves the built-in print-leg base without inheritance", () => {
@@ -418,6 +435,160 @@ describe("MVP PRINT unit — C: the #349 production gate", () => {
     expect(() => assertAcceptedProgramForTierWith(gateInput(), COMMITTED_PROGRAM_REGISTRY, throwing("primitiveIndex"))).toThrow("read primitiveIndex");
     expect(() => computeCsdEligibility(stubOnly, throwing("index"))).toThrow("read index");
     expect(() => computeCsdEligibility(stubOnly, throwing("requireImplementedVerifier"))).toThrow("read requireImplementedVerifier");
+  });
+
+  it("C10: the production gate refuses a tier with no own primitives, with or without primitives inherited from Object.prototype", () => {
+    const csd = freshCsd();
+    const printLegTier1 = tierOf(freshCsd(), 1).primitives;
+    delete tierOf(csd, 1).primitives;
+    const input = gateInput(csd);
+    const own = assertAcceptedProgramForTier(input);
+    expect(own).toEqual({ ok: false, code: "tier-not-eligible", reasons: [expect.stringMatching(/^tier1: no structured primitives\[\] /)] });
+    expect(withInherited("primitives", printLegTier1, () => assertAcceptedProgramForTier(input))).toEqual(own);
+  });
+
+  it("C11: the production gate refuses a ref with no own id, with or without an id inherited from Object.prototype", () => {
+    const csd = freshCsd();
+    delete (tierOf(csd, 1).primitives![0] as { id?: string }).id;
+    const input = gateInput(csd);
+    const own = assertAcceptedProgramForTier(input);
+    expect(own).toEqual({ ok: false, code: "tier-not-eligible", reasons: [expect.stringMatching(/^tier1: unknown primitive "undefined" /), expect.stringMatching(/^tier1: only decl\.self_attested /)] });
+    expect(withInherited("id", "receipt.kernel_signed", () => assertAcceptedProgramForTier(input))).toEqual(own);
+  });
+
+  it("C12: the program check ignores a bind or primitives inherited from Object.prototype", () => {
+    const unbound = { violations: [{ code: "positive-stage-not-bound-by-tier", stageId: "print-ok", eventType: "execution_completed" }], unenforcedTierEvidence: [] };
+    const printLegTier1 = tierOf(freshCsd(), 1).primitives;
+    const noBind = tierOf(freshCsd(), 1);
+    delete noBind.primitives![0]!.bind;
+    const noPrimitives = tierOf(freshCsd(), 1);
+    delete noPrimitives.primitives;
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noBind)).toEqual(unbound);
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noPrimitives)).toEqual(unbound);
+    expect(withInherited("bind", "execution_completed", () => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noBind))).toEqual(unbound);
+    expect(withInherited("primitives", printLegTier1, () => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noPrimitives))).toEqual(unbound);
+  });
+
+  it("C13: the program check ignores params or a role inherited from Object.prototype, and an own role still counts", () => {
+    const clean = { violations: [], unenforcedTierEvidence: [] };
+    const tier = tierOf(freshCsd(), 1);
+    const noParams = tierOf(freshCsd(), 1);
+    delete noParams.primitives![0]!.params;
+    const ownSupporting = tierOf(freshCsd(), 1);
+    ownSupporting.primitives![0]!.params = { role: "supporting" };
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tier)).toEqual(clean);
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noParams)).toEqual(clean);
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, ownSupporting)).toEqual({ violations: [{ code: "positive-stage-on-supporting-evidence", stageId: "print-ok", eventType: "execution_completed" }], unenforcedTierEvidence: [] });
+    expect(withInherited("role", "supporting", () => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tier))).toEqual(clean);
+    expect(withInherited("params", { role: "supporting" }, () => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, noParams))).toEqual(clean);
+  });
+
+  it("C14: the registry pins ignore primitives, an id, params or a registryId inherited from Object.prototype", () => {
+    const ident = "ident.registered_key";
+    const tier0 = (primitives?: unknown[]): Record<string, CsdEvidenceTier> =>
+      ({ tier0: (primitives === undefined ? { description: "", required: [] } : { description: "", required: [], primitives }) as CsdEvidenceTier });
+    const refused = { ok: false, reasons: [`tier0: "${ident}" names no registryId, so the deal cannot pin its registry`] };
+    const none = { ok: true, pins: [] };
+    expect(requiredRegistryPins(tier0([{ id: ident, params: { registryId: "reg-1" } }]), 0)).toEqual({ ok: true, pins: [{ primitiveId: ident, registryId: "reg-1" }] });
+    const cases: [string, unknown, Record<string, CsdEvidenceTier>, unknown][] = [
+      ["registryId", "reg-1", tier0([{ id: ident, params: {} }]), refused],
+      ["primitives", [{ id: ident, params: { registryId: "reg-1" } }], tier0(), none],
+      ["id", ident, tier0([{ params: { registryId: "reg-1" } }]), none],
+      ["params", { registryId: "reg-1" }, tier0([{ id: ident }]), refused],
+    ];
+    for (const [name, value, evidence, ownResult] of cases) {
+      expect(requiredRegistryPins(evidence, 0)).toEqual(ownResult);
+      expect(withInherited(name, value, () => requiredRegistryPins(evidence, 0))).toEqual(ownResult);
+    }
+  });
+
+  it("C15: the tier-0 pins and eligibility ignore a tier key inherited from Object.prototype", () => {
+    const csd = freshCsd();
+    delete csd.evidence!.tier0;
+    const input = { ...gateInput(csd), tierKey: "tier0", committedProgramHash: null };
+    const pinnableTier0 = { description: "", required: [], primitives: [{ id: "ident.registered_key", params: { registryId: "reg-1" } }] };
+    expect(assertAcceptedProgramForTier(input)).toEqual({ ok: true, registryPins: [] });
+    expect(withInherited("tier0", pinnableTier0, () => assertAcceptedProgramForTier(input))).toEqual({ ok: true, registryPins: [] });
+    const printLeg = freshCsd();
+    const report = computeCsdEligibility(printLeg);
+    expect(report).toMatchObject({ verdict: "ELIGIBLE", eligibleTier: 1, declaredTier: 1 });
+    expect(report.perTier.map((t) => t.tier)).toEqual([0, 1]);
+    expect(withInherited("tier2", { description: "", required: [], primitives: [{ id: "decl.self_attested" }] }, () => computeCsdEligibility(printLeg))).toEqual(report);
+  });
+
+  it("C16: eligibility ignores an evidence map inherited from Object.prototype", () => {
+    const urlOnly: Pick<CSD, "url" | "evidence"> = { url: PRINT_LEG_URL };
+    const report = computeCsdEligibility(urlOnly);
+    expect(report).toEqual({ url: PRINT_LEG_URL, verdict: "ELIGIBLE", eligibleTier: 0, declaredTier: 0, perTier: [], cappedReason: undefined });
+    expect(withInherited("evidence", freshCsd().evidence, () => computeCsdEligibility(urlOnly))).toEqual(report);
+  });
+
+  it("C17: eligibility reads no inherited id through a string where a ref belongs", () => {
+    const csd = freshCsd();
+    (tierOf(csd, 1).primitives! as unknown[])[0] = "receipt.kernel_signed";
+    const report = computeCsdEligibility(csd);
+    expect(report).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, declaredTier: 1, cappedReason: expect.stringMatching(/^tier1: unknown primitive "undefined" /) });
+    expect(withInherited("id", "receipt.kernel_signed", () => computeCsdEligibility(csd))).toEqual(report);
+  });
+
+  it("C18: dependency closure ignores an id or primitives inherited from Object.prototype", () => {
+    const options = { index: restoredDependencyIndex() };
+    const tier = (primitives?: unknown[]) =>
+      (primitives === undefined ? { description: "", required: [] } : { description: "", required: [], primitives }) as CsdEvidenceTier;
+    const receipt = { id: "receipt.kernel_signed" };
+    const unknownAt = (k: number) => expect.stringMatching(new RegExp(`^tier${k}: unknown primitive "undefined" `));
+    const cases: [string, unknown, Record<string, CsdEvidenceTier>, unknown[]][] = [
+      ["id", "ident.registered_key", { tier1: tier([receipt, {}]) }, [KNOWN_GAP, unknownAt(1)]],
+      ["primitives", [{ id: "ident.registered_key" }], { tier0: tier(), tier1: tier([receipt]) }, [KNOWN_GAP]],
+      ["id", "ident.registered_key", { tier0: tier([{}]), tier1: tier([receipt]) }, [unknownAt(0), KNOWN_GAP]],
+    ];
+    for (const [name, value, evidence, reasons] of cases) {
+      const csd = { url: PRINT_LEG_URL, evidence };
+      const own = computeCsdEligibility(csd, options);
+      expect(own.perTier.flatMap((t) => t.reasons)).toEqual(reasons);
+      expect(withInherited(name, value, () => computeCsdEligibility(csd, options))).toEqual(own);
+    }
+  });
+
+  it("C19: own getters that are not enumerable still count, each read a stated number of times, and a throw from one propagates; primitives inherited from another prototype do not count", () => {
+    const counted = () => {
+      const reads = { id: 0, primitives: 0 };
+      const ref = (id: string, data: object = {}) => Object.defineProperty({ ...data }, "id", { get: () => { reads.id += 1; return id; } });
+      const tier = (refs: unknown[]) => Object.defineProperty({ description: "", required: [] }, "primitives", { get: () => { reads.primitives += 1; return refs; } }) as CsdEvidenceTier;
+      return { reads, ref, tier };
+    };
+    const throwingRef = Object.defineProperty({}, "id", { get: () => { throw new Error("read id"); } });
+    const throwingTier = Object.defineProperty({ description: "", required: [] }, "primitives", { get: () => { throw new Error("read primitives"); } }) as CsdEvidenceTier;
+    const plain = { description: "", required: [], primitives: [{ id: "receipt.kernel_signed" }] };
+    const e = counted();
+    expect(computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: e.tier([e.ref("receipt.kernel_signed")]) } })).toEqual(computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: plain } }));
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const p = counted();
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, p.tier([p.ref(printLegRef.id, { bind: printLegRef.bind, params: printLegRef.params })]))).toEqual({ violations: [], unenforcedTierEvidence: [] });
+    const r = counted();
+    expect(requiredRegistryPins({ tier0: r.tier([r.ref("ident.registered_key", { params: { registryId: "reg-1" } })]) }, 0)).toEqual({ ok: true, pins: [{ primitiveId: "ident.registered_key", registryId: "reg-1" }] });
+    expect(() => computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: { ...plain, primitives: [throwingRef] } as unknown as CsdEvidenceTier } })).toThrow("read id");
+    expect(() => computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier1: throwingTier } })).toThrow("read primitives");
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, throwingTier)).toThrow("read primitives");
+    expect(() => requiredRegistryPins({ tier0: { ...plain, primitives: [throwingRef] } as unknown as CsdEvidenceTier }, 0)).toThrow("read id");
+    const inheritsPrimitives = Object.create({ primitives: tierOf(freshCsd(), 1).primitives }) as CsdEvidenceTier;
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, inheritsPrimitives)).toEqual(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, { description: "", required: [] }));
+    expect([e.reads, p.reads, r.reads]).toEqual([{ id: 3, primitives: 2 }, { id: 0, primitives: 1 }, { id: 1, primitives: 1 }]);
+  });
+
+  it("C20: null where a ref or tier is read plainly still throws a TypeError, and the optional reads still take null", () => {
+    const nullRef = { description: "", required: [], primitives: [null] } as unknown as CsdEvidenceTier;
+    const csd = freshCsd();
+    csd.evidence!.tier2 = nullRef;
+    expect(() => computeCsdEligibility({ url: PRINT_LEG_URL, evidence: { tier2: nullRef } })).toThrow(TypeError);
+    expect(() => assertAcceptedProgramForTier(gateInput(csd))).toThrow(TypeError);
+    expect(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, nullRef)).toThrow(TypeError);
+    expect(() => requiredRegistryPins({ tier0: nullRef }, 0)).toThrow(TypeError);
+    const nullParams = tierOf(freshCsd(), 1);
+    nullParams.primitives![0]!.params = null as unknown as Record<string, unknown>;
+    expect(checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, nullParams)).toEqual({ violations: [], unenforcedTierEvidence: [] });
+    expect(requiredRegistryPins({ tier0: null } as unknown as Record<string, CsdEvidenceTier>, 0)).toEqual({ ok: true, pins: [] });
+    expect(requiredRegistryPins({ tier0: { description: "", required: [], primitives: [{ id: "ident.registered_key", params: null }] } } as unknown as Record<string, CsdEvidenceTier>, 0)).toEqual({ ok: false, reasons: ['tier0: "ident.registered_key" names no registryId, so the deal cannot pin its registry'] });
   });
 });
 

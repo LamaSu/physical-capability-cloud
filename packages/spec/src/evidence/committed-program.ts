@@ -243,8 +243,16 @@ const COMPLETION_OR_STRONGER = new Set<string>([
   ...INSPECTION_EVENT_TYPES,
 ]);
 
-function isSupporting(params: Record<string, unknown> | undefined): boolean {
-  return params?.role === "supporting";
+/**
+ * `value[key]` when it is an own property of `value`; an inherited value reads as
+ * undefined. Null and undefined throw, as a plain read does.
+ */
+function ownValue(value: unknown, key: string): unknown {
+  return Object.hasOwn(value as object, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+function isSupporting(params: unknown): boolean {
+  return params !== undefined && params !== null && ownValue(params, "role") === "supporting";
 }
 
 /**
@@ -266,19 +274,23 @@ function establishesIndependence(stage: CommittedStage, eventType: string): bool
   return true;
 }
 
-/** Check a committed program against the CSD tier it is meant to back. */
+/**
+ * Check a committed program against the CSD tier it is meant to back.
+ * It reads evidence only as own properties, so an inherited value never counts.
+ */
 export function checkCommittedProgramForTier(
   program: CommittedProgram,
   tier: CsdEvidenceTier,
 ): TierAssuranceCheck {
   const violations: TierAssuranceViolation[] = [];
-  const primitives = tier.primitives ?? [];
+  const primitives = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
   const bound = new Set<string>();
   const boundSupportingOnly = new Set<string>();
   for (const p of primitives) {
-    if (p.bind === undefined) continue;
-    if (isSupporting(p.params)) boundSupportingOnly.add(p.bind);
-    else bound.add(p.bind);
+    const bind = ownValue(p, "bind") as string | undefined;
+    if (bind === undefined) continue;
+    if (isSupporting(ownValue(p, "params"))) boundSupportingOnly.add(bind);
+    else bound.add(bind);
   }
   for (const t of bound) boundSupportingOnly.delete(t);
 
@@ -401,6 +413,7 @@ const REGISTRY_ID = /^[\x21-\x7E]{1,128}$/;
  * name. Deduped on (primitiveId, registryId), and sorted by primitiveId then
  * registryId, in code-unit order. A registry-backed primitive that names no
  * registry cannot be pinned, so it is refused.
+ * It reads evidence only as own properties, so an inherited value never counts.
  */
 export function requiredRegistryPins(
   evidence: Readonly<Record<string, CsdEvidenceTier>>,
@@ -409,18 +422,22 @@ export function requiredRegistryPins(
   const pins = new Map<string, RequiredRegistryPin>();
   const reasons: string[] = [];
   for (let t = 0; t <= k; t++) {
-    for (const p of evidence[`tier${t}`]?.primitives ?? []) {
-      if (!REGISTRY_BACKED_PRIMITIVES.includes(p.id)) continue;
-      const registryId = (p.params as { registryId?: unknown } | undefined)?.registryId;
+    const tier = ownValue(evidence, `tier${t}`);
+    const primitives = ((tier === undefined || tier === null ? undefined : ownValue(tier, "primitives")) ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
+    for (const p of primitives) {
+      const id = ownValue(p, "id") as string;
+      if (!REGISTRY_BACKED_PRIMITIVES.includes(id)) continue;
+      const params = ownValue(p, "params");
+      const registryId = params === undefined || params === null ? undefined : ownValue(params, "registryId");
       if (typeof registryId !== "string" || registryId.length === 0) {
-        reasons.push(`tier${t}: "${p.id}" names no registryId, so the deal cannot pin its registry`);
+        reasons.push(`tier${t}: "${id}" names no registryId, so the deal cannot pin its registry`);
         continue;
       }
       if (!REGISTRY_ID.test(registryId)) {
-        reasons.push(`tier${t}: "${p.id}" names a registryId that is not 1-128 printable ASCII characters, so the deal cannot pin it`);
+        reasons.push(`tier${t}: "${id}" names a registryId that is not 1-128 printable ASCII characters, so the deal cannot pin it`);
         continue;
       }
-      pins.set(JSON.stringify([p.id, registryId]), { primitiveId: p.id, registryId });
+      pins.set(JSON.stringify([id, registryId]), { primitiveId: id, registryId });
     }
   }
   if (reasons.length > 0) return { ok: false, reasons };
