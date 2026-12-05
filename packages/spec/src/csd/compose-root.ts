@@ -1456,10 +1456,11 @@ export function deriveComposition(plan: PlanV1, m1: M1ResolvedDependencyGraph, o
 
   // Closure (§5) + optional serialized-closure equality (§5.1).
   const closureRecords = buildClosureRecords(plan, m1, nodeDigest, m1NodeById, "closure");
-  if (options.serializedClosure) {
-    assertObject(options.serializedClosure, "serializedClosure");
-    assertExactKeys(options.serializedClosure, ["records"], "serializedClosure");
-    const provided = options.serializedClosure.records;
+  const serializedClosure = Object.hasOwn(options, "serializedClosure") ? options.serializedClosure : undefined;
+  if (serializedClosure) {
+    assertObject(serializedClosure, "serializedClosure");
+    assertExactKeys(serializedClosure, ["records"], "serializedClosure");
+    const provided = serializedClosure.records;
     if (!Array.isArray(provided) || provided.length !== closureRecords.length) {
       reject("CLOSURE_SERIALIZED_MISMATCH", `serialized closure record count differs from the regenerated closure`);
     }
