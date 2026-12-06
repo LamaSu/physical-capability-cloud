@@ -108,7 +108,7 @@ export function Sidebar({ groups, currentPath, onNavigate, collapsed = false, on
       </div>
 
       {/* Nav groups */}
-      <nav className="flex-1 overflow-y-auto py-4 px-2 space-y-6">
+      <nav aria-label="Main" className="flex-1 overflow-y-auto py-4 px-2 space-y-6">
         {groups.map((group) => (
           <div key={group.title}>
             {!collapsed && (
@@ -125,6 +125,7 @@ export function Sidebar({ groups, currentPath, onNavigate, collapsed = false, on
                 return (
                   <button
                     key={item.path}
+                    aria-current={isActive ? "page" : undefined}
                     onClick={() => onNavigate(item.path)}
                     className={cn(
                       "w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-all duration-150",
