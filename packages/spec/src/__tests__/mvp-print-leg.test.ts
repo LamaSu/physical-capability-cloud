@@ -802,6 +802,62 @@ describe("MVP PRINT unit — C: the #349 production gate", () => {
     expect(() => requiredRegistryPins(csd.evidence!, 1)).toThrow(TypeError);
     expect(() => assertAcceptedProgramForTier(gateInput(csd))).toThrow(TypeError);
   });
+
+  it("C22: an own option on a frozen options object with no prototype still counts, at the gate and at eligibility", () => {
+    const bare = (key: string, value: unknown) => Object.freeze(Object.assign(Object.create(null), { [key]: value }));
+    const receiptOnly: Pick<CSD, "url" | "evidence"> = {
+      url: PRINT_LEG_URL,
+      evidence: { tier1: { description: "", required: [], primitives: [{ id: "receipt.kernel_signed" }] } },
+    };
+    const stubOnly: Pick<CSD, "url" | "evidence"> = {
+      url: PRINT_LEG_URL,
+      evidence: { tier1: { description: "", required: [], primitives: [{ id: "ident.registered_key" }] } },
+    };
+    expect(assertAcceptedProgramForTierWith(gateInput(), COMMITTED_PROGRAM_REGISTRY, bare("primitiveIndex", restoredDependencyIndex()))).toEqual({ ok: false, code: "tier-not-eligible", reasons: [KNOWN_GAP] });
+    expect(computeCsdEligibility(receiptOnly, bare("index", restoredDependencyIndex()))).toMatchObject({ verdict: "CAPPED", eligibleTier: 0, cappedReason: KNOWN_GAP });
+    expect(computeCsdEligibility(stubOnly, bare("requireImplementedVerifier", true))).toMatchObject({ verdict: "CAPPED", eligibleTier: 0 });
+  });
+
+  it("C-k: no reader and not the gate reads an index a tier's primitives doesn't own, while Object.prototype and Array.prototype hold an accessor there", () => {
+    const printLegRef = tierOf(freshCsd(), 1).primitives![0]!;
+    const withHole = () => {
+      const csd = freshCsd();
+      const refs: unknown[] = [printLegRef];
+      refs.length = 2;
+      tierOf(csd, 1).primitives = refs as CsdEvidenceTier["primitives"];
+      return csd;
+    };
+    const [e, p, r, g] = [withHole(), withHole(), withHole(), withHole()];
+    const outcome = (run: () => unknown): { returned: unknown } | { threw: string } => {
+      try {
+        return { returned: run() };
+      } catch (error) {
+        return { threw: String(error) };
+      }
+    };
+    const protos: object[] = [Object.prototype, Array.prototype];
+    let reads = 0;
+    const got: unknown[] = [];
+    for (const proto of protos) {
+      Object.defineProperty(proto, 1, {
+        configurable: true,
+        get: () => { reads += 1; return printLegRef; },
+        set(this: object, value: unknown) { Object.defineProperty(this, 1, { value, writable: true, enumerable: true, configurable: true }); },
+      });
+    }
+    try {
+      got.push(outcome(() => computeCsdEligibility(e)));
+      got.push(outcome(() => checkCommittedProgramForTier(DOCUMENT_PRINT_LEG_PROGRAM, tierOf(p, 1))));
+      got.push(outcome(() => requiredRegistryPins(r.evidence!, 1)));
+      got.push(outcome(() => assertAcceptedProgramForTier(gateInput(g))));
+    } finally {
+      for (const proto of protos) delete (proto as unknown as Record<number, unknown>)[1];
+    }
+    expect(protos.map((proto) => Object.hasOwn(proto, 1))).toEqual([false, false]);
+    expect(reads).toBe(0);
+    const hole = { threw: "TypeError: a tier's primitives has no own element at index 1" };
+    expect(got).toEqual([hole, hole, hole, { threw: "TypeError: Cannot convert undefined or null to object" }]);
+  });
 });
 
 describe("MVP PRINT unit — D: negative controls", () => {
