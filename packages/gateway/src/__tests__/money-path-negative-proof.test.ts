@@ -879,6 +879,9 @@ describe("V-next plan funding inventory", () => {
   it("B-7f a namespace re-export fails E5-R1 with the funding module target", () => {
     unlisted('export * as sdk from "@pcc/contracts/vnext";', undefined, "module", "@pcc/contracts/vnext");
   });
+  it("B-7f a relative namespace re-export fails E5-R1 with the funding module target", () => {
+    unlisted('export * as sdk from "../../contracts/ts/vnext/index.js";', undefined, "module", "../../contracts/ts/vnext/index.js");
+  });
   it("B-7g an opaque require of the SDK fails E5-R1", () => {
     unlisted('const sdk = require("@pcc/contracts/vnext"); sdk[computed](client, terms);', undefined, "module", "@pcc/contracts/vnext");
   });
