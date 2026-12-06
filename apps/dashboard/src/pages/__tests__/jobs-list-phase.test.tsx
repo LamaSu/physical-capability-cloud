@@ -14,6 +14,7 @@ vi.mock("@pcc/ui", async (original) => ({
 import { JobsPage } from "../JobsPage.js";
 import { KNOWN_JOB_STATUSES } from "../../api/wire-vocabulary.js";
 import { PHASE_VIEW } from "../../lib/job-execution-view.js";
+import { isActiveJob } from "../../lib/live-list.js";
 import { useUIStore } from "../../stores/ui-store.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -123,5 +124,34 @@ describe("Jobs list execution phases", () => {
 
     await act(async () => elementWithText("active", "button").click());
     expect(visibleJobIds()).toEqual([jobs[3].id]);
+  });
+
+  it("5: counts and filters Completed and Active across all 16 known statuses", async () => {
+    const jobs = fetchJobs();
+    const visibleStatuses = () => visibleJobIds().map((id) => jobs.find((job) => job.id === id)!.status);
+    await renderPage();
+    expect(chips()).toHaveLength(16);
+    expect(elementWithText("Completed", "span").nextElementSibling?.textContent).toBe("5");
+    expect(elementWithText("Active", "span").nextElementSibling?.textContent).toBe("9");
+
+    await act(async () => elementWithText("completed", "button").click());
+    const completedStatuses = visibleStatuses();
+    expect(completedStatuses).toEqual([
+      "completed",
+      "evidence_stored",
+      "evidence_submitted",
+      "settled",
+      "disputed",
+    ]);
+
+    await act(async () => elementWithText("active", "button").click());
+    const activeStatuses = visibleStatuses();
+    expect(activeStatuses).toEqual(jobs
+      .filter((job) => isActiveJob(job as Parameters<typeof isActiveJob>[0]))
+      .map((job) => job.status));
+    for (const statuses of [completedStatuses, activeStatuses]) {
+      expect(statuses).not.toContain("failed");
+      expect(statuses).not.toContain("cancelled");
+    }
   });
 });
