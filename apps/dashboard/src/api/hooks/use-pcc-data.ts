@@ -404,7 +404,8 @@ export function useSettlementEpochs() {
     queryKey: ["settlementEpochs"],
     queryFn: async () => {
       const res = await api.getSettlementEpochs();
-      return (res.epochs ?? []) as unknown[];
+      if (!Array.isArray(res?.epochs)) throw new Error("Couldn't read the epoch history reply.");
+      return res.epochs;
     },
     retry: 1,
     staleTime: 10_000,

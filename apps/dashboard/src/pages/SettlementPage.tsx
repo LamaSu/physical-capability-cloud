@@ -8,6 +8,8 @@ import {
 import { useUIStore } from "../stores/ui-store";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { scopeErrorMessage } from "../lib/scope-notice.js";
+import { useSettlementStatus, useSettlementEpochs } from "../api/hooks/use-pcc-data.js";
+import { UnavailableState, StaleNotice } from "../components/ReadState.js";
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -36,59 +38,20 @@ interface EpochSummary {
   completedAt: number;
 }
 
-// ── Mock Data ───────────────────────────────────────────────────
-
-const MOCK_STATUS: QueueStatus = {
-  batchEnabled: true,
-  pending: 7,
-  totalValue: "342000000",
-  oldestAge: 45_000,
-  autoFlush: true,
-  smartAccountAddress: "0x91E60e0613810449d098b0b5Ec8b51A0FE8c8985",
-};
-
-const MOCK_EPOCHS: EpochSummary[] = [
-  {
-    epochId: 5,
-    batches: [
-      { userOpHash: "0xabc123...def456", operationCount: 12, trigger: "age" },
-    ],
-    totalIntents: 12,
-    byAgent: { "user-agent": 3, "kernel-agent-1": 5, "kernel-agent-2": 4 },
-    byOperation: { submitEvidence: 5, release: 4, depositBond: 3 },
-    startedAt: Date.now() - 600_000,
-    completedAt: Date.now() - 599_200,
-  },
-  {
-    epochId: 4,
-    batches: [
-      { userOpHash: "0x789abc...123def", operationCount: 8, trigger: "value" },
-    ],
-    totalIntents: 8,
-    byAgent: { "user-agent": 2, "broker-agent": 1, "kernel-agent-1": 5 },
-    byOperation: { submitEvidence: 3, release: 3, fund: 2 },
-    startedAt: Date.now() - 1_200_000,
-    completedAt: Date.now() - 1_199_500,
-  },
-  {
-    epochId: 3,
-    batches: [
-      { userOpHash: "0xdef789...abc123", operationCount: 23, trigger: "size" },
-    ],
-    totalIntents: 23,
-    byAgent: { "kernel-agent-1": 10, "kernel-agent-2": 8, "user-agent": 5 },
-    byOperation: { submitEvidence: 12, release: 8, depositBond: 3 },
-    startedAt: Date.now() - 2_400_000,
-    completedAt: Date.now() - 2_398_100,
-  },
-];
-
 // ── Component ───────────────────────────────────────────────────
 
 export function SettlementPage() {
   const setPageMeta = useUIStore((s) => s.setPageMeta);
-  const [status, setStatus] = React.useState<QueueStatus>(MOCK_STATUS);
-  const [epochs, setEpochs] = React.useState<EpochSummary[]>(MOCK_EPOCHS);
+  const statusQuery = useSettlementStatus();
+  const epochsQuery = useSettlementEpochs();
+  const earlierStatus = React.useRef<QueueStatus | undefined>(undefined);
+  const validStatus = typeof statusQuery.data?.batchEnabled === "boolean";
+  if (validStatus) earlierStatus.current = statusQuery.data;
+  const status = validStatus ? statusQuery.data : earlierStatus.current;
+  const statusError = statusQuery.error ?? (statusQuery.isSuccess && !validStatus
+    ? new Error("Couldn't read the settlement queue reply.")
+    : null);
+  const epochs = epochsQuery.data as EpochSummary[] | undefined;
   const [flushing, setFlushing] = React.useState(false);
   const [flushNotice, setFlushNotice] = React.useState<string | null>(null);
   const [selectedEpoch, setSelectedEpoch] = React.useState<number | null>(null);
@@ -96,23 +59,6 @@ export function SettlementPage() {
   React.useEffect(() => {
     setPageMeta("Settlement", "ERC-4337 Batch Settlement");
   }, [setPageMeta]);
-
-  // Try to fetch live data, fall back to mock
-  React.useEffect(() => {
-    authorizedFetch("/api/settlement/status")
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.batchEnabled !== undefined) setStatus(data);
-      })
-      .catch(() => {}); // keep mock
-
-    authorizedFetch("/api/settlement/epochs")
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.epochs?.length) setEpochs(data.epochs);
-      })
-      .catch(() => {});
-  }, []);
 
   const handleFlush = async () => {
     setFlushing(true);
@@ -123,10 +69,7 @@ export function SettlementPage() {
         setFlushNotice(await scopeErrorMessage(result, "/api/settlement/flush", "POST"));
         return;
       }
-      // Refresh status
-      const r = await authorizedFetch("/api/settlement/status");
-      const data = await r.json();
-      if (data.batchEnabled !== undefined) setStatus(data);
+      await statusQuery.refetch();
     } catch {
       // Ignore
     } finally {
@@ -134,59 +77,48 @@ export function SettlementPage() {
     }
   };
 
-  const totalSettled = epochs.reduce((s, e) => s + e.totalIntents, 0);
-  const totalBatches = epochs.reduce((s, e) => s + e.batches.length, 0);
+  const totalSettled = epochs?.reduce((s, e) => s + e.totalIntents, 0) ?? 0;
+  const totalBatches = epochs?.reduce((s, e) => s + e.batches.length, 0) ?? 0;
   const avgOpsPerBatch = totalBatches > 0
     ? Math.round(totalSettled / totalBatches)
     : 0;
 
   const selected = selectedEpoch !== null
-    ? epochs.find((e) => e.epochId === selectedEpoch)
+    ? epochs?.find((e) => e.epochId === selectedEpoch)
     : null;
 
   return (
     <div className="space-y-6 p-6">
-      {/* KPI Row */}
+      {status && statusError && (
+        <StaleNotice what="the settlement queue" updatedAt={statusQuery.dataUpdatedAt} onRetry={() => void statusQuery.refetch()} />
+      )}
+      {epochs && epochsQuery.isError && (
+        <StaleNotice what="the epoch history" updatedAt={epochsQuery.dataUpdatedAt} onRetry={() => void epochsQuery.refetch()} />
+      )}
       <div className="grid grid-cols-5 gap-4">
         <GlassPanel>
-          <DataCell
-            label="Queue Depth"
-            value={status.pending.toString()}
-            sub={status.autoFlush ? "auto-flush on" : "manual only"}
-          />
+          {status ? <DataCell label="Queue Depth" value={status.pending.toString()} sub={status.autoFlush ? "auto-flush on" : "manual only"} />
+            : statusError ? <DataCell label="Queue Depth" value="Unavailable" /> : <ReadPlaceholder label="Queue Depth" />}
         </GlassPanel>
         <GlassPanel>
-          <DataCell
-            label="Queue Value"
-            value={`$${(parseInt(status.totalValue) / 1_000_000).toFixed(2)}`}
-            sub="USDC pending"
-          />
+          {status ? <DataCell label="Queue Value" value={`$${(parseInt(status.totalValue) / 1_000_000).toFixed(2)}`} sub="USDC pending" />
+            : statusError ? <DataCell label="Queue Value" value="Unavailable" /> : <ReadPlaceholder label="Queue Value" />}
         </GlassPanel>
         <GlassPanel>
-          <DataCell
-            label="Epochs Settled"
-            value={epochs.length.toString()}
-            sub={`${totalSettled} total ops`}
-          />
+          {epochs ? <DataCell label="Epochs Settled" value={epochs.length.toString()} sub={`${totalSettled} total ops`} />
+            : epochsQuery.isError ? <DataCell label="Epochs Settled" value="Unavailable" /> : <ReadPlaceholder label="Epochs Settled" />}
         </GlassPanel>
         <GlassPanel>
-          <DataCell
-            label="Avg Ops/Batch"
-            value={avgOpsPerBatch.toString()}
-            sub={`${avgOpsPerBatch}x throughput`}
-          />
+          {epochs ? <DataCell label="Avg Ops/Batch" value={avgOpsPerBatch.toString()} sub={`${avgOpsPerBatch}x throughput`} />
+            : epochsQuery.isError ? <DataCell label="Avg Ops/Batch" value="Unavailable" /> : <ReadPlaceholder label="Avg Ops/Batch" />}
         </GlassPanel>
         <GlassPanel>
-          <DataCell
-            label="Status"
-            value={status.batchEnabled ? "Active" : "Disabled"}
-            sub={status.batchEnabled ? "ERC-4337" : "Set PCC_BUNDLER_URL"}
-          />
+          {status ? <DataCell label="Status" value={status.batchEnabled ? "Active" : "Disabled"} sub={status.batchEnabled ? "ERC-4337" : "Set PCC_BUNDLER_URL"} />
+            : statusError ? <DataCell label="Status" value="Unavailable" /> : <ReadPlaceholder label="Status" />}
         </GlassPanel>
       </div>
 
-      {/* Smart Account + Flush */}
-      <div className="grid grid-cols-3 gap-4">
+      {status ? <div className="grid grid-cols-3 gap-4">
         <GlassPanel glow="green" className="col-span-2">
           <div className="space-y-3">
             <p className="text-[10px] uppercase tracking-wider text-white/40">
@@ -200,7 +132,7 @@ export function SettlementPage() {
                 </div>
                 <p className="text-xs text-white/50">
                   All agent settlements route through this smart account.
-                  Operations are batched into single UserOperations for {avgOpsPerBatch}x throughput.
+                  {epochs && <> Operations are batched into single UserOperations for {avgOpsPerBatch}x throughput.</>}
                 </p>
               </div>
             ) : (
@@ -235,10 +167,11 @@ export function SettlementPage() {
             </p>
           </div>
         </GlassPanel>
-      </div>
+      </div> : statusError ? (
+        <UnavailableState what="the settlement queue" error={statusError} onRetry={() => void statusQuery.refetch()} />
+      ) : <ReadPlaceholder label="Settlement queue" />}
 
-      {/* Epoch History */}
-      <div className="grid grid-cols-3 gap-4">
+      {epochs ? <div className="grid grid-cols-3 gap-4">
         <div className="col-span-2 space-y-3">
           <p className="text-[10px] uppercase tracking-wider text-white/40">
             Epoch History
@@ -361,7 +294,13 @@ export function SettlementPage() {
             </GlassPanel>
           )}
         </div>
-      </div>
+      </div> : epochsQuery.isError ? (
+        <UnavailableState what="the epoch history" error={epochsQuery.error} onRetry={() => void epochsQuery.refetch()} />
+      ) : <ReadPlaceholder label="Epoch history" />}
     </div>
   );
+}
+
+function ReadPlaceholder({ label }: { label: string }) {
+  return <div aria-label={`Loading ${label}`} className="h-16 animate-pulse rounded-lg bg-white/5" />;
 }

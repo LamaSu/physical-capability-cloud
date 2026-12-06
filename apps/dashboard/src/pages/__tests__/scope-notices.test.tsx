@@ -2,6 +2,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WalletPage } from "../WalletPage.js";
 import { CdpFundedKeyOnramp } from "../../components/CdpFundedKeyOnramp.js";
@@ -54,6 +55,7 @@ beforeEach(() => {
     }
     const data = path === "/api/fiat-ramp/cdp/wallet" ? wallet
       : path === "/api/fiat-ramp/cdp/spend-permission" ? permission
+      : path === "/api/settlement/status" ? { batchEnabled: true, pending: 7, totalValue: "342000000", oldestAge: 45000, autoFlush: true, smartAccountAddress: null }
       : path === "/api/contributors/quickstart" ? quickstart : {};
     return new Response(JSON.stringify(data), { status: 200 });
   }));
@@ -138,7 +140,12 @@ const actions: Action[] = [
     await click("Lock $");
   } },
   { name: "SettlementPage", path: "/api/settlement/flush", generic: null, run: async () => {
-    await mount(<SettlementPage />); await click("Flush 7 ops");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0, gcTime: 0 } } });
+    await mount(<QueryClientProvider client={client}><SettlementPage /></QueryClientProvider>);
+    for (let tries = 0; tries < 20 && ![...host.querySelectorAll("button")].some((button) => button.textContent === "Flush 7 ops"); tries++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    }
+    await click("Flush 7 ops");
   } },
   { name: "RateSchedulePublishPage onramp", path: "/api/api/fiat-ramp/onramp/session", generic: "Service unavailable", run: async () => {
     await schedule(); await click("+ $20 USDC");
