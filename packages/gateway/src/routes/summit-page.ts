@@ -1,8 +1,7 @@
 // Self-contained, mobile-first PCC beta signup page — served public at GET /summit.
-// Progressive capture: a stable client leadId is sent with every step, so each step
-// upserts ONE record and partial signups are saved (email -> name -> company -> rest).
-// Backed by POST /api/waitlist (upsert by leadId). Live counter from /api/waitlist/count.
-// `source` defaults to "aiscience" (override via ?ref=). Built for the AI Science Summit.
+// Submitted steps and role selections are saved through POST /api/waitlist.
+// A stable client leadId groups submissions into one record.
+// `source` defaults to "aiscience" (override via ?ref=).
 export const SUMMIT_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -17,7 +16,6 @@ export const SUMMIT_HTML = `<!doctype html>
 html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
 .wrap{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px 18px}
 .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px 22px 22px}
-.counter{color:var(--grn);font-size:13px;font-weight:600;letter-spacing:.02em;min-height:18px;margin-bottom:12px}
 .steps{display:flex;gap:6px;margin-bottom:18px}
 .dot{height:4px;flex:1;background:var(--line);border-radius:2px;transition:background .2s}
 .dot.on{background:var(--grn)}
@@ -43,7 +41,6 @@ a{color:var(--grn);text-decoration:none}
 </head>
 <body>
 <div class="wrap"><main class="card">
-<div id="counter" class="counter"></div>
 <div class="steps">
   <div class="dot" data-d="0"></div><div class="dot" data-d="1"></div><div class="dot" data-d="2"></div><div class="dot" data-d="3"></div>
 </div>
@@ -120,34 +117,20 @@ a{color:var(--grn);text-decoration:none}
     var idx=(s==="done")?3:parseInt(s,10);
     Array.prototype.forEach.call(document.querySelectorAll(".dot"),function(d){var di=parseInt(d.getAttribute("data-d"),10);d.classList.toggle("on",!isNaN(idx)&&di<=idx);});
   }
-  // Pull whatever is currently typed into the accumulator (captures unsubmitted fields).
-  function collect(){
-    var e=$("email").value.trim(); if(e)data.email=e;
-    var n=$("name").value.trim(); if(n)data.name=n;
-    var c=$("company").value.trim(); if(c)data.company=c;
-    var p=$("pitch").value.trim(); if(p)data.useCase=p;
-    var inv=$("invite").value.trim(); if(inv)data.inviteCode=inv;
-  }
   // Fire-and-forget progressive save — always sends the full accumulated record.
   function save(){
     if(!data.email)return;
     try{fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data),keepalive:true}).catch(function(){});}catch(e){}
   }
-  // Capture even if they navigate away or background the tab mid-flow.
-  window.addEventListener("pagehide",function(){collect();save();});
-  document.addEventListener("visibilitychange",function(){if(document.visibilityState==="hidden"){collect();save();}});
-
-  function getCount(cb){fetch("/api/waitlist/count").then(function(r){return r.json();}).then(function(d){cb(d&&typeof d.count==="number"?d.count:null);}).catch(function(){cb(null);});}
-  getCount(function(n){if(n&&n>0){$("counter").textContent=n+" builders already on the beta";}});
 
   $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;save();show("1");});
   $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim();if(v)data.name=v;save();show("2");});
   $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim();if(v)data.company=v;save();show("3");});
   Array.prototype.forEach.call(document.querySelectorAll(".side"),function(btn){btn.addEventListener("click",function(){role=btn.getAttribute("data-side");data.role=role;Array.prototype.forEach.call(document.querySelectorAll(".side"),function(x){x.classList.remove("sel");});btn.classList.add("sel");save();});});
-  $("fRest").addEventListener("submit",function(e){e.preventDefault();collect();data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
+  $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim();if(p)data.useCase=p;var inv=$("invite").value.trim();if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
   Array.prototype.forEach.call(document.querySelectorAll(".back"),function(btn){btn.addEventListener("click",function(){var cur=parseInt(btn.getAttribute("data-back"),10);if(!isNaN(cur)&&cur>0)show(String(cur-1));});});
 
-  function done(){show("done");getCount(function(n){$("doneTitle").textContent=(n&&n>0)?("You're in. #"+n+" on the beta."):"You're in.";$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");});}
+  function done(){show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}
   show("0");
 })();
 </script>
