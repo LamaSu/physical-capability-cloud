@@ -242,7 +242,7 @@ describe("Signer, stop and settlement checks", () => {
     refused(res, 409, "kernel_signer_required"); expect(res.json().message).toContain("signing key"); noClaim(f);
   });
   it("SG2", async () => {
-    const f = await fixture(); const token = await claimed(f); const before = claimRow(f);
+    const f = await fixture(); const token = await claimed(f); setLease(f, 10_000); const before = claimRow(f);
     getRepos().kernels.update(f.kernelId, { signingKeyAlgorithm: null, signingKeyPublicKey: null, signingAddress: null });
     refused(await renew(f, token), 409, "kernel_signer_required"); expect(claimRow(f)).toEqual(before); expect(statusOf(f)).toBe("in_progress");
   });
@@ -250,7 +250,7 @@ describe("Signer, stop and settlement checks", () => {
     const f = await fixture(); setStop(f, stopped); refused(await claim(f), status, error); noClaim(f);
   });
   for (const [id, stopped, status, error] of [["ES2a", true, 409, "stopped"], ["ES2b", false, 503, "stop_unavailable"]] as const) it(id, async () => {
-    const f = await fixture(); const token = await claimed(f); const before = claimRow(f);
+    const f = await fixture(); const token = await claimed(f); setLease(f, 10_000); const before = claimRow(f);
     setStop(f, stopped); refused(await renew(f, token), status, error); expect(claimRow(f)).toEqual(before); expect(statusOf(f)).toBe("in_progress");
   });
   it("PD1", async () => {
@@ -278,7 +278,7 @@ describe("Renewable job lease", () => {
     refused(await renew(f, OTHER_TOKEN), 409, "token_mismatch"); expect(claimRow(f)).toEqual(before);
   });
   it("RN2c", async () => {
-    const f = await fixture(); const token = await claimed(f); const before = claimRow(f);
+    const f = await fixture(); const token = await claimed(f); setLease(f, 10_000); const before = claimRow(f);
     refused(await renew(f, token, bearer("B")), 403, "forbidden"); expect(claimRow(f)).toEqual(before);
   });
   it("RN2d", async () => {
@@ -320,6 +320,7 @@ describe("Renewable job lease", () => {
   for (const [id, seconds, success] of [["RN5a", 90_001, false], ["RN5b", 89_940, true]] as const) it(id, async () => {
     const f = await fixture(); const token = await claimed(f);
     getStore().db.run(sql`UPDATE job_claims SET claimed_at = ${new Date(Date.now() - seconds * 1000).toISOString()} WHERE job_id = ${f.jobId}`);
+    setLease(f, 10_000);
     const before = claimRow(f); const res = await renew(f, token);
     if (success) expect(res.statusCode).toBe(200);
     else { refused(res, 409, "hold_cap_reached"); expect(claimRow(f)).toEqual(before); }
@@ -369,6 +370,22 @@ describe("Lease expiry", () => {
     getStore().db.run(sql`UPDATE jobs SET kernel_id = ${second.kernelId} WHERE id = ${f.jobId}`); setLease(f, -1000);
     const { sweepExpiredJobClaims } = await import("../services/job-claims.js"); sweepExpiredJobClaims(new Date());
     expect(statusOf(f)).toBe("in_progress"); expect(claimRow(f)).toMatchObject({ end_reason: "lease_expired", ended_at: expect.any(String) });
+  });
+  it("EX4", async () => {
+    const { startJobClaimSweeper, stopJobClaimSweeper } = await import("../services/job-claims.js");
+    const error = new Error("sweep store read failed");
+    const interval = vi.spyOn(globalThis, "setInterval");
+    const select = vi.spyOn(getStore().db, "select").mockImplementationOnce(() => { throw error; });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      startJobClaimSweeper();
+      const callback = interval.mock.calls[0][0] as () => void;
+      expect(() => callback()).not.toThrow();
+      expect(log).toHaveBeenCalledWith("[job-claim-sweeper] sweep failed:", error);
+    } finally {
+      stopJobClaimSweeper();
+      interval.mockRestore(); select.mockRestore(); log.mockRestore();
+    }
   });
 });
 
