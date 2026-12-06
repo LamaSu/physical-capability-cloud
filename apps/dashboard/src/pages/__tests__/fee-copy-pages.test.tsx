@@ -67,7 +67,7 @@ describe("dashboard pages without fee copy", () => {
     const fetchMock = fetchRoutes();
     await renderPage(<SystemDashboardPage />);
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/telemetry/system"))).toBe(true);
-    expect(container.textContent).toContain("/api/telemetry/system not available — showing static defaults. The endpoint is still being deployed.");
+    expect(container.textContent).toContain("Couldn't load the system overview");
     expect(["Protocol Fee", "Fee Rate", "Fee Recipient", "Rate (bps)", "1.50%"]
       .filter((text) => container.textContent?.includes(text))).toEqual([]);
   });
