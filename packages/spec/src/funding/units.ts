@@ -17,10 +17,11 @@ export type UnitStatesRead =
 export function validateUnitsTarget(args: UnitsTarget & { blockHash?: Hex }): Address {
   if (typeof args.chainId !== "bigint" || args.chainId <= 0n) refuse("BAD_EXPECTATION", "chainId must be a positive bigint");
   if (typeof args.escrow !== "string" || !isAddress(args.escrow)) refuse("BAD_EXPECTATION", "escrow must be an address");
-  if (args.blockHash !== undefined && (typeof args.blockHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(args.blockHash))) {
+  const blockHash = Object.hasOwn(args, "blockHash") ? args.blockHash : undefined;
+  if (blockHash !== undefined && (typeof blockHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(blockHash))) {
     refuse("BAD_EXPECTATION", "blockHash must be a 32-byte hex string");
   }
-  const factory = resolvePins(args.chainId, args.pins).factory;
+  const factory = resolvePins(args.chainId, Object.hasOwn(args, "pins") ? args.pins : undefined).factory;
   if (!factory) refuse("FACTORY_NOT_PINNED", `no factory is pinned for chain ${args.chainId}`);
   return factory;
 }
@@ -39,7 +40,7 @@ export async function readUnitStates(args: ReadUnitStatesArgs): Promise<UnitStat
 
   let block: PinnedBlock | undefined;
   try {
-    block = await pinBlock(publicClient, args.blockHash);
+    block = await pinBlock(publicClient, Object.hasOwn(args, "blockHash") ? args.blockHash : undefined);
     const reader = pinnedReader(publicClient, block.hash);
     const code = await reader.code(escrow);
     if (code === "0x") refuse("ESCROW_NOT_CREATED", `no clone at ${escrow}`);

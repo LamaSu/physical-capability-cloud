@@ -82,15 +82,16 @@ export function resolvePins(chainId: bigint, extra: FundingPins | undefined): { 
   const builtinUsdc = Object.prototype.hasOwnProperty.call(CIRCLE_USDC, key) ? CIRCLE_USDC[key] : undefined;
   const builtinFactory = Object.prototype.hasOwnProperty.call(VNEXT_FACTORY, key) ? VNEXT_FACTORY[key] : undefined;
   const pin = extra !== undefined && Object.prototype.hasOwnProperty.call(extra, key) ? extra[key] : undefined;
-  for (const field of ["usdc", "factory"] as const) {
-    const v = pin?.[field];
+  const usdc = pin != null && Object.hasOwn(pin, "usdc") ? pin.usdc : undefined;
+  const factory = pin != null && Object.hasOwn(pin, "factory") ? pin.factory : undefined;
+  for (const [field, v] of [["usdc", usdc], ["factory", factory]] as const) {
     if (v !== undefined && (typeof v !== "string" || !isAddress(v))) refuse("PIN_INVALID", `pins[${key}].${field} is not an address`);
   }
-  if (builtinUsdc !== undefined && pin?.usdc !== undefined && !same(builtinUsdc, pin.usdc)) {
-    refuse("PIN_INVALID", `pins[${key}].usdc ${pin.usdc} contradicts the built-in Circle USDC pin ${builtinUsdc}`);
+  if (builtinUsdc !== undefined && usdc !== undefined && !same(builtinUsdc, usdc)) {
+    refuse("PIN_INVALID", `pins[${key}].usdc ${usdc} contradicts the built-in Circle USDC pin ${builtinUsdc}`);
   }
-  if (builtinFactory !== undefined && pin?.factory !== undefined && !same(builtinFactory, pin.factory)) {
-    refuse("PIN_INVALID", `pins[${key}].factory ${pin.factory} contradicts the built-in V-next factory pin ${builtinFactory}`);
+  if (builtinFactory !== undefined && factory !== undefined && !same(builtinFactory, factory)) {
+    refuse("PIN_INVALID", `pins[${key}].factory ${factory} contradicts the built-in V-next factory pin ${builtinFactory}`);
   }
-  return { usdc: builtinUsdc ?? pin?.usdc, factory: builtinFactory ?? pin?.factory };
+  return { usdc: builtinUsdc ?? usdc, factory: builtinFactory ?? factory };
 }

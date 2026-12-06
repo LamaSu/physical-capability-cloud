@@ -56,3 +56,5 @@ export { preflightVNextFunding, describeRevert } from "./preflight.js";
 export type { PreflightCheck, VNextFundingPreflight } from "./preflight.js";
 export { readUnitConfigs } from "./read.js";
 export type { ReadUnitConfigsCheck, ReadUnitConfigsResult } from "./read.js";
+export { VNextOperatorBondVaultABI, vnextBondId, resolveVNextBondExpectations, checkVNextBond } from "./bond.js";
+export type { VNextBondCovered, VNextBondExpectation, VNextBondTerms, VNextBondResolution, VNextBondRead } from "./bond.js";
