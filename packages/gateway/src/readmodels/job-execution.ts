@@ -834,9 +834,12 @@ const sameWallet = (recorded: unknown, wallet: string) => {
  * email, a label) never matches, since no signature proves those. Anyone else is refused,
  * whatever the tenant flag says.
  *
- * Limit (stated, not hidden): the buyer is the userAgentId that the session's creator
- * supplied. The session records no proven creator. Jobs without a negotiation session
- * record no buyer at all, so only their operator and admins can read them here.
+ * Since #591 the buyer is proven when it is recorded: bindBuyer (auth/buyer-identity.ts) checks
+ * the userAgentId at session create, commit and retry-settlement, at submit-from-discovery and in
+ * the A2A pcc-quote and pcc-submit skills. Limit (stated, not hidden): rows made before #591, and
+ * sessions an admin made for a buyer it named, carry a userAgentId nothing proved. Jobs with no
+ * negotiation session, or with two or more, record no buyer, so only their operator and admins
+ * can read them here.
  */
 export function authorizeJobRead(
   job: Pick<JobRow, "id" | "kernelId">,

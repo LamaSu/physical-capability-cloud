@@ -10,7 +10,7 @@
  *   pcc-discover  → CapabilityFacade.list(filters)
  *   pcc-quote     → create NegotiationSession, drive it to QUOTED, return quote artifact
  *   pcc-submit    → create + commit session in one shot
- *   pcc-verify    → return evidence bundle for a given jobId
+ *   pcc-verify    → answer a party of the job with its evidence bundles (N82)
  *   pcc-settle    → trigger milestone release for a given escrowId/milestoneIndex
  *
  * A2A Task state mapping (A2A v1.0 §4 Task lifecycle):
@@ -35,6 +35,8 @@
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { getStore } from "../db.js";
+import { gateJobReadAs, type JobReadGate } from "../readmodels/job-read-gate.js";
+import { JOB_READ_REFUSAL, type JobReadCaller, type JobRow } from "../readmodels/job-execution.js";
 import { schema, eq } from "@pcc/store";
 import { getTemplate, TemplateResolver } from "@pcc/contract-builder";
 import { applyPricingRules } from "@pcc/kernel";
@@ -76,7 +78,7 @@ import {
 } from "./operator-channels.js";
 import { getCsdRegistry } from "./csd.js";
 
-const { negotiationSessions, operatorPolicies, evidenceBundles, jobs, escrows, escrowMilestones } = schema;
+const { negotiationSessions, operatorPolicies, evidenceBundles, escrows, escrowMilestones } = schema;
 
 const resolver = new TemplateResolver();
 
@@ -531,7 +533,7 @@ export async function commitPccSession(
   };
 }
 
-async function handlePccVerify(params: PccVerifyParams): Promise<A2AArtifact[]> {
+async function handlePccVerify(params: PccVerifyParams, job: JobRow): Promise<A2AArtifact[]> {
   if (!params.jobId) throw new Error("jobId required for pcc-verify");
   try {
     const { db } = getStore();
@@ -540,14 +542,13 @@ async function handlePccVerify(params: PccVerifyParams): Promise<A2AArtifact[]> 
       .from(evidenceBundles)
       .where(eq(evidenceBundles.jobId, params.jobId))
       .all();
-    const jobRow = db.select().from(jobs).where(eq(jobs.id, params.jobId)).get();
     return [
       {
         type: "pcc.evidence",
         description: `Evidence bundles for job ${params.jobId}`,
         data: {
           jobId: params.jobId,
-          jobStatus: jobRow?.status ?? "unknown",
+          jobStatus: job.status,
           bundleCount: rows.length,
           bundles: rows,
         },
@@ -918,6 +919,7 @@ async function dispatchTasksSend(
   principal: CapturePrincipal = { proven: null, key: null },
   /** The request carried the gateway admin secret (N133: the admin may act for any buyer). */
   admin = false,
+  readJob: (jobId: string) => JobReadGate = () => ({ ok: false, kind: "unauthenticated" }),
 ): Promise<JsonRpcSuccess | JsonRpcError> {
   pruneExpired();
   const requestedSkill = (params.skill ?? params.skillId) as string | undefined;
@@ -995,7 +997,20 @@ async function dispatchTasksSend(
       }
 
       case "pcc-verify": {
-        const artifacts = await handlePccVerify(skillParams as PccVerifyParams);
+        const { jobId } = skillParams as PccVerifyParams;
+        if (!jobId) throw new Error("jobId required for pcc-verify");
+        const gate = readJob(jobId);
+        if (!gate.ok && (gate.kind === "unauthenticated" || gate.kind === "identity_unverified")) {
+          return rpcError(rpcId, -32001, JOB_READ_REFUSAL[gate.kind].body.message, { skill, reason: gate.kind });
+        }
+        if (!gate.ok && gate.kind === "unavailable") {
+          return rpcError(rpcId, -32603, "The job record could not be read. Try again shortly.", { skill, reason: "read_model_unavailable" });
+        }
+        const artifacts: A2AArtifact[] = gate.ok ? await handlePccVerify({ jobId: gate.job.id }, gate.job) : [{
+          type: "pcc.evidence",
+          description: `No evidence for job ${jobId} that this caller may read`,
+          data: { jobId, error: "not_found", message: `job '${jobId}' not found` },
+        }];
         const task: A2ATask = {
           ...baseTask,
           state: "COMPLETED",
@@ -1275,6 +1290,13 @@ export async function a2aTasksRoutes(app: FastifyInstance) {
     const session = !apiKey ? resolveSession(req) : null;
     const principal: CapturePrincipal = principalFromA2AAuth(apiKey, session);
     const admin = authorityOf(req).admin;
+    const adminHeader = req.headers["x-admin-key"];
+    const caller: JobReadCaller = {
+      authenticated: !!(apiKey || session),
+      provenWallet: typeof principal.proven === "string" && /^0x[0-9a-fA-F]{40}$/.test(principal.proven)
+        ? principal.proven.toLowerCase() : null,
+      adminKey: typeof adminHeader === "string" ? adminHeader : null,
+    };
     if (process.env.PCC_A2A_AUTH_DISABLED !== "true") {
       if (!apiKey && !session) {
         if (!isPublicDiscoverCall(method, params)) {
@@ -1301,7 +1323,7 @@ export async function a2aTasksRoutes(app: FastifyInstance) {
     let result: JsonRpcSuccess | JsonRpcError;
     switch (method) {
       case "tasks/send":
-        result = await dispatchTasksSend(rpcId, params, principal, admin);
+        result = await dispatchTasksSend(rpcId, params, principal, admin, (jobId) => gateJobReadAs(req, jobId, caller));
         break;
       case "tasks/get":
         result = await dispatchTasksGet(rpcId, params);

@@ -109,10 +109,12 @@ State machine: `CREATED -> CONFIGURING -> QUOTED -> REVIEWING -> COMMITTED`. Ses
 |--------|----------|-------------|
 | GET | `/api/jobs` | List jobs. Optional `?kernelId=&status=&offset=&limit=`. Returns `{jobs: JobDTO[]}`. |
 | GET | `/api/jobs/:jobId` | Get job with evidence and timeline. Returns `{job: JobDetailDTO, evidence}`. |
+| GET | `/api/jobs/:jobId/parameters` | The parameters the job was created with. Returns `JobParametersDTO`. Buyer and admin only. |
+| GET | `/api/jobs/:jobId/results` | The job's readings by evidence bundle, each with its provenance as recorded (`device`, `simulated` or `unknown`; `device` means the event says it is not simulated). Returns `JobResultsDTO`. |
 | PATCH | `/api/jobs/:jobId/status` | Update job status. Body: `{status, progress?}`. |
 | POST | `/api/jobs/submit` | Submit a job. Body: `{kernelId, capabilityId, params, assuranceTier}`. |
 
-**Read access:** a job's record, status, evidence, drift alerts, execution and settlement (`GET /api/jobs/:jobId` and its `/status`, `/execution`, `/settlement`, `/evidence` and `/drift-alerts`, plus `GET /api/settlement/:jobId` and `GET /api/evidence/:jobId`) are readable only by an admin (`X-Admin-Key`), the operator of the job's kernel, or the job's recorded buyer. Anyone else gets the same 404 as for a job that does not exist; an unauthenticated caller gets 401.
+**Read access:** a job's record, status, evidence, results, drift alerts, execution and settlement (`GET /api/jobs/:jobId` and its `/status`, `/execution`, `/results`, `/settlement`, `/evidence` and `/drift-alerts`, plus `GET /api/settlement/:jobId` and `GET /api/evidence/:jobId`) are readable only by an admin (`X-Admin-Key`), the operator of the job's kernel, or the job's recorded buyer. A job's `/parameters` are readable only by its recorded buyer and admins, not by the kernel's operator. The A2A `pcc-verify` skill applies the same rule. Anyone else gets the same 404 as for a job that does not exist; an unauthenticated caller gets 401, and a credential without a proven wallet gets 403. The guarantee: job-keyed reads are party-only; content-addressed evidence is readable by anyone holding the bundle hash, which is public wherever the escrow/attestation path publishes it. (`GET /api/evidence/:hash` serves it to the verification oracle, which re-hashes the bytes.)
 
 ### Operator Work
 
