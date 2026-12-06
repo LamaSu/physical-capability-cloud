@@ -88,7 +88,7 @@
     "intake.asks-about-pay": {
       "phase": "intake",
       "trigger": "The human asks how prices, payouts, fees or contributor pay work.",
-      "do": "Answer from the runbook. The price is theirs to set. PCC cannot yet pay a wallet they name, so this runbook runs test jobs only and nothing is paid out yet. Publishing a kit adds a license that the buyer pays on top (phase 8). Quote no number that isn't in the runbook or the gateway.",
+      "do": "Answer from the runbook. The price is theirs to set. PCC cannot yet pay a wallet they name, so this runbook takes no job that carries money and nothing is paid out yet. Publishing a kit adds a license that the buyer pays on top (phase 8). Quote no number that isn't in the runbook or the gateway.",
       "file": "08-publish.md",
       "section": "How contributor pay works (tell the human this before they choose)",
       "report": null
@@ -191,7 +191,7 @@
     "verify.estop-drill-failed": {
       "phase": "verify",
       "trigger": "During the drill the stop did not read STOPPED, or the device did not stop on its own command.",
-      "do": "Stop onboarding and report exactly what happened. Clear the stop only after the human confirms the device is safe.",
+      "do": "Stop onboarding and report exactly what happened. Leave the stop set: only the gateway's admin can clear it.",
       "file": "06-verify.md",
       "section": "1. Read the stop, and drill it, before anything runs",
       "report": {
@@ -213,7 +213,7 @@
     "operate.estop-active": {
       "phase": "operate",
       "trigger": "GET /api/operator/policy/<kernelId> shows emergencyStop: true, answers with the gateway's default policy (source \"default\", no updatedAt), or cannot be read.",
-      "do": "Take no job this round. On entering the state, send the device its stop once. Resume only after the human clears the stop.",
+      "do": "Take no job this round. On entering the state, send the device its stop once. Take jobs again only once the stop reads CLEAR; this runbook's key can't clear it (phase 6, section 1).",
       "file": "07-operate.md",
       "section": "The operating loop",
       "report": null
@@ -261,7 +261,7 @@
     },
     "verify.stop-not-clear": {
       "phase": "verify",
-      "trigger": "The stop does not read CLEAR after the drill's resume, or immediately before a run.",
+      "trigger": "The stop does not read CLEAR immediately before a run.",
       "do": "Don't submit and don't run. Report what the policy read showed.",
       "file": "06-verify.md",
       "section": "1. Read the stop, and drill it, before anything runs",

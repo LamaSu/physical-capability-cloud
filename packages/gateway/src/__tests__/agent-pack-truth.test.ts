@@ -110,7 +110,11 @@ describe("the agent pack tells agents only true things", () => {
   // evidence or register a signing key: log_capture.py and register.py fail closed,
   // so a plain install can never reach a verified run.
   it("installs a pcc-node that exists and can sign: pcc-node[crypto] at a commit pinned in full", () => {
-    for (const [file, text] of PACK) {
+    // These entry points also tell operators how to install the node.
+    const entryPoints = ["README.md", "AGENTS.md", "pcc.json"].map((file): [string, string] => [
+      file, readFileSync(join(REPO, file), "utf8"),
+    ]);
+    for (const [file, text] of [...PACK, ...entryPoints]) {
       for (const m of text.matchAll(INSTALL)) {
         // A commit pinned in full, with the crypto (or all) extra: never a bare install or a version.
         expect(m[0], file).toMatch(/pcc-node\[(?:[^\]]*,\s*)?(?:crypto|all)(?:\s*,[^\]]*)?\] @ git\+https:\/\/github\.com\/LamaSu\/physical-capability-cloud@[0-9a-f]{40}#subdirectory=packages\/pcc-node/);

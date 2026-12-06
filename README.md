@@ -23,11 +23,8 @@ curl https://capability.network/agent-package.json
 ```
 
 **Connect a machine (Python operator node):**
-```bash
-pip install pcc-node
-pcc-node start
-# Auto-discovers hardware, provisions an API key, registers a kernel, accepts jobs.
-```
+
+pcc-node isn't on PyPI yet. To connect a machine, have an agent follow the onboarding runbook in [`starter/runbook/`](starter/runbook/). Phase 0 installs a pinned pcc-node build and gets an API key, phase 5 registers the machine, and phase 6 drills its emergency stop. Nothing runs on the machine yet: phase 6's test job waits for a queue-only submission.
 
 **MCP server (Claude Code / Codex):**
 ```json
