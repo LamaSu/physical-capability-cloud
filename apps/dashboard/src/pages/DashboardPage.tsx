@@ -1,20 +1,14 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import { classifySettlementRead, statusPillText } from "@pcc/spec";
+import { classifySettlementRead, executionPhaseOf, statusPillText } from "@pcc/spec";
 import { AmountDisplay, DataCell, EmptyState, GlassPanel, GlowBadge, LoadingShell, ProgressArc, StatusChip } from "@pcc/ui";
 import { useEscrows, useGatewayHealth, useJobs, useKernels, useProductHome } from "../api/hooks/use-pcc-data.js";
 import { EscrowAmount } from "../components/EscrowAmount.js";
 import { SKIPPED_ESCROWS_NOTICE, UnavailableState } from "../components/ReadState.js";
+import { PHASE_VIEW } from "../lib/job-execution-view.js";
 import { formatCount, isActiveJob, isKernelOnline, JOBS_PAGE_SIZE, mayBeTruncated } from "../lib/live-list.js";
 import { moneyToneColor } from "../lib/money-badge.js";
 import { useUIStore } from "../stores/ui-store.js";
-
-const jobPulse: Record<string, "online" | "executing" | "completed" | "failed" | "offline"> = {
-  pending: "online", queued: "online", in_progress: "executing", executing: "executing",
-  preparing: "executing", collecting_evidence: "executing", awaiting_pickup: "executing",
-  evidence_stored: "executing", evidence_submitted: "executing", active: "executing",
-  paused: "offline", completed: "completed", settled: "completed", failed: "failed", cancelled: "offline",
-};
 
 function UnavailableFigure() {
   return <span className="text-white/40" title="Couldn't load this from the gateway">—</span>;
@@ -88,7 +82,7 @@ export function DashboardPage() {
       )}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <GlassPanel padding="lg" hover glow={activeJobs?.length ? "green" : undefined} onClick={() => navigate("/jobs")}>
-          <DataCell label="Active Jobs" value={activeJobs ? formatCount(activeJobs.length, truncated) : <UnavailableFigure />} sub={jobs ? jobs.length ? `${formatCount(jobs.filter((job) => job.status === "completed").length, truncated)} completed` : "none yet" : "unavailable"} mono />
+          <DataCell label="Active Jobs" value={activeJobs ? formatCount(activeJobs.length, truncated) : <UnavailableFigure />} sub={jobs ? jobs.length ? `${formatCount(jobs.filter((job) => executionPhaseOf(job.status) === "completed").length, truncated)} completed` : "none yet" : "unavailable"} mono />
           <p className="text-xs text-white/30">Your account's jobs, as the gateway records them.</p>
         </GlassPanel>
         <GlassPanel padding="lg" hover glow={online ? "green" : undefined} onClick={() => navigate("/kernels")}>
@@ -115,16 +109,19 @@ export function DashboardPage() {
             ) : (
               <div className="space-y-3">
                 {truncated && <p className="text-xs text-white/35">Active jobs among the first {JOBS_PAGE_SIZE} the gateway returned; there may be more.</p>}
-                {activeJobs.map((job) => (
-                  <div key={job.id} onClick={() => navigate(`/jobs/${job.id}`)} className="flex items-center gap-4 p-3 rounded-lg bg-white/[0.02] border border-white/[0.04] hover:bg-white/[0.04] cursor-pointer transition-colors">
-                    {typeof job.progress === "number" && <ProgressArc progress={job.progress} size={40} />}
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium text-white/80 truncate font-mono">{job.id}</div>
-                      <div className="text-xs text-white/30 truncate">{[job.capabilityType ?? job.capabilityId, job.kernelName].filter(Boolean).join(" · ")}</div>
+                {activeJobs.map((job) => {
+                  const phase = PHASE_VIEW[executionPhaseOf(job.status)];
+                  return (
+                    <div key={job.id} onClick={() => navigate(`/jobs/${job.id}`)} className="flex items-center gap-4 p-3 rounded-lg bg-white/[0.02] border border-white/[0.04] hover:bg-white/[0.04] cursor-pointer transition-colors">
+                      {typeof job.progress === "number" && <ProgressArc progress={job.progress} size={40} />}
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-medium text-white/80 truncate font-mono">{job.id}</div>
+                        <div className="text-xs text-white/30 truncate">{[job.capabilityType ?? job.capabilityId, job.kernelName].filter(Boolean).join(" · ")}</div>
+                      </div>
+                      <StatusChip status={phase.pulse} label={phase.label} />
                     </div>
-                    <StatusChip status={jobPulse[job.status] ?? "offline"} label={String(job.status).replace(/_/g, " ")} />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </GlassPanel>
