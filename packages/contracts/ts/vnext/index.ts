@@ -58,3 +58,5 @@ export { readUnitConfigs } from "./read.js";
 export type { ReadUnitConfigsCheck, ReadUnitConfigsResult } from "./read.js";
 export { VNextOperatorBondVaultABI, vnextBondId, resolveVNextBondExpectations, checkVNextBond } from "./bond.js";
 export type { VNextBondCovered, VNextBondExpectation, VNextBondTerms, VNextBondResolution, VNextBondRead } from "./bond.js";
+export { preflightVNextPlanJobFunding } from "./plan-funding.js";
+export type { VNextPlanJobFundingInput, VNextPlanJobFunding } from "./plan-funding.js";

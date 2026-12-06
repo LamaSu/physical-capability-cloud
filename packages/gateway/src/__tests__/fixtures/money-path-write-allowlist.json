@@ -745,5 +745,110 @@
       "signer": "UMA oracle key (UMA_ASSERTER_PRIVATE_KEY or DEPLOYER_PRIVATE_KEY)",
       "why": "Builds the evidence claim locally and asserts it through the fixed UMA assertTruthWithDefaults ABI."
     }
-  ]
+  ],
+  "vnextFunding": {
+    "scope": [
+      "packages/**",
+      "apps/**",
+      "scripts/**"
+    ],
+    "home": "packages/contracts/ts/vnext/",
+    "names": [
+      "preflightVNextPlanJobFunding",
+      "preflightVNextFunding",
+      "resolveVNextBondExpectations",
+      "checkVNextBond",
+      "encodeFundCalldata"
+    ],
+    "entries": [
+      {
+        "file": "packages/contracts/ts/vnext/abi.ts",
+        "enclosing": "encodeFundCalldata",
+        "kind": "encoding",
+        "name": "fund",
+        "count": 1,
+        "why": "the SDK's fund encoder; each caller is listed"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/plan-funding.ts",
+        "enclosing": "<module>",
+        "kind": "reference",
+        "name": "preflightVNextFunding",
+        "count": 1,
+        "why": "the plan gate delegates exactly once to the existing funding preflight"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/plan-funding.ts",
+        "enclosing": "<module>",
+        "kind": "reference",
+        "name": "resolveVNextBondExpectations",
+        "count": 1,
+        "why": "resolves the plan's committed bond expectations before chain reads"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/plan-funding.ts",
+        "enclosing": "preflightVNextPlanJobFunding",
+        "kind": "reference",
+        "name": "preflightVNextFunding",
+        "count": 1,
+        "why": "the plan gate delegates exactly once to the existing funding preflight"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/plan-funding.ts",
+        "enclosing": "preflightVNextPlanJobFunding",
+        "kind": "reference",
+        "name": "resolveVNextBondExpectations",
+        "count": 1,
+        "why": "resolves the plan's committed bond expectations before chain reads"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/preflight.ts",
+        "enclosing": "<anonymous> in preflightVNextFunding",
+        "kind": "reference",
+        "name": "checkVNextBond",
+        "count": 1,
+        "why": "the preflight's own bond check"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/preflight.ts",
+        "enclosing": "<module>",
+        "kind": "reference",
+        "name": "checkVNextBond",
+        "count": 1,
+        "why": "the preflight's own bond check"
+      },
+      {
+        "file": "packages/contracts/ts/vnext/preflight.ts",
+        "enclosing": "preflightVNextFunding",
+        "kind": "encoding",
+        "name": "fund",
+        "count": 1,
+        "why": "simulates the exact call with eth_call; sends nothing"
+      },
+      {
+        "file": "packages/gateway/src/services/plan-job-funding.ts",
+        "enclosing": "<module>",
+        "kind": "reference",
+        "name": "preflightVNextPlanJobFunding",
+        "count": 1,
+        "why": "the gateway's sole plan funding gate caller, with the configured record"
+      },
+      {
+        "file": "packages/gateway/src/services/plan-job-funding.ts",
+        "enclosing": "preflightPlanJobFunding",
+        "kind": "reference",
+        "name": "preflightVNextPlanJobFunding",
+        "count": 1,
+        "why": "the gateway's sole plan funding gate caller, with the configured record"
+      },
+      {
+        "file": "packages/spec/src/funding/fund.ts",
+        "enclosing": "approveAndFund",
+        "kind": "encoding",
+        "name": "fund",
+        "count": 1,
+        "why": "funds only the buyer's prepared unit: no plan, no bonds"
+      }
+    ]
+  }
 }
