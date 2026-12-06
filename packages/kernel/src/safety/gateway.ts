@@ -1,28 +1,9 @@
 /**
- * SafetyGateway — the ONLY path from any caller to physical hardware.
- *
- * Architectural invariant (enforced here, not by convention):
- *   - All PhysicalCommands pass SafetyGovernor.validateCommand() before dispatch
- *   - All device commands pass CircuitBreaker.canExecute() before dispatch
- *   - Real execution failures are recorded to CircuitBreaker.recordFailure()
- *
- * Two execution shapes are supported:
- *   1. In-band — validateAndRelay(cmd, execute): the gateway holds the execute
- *      callback, runs it, and records the real success/failure itself.
- *   2. Out-of-band — validateOnly(cmd) for admission, then the caller executes
- *      elsewhere (a fire-and-forget in-process runner, or a REMOTE executor
- *      that polls the relay) and reports the true outcome back via
- *      recordDeviceSuccess()/recordDeviceFailure(). This path exists because
- *      physical execution is frequently remote — the gateway cannot hold a
- *      closure over hardware in another process. Callers on this path MUST
- *      report the outcome, otherwise the breaker never observes a real device
- *      failure. (Passing a no-op execute to validateAndRelay is NOT a valid
- *      substitute: it records a phantom SUCCESS that resets the failure count
- *      and keeps the breaker permanently closed.)
- *
- * Standards: IEC 61508 SIL-2 mandatory choke point pattern
- *            IEC 62443 zone-boundary enforcement
- *
+ * SafetyGateway provides command admission and device outcome recording.
+ * JobRunner commands pass RunGate; the print host's runPrintJob does not yet.
+ * The gate's stop reader is the e-stop the kernel enforces. Nothing sets the
+ * maintenance and lockout flags.
+ * validateOnly records no outcome; RunGate records start failure and completion.
  * In production, always obtain via getSafetyGateway().
  * Direct construction (new SafetyGateway()) is for unit tests only.
  */
@@ -197,8 +178,8 @@ export class SafetyGateway {
   }
 
   /**
-   * Update hardware interlock state (e-stop, maintenance, LOTO).
-   * Must be called from the e-stop interrupt handler and the AgentHeartbeatMonitor.
+   * Update the governor's hardware flags. Nothing sets maintenance or lockout.
+   * The kernel enforces the e-stop through the gate's stop reader.
    */
   updateHardwareState(update: Partial<HardwareState>): void {
     this.governor.updateHardwareState(update);

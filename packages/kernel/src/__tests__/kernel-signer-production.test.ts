@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +25,7 @@ const requiredMessage = "kernel_signer_required: in production this kernel runs 
 const job = { jobId: "signer-job", stepId: "signer-step", gcodeHash: `sha256:${"ab".repeat(32)}` as const, assuranceTier: 0 as const };
 
 function completingDevice(): FakeDevice {
-  const device = new FakeDevice("signer-device", "k", { declaredCommands: ["load_gcode", "start", "stop", "status"] });
+  const device = new FakeDevice("signer-device", "k", { type: "fdm", declaredCommands: ["load_gcode", "start", "stop", "status"] });
   device.scriptStart({ outcome: "accept", deviceJobId: "device-job" });
   const execute = device.execute.bind(device);
   vi.spyOn(device, "execute").mockImplementation(async (command) => {
@@ -59,14 +60,14 @@ describe("N267 production signer admission", () => {
   it("J1 refuses JobRunner before commands, sessions, steps or phases", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const emitter = new EvidenceEmitter("k");
-    const device = new FakeDevice("signer-device", "k", { declaredCommands: ["load_gcode", "start", "stop", "status"] });
+    const device = new FakeDevice("signer-device", "k", { type: "fdm", declaredCommands: ["load_gcode", "start", "stop", "status"] });
     const quiesce = vi.spyOn(device, "quiesceEvidence");
     const listen = vi.spyOn(device, "onEvidence");
     const register = vi.spyOn(emitter, "registerStep");
     const onPhase = vi.fn();
     try {
-      const result = await new JobRunner(device, [], null, emitter).run({ ...job, onPhase });
-      expect(result).toEqual({ success: false, error: requiredMessage, durationMs: expect.any(Number) });
+      const result = await new JobRunner(device, [], null, emitter, { gate: testGate() }).run({ ...job, onPhase , grant: testGrant(device, (job).jobId, (job).gcodeHash!) });
+      expect(result).toEqual({ success: false, error: requiredMessage, refused: { reason: "kernel_signer_required" }, durationMs: expect.any(Number) });
       expect(result).not.toHaveProperty("busy");
       expect(device.commands).toEqual([]);
       expect(quiesce).not.toHaveBeenCalled();
@@ -83,10 +84,10 @@ describe("N267 production signer admission", () => {
   it("production JobRunner refuses the test signer before conflicting input hashes", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const emitter = new EvidenceEmitter("k");
-    const device = new FakeDevice("signer-device", "k", { declaredCommands: ["load_gcode", "start", "stop", "status"] });
+    const device = new FakeDevice("signer-device", "k", { type: "fdm", declaredCommands: ["load_gcode", "start", "stop", "status"] });
     try {
-      await expect(new JobRunner(device, [], null, emitter).run({ ...job, inputHash: job.gcodeHash })).resolves.toEqual({
-        success: false, error: requiredMessage, durationMs: expect.any(Number),
+      await expect(new JobRunner(device, [], null, emitter, { gate: testGate() }).run({ ...job, inputHash: job.gcodeHash , grant: testGrant(device, (job).jobId, job.gcodeHash!) })).resolves.toEqual({
+        success: false, error: requiredMessage, refused: { reason: "kernel_signer_required" }, durationMs: expect.any(Number),
       });
     } finally {
       await device.dispose();
@@ -161,7 +162,7 @@ describe("N267 production signer admission", () => {
     const bundles: EvidenceBundle[] = [];
     emitter.onBundle((bundle) => bundles.push(bundle));
     try {
-      const result = await new JobRunner(device, [], null, emitter).run(job);
+      const result = await new JobRunner(device, [], null, emitter, { gate: testGate() }).run({ ...job, grant: testGrant(device, (job).jobId, (job).gcodeHash!) });
       expect(result.success).toBe(true);
       expect(device.commands.map((command) => command.type)).toEqual(["load_gcode", "start"]);
       expect(bundles).toHaveLength(1);
@@ -180,7 +181,7 @@ describe("N267 production signer admission", () => {
     const bundles: EvidenceBundle[] = [];
     emitter.onBundle((bundle) => bundles.push(bundle));
     try {
-      const result = await new JobRunner(device, [], null, emitter).run(job);
+      const result = await new JobRunner(device, [], null, emitter, { gate: testGate() }).run({ ...job, grant: testGrant(device, (job).jobId, (job).gcodeHash!) });
       expect(result.success).toBe(true);
       expect(device.commands.map((command) => command.type)).toEqual(["load_gcode", "start"]);
       expect(bundles).toHaveLength(1);

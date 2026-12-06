@@ -864,11 +864,61 @@ class TestRound5(unittest.TestCase):
     def test_no_summary_says_a_test_job_ran(self):
         # C2 follow-through: the runbook no longer ends with a test job, so no summary may say it does.
         for path, text in text_files():
-            self.assertNotRegex(text, r"(?i)exercised by one test job|one test job on the device|takes test jobs only|one test run|session ok", path.name)
+            self.assertNotRegex(text, r"(?i)exercised by one test job|one test job on the device|takes test jobs only|one test run|session ok|runs test jobs only|phase 6 exercises", path.name)
 
     def test_phase_7_points_at_the_envelope_check_where_it_is(self):
         # LOW: phase 6's sections were renumbered in round 4.
         self.assertNotIn("phase 6 step 2.", phase_text("07-operate.md"))
+
+
+class TestStoredStopDrill(unittest.TestCase):
+    CHECK = "# Stored-stop check"
+
+    def test_t1_the_drill_never_sends_a_resume_or_device_reset(self):
+        section = between(phase_text("06-verify.md"), "## 1.", "## 2.").replace("\\\n", " ")
+        for line in section.splitlines():
+            if "curl" in line:
+                self.assertNotRegex(line, r"emergency-resume|\$\{?DEV\}?/reset")
+
+    def test_t2_a_failed_stored_stop_check_blocks_verify_and_the_ask_names_admin(self):
+        verify = phase_text("06-verify.md")
+        section = between(verify, "## 1.", "## 2.")
+        self.assertIn("operator_proof_required", section)
+        blocks = [match for match in re.finditer(r"```bash\n(.*?)\n```", section, re.S)
+                  if self.CHECK in match.group(1)]
+        self.assertEqual(len(blocks), 1, "expected one stored-stop check bash block")
+        after = section[blocks[0].end():]
+        self.assertTrue(after.startswith("\nIf it doesn't print `STORED`"), after)
+        self.assertIn("verify blocked", after.splitlines()[1])
+        ask = re.search(r'once: "([^"]+)"', verify.splitlines()[2])
+        self.assertIsNotNone(ask)
+        self.assertIn("admin", ask.group(1))
+
+    def test_t3_no_starter_text_claims_the_drill_clears_the_stop(self):
+        stale = (r"(?i)then CLEAR|CLEAR after it|must now say .?CLEAR|CLEAR from a stored policy|"
+                 r"after the drill's resume|the stop read .?STOPPED.? during the drill")
+        for path, text in text_files():
+            with self.subTest(path=path.relative_to(STARTER)):
+                self.assertNotRegex(text, stale)
+
+    def test_t3b_verify_completion_requires_the_stored_stop_check(self):
+        verify = phase_text("06-verify.md")
+        section = between(verify, "## 2.", "## 3.")
+        report = next(line for line in section.splitlines() if "bin/pcc-report verify blocked" in line)
+        done = between(verify, "**Done when:**", "**Next:**")
+        book = json.loads((RUNBOOK / "runbook.json").read_text(encoding="utf-8"))
+        phase = next(phase for phase in book["phases"] if phase["id"] == "verify")
+        for name, text in (("blocked report", report), ("done paragraph", done),
+                           ("verify doneWhen[0]", phase["doneWhen"][0])):
+            with self.subTest(name=name):
+                self.assertIn("stored-stop check", text)
+                self.assertNotIn("the stop read", text)
+
+    def test_t4_stop_events_do_not_tell_the_human_to_clear_it(self):
+        events = json.loads((RUNBOOK / "index.json").read_text(encoding="utf-8"))["events"]
+        for name in ("verify.estop-drill-failed", "operate.estop-active"):
+            with self.subTest(name=name):
+                self.assertNotRegex(events[name]["do"], r"(?i)human clears the stop|clear the stop only after")
 
 
 class TestNoclobberRunbook(unittest.TestCase):
@@ -898,16 +948,18 @@ class TestNoclobberRunbook(unittest.TestCase):
             "    source = args[args.index('--data-binary') + 1]\n"
             "    assert source.startswith('@')\n"
             "    pathlib.Path('sent-body.json').write_bytes(pathlib.Path(source[1:]).read_bytes())\n"
-            "if not code and '-o' in args:\n"
+            "if (not code or os.environ.get('PCC_TEST_CURL_WRITE_BEFORE_EXIT') == '1') and '-o' in args:\n"
             "    body = pathlib.Path('body.json').read_bytes()\n"
-            "    try:\n"
-            "        pathlib.Path(args[args.index('-o') + 1]).write_bytes(body)\n"
-            "    except OSError:\n"
-            "        code = 23\n"
+            "    if body or os.environ.get('PCC_TEST_CURL_SKIP_EMPTY_BODY') != '1':\n"
+            "        try:\n"
+            "            pathlib.Path(args[args.index('-o') + 1]).write_bytes(body)\n"
+            "        except OSError:\n"
+            "            code = 23\n"
             "elif not code and os.environ.get('PCC_TEST_CURL_REPLY'):\n"
             "    sys.stdout.buffer.write(pathlib.Path(os.environ['PCC_TEST_CURL_REPLY']).read_bytes())\n"
             "if '-w' in args:\n"
-            "    sys.stdout.write(os.environ['PCC_TEST_HTTP_STATUS'])\n"
+            "    form = args[args.index('-w') + 1].replace('%{http_code}', os.environ['PCC_TEST_HTTP_STATUS'])\n"
+            "    sys.stdout.write(form.replace('\\\\n', '\\n'))\n"
             "sys.exit(code)\n", encoding="utf-8")
         curl.chmod(0o755)
         environment = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ.get("PATH", ""))
@@ -924,7 +976,8 @@ class TestNoclobberRunbook(unittest.TestCase):
         return {"source": "stored", "updatedAt": "2026-11-28T00:00:00Z", "policy": {"emergencyStop": stopped}}
 
     def run_stop_read(self, body, status=200, transport_exit=0, *, noclobber=False, previous_clear=False,
-                      status_mode=None, body_mode=None, raw_body=None):
+                      status_mode=None, body_mode=None, raw_body=None, skip_empty_body=False,
+                      folder_mode=None, write_before_exit=False, cp_alias=None):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             state, environment = self.prepare_verify(root)
@@ -940,7 +993,24 @@ class TestNoclobberRunbook(unittest.TestCase):
             else:
                 (root / "body.json").write_bytes(raw_body)
             environment.update(PCC_TEST_CURL_EXIT=str(transport_exit), PCC_TEST_HTTP_STATUS=str(status))
-            return self.run_verify_block(root, TestRound4.CHECK, environment, noclobber=noclobber)
+            environment.update(PCC_TEST_CURL_SKIP_EMPTY_BODY=str(int(skip_empty_body)),
+                               PCC_TEST_CURL_WRITE_BEFORE_EXIT=str(int(write_before_exit)))
+            original_mode = state.stat().st_mode
+            try:
+                if folder_mode is not None:
+                    state.chmod(folder_mode)
+                if cp_alias is not None:
+                    script = ("set -C\n" if noclobber else "")
+                    script += "shopt -s expand_aliases\n" + cp_alias + "\n"
+                    script += self.bash_block("BASE=$(cat .pcc/base); KID=") + "\n" + self.bash_block(TestRound4.CHECK)
+                    script_file = root / "stop-read.sh"
+                    script_file.write_text(script, encoding="utf-8")
+                    return subprocess.run(["bash", str(script_file)], stdin=subprocess.DEVNULL,
+                                          text=True, capture_output=True, cwd=str(root), env=environment, timeout=10)
+                return self.run_verify_block(root, TestRound4.CHECK, environment, noclobber=noclobber)
+            finally:
+                if folder_mode is not None:
+                    state.chmod(original_mode)
 
     def assert_stop_prints(self, result, expected):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -996,6 +1066,56 @@ class TestNoclobberRunbook(unittest.TestCase):
 
     def test_stop_read_prints_stopped_for_a_body_that_is_not_json(self):
         self.assert_stop_prints(self.run_stop_read(None, raw_body=b"<html>"), "STOPPED")
+
+    def test_stop_read_prints_stopped_for_an_empty_200_when_curl_leaves_the_earlier_clear_body(self):
+        for noclobber in (False, True):
+            with self.subTest(noclobber=noclobber):
+                result = self.run_stop_read(
+                    None, noclobber=noclobber, previous_clear=True, raw_body=b"", skip_empty_body=True)
+                self.assert_stop_prints(result, "STOPPED")
+
+    @unittest.skipIf(os.geteuid() == 0, "file modes don't bind root")
+    def test_stop_read_prints_stopped_for_an_empty_200_when_the_earlier_clear_body_cannot_be_cleared(self):
+        for folder_mode, body_mode in ((0o500, None), (None, 0o400)):
+            for noclobber in (False, True):
+                with self.subTest(folder_mode=folder_mode, body_mode=body_mode, noclobber=noclobber):
+                    result = self.run_stop_read(
+                        None, noclobber=noclobber, previous_clear=True, raw_body=b"", skip_empty_body=True,
+                        folder_mode=folder_mode, body_mode=body_mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "STOPPED\n")
+                    self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "file modes don't bind root")
+    def test_stop_read_prints_stopped_when_the_status_file_cannot_be_read(self):
+        for noclobber in (False, True):
+            with self.subTest(noclobber=noclobber):
+                result = self.run_stop_read(
+                    self.stored_policy(False), noclobber=noclobber, previous_clear=True, status_mode=0o200)
+                self.assert_stop_prints(result, "STOPPED")
+
+    def test_stop_read_prints_clear_for_a_stored_clear_policy_sent_as_raw_bytes(self):
+        result = self.run_stop_read(None, raw_body=json.dumps(self.stored_policy(False)).encode("utf-8"))
+        self.assert_stop_prints(result, "CLEAR")
+
+    def test_stop_read_prints_stopped_when_curl_fails_after_writing_a_stored_clear_body(self):
+        for noclobber in (False, True):
+            with self.subTest(noclobber=noclobber):
+                result = self.run_stop_read(
+                    self.stored_policy(False), transport_exit=18, noclobber=noclobber, previous_clear=True,
+                    write_before_exit=True)
+                self.assert_stop_prints(result, "STOPPED")
+
+    def test_stop_read_prints_the_gateway_answer_when_the_shell_aliases_cp(self):
+        cases = [
+            ("alias cp='cp -i'", self.stored_policy(False), None, False, "CLEAR"),
+            ("alias cp='cp -n'", None, b"", True, "STOPPED"),
+        ]
+        for alias, body, raw_body, skip_empty_body, expected in cases:
+            with self.subTest(alias=alias):
+                result = self.run_stop_read(
+                    body, previous_clear=True, raw_body=raw_body, skip_empty_body=skip_empty_body, cp_alias=alias)
+                self.assert_stop_prints(result, expected)
 
     def test_blocks_print_to_files_with_nine_forced_redirects_and_one_removed_status_file(self):
         redirects = re.compile(r"""(?<![<>])(>\|?)\s*['"]?(\.pcc/[^\s;'"]+)""")
@@ -1082,6 +1202,42 @@ class TestNoclobberRunbook(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr, "")
             self.assertEqual((state / "capability.json").read_bytes(), b'{"id":"cap-2"}')
+
+    def test_t7_stored_stop_check_checks_the_gateway_reply_without_writing_files(self):
+        cases = [
+            ("a", "200", {"policy": {"emergencyStop": True}, "updatedAt": "2026-12-05T19:03:40.021Z"}, 0, None),
+            ("b", "403", {"error": "forbidden", "reason": "operator_proof_required"}, 0, "operator_proof_required"),
+            ("c", "200", {"policy": {"emergencyStop": False}, "source": "default"}, 0, "default policy"),
+            ("d", "200", {"policy": {"emergencyStop": False}, "updatedAt": "2026-12-05T19:03:40.021Z"}, 0, "emergencyStop not true"),
+            ("e", "200", {"policy": {"emergencyStop": True}}, 0, "no updatedAt"),
+            ("f", "200", {"policy": {"emergencyStop": True}, "updatedAt": "2026-12-05T19:03:40.021Z", "source": "default"}, 0, "default policy"),
+            ("g", "503", {"error": "read_failed"}, 0, "read_failed"),
+            ("h", "000", b"", 7, "curl"),
+            ("i", "200", b"<html>", 0, "JSON"),
+        ]
+        for name, status, body, transport_exit, reason in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as folder:
+                    root = pathlib.Path(folder)
+                    state, environment = self.prepare_verify(root)
+                    reply = root / "reply.json"
+                    reply.write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
+                    environment.update(PCC_TEST_CURL_REPLY=str(reply), PCC_TEST_HTTP_STATUS=status,
+                                       PCC_TEST_CURL_EXIT=str(transport_exit))
+                    before = {path.relative_to(state): path.read_bytes() for path in state.rglob("*")
+                              if path.is_file()}
+                    result = self.run_verify_block(root, TestStoredStopDrill.CHECK, environment)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout)
+                    self.assertEqual(result.stderr, "")
+                    after = {path.relative_to(state): path.read_bytes() for path in state.rglob("*")
+                             if path.is_file()}
+                    self.assertEqual(after, before, "the stored-stop check must not write under .pcc/")
+                    if name == "a":
+                        self.assertEqual(result.stdout, "STORED\n")
+                    else:
+                        self.assertTrue(result.stdout.startswith("NOT STORED: " + status + " "), result.stdout)
+                        self.assertIn(reason, result.stdout)
 
 
 if __name__ == "__main__":

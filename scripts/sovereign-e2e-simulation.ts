@@ -1,3 +1,4 @@
+import { createLocalStop, createRunGate, initSafetyGateway, CERTIFIED_COMMANDS, acceptRun, RUN_GRANT_TTL_MS } from "@pcc/kernel";
 /**
  * Sovereign Infrastructure End-to-End Simulation
  *
@@ -175,7 +176,9 @@ async function main() {
   let capturedBundle: any = null;
   emitter.onBundle((b) => { capturedBundle = b; });
 
-  const runner = new JobRunner(fdm, [power], camera, emitter);
+  const runStop = createLocalStop();
+  const gate = createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS });
+  const runner = new JobRunner(fdm, [power], camera, emitter, { gate });
 
   const jobConfig = {
     jobId: ids.job(),
@@ -186,7 +189,8 @@ async function main() {
   };
 
   log("JOB", "Executing...");
-  const result = await runner.run(jobConfig);
+  const grant = acceptRun({ jobId: jobConfig.jobId, machineId: fdm.id, inputHash: jobConfig.gcodeHash, requester: "operator", ttlMs: RUN_GRANT_TTL_MS });
+  const result = await runner.run({ ...jobConfig, grant });
   log("JOB", `Success:      ${result.success}`);
   log("JOB", `Bundle ID:    ${result.bundleId ?? "N/A"}`);
   log("JOB", `Bundle hash:  ${result.bundleHash?.slice(0, 30) ?? "N/A"}...`);

@@ -1,14 +1,8 @@
 /**
- * Safety Governor — independent pre-flight validator for physical commands.
- *
- * Sits between the AgentFacade/KernelService and physical hardware.
- * Validates every command against operational envelopes, rate limits,
- * and hardware interlocks BEFORE it reaches equipment.
- *
- * Standards: IEC 61508 (SIL-2 for motion commands), IEC 62443 (zone boundary)
- *
- * CRITICAL: This module must remain independent of the agent system.
- * The e-stop path bypasses all agent code entirely.
+ * Safety Governor validates command admission, envelopes and rate limits.
+ * JobRunner commands pass RunGate; the print host's runPrintJob does not yet.
+ * The gate's stop reader is the e-stop the kernel enforces.
+ * Nothing sets the governor's maintenance and lockout flags.
  */
 
 import type { Id, Timestamp } from "@pcc/spec";
@@ -69,7 +63,7 @@ export interface SafetyCheck {
   detail?: string;
 }
 
-// ── Hardware State (read from independent safety channel) ──────────────────
+// Hardware flags; the gate reads the kernel stop separately.
 
 export interface HardwareState {
   isEStopEngaged: boolean;
@@ -109,13 +103,13 @@ export class SafetyGovernor {
 
   /**
    * Validate a physical command. Returns a verdict with full audit trail.
-   * This is the ONLY path from agent code to physical hardware.
+   * RunGate calls this for admission before its final synchronous checks.
    */
   async validateCommand(cmd: PhysicalCommand): Promise<GovernorVerdict> {
     const checks: SafetyCheck[] = [];
     const now = Date.now();
 
-    // 1. Hardware interlocks (highest priority — cannot be overridden)
+    // 1. Hardware flags: nothing sets maintenance or lockout; the kernel enforces the e-stop through the gate's stop reader.
     checks.push({
       name: "e_stop",
       passed: !this.hardwareState.isEStopEngaged,

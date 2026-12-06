@@ -759,11 +759,15 @@ const evidenceEmitter = new EvidenceEmitter(KERNEL_ID);
 // evidenceEmitter.setStorageService(ipfs);
 
 // ── 3. Create job runner ──────────────────────────────────────────
+import { CERTIFIED_COMMANDS, createLocalStop, createRunGate, initSafetyGateway, acceptRun, RUN_GRANT_TTL_MS } from "@pcc/kernel";
+const runStop = createLocalStop();
+const gate = createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS });
 const jobRunner = new JobRunner(
   machine,                    // primary machine adapter
   [powerSensor],              // sensor adapters (array)
   camera,                     // camera adapter (or null if no camera)
   evidenceEmitter,            // evidence collection
+  { gate },
 );
 
 // ── 4. Listen for completed bundles ───────────────────────────────
@@ -825,8 +829,9 @@ app.post("/execute", async (req) => {
   if (!csd) return { error: "Capability CSD not found" };
   const tierLadder = await compileTierLadder(csd);
 
+  const grant = acceptRun({ jobId, machineId: machine.id, inputHash, requester: "operator", ttlMs: RUN_GRANT_TTL_MS });
   // Run asynchronously
-  jobRunner.run({ jobId, stepId, inputHash, inputData, assuranceTier, tierLadder })
+  jobRunner.run({ jobId, stepId, inputHash, inputData, assuranceTier, tierLadder, grant })
     .then(result => console.log("Job completed:", result))
     .catch(err => console.error("Job failed:", err));
 
@@ -1068,7 +1073,8 @@ When a user submits a workflow and funds escrow, the broker dispatches jobs to y
    └→ Calls JobRunner.run({
         jobId: job.jobId,
         stepId: job.stepId,
-        gcodeHash: `sha256_mock_${job.jobId.slice(0, 8)}` as any,
+        gcodeHash: job.gcodeHash,
+        grant: job.grant,
         assuranceTier: 1 as AssuranceTier,
       })
 
@@ -1080,7 +1086,7 @@ When a user submits a workflow and funds escrow, the broker dispatches jobs to y
       Legacy G-code adapter: execute("load_gcode", ...) instead.
    d. If tier >= 1: sensors.startRecording(jobId)
    e. If tier >= 2: camera.captureSnapshot()  // "before" image
-   f. Machine: execute("start", { jobId })
+   f. Machine: execute("start", { jobId, inputHash })
    g. Poll machine until progress >= 100 or status == "error"
    h. If tier >= 1: sensors.stopRecording()
    i. If tier >= 2: camera.runInspection()    // QC check
@@ -1391,7 +1397,7 @@ Here `csd` is your resolved liquid-handler CSD with event types in its evidence 
 import { createHash } from "node:crypto";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { compileTierLadder } from "@pcc/spec";
-import { EvidenceEmitter, JobRunner } from "@pcc/kernel";
+import { EvidenceEmitter, JobRunner, CERTIFIED_COMMANDS, createLocalStop, createRunGate, initSafetyGateway, acceptRun, RUN_GRANT_TTL_MS } from "@pcc/kernel";
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -1404,7 +1410,9 @@ describe("Integration", () => {
       pollIntervalMs: 10,
     });
     const emitter = new EvidenceEmitter("kernel-test");
-    const runner = new JobRunner(machine, [], null, emitter);
+    const runStop = createLocalStop();
+    const gate = createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS });
+    const runner = new JobRunner(machine, [], null, emitter, { gate });
     const inputData = new TextEncoder().encode("transfer 10 uL from A1 to B1");
     const inputHash = `sha256:${createHash("sha256").update(inputData).digest("hex")}` as const;
     const tierLadder = await compileTierLadder(csd);
@@ -1413,7 +1421,9 @@ describe("Integration", () => {
     emitter.onBundle(bundle => { completedBundle = bundle; });
 
     try {
+      const grant = acceptRun({ jobId, machineId: machine.id, inputHash, requester: "operator", ttlMs: RUN_GRANT_TTL_MS });
       const result = await runner.run({
+        grant,
         jobId,
         stepId: "step-1",
         inputHash,

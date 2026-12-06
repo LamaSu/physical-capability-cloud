@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /** Q14: PyLabRobot stays legacy until its own non-actuating prepare is implemented. */
 import { describe, expect, it, vi } from "vitest";
 import { EvidenceEmitter, JobRunner } from "@pcc/kernel";
@@ -22,12 +23,12 @@ describe("PyLabRobotAdapter command declaration", () => {
       const jobId = "job-pylabrobot-no-prepare";
       const gcodeHash = `sha256:${"ab".repeat(32)}` as const;
       const emitter = new EvidenceEmitter("kernel-pylabrobot-no-prepare");
-      const result = await new JobRunner(adapter, [], null, emitter).run({
+      const result = await new JobRunner(adapter, [], null, emitter, { gate: testGate() }).run({
         jobId,
         stepId: "step",
         gcodeHash,
         assuranceTier: 0,
-      });
+       grant: testGrant(adapter, jobId, gcodeHash!) });
       expect(result.success).toBe(false);
       expect(execute.mock.calls.map(([command]) => command)).toStrictEqual([
         { type: "load_gcode", payload: { gcodeHash, jobId } },

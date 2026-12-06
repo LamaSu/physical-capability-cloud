@@ -30,6 +30,7 @@ const VARIABLE_NAMES = [
   "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
   "implements", "interface", "let", "package", "private", "protected", "public", "static", "arguments", "eval",
   "EvidenceEmitter", "JobRunner", "capabilities", "console", "evidenceEmitter", "jobRunner", "process",
+  "createLocalStop", "createRunGate", "initSafetyGateway", "runGate", "runStop",
 ];
 const AGENT_VARIABLE_NAMES = ["KernelAgent", "MessageBus", "bus", "kernelAgent", "profiles"];
 const WINDOWS_DEVICE_NAMES = [
@@ -310,7 +311,7 @@ const PINS = [
       ],
       [
         "src/kernel.ts",
-        "7f48dffed66251d41813eaa7ee84a1f60873cd6e0777adb1c4fa4d063012b516"
+        "309eae9d75bc4db3281138ee5e2883599e4b95b6acaaf9ad0bc9daf77fb2aed6"
       ],
       [
         "src/agent.ts",
@@ -356,7 +357,7 @@ const PINS = [
       ],
       [
         "src/kernel.ts",
-        "fce1b956c098d576b8963a9cd629a8d47a483f863975dce0345c53f17689d234"
+        "3b4a29896ec36aa4836db610d4cf805c53da7103072c00ca6394c563c2f3dd13"
       ],
       [
         "src/agent.ts",
@@ -394,7 +395,7 @@ const PINS = [
       ],
       [
         "src/kernel.ts",
-        "fd6ab38b119e7f4a26c4b9d0e519cb4563cfb4dcdc74d4c8e2c2b7bb1e4ae2db"
+        "46720d926f7f35baa44413fe2345553530cc1ef2d39dce49d13e816518cd8e97"
       ],
       [
         "src/agent.ts",
@@ -432,7 +433,7 @@ const PINS = [
       ],
       [
         "src/kernel.ts",
-        "ba38f4974134e4b8d516388615b0eaa9ee1090ff9fd5155402dd4193dffcef00"
+        "b8236c48de583474c73f9ec1980b99928efff0f0d3724874b1a3e1e4f7077ced"
       ],
       [
         "src/agent.ts",
@@ -470,7 +471,7 @@ const PINS = [
       ],
       [
         "src/kernel.ts",
-        "5101dcf8ebd7400cb03140817e4097b2c68c893945395388f935a594643f6262"
+        "f1995b1a4836216141006ce8bb74c772a9652081a5535cb53ab78736d62e9d75"
       ],
       [
         "src/agent.ts",

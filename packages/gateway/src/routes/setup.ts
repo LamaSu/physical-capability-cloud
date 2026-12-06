@@ -973,7 +973,10 @@ export async function setupRoutes(app: FastifyInstance) {
         duration: Date.now() - startTime,
       });
     }
-    if (submitResult.status === "refused") return notRunnableHere();
+    if (submitResult.status === "refused") {
+      if (submitResult.reason === "program_hash_required") return reply.code(409).send({ error: "program_hash_required", message: `Nothing was sent to device "${deviceId}" on kernel "${kernelId}": a job runs on this gateway only with a program hash of the form sha256: followed by 64 lowercase hex digits, and this test job carries none.`, kernelId, deviceId, ran: false, passed: false });
+      return notRunnableHere();
+    }
     // The runtime repeats the guard after its asynchronous admission check.
     if (submitResult.status === "queued") return queuedResponse(submitResult.reason);
 

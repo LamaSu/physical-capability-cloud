@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * openEvidenceSession: one permanent tap per adapter instance, one open session per
  * device, nothing delivered once a session is closed (#502 round 2, astra pack 168), and
@@ -227,12 +228,12 @@ describe("JobRunner over shared adapters", () => {
     const emitter = new EvidenceEmitter(KERNEL_ID);
 
     for (let i = 1; i <= 3; i++) {
-      const result = await new JobRunner(machine, [sensor], camera, emitter).run({
+      const result = await new JobRunner(machine, [sensor], camera, emitter, { gate: testGate() }).run({
         jobId: `job-3runs-${i}`,
         stepId: "step-1",
         gcodeHash: `sha256:${String(i).padStart(64, "0")}` as SHA256,
         assuranceTier: 2,
-      });
+       grant: testGrant(machine, `job-3runs-${i}`, `sha256:${String(i).padStart(64, "0")}` as SHA256) });
       expect(result).toMatchObject({ success: true });
       expect(emitter.getEvents(`job-3runs-${i}`, "step-1")).toHaveLength(4);
     }

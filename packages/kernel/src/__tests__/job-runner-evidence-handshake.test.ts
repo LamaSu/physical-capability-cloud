@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * JobRunner binds evidence to a job by a REQUIRED handshake, quiesceEvidence() (#502 round 3b).
  *
@@ -140,8 +141,8 @@ describe("R11: astra's recipe, with a delay longer than round 3's quiet period, 
       async dispose() {},
     } as unknown as MachineAdapter;
 
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-r11-A", stepId: STEP, gcodeHash: gcode(111), assuranceTier: 1 }));
-    const runB = new JobRunner(machine, [], null, emitter).run({ jobId: "job-r11-B", stepId: STEP, gcodeHash: gcode(112), assuranceTier: 1 });
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r11-A", stepId: STEP, gcodeHash: gcode(111), assuranceTier: 1 , grant: testGrant(machine, "job-r11-A", gcode(111)!) }));
+    const runB = new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r11-B", stepId: STEP, gcodeHash: gcode(112), assuranceTier: 1 , grant: testGrant(machine, "job-r11-B", gcode(112)!) });
     await drive(Promise.race([startedTwice.promise, runB])); // job B is executing, or was refused
     await vi.advanceTimersByTimeAsync(5_000); // A's late completion has fired by now, if A ran
     releaseB.resolve();
@@ -188,10 +189,10 @@ describe("R12: OctoPrint's polled completion, the case astra cited (octoprint-ad
     const octo = new OctoPrintAdapter("octoprint-r12", { url: "http://octoprint.test", apiKey: "test-key", kernelId: KERNEL_ID, pollIntervalMs: 2_000 });
     const machine = octoPrintGivenFileNames(octo);
 
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-r12-A", stepId: STEP, gcodeHash: gcode(121), assuranceTier: 0 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r12-A", stepId: STEP, gcodeHash: gcode(121), assuranceTier: 0 , grant: testGrant(machine, "job-r12-A", gcode(121)!) }));
     // Job B is queued as soon as A returns; its file selection is held, so its window is open.
     const releaseSelect = server.hold("POST /api/files/local/job-2.gcode");
-    const runB = new JobRunner(machine, [], null, emitter).run({ jobId: "job-r12-B", stepId: STEP, gcodeHash: gcode(122), assuranceTier: 0 });
+    const runB = new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r12-B", stepId: STEP, gcodeHash: gcode(122), assuranceTier: 0 , grant: testGrant(machine, "job-r12-B", gcode(122)!) });
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(2_000); // one more of A's polls, if A's loop is still running
     releaseSelect();
@@ -268,12 +269,12 @@ describe("astra's recipe on an adapter whose hook answers only after its complet
       hook: () => owed,
     });
 
-    const runA = new JobRunner(machine, [], null, emitter).run({ jobId: "job-recipe-A", stepId: STEP, gcodeHash: gcode(131), assuranceTier: 1 });
+    const runA = new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-recipe-A", stepId: STEP, gcodeHash: gcode(131), assuranceTier: 1 , grant: testGrant(machine, "job-recipe-A", gcode(131)!) });
     await vi.advanceTimersByTimeAsync(4_999); // A has passed step 7 and waits for its adapter
-    const during = await new JobRunner(machine, [], null, emitter).run({ jobId: "job-recipe-B", stepId: STEP, gcodeHash: gcode(132), assuranceTier: 1 });
+    const during = await new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-recipe-B", stepId: STEP, gcodeHash: gcode(132), assuranceTier: 1 , grant: testGrant(machine, "job-recipe-B", gcode(132)!) });
     expect(during.busy, "B, while A waits for its completion").toEqual({ reason: "adapter", adapterId: "machine-recipe", jobId: "job-recipe-A" });
     const a = await drive(runA);
-    const b = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-recipe-B", stepId: STEP, gcodeHash: gcode(132), assuranceTier: 1 }));
+    const b = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-recipe-B", stepId: STEP, gcodeHash: gcode(132), assuranceTier: 1 , grant: testGrant(machine, "job-recipe-B", gcode(132)!) }));
 
     expect(a).toMatchObject({ success: true });
     expect(b).toMatchObject({ success: true });
@@ -292,14 +293,14 @@ describe("a failed run stops the sensors it started, so their hooks can answer",
     power.onEvidence((event) => emittedByPower.push(event.type));
     const failing = handshakeMachine("machine-fails-start", { hook: async () => {}, failStart: true });
 
-    const a = await drive(new JobRunner(failing, [power], null, emitter).run({ jobId: "job-left-A", stepId: STEP, gcodeHash: gcode(141), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(failing, [power], null, emitter, { gate: testGate() }).run({ jobId: "job-left-A", stepId: STEP, gcodeHash: gcode(141), assuranceTier: 1 , grant: testGrant(failing, "job-left-A", gcode(141)!) }));
     expect(a).toEqual({ success: false, error: "Failed to start: start refused", durationMs: 0 });
     expect(emittedByPower, "the sensor's summary, from the stop the failed run made").toEqual(["power_profile_summary"]);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(emittedByPower, "samples after the failed run returned").toEqual(["power_profile_summary"]);
 
     const machine = handshakeMachine("machine-after-left", { hook: async () => {} });
-    expect(await drive(new JobRunner(machine, [power], null, emitter).run({ jobId: "job-left-B", stepId: STEP, gcodeHash: gcode(142), assuranceTier: 1 }))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machine, [power], null, emitter, { gate: testGate() }).run({ jobId: "job-left-B", stepId: STEP, gcodeHash: gcode(142), assuranceTier: 1 , grant: testGrant(machine, "job-left-B", gcode(142)!) }))).toMatchObject({ success: true });
   });
 });
 
@@ -346,13 +347,13 @@ describe("astra pack 184 MEDIUM: a sensor stop that fails is never forgotten, an
     });
     const machine = handshakeMachine("machine-stop-retry", { hook: async () => {} });
 
-    const a = await drive(new JobRunner(machine, [sensor], null, emitter).run({ jobId: "job-stop-A", stepId: STEP, gcodeHash: gcode(151), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [sensor], null, emitter, { gate: testGate() }).run({ jobId: "job-stop-A", stepId: STEP, gcodeHash: gcode(151), assuranceTier: 1 , grant: testGrant(machine, "job-stop-A", gcode(151)!) }));
     expect.soft(a, "job A's result").toEqual({ success: false, error: "stop failed once", durationMs: 0 });
     expect.soft(sensor.stops, "stopRecording() calls: step 6's, then the failure path's").toBe(2);
 
     await vi.advanceTimersByTimeAsync(60_000);
     const next = handshakeMachine("machine-stop-retry-next", { hook: async () => {} });
-    const b = await drive(new JobRunner(next, [sensor], null, emitter).run({ jobId: "job-stop-B", stepId: STEP, gcodeHash: gcode(152), assuranceTier: 1 }));
+    const b = await drive(new JobRunner(next, [sensor], null, emitter, { gate: testGate() }).run({ jobId: "job-stop-B", stepId: STEP, gcodeHash: gcode(152), assuranceTier: 1 , grant: testGrant(next, "job-stop-B", gcode(152)!) }));
     expect.soft(b.busy, "the next job on the sensor, a minute later").toBeUndefined();
     expect.soft(b, "the next job's result").toMatchObject({ success: true });
   });
@@ -364,18 +365,18 @@ describe("astra pack 184 MEDIUM: a sensor stop that fails is never forgotten, an
     });
     const machine = handshakeMachine("machine-stop-throws", { hook: async () => {}, failStart: true });
 
-    const a = await drive(new JobRunner(machine, [sensor], null, emitter).run({ jobId: "job-throw-A", stepId: STEP, gcodeHash: gcode(161), assuranceTier: 1 })).catch(
+    const a = await drive(new JobRunner(machine, [sensor], null, emitter, { gate: testGate() }).run({ jobId: "job-throw-A", stepId: STEP, gcodeHash: gcode(161), assuranceTier: 1 , grant: testGrant(machine, "job-throw-A", gcode(161)!) })).catch(
       (err: unknown) => ({ rejectedWith: err instanceof Error ? err.message : String(err) }),
     );
     expect.soft(a, "job A's result").toEqual({ success: false, error: "Failed to start: start refused", durationMs: 0 });
     expect.soft(sensor.stops, "stopRecording() calls").toBe(1);
 
     const free = handshakeMachine("machine-stop-throws", { hook: async () => {} });
-    const b = await drive(new JobRunner(free, [], null, emitter).run({ jobId: "job-throw-B", stepId: STEP, gcodeHash: gcode(162), assuranceTier: 0 }));
+    const b = await drive(new JobRunner(free, [], null, emitter, { gate: testGate() }).run({ jobId: "job-throw-B", stepId: STEP, gcodeHash: gcode(162), assuranceTier: 0 , grant: testGrant(free, "job-throw-B", gcode(162)!) }));
     expect.soft(b.busy, "the next job on the machine").toBeUndefined();
     expect.soft(b, "the next job's result").toMatchObject({ success: true });
     // The sensor never stopped, so its honest hook never answers: its device stays held (fail closed).
-    const held = await new JobRunner(free, [sensor], null, emitter).run({ jobId: "job-throw-C", stepId: STEP, gcodeHash: gcode(163), assuranceTier: 1 });
+    const held = await new JobRunner(free, [sensor], null, emitter, { gate: testGate() }).run({ jobId: "job-throw-C", stepId: STEP, gcodeHash: gcode(163), assuranceTier: 1 , grant: testGrant(free, "job-throw-C", gcode(163)!) });
     expect.soft(held.busy, "a job on the sensor that never stopped").toEqual({ reason: "quiescing", adapterId: "sensor-stop-throws", jobId: "job-throw-A" });
   });
 });
@@ -395,7 +396,7 @@ describe("an event the runner could not record fails the run (lane-found with as
       onStart: (emit) => emit(evidence("execution_completed", "machine-unrecorded", { of: "job U" })),
     });
 
-    const result = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-unrecorded", stepId: STEP, gcodeHash: gcode(171), assuranceTier: 1 }));
+    const result = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-unrecorded", stepId: STEP, gcodeHash: gcode(171), assuranceTier: 1 , grant: testGrant(machine, "job-unrecorded", gcode(171)!) }));
     expect.soft(result.success, "the run").toBe(false);
     expect.soft(result.error, "why").toMatch(/could not be recorded/);
     expect.soft(bundles.map((b) => b.jobId), "bundles finalized").toEqual([]);
@@ -413,7 +414,7 @@ describe("JobRunner hands the machine its job's id (astra pack 194)", () => {
       return execute(command);
     };
 
-    const result = await drive(new JobRunner(base, [], null, emitter).run({ jobId: "job-own-id", stepId: STEP, gcodeHash: gcode(181), assuranceTier: 0 }));
+    const result = await drive(new JobRunner(base, [], null, emitter, { gate: testGate() }).run({ jobId: "job-own-id", stepId: STEP, gcodeHash: gcode(181), assuranceTier: 0 , grant: testGrant(base, "job-own-id", gcode(181)!) }));
     expect(result.success).toBe(true);
     expect(sent.map((c) => [c.type, c.payload?.jobId])).toEqual([
       ["load_gcode", "job-own-id"],

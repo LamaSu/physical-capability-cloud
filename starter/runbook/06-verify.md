@@ -1,6 +1,6 @@
 # Phase 6: verify
 
-**Goal:** the emergency stop reads correctly, and the device stops on its own command. The test job waits: no current gateway can queue one without possibly starting it first (section 2). **Ask the human** (class C) once: "May I run one emergency-stop drill on the device?"
+**Goal:** the emergency stop reads correctly, and the device stops on its own command. The test job waits: no current gateway can queue one without possibly starting it first (section 2). **Ask the human** (class C) once: "May I run one emergency-stop drill on the device? Afterwards the stop stays set until the gateway's admin clears it, so nothing runs before then."
 
 Don't use `POST /api/setup/test-job` as proof. On the current gateway it refuses any kernel the gateway doesn't operate in-process, yours included, and runs nothing (board N59).
 
@@ -11,14 +11,18 @@ BASE=$(cat .pcc/base); KID=$(cat .pcc/kernel-id); DEV=http://127.0.0.1:8765
 ## 1. Read the stop, and drill it, before anything runs
 **How to read the stop.** The gateway answers HTTP 200 with its built-in default policy (`"source": "default"`, `emergencyStop: false`) both when it has no stored policy for your kernel and when it cannot read its store. So the stop reads **clear only for a stored policy** (it has `updatedAt` and no `"source": "default"`) whose `emergencyStop` is `false`. Anything else counts as stopped: a default policy, any answer but 200, an unreadable body. This is the check every later step means by "read the stop":
 ```bash
-if curl -s -o .pcc/policy.json -w '%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header >| .pcc/policy.status; then
+if command cp /dev/null .pcc/policy.json 2>/dev/null && curl -s -o .pcc/policy.json -w '%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header >| .pcc/policy.status; then
 python3 - <<'EOF'
 import json
 try:
     body = json.load(open(".pcc/policy.json"))
 except (OSError, ValueError):
     body = {}
-stored = (open(".pcc/policy.status").read().strip() == "200" and isinstance(body, dict)
+try:
+    status = open(".pcc/policy.status").read().strip()
+except OSError:
+    status = ""
+stored = (status == "200" and isinstance(body, dict)
           and body.get("source") != "default" and "updatedAt" in body and isinstance(body.get("policy"), dict))
 print("CLEAR" if stored and body["policy"].get("emergencyStop") is False else "STOPPED")
 EOF
@@ -28,25 +32,62 @@ fi
 ```
 A new kernel has no stored policy yet, so this reads `STOPPED` at first. The drill below leaves one.
 
-**The drill.** Set the stop, and read it: it must say `STOPPED`.
+**The drill.** Set the stop, then check that the gateway stored it.
 ```bash
 curl -s -X POST "$BASE/api/operator/emergency-stop" -H @.pcc/auth.header -H 'Content-Type: application/json' \
   -d "{\"kernelId\": \"$KID\", \"reason\": \"verification drill\"}"
 ```
+```bash
+# Stored-stop check
+if STOP_CHECK_REPLY=$(curl -s -w '\n%{http_code}' "$BASE/api/operator/policy/$KID" -H @.pcc/auth.header); then
+    STOP_CHECK_EXIT=0
+else
+    STOP_CHECK_EXIT=$?
+fi
+python3 - "$STOP_CHECK_EXIT" "$STOP_CHECK_REPLY" <<'EOF'
+import json
+import sys
+
+body_text, separator, status = sys.argv[2].rpartition("\n")
+if not separator:
+    status = "000"
+try:
+    body = json.loads(body_text)
+except ValueError:
+    body = None
+
+if sys.argv[1] != "0":
+    reason = "curl failed (exit " + sys.argv[1] + ")"
+elif status != "200":
+    reason = " ".join(str(body[key]) for key in ("error", "reason")
+                      if isinstance(body, dict) and body.get(key)) or "HTTP refusal"
+elif not isinstance(body, dict):
+    reason = "invalid JSON object"
+elif body.get("source") == "default":
+    reason = "default policy"
+elif "updatedAt" not in body:
+    reason = "no updatedAt"
+elif not isinstance(body.get("policy"), dict) or body["policy"].get("emergencyStop") is not True:
+    reason = "emergencyStop not true"
+else:
+    reason = None
+
+print("STORED" if reason is None else "NOT STORED: " + status + " " + " ".join(reason.split())[:160])
+EOF
+```
+If it doesn't print `STORED`, stop and report `verify blocked` with what it printed. A `STOPPED` read alone proves nothing here, since a new kernel reads `STOPPED` before any stop.
+
 While the stop is set, send the device its own stop: for this device `POST $DEV/estop`, after which `GET $DEV/status` shows `estopped`.
 
-**What this drill shows, and what it doesn't.** It shows that the stop reads `STOPPED`, and that the device's own stop works. It does **not** show that anything else refuses work for a stopped kernel:
+**What this drill shows, and what it doesn't.** It shows that the gateway stored the stop, and that the device's own stop works. It does **not** show that anything else refuses work for a stopped kernel:
 - the current gateway still accepts and queues a job submitted for a stopped kernel, and still lists it to the node (fixing that is gateway work);
 - pcc-node's daemon does not read the stop (that feature is held for a later release).
 
 So the only guard is yours: read the stop immediately before every run (section 3 step 5, and the operating loop's rules 1 and 5 in phase 7).
 
-Then clear it. **The human confirms the device is safe first:**
-```bash
-curl -s -X POST "$BASE/api/operator/emergency-resume" -H @.pcc/auth.header -H 'Content-Type: application/json' -d "{\"kernelId\": \"$KID\"}"
-curl -s -X POST "$DEV/reset"
-```
-Read the stop once more: it must now say `CLEAR`, because the stop and resume left a stored policy. If it doesn't, stop and report `verify blocked`.
+**Leave the stop set.** Clearing it (`POST /api/operator/emergency-resume`) needs the gateway's admin secret, or a signed-in wallet that is the kernel's recorded operator. This runbook has neither: phase 0 made its key with the human's email, so the kernel's recorded operator is that email, and no wallet can match it. A resume with this key answers 403 `operator_proof_required`, so don't send one. Leave the device's own stop to the human as well: don't send `POST $DEV/reset`.
+
+Tell the human that the stop stays set until the gateway's admin clears it, and that nothing runs before then, here or in phase 7 (its rule 1).
 
 ## 2. The test job: blocked on the current gateway
 A test job needs a submission that only queues it for your node. No current gateway route does that for certain:
@@ -56,7 +97,7 @@ A test job needs a submission that only queues it for your node. No current gate
 
 So **don't submit a test job.** The drill above is this phase's result. Report the test job blocked:
 ```bash
-bin/pcc-report verify blocked "the stop read STOPPED then CLEAR and the device stopped on command; no queue-only test submission on this gateway, so the test job waits"
+bin/pcc-report verify blocked "the stored-stop check passed and the device stopped on command; the stop stays set, since only the gateway's admin can clear it; no queue-only test submission on this gateway, so the test job waits"
 ```
 The test job runs as in section 3 once the gateway offers a server-enforced queue-only submission (a gateway row). Then check, before running it: the submission answered `"status": "queued"` with no `deviceId`, and `GET $BASE/api/jobs/<jobId>/settlement` shows `"session": null` and `"escrow": null`.
 
@@ -108,5 +149,5 @@ The relay answers HTTP 200 even when it could not store the evidence, with `"sto
 
 On the current gateway, evidence from this by-hand path is stored **unverified** (boards G3 and G1). It stays unverified until the operating agent signs evidence that is checked against your kernel's registered key (#428, D4a).
 
-**Done when:** the stop read `STOPPED` during the drill and `CLEAR` after it, and the device stopped on its own command. The test job stays blocked, and reported so (section 2), until the gateway offers a queue-only submission. When it runs, its final status comes from the code above.
+**Done when:** the stored-stop check passed after the drill's stop, and the device stopped on its own command. The stop stays set (only the gateway's admin can clear it), and the test job stays blocked, and reported so (section 2), until the gateway offers a queue-only submission. When it runs, its final status comes from the code above.
 **Next:** [operate](07-operate.md).
