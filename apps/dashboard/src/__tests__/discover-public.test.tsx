@@ -160,6 +160,53 @@ describe("public Discover", () => {
     expect(button("How to publish")).toBeDefined();
   });
 
+  it("How to publish in an empty team test registry loads /start with a full page load", async () => {
+    capabilityRecords = [];
+    await renderAt("/discover", "spatial");
+    await vi.waitFor(() => expect(button("How to publish")).toBeDefined());
+    const real = window.location;
+    const assign = vi.fn();
+    vi.stubGlobal("location", new Proxy({}, {
+      get(_target, key) {
+        if (key === "assign") return assign;
+        const value = Reflect.get(real, key);
+        return typeof value === "function" ? value.bind(real) : value;
+      },
+    }));
+    await act(async () => button("How to publish")!.click());
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledWith("/start");
+    expect(real.pathname).toBe("/discover");
+  });
+
+  it.each(["list", "empty"])("the beta status is the first line of the page body, above the search, in the %s state", async (state) => {
+    capabilityRecords = state === "list" ? TEAM_TEST_RECORDS : [];
+    await renderAt("/discover", "spatial");
+    await vi.waitFor(() => expect(container.querySelector("main")!.textContent).toContain(
+      state === "list" ? TEAM_TEST_RECORDS[0]!.name : "No capabilities listed yet",
+    ));
+    const main = container.querySelector("main")!;
+    const beta = [...main.querySelectorAll("p")].find((node) => node.textContent === PCC_BETA_STATUS);
+    expect(beta).toBeDefined();
+    expect(beta!.parentElement!.firstElementChild).toBe(beta);
+    const search = main.querySelector('input[type="text"]');
+    expect(search).not.toBeNull();
+    expect(beta!.compareDocumentPosition(search!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("three digit-free team test records show no count of the listed rows", async () => {
+    capabilityRecords = [
+      ...TEAM_TEST_RECORDS,
+      { ...CAP, id: "team-test-c3", name: "Team test record: lab method", type: "lab-method", description: "Synthetic lab method description" },
+    ];
+    for (const record of capabilityRecords) expect(record.name + record.description).not.toMatch(/\d/);
+    await renderAt("/discover", "spatial");
+    await vi.waitFor(() => {
+      for (const record of capabilityRecords) expect(container.querySelector("main")!.textContent).toContain(record.name);
+    });
+    expect(container.querySelector("main")!.textContent).not.toMatch(/(^|\D)3(\D|$)/);
+  });
+
   it.each(modes)("V1: a visitor can discover in %s mode without changing it", async (mode) => {
     await renderAt("/discover", mode);
     await expectDiscover();

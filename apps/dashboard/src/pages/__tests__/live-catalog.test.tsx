@@ -640,15 +640,16 @@ describe("catalog cards and filters", () => {
   });
 
   it.each([
-    ["online", false, " · online"],
-    ["online", true, " · not online"],
-    ["offline", false, " · not online"],
-    ["expired", false, " · not online"],
-  ])("T3: a %s kernel with isStale=%s has the right site suffix", async (status, isStale, suffix) => {
+    ["online", false],
+    ["online", true],
+    ["offline", false],
+    ["expired", false],
+  ])("T3: a %s kernel with isStale=%s gets a site line naming only the site", async (status, isStale) => {
     stubFetch({ ...EMPTY, "/api/capabilities": { status: 200, body: page([capability()]) }, "/api/kernels": { status: 200, body: { kernels: [{ id: "k1", name: "Site One", status, isStale }] } } });
     const text = await renderPage(<DiscoverPage />);
     expect(text).toContain("at Site One");
-    expect(text).not.toContain(suffix);
+    const siteLines = Array.from(container.querySelectorAll("div")).filter((node) => node.children.length === 0 && node.textContent?.startsWith("at "));
+    expect(siteLines.map((node) => node.textContent)).toEqual(["at Site One"]);
   });
 
   it("T4: Discover requests at most 200 rows and reaches offset 200 for 250 rows", async () => {
@@ -657,6 +658,7 @@ describe("catalog cards and filters", () => {
     expect(calls.map(({ offset }) => offset)).toEqual([0, 200, 0]);
     expect(calls.every(({ limit }) => limit <= 200)).toBe(true);
     expect(text).toContain("Capability c249");
+    expect(Array.from(container.querySelectorAll("div")).filter((node) => node.children.length === 0 && /^Capability c\d+$/.test(node.textContent ?? "")).length).toBe(250);
     expect(text).not.toMatch(/capabilit(y|ies) found/);
     expect(text).toContain("Read in 2 pages; the gateway gives no snapshot across pages.");
   });

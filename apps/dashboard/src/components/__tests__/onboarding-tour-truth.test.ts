@@ -13,7 +13,7 @@ const LOGIN_PATH = "apps/dashboard/src/pages/LoginPage.tsx";
 const EXPECTED_STEPS = [
   { id: "welcome", title: "Welcome to the PCC dashboard", content: "This dashboard covers jobs, kernels, escrow and onboarding. Use the sidebar to navigate between sections." },
   { id: "kpi-row", title: "Key Performance Indicators", content: "See how many jobs are active and how many kernels are online." },
-  { id: "discover", title: "Discover Capabilities", content: "Search the capabilities operators list on the network by name, type or description. Filter by type or by minimum assurance score." },
+  { id: "discover", title: "Discover Capabilities", content: "Search published capability descriptions by name, type or description. Filter by type or by minimum assurance score." },
   { id: "process-select", title: "Build a Contract", content: "Pick a process type, such as FDM printing, CNC milling or liquid handling, to see its parameters." },
   { id: "configure", title: "Configure Parameters", content: "Every process type has its own configurable parameters. Parameters are grouped and cross-parameter constraints resolve automatically." },
   { id: "review", title: "Review Contract", content: "After Build Contract, the summary shows whether the contract is valid, its total price, the CWM step output and any validation errors." },
