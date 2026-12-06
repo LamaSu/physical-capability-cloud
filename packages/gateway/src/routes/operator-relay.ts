@@ -9,6 +9,8 @@
  *   POST /api/operator/evidence       — push evidence bundle from operator node
  *   POST /api/operator/heartbeat      — operator heartbeat + capability re-announcement
  *   POST /api/operator/job-status     — update job status from operator node
+ *   POST /api/operator/jobs/:jobId/claim — claim a queued job with a lease
+ *   POST /api/operator/jobs/:jobId/claim/renew — renew a live claim
  *
  * Poll, heartbeat and status require kernel-authority "operate": the recorded
  * operator identity, its proven wallet, or the gateway admin secret.
@@ -22,6 +24,8 @@
  * Operator identity proof for operate is completed by WP-A (DECISIONS items 136 and 138).
  */
 
+import { randomBytes } from "node:crypto";
+import { and, eq, schema, sql } from "@pcc/store";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { executionPhaseOf, type Result } from "@pcc/spec";
 import { getRepos, getStore } from "../db.js";
@@ -30,10 +34,15 @@ import { JOB_STATUSES, normalizeJobStatus } from "../config/job-status.js";
 import { extractNodeSignedBundle } from "../services/device-evidence-settlement.js";
 import { commitRelayEvidence } from "../services/relay-evidence-commitment.js";
 import { v4 as uuidv4 } from "uuid";
-import { writeJobStatusGuarded, SETTLEMENT_OWNED_MESSAGE } from "../services/settlement-owned-status.js";
+import { writeJobStatusGuarded, hasSettlementRecord, SETTLEMENT_OWNED_MESSAGE } from "../services/settlement-owned-status.js";
 import { authorityOf, isAnonymous, refuseKernelAction, AUTHENTICATION_REQUIRED, type KernelAction } from "../auth/kernel-authority.js";
 import { emergencyStopState } from "./device-relay.js";
 import { jobFundingOf } from "../readmodels/job-funding.js";
+import { kernelRowSigner } from "../facades/kernel.facade.js";
+import {
+  JOB_CLAIM_LEASE_SECONDS, JOB_CLAIM_HOLD_SECONDS,
+  isClaimToken, hashClaimToken, findJobClaim, checkClaimToken, endJobClaim, jobClaimRefusal,
+} from "../services/job-claims.js";
 
 function isNonEmptyId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -68,6 +77,7 @@ function sendResult<T>(reply: FastifyReply, result: Result<T>): unknown {
 // ---------------------------------------------------------------------------
 
 interface EvidenceBody {
+  claimToken?: unknown;
   jobId: string;
   kernelId?: string;
   evidence: Record<string, unknown>;
@@ -75,6 +85,7 @@ interface EvidenceBody {
 }
 
 interface HeartbeatBody {
+  acceptingJobs?: unknown;
   kernelId: string;
   status?: string;
   capabilities?: Array<Record<string, unknown>>;
@@ -82,6 +93,7 @@ interface HeartbeatBody {
 }
 
 interface JobStatusBody {
+  claimToken?: unknown;
   jobId: string;
   kernelId?: string;
   status: string;
@@ -151,6 +163,105 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
     };
   });
 
+  app.post<{ Params: { jobId: string }; Body: { kernelId?: unknown } }>("/api/operator/jobs/:jobId/claim", async (req, reply) => {
+    const { jobId } = req.params;
+    const { kernelId } = req.body ?? {};
+    if (!isNonEmptyId(jobId)) return reply.code(400).send({ error: "jobId required" });
+    if (!isNonEmptyId(kernelId)) return reply.code(400).send({ error: "kernelId must be a non-empty string" });
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const job = getRepos().jobs.findById(jobId);
+    if (!job) {
+      const refusal = jobClaimRefusal("job_not_found");
+      return reply.code(refusal.status).send(refusal.body);
+    }
+    const refusal = refuseKernelRequest(req, job.kernelId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
+    if (kernelId !== job.kernelId) {
+      const mismatch = jobClaimRefusal("kernel_mismatch");
+      return reply.code(mismatch.status).send(mismatch.body);
+    }
+
+    // All execution checks and both writes share one synchronous transaction.
+    const notClaimable = new Error("not_claimable");
+    try {
+      const result = getStore().db.transaction((tx) => {
+        const kernel = getRepos().kernels.findById(job.kernelId);
+        if (!kernel || !kernelRowSigner(kernel)) return jobClaimRefusal("kernel_signer_required");
+        const stop = emergencyStopState(job.kernelId);
+        if (stop === "stopped") return jobClaimRefusal("stopped");
+        if (stop === "unavailable") return jobClaimRefusal("stop_unavailable");
+        const accepting = tx.select().from(schema.kernelAcceptingJobs)
+          .where(eq(schema.kernelAcceptingJobs.kernelId, job.kernelId)).get();
+        if (accepting?.accepting === 0) return jobClaimRefusal("not_accepting_jobs");
+        if (hasSettlementRecord(job)) return jobClaimRefusal("paid_job_not_claimable");
+
+        const now = new Date();
+        const claimToken = randomBytes(32).toString("hex");
+        const updated = tx.update(schema.jobs).set({ status: "in_progress" })
+          .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.kernelId, job.kernelId), eq(schema.jobs.status, "queued")))
+          .run();
+        if (updated.changes === 0) throw notClaimable;
+        const inserted = tx.insert(schema.jobClaims).values({
+          jobId, kernelId: job.kernelId, tokenHash: hashClaimToken(claimToken),
+          claimedAt: now.toISOString(),
+          leaseExpiresAt: new Date(now.getTime() + JOB_CLAIM_LEASE_SECONDS * 1000).toISOString(),
+          endedAt: null, endReason: null,
+        }).onConflictDoNothing().run();
+        if (inserted.changes === 0) throw notClaimable;
+        return { claimed: true as const, jobId, claimToken, leaseSeconds: JOB_CLAIM_LEASE_SECONDS };
+      });
+      if ("body" in result) return reply.code(result.status).send(result.body);
+      return result;
+    } catch (error) {
+      if (error !== notClaimable) throw error;
+      const conflict = jobClaimRefusal("not_claimable");
+      return reply.code(conflict.status).send(conflict.body);
+    }
+  });
+
+  app.post<{ Params: { jobId: string }; Body: { claimToken?: unknown } }>("/api/operator/jobs/:jobId/claim/renew", async (req, reply) => {
+    const { jobId } = req.params;
+    const { claimToken } = req.body ?? {};
+    if (!isNonEmptyId(jobId)) return reply.code(400).send({ error: "jobId required" });
+    if (!isClaimToken(claimToken)) return reply.code(400).send({ error: "claim_token_required" });
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const job = getRepos().jobs.findById(jobId);
+    if (!job) {
+      const refusal = jobClaimRefusal("job_not_found");
+      return reply.code(refusal.status).send(refusal.body);
+    }
+    const refusal = refuseKernelRequest(req, job.kernelId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
+    const result = getStore().db.transaction((tx) => {
+      const claim = findJobClaim(jobId);
+      if (!claim) return jobClaimRefusal("not_claimed");
+      const now = new Date();
+      const tokenRefusal = checkClaimToken(claim, claimToken, now);
+      if (tokenRefusal) return tokenRefusal;
+      if (job.status !== "in_progress" && job.status !== "paused") {
+        endJobClaim(jobId, job.status, now);
+        return jobClaimRefusal("claim_ended");
+      }
+      const kernel = getRepos().kernels.findById(job.kernelId);
+      if (!kernel || !kernelRowSigner(kernel)) return jobClaimRefusal("kernel_signer_required");
+      const stop = emergencyStopState(job.kernelId);
+      if (stop === "stopped") return jobClaimRefusal("stopped");
+      if (stop === "unavailable") return jobClaimRefusal("stop_unavailable");
+      if (now.getTime() >= Date.parse(claim.claimedAt) + JOB_CLAIM_HOLD_SECONDS * 1000) {
+        return jobClaimRefusal("hold_cap_reached");
+      }
+      const updated = tx.update(schema.jobClaims)
+        .set({ leaseExpiresAt: new Date(now.getTime() + JOB_CLAIM_LEASE_SECONDS * 1000).toISOString() })
+        .where(and(eq(schema.jobClaims.jobId, jobId), eq(schema.jobClaims.tokenHash, claim.tokenHash),
+          sql`${schema.jobClaims.endedAt} IS NULL`, sql`${schema.jobClaims.leaseExpiresAt} > ${now.toISOString()}`))
+        .run();
+      if (updated.changes === 0) return jobClaimRefusal("claim_ended");
+      return { renewed: true as const, jobId, leaseSeconds: JOB_CLAIM_LEASE_SECONDS };
+    });
+    if ("body" in result) return reply.code(result.status).send(result.body);
+    return result;
+  });
+
   /**
    * POST /api/operator/evidence
    *
@@ -160,7 +271,7 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
    * Body: { jobId, kernelId?, evidence: { ... }, timestamp? }
    */
   app.post<{ Body: EvidenceBody }>("/api/operator/evidence", async (req, reply) => {
-    const { jobId, kernelId, evidence, timestamp } = req.body ?? {};
+    const { jobId, kernelId, evidence, timestamp, claimToken } = req.body ?? {};
 
     if (!isNonEmptyId(jobId)) {
       return reply.code(400).send({ error: "jobId required" });
@@ -201,6 +312,10 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
           message: `evidence names kernel ${kernelId}, but job ${jobId} belongs to kernel ${job.kernelId}`,
         });
       }
+
+      const claim = findJobClaim(jobId);
+      const claimRefusal = claim ? checkClaimToken(claim, claimToken) : null;
+      if (claimRefusal) return reply.code(claimRefusal.status).send(claimRefusal.body);
 
       // Store evidence bundle
       const bundleId = `ev-${uuidv4()}`;
@@ -321,7 +436,7 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
    * Body: { kernelId, status?, capabilities?, timestamp? }
    */
   app.post<{ Body: HeartbeatBody }>("/api/operator/heartbeat", async (req, reply) => {
-    const { kernelId, status = "online", capabilities, timestamp } = req.body ?? {};
+    const { kernelId, status = "online", capabilities, timestamp, acceptingJobs } = req.body ?? {};
 
     if (!isNonEmptyId(kernelId)) {
       return reply.code(400).send({ error: "kernelId required" });
@@ -330,7 +445,7 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
     const refusal = refuseKernelRequest(req, kernelId);
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
-    const result = await kernelFacade.heartbeat(kernelId, { status, capabilities, timestamp });
+    const result = await kernelFacade.heartbeat(kernelId, { status, capabilities, timestamp, acceptingJobs });
     return sendResult(reply, result);
   });
 
@@ -343,7 +458,7 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
    * Body: { jobId, kernelId?, status, metadata?, timestamp? }
    */
   app.post<{ Body: JobStatusBody }>("/api/operator/job-status", async (req, reply) => {
-    const { jobId, kernelId, status, metadata, timestamp } = req.body ?? {};
+    const { jobId, kernelId, status, metadata, timestamp, claimToken } = req.body ?? {};
 
     if (!isNonEmptyId(jobId)) {
       return reply.code(400).send({ error: "jobId required" });
@@ -381,9 +496,16 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
       const refusal = refuseKernelRequest(req, job.kernelId);
       if (refusal) return reply.code(refusal.status).send(refusal.body);
 
+      const claim = findJobClaim(jobId);
+      const claimRefusal = claim ? checkClaimToken(claim, claimToken) : null;
+      if (claimRefusal) return reply.code(claimRefusal.status).send(claimRefusal.body);
+
       // N85(a): a paid job's terminal status belongs to its settlement path.
       // N85: bind that UPDATE to the same kernel the operate check authorized.
       const outcome = writeJobStatusGuarded(jobId, canonicalStatus, undefined, job.kernelId ?? null);
+      if (outcome.kind === "claimed_requeue") {
+        return reply.code(409).send({ error: "claimed_job_not_requeued" });
+      }
       if (outcome.kind === "refused") {
         if (outcome.kernelChanged) {
           return reply.code(409).send({ error: "job_kernel_changed", message: "The job's kernel changed after authorization. Poll again before reporting status." });
@@ -406,6 +528,9 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
         };
       }
 
+      if (outcome.kind === "written" && ["completed", "failed", "cancelled"].includes(canonicalStatus)) {
+        endJobClaim(jobId, canonicalStatus);
+      }
       return {
         updated: true,
         jobId,

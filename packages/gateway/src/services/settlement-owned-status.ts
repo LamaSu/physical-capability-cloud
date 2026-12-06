@@ -52,6 +52,7 @@ type JobRow = NonNullable<ReturnType<ReturnType<typeof getRepos>["jobs"]["findBy
 
 export type GuardedStatusWrite =
   | { readonly kind: "not_found" }
+  | { readonly kind: "claimed_requeue" }
   | { readonly kind: "refused"; readonly currentStatus: string; readonly kernelChanged?: true }
   | { readonly kind: "written"; readonly job: JobRow };
 
@@ -80,6 +81,10 @@ export function writeJobStatusGuarded(jobId: string, status: string, progress?: 
   // atomically; no synchronous case depends on this pre-check alone.
   if (checkedKernelId !== undefined && (job.kernelId ?? null) !== checkedKernelId) {
     return { kind: "refused", currentStatus: job.status, kernelChanged: true };
+  }
+  if ((status === "queued" || status === "pending") && getStore().db.select({ jobId: schema.jobClaims.jobId })
+    .from(schema.jobClaims).where(eq(schema.jobClaims.jobId, jobId)).get()) {
+    return { kind: "claimed_requeue" };
   }
   const paid = hasSettlementRecord(job);
   if (paid && (TERMINAL as readonly string[]).includes(status)) return { kind: "refused", currentStatus: job.status };

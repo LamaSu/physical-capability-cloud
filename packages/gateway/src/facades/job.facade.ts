@@ -253,6 +253,9 @@ export class JobFacade extends BaseFacade {
       if (outcome.kind === "refused") {
         throw new ConflictError(SETTLEMENT_OWNED_MESSAGE, "settlement_owned_status");
       }
+      if (outcome.kind === "claimed_requeue") {
+        throw new ConflictError("A claimed job cannot return to queued or pending.", "claimed_job_not_requeued");
+      }
       const updated = outcome.job;
 
       const kernelMap = this.loadKernelMap([updated.kernelId]);

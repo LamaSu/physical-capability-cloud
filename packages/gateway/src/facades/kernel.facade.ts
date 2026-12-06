@@ -7,6 +7,7 @@
  */
 
 import crypto from "node:crypto";
+import { schema } from "@pcc/store";
 import { recoverMessageAddress } from "viem";
 import { kernelSigningProofMessage } from "@pcc/kernel";
 import { type Result, type RegisteredSigner, type KernelRegistrationProof, ok, err, Errors } from "@pcc/spec";
@@ -37,6 +38,20 @@ import {
 import { locationVisibilityOf, storedLocation } from "./populators/public-location.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
+
+export function kernelRowSigner(row: {
+  signingKeyAlgorithm?: string | null;
+  signingKeyPublicKey?: string | null;
+  signingAddress?: string | null;
+}): RegisteredSigner | null {
+  if (row.signingKeyAlgorithm === "ed25519" && row.signingKeyPublicKey) {
+    return { algorithm: "ed25519", publicKey: row.signingKeyPublicKey };
+  }
+  if ((row.signingKeyAlgorithm === "secp256k1" || !row.signingKeyAlgorithm) && row.signingAddress) {
+    return { algorithm: "secp256k1", address: row.signingAddress as `0x${string}` };
+  }
+  return null;
+}
 
 // ── Input interfaces ────────────────────────────────────────────────────────
 
@@ -124,6 +139,7 @@ function rawStoredPoint(stored: unknown): { lat: number; lng: number } {
 }
 
 export interface HeartbeatInput {
+  acceptingJobs?: unknown;
   status?: string;
   capabilities?: Array<Record<string, unknown>>;
   timestamp?: number;
@@ -589,6 +605,13 @@ export class KernelFacade extends BaseFacade {
         } catch {
           // soft fail
         }
+        if (typeof body.acceptingJobs === "boolean") {
+          const accepting = body.acceptingJobs ? 1 : 0;
+          getStore().db.insert(schema.kernelAcceptingJobs)
+            .values({ kernelId, accepting, updatedAt: now })
+            .onConflictDoUpdate({ target: schema.kernelAcceptingJobs.kernelId, set: { accepting, updatedAt: now } })
+            .run();
+        }
       }
 
       // Upsert capability announcements
@@ -797,18 +820,8 @@ export class KernelFacade extends BaseFacade {
     };
   }
 
-  private signerFromRow(row: {
-    signingKeyAlgorithm?: string | null;
-    signingKeyPublicKey?: string | null;
-    signingAddress?: string | null;
-  }): RegisteredSigner | null {
-    if (row.signingKeyAlgorithm === "ed25519" && row.signingKeyPublicKey) {
-      return { algorithm: "ed25519", publicKey: row.signingKeyPublicKey };
-    }
-    if ((row.signingKeyAlgorithm === "secp256k1" || !row.signingKeyAlgorithm) && row.signingAddress) {
-      return { algorithm: "secp256k1", address: row.signingAddress as `0x${string}` };
-    }
-    return null;
+  private signerFromRow(row: Parameters<typeof kernelRowSigner>[0]): RegisteredSigner | null {
+    return kernelRowSigner(row);
   }
 
   private sameSigner(a: RegisteredSigner, b: RegisteredSigner): boolean {
