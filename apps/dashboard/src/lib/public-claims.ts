@@ -39,6 +39,29 @@ export interface GuardedClaim {
 /** How close (in characters, before or after) a positioning claim's companion must be. */
 export const ALONGSIDE_WINDOW = 400;
 
+// N203's classes of barred copy are phrase classes naming kinds of text, never
+// barred lines. served-copy-fees.test.ts counts their hits in served files.
+export const FEE_WORDING =
+  /\bplatform (?:fees?|tax(?:es)?)\b|\bprotocol fees?\b|\bpcc(?:['\u2019]s)? (?:cut|fees?)\b|\bfee (?:rate|collection|recipient|flows?)\b|\bnot to (?:pcc|a platform)\b/i;
+export const AMOUNT = String.raw`(?<![\w.])\.?\d+(?:\.\d+)?\s?(?:[%\uFF05]|per ?cent\b|basis[- ]points?\b|bps?\b)`;
+export const MONEY_WORD = String.raw`\b(?:fees?|settle\w*|charges?|protocol|treasury|commission|share|cut|network)\b`;
+export const FEE_FIGURE = new RegExp(`${AMOUNT}[^.\\n]{0,60}${MONEY_WORD}|${MONEY_WORD}[^.\\n]{0,60}${AMOUNT}`, "i");
+export const NEW_FEE = /\bfees?\b|pccfee|treasur(?:y|ies)|feebps|protocol-fee|\btax(?:es)?\b/i;
+export const NESTING = /\bnested transactions?\b|pays? the network twice|\btakes? a cut\b/i;
+export const PLACEHOLDER = String.raw`(?!<|\$|%|\{|\[|(?:your?|yourname|your-name|username|user|me|example|name|someone)(?:[\\/]|(?![A-Za-z0-9._-])))`;
+export const LOCAL_PATH = new RegExp(
+  String.raw`[A-Za-z]:\\{1,2}(?:Users|Documents and Settings)\\{1,2}${PLACEHOLDER}[A-Za-z0-9._-]+`
+  + String.raw`|/(?:home|Users)/${PLACEHOLDER}[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))|/mnt/[A-Za-z0-9._-]+|/(?:root|var/folders)/`,
+  "i",
+);
+const CLOUD_PROVIDER = String.raw`\b(?:AWS|Amazon Web Services|Azure|Google Cloud|GCP)\b`;
+const PHYSICAL_WORLD = String.raw`\b(?:physical|real[- ]world|atoms?|manufactur\w*)\b`;
+const CLOUD_TAGLINE = String.raw`${CLOUD_PROVIDER}[^.\n]{0,40}${PHYSICAL_WORLD}`;
+export const CLOUD_ANALOGY = new RegExp(
+  String.raw`${CLOUD_TAGLINE}|${PHYSICAL_WORLD}[^.\n]{0,40}${CLOUD_PROVIDER}|\bavailability zones?\b`,
+  "i",
+);
+
 export const GUARDED_CLAIMS: readonly GuardedClaim[] = [
   {
     id: "bounty-rewards",
@@ -167,11 +190,14 @@ export const GUARDED_CLAIMS: readonly GuardedClaim[] = [
   },
   {
     id: "retired-tagline",
-    pattern:
-      /(?<!(not|or) ["“]?)AWS for the physical world|cloud instance for the physical world|decentralized control plane|capability network for the physical world|verifiable on-chain skill wrapper/i,
+    pattern: new RegExp(
+      String.raw`(?<!(not|or) ["“]?)${CLOUD_TAGLINE}`
+      + String.raw`|cloud instance for the physical world|decentralized control plane|capability network for the physical world|verifiable on-chain skill wrapper`,
+      "i",
+    ),
     status: "forbidden",
     requires: "Never: the operator's thesis replaces these one-line definitions (PX-17, #2574)",
-    example: "PCC is AWS for the physical world.",
+    example: ["PCC is Google Cl", "oud for manufac", "turing."].join(""),
   },
   {
     id: "automatic-contributor-payout",
