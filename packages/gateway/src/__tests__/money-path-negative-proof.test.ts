@@ -869,18 +869,24 @@ describe("V-next plan funding inventory", () => {
   it("B-7d a string element call inside the home fails E5-R1", () => {
     unlisted('import * as pf from "./preflight.js"; function extra() { pf["preflightVNextFunding"](client, terms); }', VNEXT_FUNDING_HOME + "extra.ts");
   });
-  it.each(["@pcc/contracts/vnext", "@pcc/contracts/internal/vnext/preflight", "../../contracts/ts/vnext/index.js"])("B-7e an opaque namespace module %s outside the home fails E5-R1", (target) => {
+  it.each(["@pcc/contracts/vnext", "@pcc/contracts/internal/vnext/preflight", "../../contracts/ts/vnext/index.js", "../../contracts/ts/vnext"])("B-7e an opaque namespace module %s outside the home fails E5-R1", (target) => {
     unlisted(`import * as sdk from "${target}"; sdk[computed](client, terms);`, undefined, "module", target);
   });
   it("B-7f export star and a separate named guarded re-export each fail E5-R1", () => {
     unlisted('export * from "@pcc/contracts/vnext";', undefined, "module", "@pcc/contracts/vnext");
     unlisted('export { checkVNextBond as check } from "@pcc/contracts/vnext";', undefined, "reference", "checkVNextBond");
   });
+  it("B-7f a namespace re-export fails E5-R1 with the funding module target", () => {
+    unlisted('export * as sdk from "@pcc/contracts/vnext";', undefined, "module", "@pcc/contracts/vnext");
+  });
   it("B-7g an opaque require of the SDK fails E5-R1", () => {
     unlisted('const sdk = require("@pcc/contracts/vnext"); sdk[computed](client, terms);', undefined, "module", "@pcc/contracts/vnext");
   });
   it("B-7h another fund ABI encoding in apps fails E5-R1", () => {
     unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [a, b] });', "apps/dashboard/src/extra.ts", "encoding", "fund");
+  });
+  it("B-7h empty fund args with a spread in apps fail E5-R1", () => {
+    unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [], ...call });', "apps/dashboard/src/extra.ts", "encoding", "fund");
   });
   it("B-7i another fund ABI encoding in scripts fails E5-R1", () => {
     unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [a, b] });', "scripts/extra.ts", "encoding", "fund");

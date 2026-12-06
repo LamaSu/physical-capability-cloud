@@ -139,6 +139,7 @@ type LooseBonds = { fundingOrder: unknown; entries: Array<Record<string, unknown
 const malformed: Array<[string, (b: LooseBonds) => unknown]> = [
   ["number amount", (b) => { b.entries[0]!.amountBaseUnits = 77; return b; }],
   ["unknown kind", (b) => { b.entries[0]!.kind = "other"; return b; }],
+  ["null operator", (b) => { b.entries[0]!.operator = null; return b; }],
   ...["nodeId", "jobId", "operator", "kind", "amountBaseUnits", "covered"].map((field): [string, (b: LooseBonds) => unknown] =>
     [`missing ${field}`, (b) => { delete b.entries[0]![field]; return b; }]),
   ["covered is not a list", (b) => { b.entries[0]!.covered = "node"; return b; }],
@@ -150,6 +151,7 @@ const malformed: Array<[string, (b: LooseBonds) => unknown]> = [
   ["1025 entries", (b) => { b.entries = Array(1025).fill(b.entries[0]); return b; }],
   ["extra bonds key", (b) => { b.extra = true; return b; }],
   ["extra entry key", (b) => { b.entries[0]!.extra = true; return b; }],
+  ["non-enumerable extra entry key", (b) => { Object.defineProperty(b.entries[0]!, "extra", { value: true, enumerable: false }); return b; }],
   ["non-string funding id", (b) => { b.fundingOrder = [1]; return b; }],
   ["non-string covered id", (b) => { b.entries[0]!.covered = [1]; return b; }],
 ];

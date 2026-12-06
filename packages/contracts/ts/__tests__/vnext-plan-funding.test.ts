@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { decodeFunctionData, encodeFunctionResult, keccak256, parseAbi, stringToHex, zeroAddress, zeroHash,
+import { decodeFunctionData, encodeFunctionResult, getAddress, keccak256, parseAbi, stringToHex, zeroAddress, zeroHash,
   type Abi, type Address, type Hex, type PublicClient } from "viem";
 import { compileAcceptedPlan, type CompiledAcceptedPlan } from "@pcc/spec";
 import { VNextSettlementEscrowABI, VNextSettlementEscrowFactoryABI, VNextOperatorBondVaultABI,
@@ -20,14 +20,15 @@ const TOKEN = addr(12), FACTORY = addr(10), IMPLEMENTATION = addr(11);
 const PRIMARY = addr(13), ESCALATION = addr(14), VAULT = addr(16);
 const NOW = 1_900_000_000n;
 
-function resolverFixture(chainId = 31337n, planId = "resolver-plan") {
+function resolverFixture(chainId = 31337n, planId = "resolver-plan", parties = { payer: addr(1), operator: addr(3) }) {
   const r = compileAcceptedPlan({
-    planId, requestId: "resolver-request", payer: addr(1), currency: "USDC", feeBps: 0,
+    planId, requestId: "resolver-request", payer: parties.payer, currency: "USDC", feeBps: 0,
     feeRecipient: zeroAddress, reclaimAt: NOW + 900_000n,
     reservation: { reservationId: "reservation", requestId: "resolver-request", currency: "USDC", maxAmountBaseUnits: 100n },
     nodes: [["a0", 2], ["a1", 2], ["b0", 3], ["b1", 3]].map(([id, op]) => ({
       nodeId: String(id), capabilityId: `cap-${id}`, capabilityType: "document-printing", csd: "document-print-and-mail", tierKey: "tier0",
-      operator: addr(Number(op)), payoutAddress: addr(Number(op)), grossBaseUnits: 10n,
+      operator: Number(op) === 3 ? parties.operator : addr(Number(op)),
+      payoutAddress: Number(op) === 3 ? parties.operator : addr(Number(op)), grossBaseUnits: 10n,
       matchedCapabilityDigest: word(1), committedProgramHash: null, evidenceRequirements: [],
     })),
     edges: [{ from: "a0", to: "a1" }, { from: "a1", to: "b0" }, { from: "b0", to: "b1" }],
@@ -47,8 +48,8 @@ function resolverFixture(chainId = 31337n, planId = "resolver-plan") {
   const jobId = plan.jobs[1]!.jobId;
   plan.bonds = { fundingOrder: plan.jobs.map((j) => j.jobId), entries: [
     { nodeId: "a0", jobId: plan.jobs[0]!.jobId, operator: addr(2), kind: "unit", amountBaseUnits: 9n, covered: [] },
-    { nodeId: "b0", jobId, operator: addr(3), kind: "unit", amountBaseUnits: 11n, covered: [] },
-    { nodeId: "b1", jobId, operator: addr(3), kind: "lead", amountBaseUnits: 77n, covered: ["a0", "a1", "b0"] },
+    { nodeId: "b0", jobId, operator: parties.operator, kind: "unit", amountBaseUnits: 11n, covered: [] },
+    { nodeId: "b1", jobId, operator: parties.operator, kind: "lead", amountBaseUnits: 77n, covered: ["a0", "a1", "b0"] },
   ] };
   const compiled = policies[jobId]!;
   const acceptance: PolicyAcceptance = {
@@ -206,12 +207,49 @@ it("B-6 posted bonds match every expectation and the gate returns ok true", asyn
   expect(vi.mocked(preflightVNextFunding).mock.calls[0]![1].bonds).toEqual({ vault: VAULT, expected: expectedFor(input) });
   expect(Object.hasOwn(vi.mocked(preflightVNextFunding).mock.calls[0]![1], "blockNumber")).toBe(false);
 });
+it("B-6 operator, payer and factory comparisons accept hex case differences", async () => {
+  const p = resolverFixture(31337n, "case-plan", { payer: addr(0xab), operator: addr(0xcd) });
+  const compiled = p.policies[p.jobId]!;
+  compiled.identity.operator = getAddress(compiled.identity.operator);
+  compiled.identity.payer = getAddress(compiled.identity.payer);
+  const input: VNextPlanJobFundingInput = {
+    ...p, record: { chainId: 31337, factory: getAddress(FACTORY), bondVault: VAULT },
+  };
+  const job = p.plan.jobs.find((j) => j.jobId === p.jobId)!;
+  expect(job.operator).not.toBe(compiled.identity.operator);
+  expect(job.operator.toLowerCase()).toBe(compiled.identity.operator.toLowerCase());
+  expect(job.payer).not.toBe(compiled.identity.payer);
+  expect(job.payer.toLowerCase()).toBe(compiled.identity.payer.toLowerCase());
+  expect(input.record.factory).not.toBe(compiled.factory);
+  expect(input.record.factory.toLowerCase()).toBe(compiled.factory.toLowerCase());
+  const client = chain(compiled, expectedFor(p));
+  const result = await preflightVNextPlanJobFunding(client, input);
+  expect(result.ok).toBe(true);
+  expect(result.preflight?.ok).toBe(true);
+  expect(result.preflight?.checks.filter((c) => c.name.startsWith("operator bond"))).toEqual([
+    { name: "operator bond units[0]", ok: true, detail: "operator bond matches" },
+    { name: "operator bond units[1]", ok: true, detail: "operator bond matches" },
+  ]);
+  expect(preflightVNextFunding).toHaveBeenCalledTimes(1);
+});
 
 describe("B-8 policy and record refusals", () => {
   const cases: Array<[string, (p: VNextPlanJobFundingInput) => string]> = [
     ["missing policy", (p) => { delete (p.policies as Record<string, CompiledVNextPolicy>)[p.jobId]; return `missing policy: ${p.jobId}`; }],
     ["operator differs", (p) => { p.policies[p.jobId]!.identity.operator = addr(99); return `operator differs: ${p.jobId}`; }],
     ["payer differs", (p) => { p.policies[p.jobId]!.identity.payer = addr(99); return `payer differs: ${p.jobId}`; }],
+    ["unbonded operator differs", (p) => { delete p.plan.bonds; p.policies[p.jobId]!.identity.operator = addr(99); return `operator differs: ${p.jobId}`; }],
+    ["unbonded payer differs", (p) => { delete p.plan.bonds; p.policies[p.jobId]!.identity.payer = addr(99); return `payer differs: ${p.jobId}`; }],
+    ["operator differs without own bond entries", (p) => {
+      p.plan.bonds!.entries = p.plan.bonds!.entries.filter((e) => e.jobId !== p.jobId);
+      p.policies[p.jobId]!.identity.operator = addr(99);
+      return `operator differs: ${p.jobId}`;
+    }],
+    ["payer differs without own bond entries", (p) => {
+      p.plan.bonds!.entries = p.plan.bonds!.entries.filter((e) => e.jobId !== p.jobId);
+      p.policies[p.jobId]!.identity.payer = addr(99);
+      return `payer differs: ${p.jobId}`;
+    }],
     ["bonded record absent", (p) => { p.record = undefined as never; return "record unavailable"; }],
     ["unbonded record absent", (p) => { delete p.plan.bonds; p.record = undefined as never; return "record unavailable"; }],
     ["null record", (p) => { p.record = null as never; return "record unavailable"; }],
@@ -247,4 +285,9 @@ it.each(["vault", "bondVault", "bonds"])("C-2 refuses the extra input key %s bef
   const { input, client } = setup();
   Object.assign(input, { [key]: VAULT });
   await refuses(input, client, `unknown input: ${key}`);
+});
+it("C-2 refuses a non-enumerable extra input key before any chain read", async () => {
+  const { input, client } = setup();
+  Object.defineProperty(input, "extra", { value: VAULT, enumerable: false });
+  await refuses(input, client, "unknown input: extra");
 });

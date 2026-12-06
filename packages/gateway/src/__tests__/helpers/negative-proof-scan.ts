@@ -728,8 +728,10 @@ function fundingName(expression: ts.Expression | undefined, at: ts.Node, follow 
     fundingName(value.expression, value.declaration ?? at, false));
 }
 function fundingModule(target: string, file: string): boolean {
-  return (target.startsWith("@pcc/contracts/") && target.includes("vnext"))
-    || (target.startsWith(".") && posix.normalize(posix.join(posix.dirname(file), target)).startsWith(VNEXT_FUNDING_HOME));
+  if (target.startsWith("@pcc/contracts/") && target.includes("vnext")) return true;
+  if (!target.startsWith(".")) return false;
+  const resolved = posix.normalize(posix.join(posix.dirname(file), target));
+  return resolved === VNEXT_FUNDING_HOME.slice(0, -1) || resolved.startsWith(VNEXT_FUNDING_HOME);
 }
 function ownDeclarationName(node: ts.Identifier): boolean {
   const p = node.parent;
@@ -780,7 +782,7 @@ export function scanVNextFunding(root: string, files: string[]): VNextFundingRec
         const target = moduleImport(node);
         if (target && fundingModule(target, file) && (
           (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamespaceImport(node.importClause.namedBindings))
-          || (ts.isExportDeclaration(node) && !node.exportClause)
+          || (ts.isExportDeclaration(node) && (!node.exportClause || ts.isNamespaceExport(node.exportClause)))
           || ts.isCallExpression(node) || ts.isImportEqualsDeclaration(node)
         )) add(node, "module", target);
       }
