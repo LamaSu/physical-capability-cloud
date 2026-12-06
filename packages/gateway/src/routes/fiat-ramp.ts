@@ -21,6 +21,7 @@ import {
   WiseClient,
   WisePayoutService,
   CdpWalletClient,
+  isCdpMockAddress,
   CdpOnrampClient,
   CdpSpendPermissionService,
 } from "@pcc/payments";
@@ -135,6 +136,37 @@ function getCdp(): {
   return { wallet: cdpWallet, onramp: cdpOnramp!, spendPerm: cdpSpendPerm! };
 }
 
+function onrampRefusal(walletAddress: unknown): {
+  status: 400 | 409 | 503;
+  body: { error: string; message: string };
+} | null {
+  if (typeof walletAddress !== "string" || !isAddress(walletAddress)) {
+    return {
+      status: 400,
+      body: { error: "invalid_wallet_address", message: "walletAddress must be a valid EVM address" },
+    };
+  }
+  if (getCdp().wallet.isMock) {
+    return {
+      status: 503,
+      body: { error: "cdp_wallet_mock", message: "Card checkout is off while the CDP wallet client is in mock mode." },
+    };
+  }
+  if (isCdpMockAddress(walletAddress)) {
+    return {
+      status: 409,
+      body: { error: "mock_wallet_address", message: "Card checkout is off for a wallet address minted in mock mode." },
+    };
+  }
+  if (!process.env.COINBASE_APP_ID) {
+    return {
+      status: 503,
+      body: { error: "not_configured", message: "Card checkout is not configured: COINBASE_APP_ID is not set." },
+    };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -224,9 +256,10 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       onrampUrl: session.onrampUrl,
       sessionId: session.sessionId,
       mock: wallet.isMock,
-      instructions:
-        "Open onrampUrl, pay once by card → USDC lands in the smart wallet on Base (gasless). " +
-        "Then POST /api/fiat-ramp/cdp/spend-permission to give your agent a scoped, revocable spending key.",
+      instructions: wallet.isMock
+        ? "Mock mode: card checkout is off, and onrampUrl is a placeholder."
+        : "Open onrampUrl, pay once by card → USDC lands in the smart wallet on Base (gasless). " +
+          "Then POST /api/fiat-ramp/cdp/spend-permission to give your agent a scoped, revocable spending key.",
     };
   });
 
@@ -273,7 +306,8 @@ export async function fiatRampRoutes(app: FastifyInstance) {
    * pays with credit card or Coinbase account, and receives USDC
    * directly in their wallet on Base. Zero merchant setup.
    *
-   * Coinbase CDP App ID: set COINBASE_APP_ID env var, or uses default.
+   * Mock mode builds no live payment link. Needs COINBASE_APP_ID; without it,
+   * answers 503 not_configured.
    * Get one free at: https://portal.cdp.coinbase.com
    */
   app.post("/api/fiat-ramp/coinbase/onramp", async (req, reply) => {
@@ -289,7 +323,10 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "walletAddress is required" });
     }
 
-    const appId = process.env.COINBASE_APP_ID ?? "pcc-hackathon";
+    const refusal = onrampRefusal(body.walletAddress);
+    if (refusal) return reply.status(refusal.status).send(refusal.body);
+
+    const appId = process.env.COINBASE_APP_ID!;
     const asset = body.asset ?? "USDC";
     const network = body.network ?? "base";
     const fiatCurrency = body.currency ?? "USD";
@@ -321,15 +358,13 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       fiatCurrency,
       amount: body.amount ?? null,
       instructions: "Open the URL to fund your wallet. Pay with credit card, debit card, or Coinbase account. USDC arrives on Base in ~1 minute.",
-      mock: !process.env.COINBASE_APP_ID,
-      note: process.env.COINBASE_APP_ID
-        ? "Live Coinbase Onramp"
-        : "Using default app ID. Set COINBASE_APP_ID env var for production. Get one at https://portal.cdp.coinbase.com",
+      mock: false,
+      note: "Live Coinbase Onramp",
     };
   });
 
   /** GET /api/fiat-ramp/coinbase/onramp-url — Quick URL generator (GET for easy linking) */
-  app.get("/api/fiat-ramp/coinbase/onramp-url", async (req) => {
+  app.get("/api/fiat-ramp/coinbase/onramp-url", async (req, reply) => {
     const { wallet, amount, currency } = req.query as {
       wallet?: string;
       amount?: string;
@@ -343,7 +378,10 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       };
     }
 
-    const appId = process.env.COINBASE_APP_ID ?? "pcc-hackathon";
+    const refusal = onrampRefusal(wallet);
+    if (refusal) return reply.status(refusal.status).send(refusal.body);
+
+    const appId = process.env.COINBASE_APP_ID!;
     const params = new URLSearchParams();
     params.set("appId", appId);
     params.set("defaultAsset", "USDC");
