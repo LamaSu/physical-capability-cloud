@@ -189,6 +189,10 @@ describe("public Discover", () => {
     const beta = [...main.querySelectorAll("p")].find((node) => node.textContent === PCC_BETA_STATUS);
     expect(beta).toBeDefined();
     expect(beta!.parentElement!.firstElementChild).toBe(beta);
+    expect(main.textContent!.trimStart().startsWith(PCC_BETA_STATUS)).toBe(true);
+    const outcome = [...main.querySelectorAll("*")].find((node) => node.children.length === 0 && node.textContent === (state === "list" ? TEAM_TEST_RECORDS[0]!.name : "No capabilities listed yet"));
+    expect(outcome).toBeDefined();
+    expect(beta!.parentElement!.contains(outcome!)).toBe(true);
     const search = main.querySelector('input[type="text"]');
     expect(search).not.toBeNull();
     expect(beta!.compareDocumentPosition(search!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -205,6 +209,7 @@ describe("public Discover", () => {
       for (const record of capabilityRecords) expect(container.querySelector("main")!.textContent).toContain(record.name);
     });
     expect(container.querySelector("main")!.textContent).not.toMatch(/(^|\D)3(\D|$)/);
+    expect(container.querySelector("main")!.textContent).not.toMatch(/\bthree\b/i);
   });
 
   it.each(modes)("V1: a visitor can discover in %s mode without changing it", async (mode) => {

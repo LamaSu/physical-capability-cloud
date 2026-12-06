@@ -650,6 +650,7 @@ describe("catalog cards and filters", () => {
     expect(text).toContain("at Site One");
     const siteLines = Array.from(container.querySelectorAll("div")).filter((node) => node.children.length === 0 && node.textContent?.startsWith("at "));
     expect(siteLines.map((node) => node.textContent)).toEqual(["at Site One"]);
+    for (const word of [...KNOWN_KERNEL_STATUSES, "stale"]) expect(text.toLowerCase()).not.toContain(word);
   });
 
   it("T4: Discover requests at most 200 rows and reaches offset 200 for 250 rows", async () => {
