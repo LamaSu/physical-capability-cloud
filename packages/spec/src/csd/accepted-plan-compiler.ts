@@ -71,6 +71,7 @@ import {
 import type { Address } from "../types/common.js";
 import { CANONICAL_PLAN_SCHEMA, planHashOf, type CanonicalPlan, type PlanHash } from "./canonical-plan.js";
 import { EMPTY_PLAN_JSON, copyPlanJson, type PlanJsonObject } from "./plan-json.js";
+import { OPERATOR_BOND_TABLE, compileOperatorBonds, type OperatorBondTerms, type OperatorBondViolation } from "./operator-bonds.js";
 
 // ── Frozen V-next ABI limits (escrow's VNEXT_SETTLEMENT_ABI.md §2, §5) ─────────────────────────
 export const MAX_UNITS_PER_JOB = 16;
@@ -239,9 +240,11 @@ export interface CompiledAcceptedPlan {
   rightsTermsHash: `0x${string}` | null;
   jobs: CompiledJob[];
   nodeToUnit: NodeUnitBinding[];
+  bonds?: OperatorBondTerms;
 }
 
 export type CompileViolation =
+  | OperatorBondViolation
   | { code: "invalid-plan-field"; field: string }
   | { code: "empty-plan" }
   | { code: "invalid-node-id"; nodeId: string }
@@ -890,6 +893,8 @@ export function compileAcceptedPlan(untrusted: AcceptedPlanInput, deps: CompileD
     jobs.push({ jobId, operator: first.operator, payer: input.payer, units, nodeIds: [...ids] });
   }
 
+  const bondResult = compileOperatorBonds({ order, edges, jobs, nodeToUnit }, OPERATOR_BOND_TABLE);
+  if (!bondResult.ok) return { ok: false, violations: sortViolations(bondResult.violations) };
   const unsealed = {
     planId: input.planId,
     requestId: input.requestId,
@@ -904,6 +909,7 @@ export function compileAcceptedPlan(untrusted: AcceptedPlanInput, deps: CompileD
     rightsTermsHash,
     jobs,
     nodeToUnit,
+    ...(bondResult.bonds ? { bonds: bondResult.bonds } : {}),
   };
   return { ok: true, plan: { ...unsealed, acceptedDealDigest: acceptedDealDigest(unsealed) } };
 }
@@ -1177,6 +1183,17 @@ export function acceptedDealPreimage(plan: Omit<CompiledAcceptedPlan, "acceptedD
     agreementHash: lc(plan.agreementHash),
     economicTermsHash: lc(plan.economicTermsHash),
     rightsTermsHash: lc(plan.rightsTermsHash),
+    ...(plan.bonds ? { bonds: {
+      fundingOrder: plan.bonds.fundingOrder,
+      entries: plan.bonds.entries.map((b) => ({
+        nodeId: b.nodeId,
+        jobId: b.jobId,
+        operator: lc(b.operator),
+        kind: b.kind,
+        amountBaseUnits: b.amountBaseUnits.toString(),
+        covered: b.covered,
+      })),
+    } } : {}),
     jobs: plan.jobs.map((j) => ({
       jobId: j.jobId,
       operator: lc(j.operator),
