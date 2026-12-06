@@ -335,6 +335,25 @@ describe("real-store loaders", () => {
     expect(read).toHaveBeenCalledOnce();
     expect(dto.escrowHeld).toEqual({ state: "unavailable", reason: expect.stringMatching(/could not be read/) });
   });
+  it("H7b a real all-evidence store read failure makes escrowHeld unavailable with a reason", async () => {
+    const error = new Error("evidence unavailable");
+    const store = db();
+    const select = store.select.bind(store);
+    vi.spyOn(store, "select").mockImplementation((fields) => {
+      const query = select(fields);
+      const from = query.from.bind(query);
+      vi.spyOn(query, "from").mockImplementation((table) => {
+        if (table === schema.escrowFunding) throw error;
+        return from(table);
+      });
+      return query;
+    });
+    const read = vi.spyOn(chain, "readAllEscrowChainEvidence");
+    const dto = await home();
+    expect(read).toHaveBeenCalledOnce();
+    expect(read.mock.results).toContainEqual({ type: "throw", value: error });
+    expect(dto.escrowHeld).toEqual({ state: "unavailable", reason: expect.stringMatching(/could not be read/) });
+  });
   it("H8 tenant enforcement withholds escrow without reading chain evidence", async () => {
     vi.stubEnv("TENANT_ENFORCE", "true");
     const read = vi.spyOn(chain, "readAllEscrowChainEvidence");
@@ -375,6 +394,28 @@ describe("real-store loaders", () => {
     const src = loadJobExecutionSources(getRepos().jobs.findById(seeded.jobId)! as JobRow, getRepos(), db(), { onReadError });
     expect(src.settlement).toEqual({ ok: false });
     expect(onReadError).toHaveBeenCalledWith("settlement", expect.objectContaining({ message: "evidence unavailable" }));
+    expect(buildJobExecutionDTO(src, AS_OF).settlement).toMatchObject({ link: "unavailable", record: null, error: { code: "source_read_failed", message: expect.stringMatching(/settlement store could not be read/) } });
+  });
+  it("X3b a real execution evidence store read failure remains a failed read with a reason", () => {
+    const onReadError = vi.fn();
+    const error = new Error("evidence unavailable");
+    const store = db();
+    const select = store.select.bind(store);
+    vi.spyOn(store, "select").mockImplementation((fields) => {
+      const query = select(fields);
+      const from = query.from.bind(query);
+      vi.spyOn(query, "from").mockImplementation((table) => {
+        if (table === schema.escrowFunding) throw error;
+        return from(table);
+      });
+      return query;
+    });
+    const read = vi.spyOn(chain, "readEscrowChainEvidenceFor");
+    const src = loadJobExecutionSources(getRepos().jobs.findById(seeded.jobId)! as JobRow, getRepos(), db(), { onReadError });
+    expect(read).toHaveBeenCalled();
+    expect(read.mock.results).toContainEqual({ type: "throw", value: error });
+    expect(src.settlement).toEqual({ ok: false });
+    expect(onReadError).toHaveBeenCalledWith("settlement", error);
     expect(buildJobExecutionDTO(src, AS_OF).settlement).toMatchObject({ link: "unavailable", record: null, error: { code: "source_read_failed", message: expect.stringMatching(/settlement store could not be read/) } });
   });
 });
