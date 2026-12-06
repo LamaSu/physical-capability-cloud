@@ -393,6 +393,7 @@ const ESCROW_MENTION_FILES = [
   "apps/dashboard/src/api/wire-vocabulary.ts",
   "apps/dashboard/src/components/ReadState.tsx",
   "apps/dashboard/src/lib/job-execution-view.ts",
+  "apps/dashboard/src/lib/product-home.ts",
   "apps/dashboard/src/pages/DashboardPage.tsx",
   "apps/dashboard/src/pages/EscrowPage.tsx",
   "apps/dashboard/src/pages/LandingPage.tsx",
