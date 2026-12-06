@@ -256,7 +256,6 @@ export const PUBLISHED_SURFACES: readonly string[] = [
   "apps/dashboard/src/components/AgentLandingHero.tsx",
   "apps/dashboard/src/pages/OnboardLandingPage.tsx",
   "apps/dashboard/src/pages/OnboardKitPage.tsx",
-  "apps/dashboard/src/pages/StartPage.tsx",
   "apps/dashboard/src/components/JobFlowCard.tsx",
   "apps/dashboard/src/lib/job-execution-view.ts",
   "apps/dashboard/src/pages/JobDetailPage.tsx",

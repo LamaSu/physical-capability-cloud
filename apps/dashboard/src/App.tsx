@@ -25,7 +25,6 @@ import { fundJobIdOf } from "./lib/fund-route.js";
 
 const AgentChatPage = lazy(() => import("./pages/AgentChatPage.js").then(m => ({ default: m.AgentChatPage })));
 const LandingPage = lazy(() => import("./pages/LandingPage.js").then(m => ({ default: m.LandingPage })));
-const StartPage = lazy(() => import("./pages/StartPage.js").then(m => ({ default: m.StartPage })));
 const EarnFromYourWorkPage = lazy(() => import("./pages/EarnFromYourWorkPage.js").then(m => ({ default: m.EarnFromYourWorkPage })));
 const AgentLinkPage = lazy(() => import("./pages/AgentLinkPage.js").then(m => ({ default: m.AgentLinkPage })));
 const DashboardPage = lazy(() => import("./pages/DashboardPage.js").then(m => ({ default: m.DashboardPage })));
@@ -303,7 +302,7 @@ function Shell() {
   const isDiscover = location.pathname.replace(/\/+$/, "") === "/discover";
 
   // Public pages that don't require auth
-  const publicPaths = ["/", "/start", "/whitepaper", "/go", "/earn", "/onboard/chat"];
+  const publicPaths = ["/", "/whitepaper", "/go", "/earn", "/onboard/chat"];
   const isPublicPage = isDiscover || publicPaths.includes(location.pathname);
 
   // Login page at /login
@@ -348,14 +347,6 @@ function Shell() {
       <Suspense fallback={<PageLoader />}>
         <AgentLandingHero />
         <LandingPage />
-      </Suspense>
-    );
-  }
-
-  if (location.pathname === "/start") {
-    return (
-      <Suspense fallback={<PageLoader />}>
-        <StartPage />
       </Suspense>
     );
   }
