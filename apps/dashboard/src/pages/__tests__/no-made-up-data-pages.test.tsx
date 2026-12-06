@@ -245,6 +245,7 @@ it("G2a: when the queue reply has no pending count, the settlement page says it 
   settlement(ok({ batchEnabled: true, totalValue: "1", autoFlush: true, smartAccountAddress: null }), ok({ epochs: [EPOCH] }));
   await renderPage(<SettlementPage />);
   expect(text()).toContain("Couldn't load the settlement queue");
+  expect(text()).toContain("Couldn't read the settlement queue reply.");
 });
 
 it("G2b: when the queue reply has no total value, the settlement page shows no NaN", async () => {
@@ -252,6 +253,7 @@ it("G2b: when the queue reply has no total value, the settlement page shows no N
   settlement(ok(queue), ok({ epochs: [EPOCH] }));
   await renderPage(<SettlementPage />);
   absent(["NaN"]);
+  expect(text()).toContain("Couldn't read the settlement queue reply.");
 });
 
 it("G2c: when the queue reply has no batchEnabled flag, the settlement page says it couldn't load the queue and shows no Disabled status", async () => {
@@ -260,6 +262,7 @@ it("G2c: when the queue reply has no batchEnabled flag, the settlement page says
   await renderPage(<SettlementPage />);
   expect(text()).toContain("Couldn't load the settlement queue");
   absent(["Disabled"]);
+  expect(text()).toContain("Couldn't read the settlement queue reply.");
 });
 
 it("G8: when an epoch entry has no op count, the settlement page shows no NaN and says it couldn't load the epoch history", async () => {
@@ -268,6 +271,7 @@ it("G8: when an epoch entry has no op count, the settlement page shows no NaN an
   await renderPage(<SettlementPage />);
   absent(["NaN"]);
   expect(text()).toContain("Couldn't load the epoch history");
+  expect(text()).toContain("Couldn't read the epoch history reply.");
 });
 
 it("G8b: when an epoch entry has no batch list, the settlement page says it couldn't load the epoch history and doesn't throw", async () => {
@@ -275,6 +279,7 @@ it("G8b: when an epoch entry has no batch list, the settlement page says it coul
   settlement(ok(QUEUE), ok({ epochs: [epoch] }));
   await renderPage(<SettlementPage />);
   expect(text()).toContain("Couldn't load the epoch history");
+  expect(text()).toContain("Couldn't read the epoch history reply.");
 });
 
 it("G4: when the epoch refresh fails after a read, the settlement page keeps the earlier epochs and says it couldn't refresh them", async () => {
@@ -286,6 +291,31 @@ it("G4: when the epoch refresh fails after a read, the settlement page keeps the
   expect(text()).toContain("Couldn't refresh the epoch history. Showing data from");
   expect(text()).toContain("#9");
   expect(text()).toContain("4 total ops");
+});
+
+it("G2d: when the queue reply's total value is empty or not all digits, or its pending count isn't finite, the settlement page says it couldn't load the queue and shows no NaN, Infinity or $0.00", async () => {
+  const bodies = [
+    JSON.stringify({ ...QUEUE, totalValue: "" }),
+    JSON.stringify({ ...QUEUE, totalValue: "12.5" }),
+    JSON.stringify(QUEUE).replace('"pending":3', '"pending":1e400'),
+  ];
+  for (const body of bodies) {
+    await act(async () => root.unmount());
+    client.clear();
+    root = createRoot(container);
+    settlement(async () => new Response(body, { status: 200 }), ok({ epochs: [EPOCH] }));
+    await renderPage(<SettlementPage />);
+    expect(text()).toContain("Couldn't load the settlement queue");
+    absent(["NaN", "Infinity", "$0.00"]);
+  }
+});
+
+it("G8c: when a later epoch entry has no op count, the settlement page says it couldn't load the epoch history and shows neither entry", async () => {
+  const { totalIntents, ...epoch } = EPOCH;
+  settlement(ok(QUEUE), ok({ epochs: [EPOCH, { ...epoch, epochId: 10 }] }));
+  await renderPage(<SettlementPage />);
+  expect(text()).toContain("Couldn't load the epoch history");
+  absent(["NaN", "#9", "#10"]);
 });
 
 it("MF2a: when the system read returns the gateway's reply without the page's fields, each missing value says Not reported and no fixed claim shows", async () => {
