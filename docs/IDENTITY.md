@@ -35,26 +35,26 @@ Adopted 2026-12-05:
 
 ## Node
 
-pcc-node keeps a kernel id in its configuration, generated in the form kernel-<12 hex digits> when the configuration is created, and registers with the gateway under that id as a row of the shop_kernels table. print-host is configured with a kernel id and a device id.
+pcc-node keeps a kernel id in its configuration, set by the installer or the operator or else generated in the form kernel-<12 hex digits>, and registers with the gateway under that id as a row of the shop_kernels table. print-host is configured with a kernel id and a device id.
 
 Adopted 2026-11-24:
 
-- The link to a machine should be between the operator's agent and the operator's own machine. PCC should only show the parameters needed to run a job; it never controls an operator's machines directly.
+- The link to a machine should be between the operator's agent and the operator's own machine. PCC should only show the parameters needed to run a job, and should never control an operator's machines directly.
 
 Adopted 2026-11-25:
 
-- A node is the edge software on the operator's side that connects the operator's assets to a gateway.
 - pcc-node, onboard-kit and print-host are to be unified into one operator-side edge design.
 
 Adopted 2026-12-05:
 
+- A node is the edge software on the operator's side that connects the operator's assets to a gateway.
 - Keeping the central gateway is an initial implementation decision, not a permanent protocol constraint. Preserve independently controlled nodes, portable records and the possibility of alternative compatible gateways.
 
 ## Device key
 
 For each kernel, the gateway records at most one signer: an Ed25519 public key or a secp256k1 address. It records a kernel's signer only when the registration request carries a proof signed by that key, and only while the kernel has no signer.
 
-A device's principal id is written ed25519:0x<public key>, with the key in lower case.
+A device key's principal id is written ed25519:0x<public key>, with the key in lower case.
 
 Adopted 2026-12-05:
 
@@ -70,7 +70,7 @@ The gateway stores each kind of work a kernel offers as a capability: a row of t
 
 Adopted 2026-11-24:
 
-- Which of the operator's assets performs a capability is chosen on the operator's side, not by PCC.
+- Which of the operator's assets performs a capability should be chosen on the operator's side, not by PCC.
 
 ## Contribution
 
