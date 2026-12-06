@@ -155,7 +155,7 @@ export async function readFundedState(args: { publicClient: PublicClient; prepar
   const prepared = assertPrepared(args.prepared);
   let block: PinnedBlock;
   try {
-    block = await pinBlock(args.publicClient, args.blockHash);
+    block = await pinBlock(args.publicClient, Object.hasOwn(args, "blockHash") ? args.blockHash : undefined);
   } catch (e) {
     return { kind: "unreadable", detail: `could not pin the block: ${describeRevert(e)}`, blockNumber: null, blockHash: null, unitStates: [] };
   }
@@ -267,9 +267,10 @@ export interface ApproveAndFundArgs {
 export async function approveAndFund(args: ApproveAndFundArgs): Promise<FundingResult> {
   const prepared = assertPrepared(args.prepared);
   const { wallet, publicClient } = args;
-  const margin = args.marginSeconds ?? DEFAULT_MARGIN_SECONDS;
+  const margin = (Object.hasOwn(args, "marginSeconds") ? args.marginSeconds : undefined) ?? DEFAULT_MARGIN_SECONDS;
   if (typeof margin !== "bigint" || margin < 0n) throw new TypeError("marginSeconds must be a non-negative bigint");
-  const opts = { confirmations: args.confirmations ?? 1, timeout: args.receiptTimeoutMs ?? 120_000 };
+  const opts = { confirmations: (Object.hasOwn(args, "confirmations") ? args.confirmations : undefined) ?? 1,
+    timeout: (Object.hasOwn(args, "receiptTimeoutMs") ? args.receiptTimeoutMs : undefined) ?? 120_000 };
   const account = wallet.account;
   if (!account) refuse("PAYER_NOT_SIGNER", "the wallet has no account to send with");
   if (!same(account.address, prepared.payer)) refuse("PAYER_NOT_SIGNER", `the wallet is ${account.address}; the policy's payer is ${prepared.payer}`);
@@ -461,9 +462,10 @@ export function classifyEscrowCreation(send: SendResult | undefined, code: Escro
 export async function ensureEscrow(args: EnsureEscrowArgs): Promise<EnsureEscrowResult> {
   const prepared = assertPrepared(args.prepared);
   const { wallet, publicClient } = args;
-  const margin = args.marginSeconds ?? DEFAULT_MARGIN_SECONDS;
+  const margin = (Object.hasOwn(args, "marginSeconds") ? args.marginSeconds : undefined) ?? DEFAULT_MARGIN_SECONDS;
   if (typeof margin !== "bigint" || margin < 0n) throw new TypeError("marginSeconds must be a non-negative bigint");
-  const opts = { confirmations: args.confirmations ?? 1, timeout: args.receiptTimeoutMs ?? 120_000 };
+  const opts = { confirmations: (Object.hasOwn(args, "confirmations") ? args.confirmations : undefined) ?? 1,
+    timeout: (Object.hasOwn(args, "receiptTimeoutMs") ? args.receiptTimeoutMs : undefined) ?? 120_000 };
   const account = wallet.account;
   if (!account) refuse("PAYER_NOT_SIGNER", "the wallet has no account to send with");
   if (!same(account.address, prepared.payer)) refuse("PAYER_NOT_SIGNER", `the wallet is ${account.address}; the policy's payer is ${prepared.payer}`);

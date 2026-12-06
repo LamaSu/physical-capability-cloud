@@ -118,7 +118,7 @@ export async function buildContractRegistrySnapshot(
   registry: CsdRegistry,
   opts?: { registryVersion?: string },
 ): Promise<CapabilityContractRegistrySnapshot> {
-  const registryVersion = opts?.registryVersion ?? DEFAULT_REGISTRY_VERSION;
+  const registryVersion = (opts != null && Object.hasOwn(opts, "registryVersion") ? opts.registryVersion : undefined) ?? DEFAULT_REGISTRY_VERSION;
   const contracts: Record<string, CapabilityContract> = {};
   const seenClass = new Map<string, string>();
 

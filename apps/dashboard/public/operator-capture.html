@@ -242,6 +242,12 @@ main{position:relative;z-index:1;max-width:560px;margin:0 auto;padding:24px 18px
     });
     if (!res.ok) {
       const t = await res.text().catch(()=>"");
+      if (res.status === 409) {
+        let body;
+        try { body = JSON.parse(t); } catch (_) {}
+        if (body && typeof body === "object" && !Array.isArray(body) && body.error === "feature_paused" &&
+            typeof body.message === "string" && body.message.length > 0) throw new Error(body.message);
+      }
       throw new Error("provision_failed: " + res.status + " " + t.slice(0,80));
     }
     const j = await res.json();

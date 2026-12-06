@@ -702,7 +702,11 @@ $("#mRun").onclick=async()=>{
       if(c.path==="/api/assets")ctx.assetId=(j.asset&&j.asset.id)||j.id||ctx.assetId;
       if(c.path==="/api/skills")ctx.skillId=(j.skill&&j.skill.id)||j.id||ctx.skillId;
       markCall(i,r.ok);
-      if(!r.ok&&!c.opt){toast("✕ stopped at "+path+" ("+r.status+")");break;}
+      if(!r.ok){
+        const paused=r.status===409&&j&&typeof j==="object"&&!Array.isArray(j)&&j.error==="feature_paused"&&typeof j.message==="string"&&j.message.length>0;
+        if(paused)toast("✕ "+j.message);
+        if(!c.opt){if(!paused)toast("✕ stopped at "+path+" ("+r.status+")");break;}
+      }
     }catch(err){toast("✕ "+err.message);break;}
     i++;await new Promise(r=>setTimeout(r,250));
   }

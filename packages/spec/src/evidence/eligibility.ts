@@ -73,6 +73,35 @@ function defaultIndex(): ReadonlyMap<string, EvidencePrimitiveDef> {
 }
 
 /**
+ * `value[key]` when it is an own property of `value`; an inherited value reads as
+ * undefined. Null and undefined throw, as a plain read does.
+ */
+function ownValue(value: unknown, key: string): unknown {
+  return Object.hasOwn(value as object, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The elements of a tier's primitives, one at a time. An array's `length` is read
+ * once, each index below it is checked once as an own property, and each element
+ * the array owns is read once, when the loop reaches it. At the first index the
+ * array doesn't own, a TypeError is thrown and no later index is read, so no
+ * prototype can fill a hole. A primitive string yields its characters, as for...of
+ * does. Any other value throws a TypeError before an element is read.
+ */
+function* ownElements(values: unknown): Generator<unknown, void, undefined> {
+  if (typeof values === "string") {
+    yield* values;
+    return;
+  }
+  if (!Array.isArray(values)) throw new TypeError("a tier's primitives is neither an array nor a string");
+  const length = values.length;
+  for (let i = 0; i < length; i++) {
+    if (!Object.hasOwn(values, i)) throw new TypeError(`a tier's primitives has no own element at index ${i}`);
+    yield values[i];
+  }
+}
+
+/**
  * Evaluate one tier's structured `primitives[]` against the rule. `priorIds` is
  * the set of primitive ids present in strictly-lower tiers (for same-or-lower
  * dependency closure).
@@ -86,7 +115,7 @@ function evaluateTier(
 ): TierEligibility {
   const reasons: string[] = [];
   const stubVerifierPrimitives: string[] = [];
-  const refs = tier.primitives ?? [];
+  const refs = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
 
   // Legacy free-text-only tier (no structured primitives[]).
   if (refs.length === 0) {
@@ -100,7 +129,7 @@ function evaluateTier(
 
   // same-or-lower id set for dependency closure.
   const availableIds = new Set(priorIds);
-  for (const ref of refs) availableIds.add(ref.id);
+  for (const ref of ownElements(refs)) availableIds.add(ownValue(ref, "id") as string);
 
   let hasNonDecl = false;
   let hasHumanAttestation = false;
@@ -108,33 +137,34 @@ function evaluateTier(
     ? "blocks ascent above the listable tier-0 floor"
     : `caps the CSD below tier ${k}`;
 
-  for (const ref of refs) {
-    const def = index.get(ref.id);
+  for (const ref of ownElements(refs)) {
+    const id = ownValue(ref, "id") as string;
+    const def = index.get(id);
     if (!def) {
-      reasons.push(`tier${k}: unknown primitive "${ref.id}" — ${capEffect}`);
+      reasons.push(`tier${k}: unknown primitive "${id}" — ${capEffect}`);
       continue;
     }
     if (def.status !== "active") {
       reasons.push(
-        `tier${k}: primitive "${ref.id}" is status:${def.status} — ${capEffect}`,
+        `tier${k}: primitive "${id}" is status:${def.status} — ${capEffect}`,
       );
       continue;
     }
     if (!def.tierSupport.some((t) => t.tier === k)) {
-      reasons.push(`tier${k}: primitive "${ref.id}" does not support tier ${k}`);
+      reasons.push(`tier${k}: primitive "${id}" does not support tier ${k}`);
     }
     if (def.verifierStatus !== "live") {
-      stubVerifierPrimitives.push(ref.id);
+      stubVerifierPrimitives.push(id);
       if (requireVerifier) {
         reasons.push(
-          `tier${k}: primitive "${ref.id}" verifier not implemented (${def.verifierStatus})`,
+          `tier${k}: primitive "${id}" verifier not implemented (${def.verifierStatus})`,
         );
       }
     }
     for (const dep of def.dependsOn ?? []) {
       if (!availableIds.has(dep)) {
         reasons.push(
-          `tier${k}: primitive "${ref.id}" depends on "${dep}" absent from tier ≤ ${k}`,
+          `tier${k}: primitive "${id}" depends on "${dep}" absent from tier ≤ ${k}`,
         );
       }
     }
@@ -160,14 +190,17 @@ function evaluateTier(
  * Compute the tier-eligibility report for a CSD's evidence map.
  *
  * Only needs `url` + `evidence`, so it works on partial CSDs and CSD drafts.
+ * It reads options only as own properties, so an inherited one never counts.
+ * It reads evidence only as own properties, so an inherited value never counts.
  */
 export function computeCsdEligibility(
   csd: Pick<CSD, "url" | "evidence">,
   options: EligibilityOptions = {},
 ): CsdEligibilityReport {
-  const index = options.index ?? defaultIndex();
-  const requireVerifier = options.requireImplementedVerifier ?? false;
-  const evidence = csd.evidence ?? {};
+  const index = (Object.hasOwn(options, "index") ? options.index : undefined) ?? defaultIndex();
+  const requireVerifier =
+    (Object.hasOwn(options, "requireImplementedVerifier") ? options.requireImplementedVerifier : undefined) ?? false;
+  const evidence = (ownValue(csd, "evidence") ?? {}) as NonNullable<CSD["evidence"]>;
 
   const declaredTiers: number[] = [];
   for (const key of Object.keys(evidence)) {
@@ -181,10 +214,11 @@ export function computeCsdEligibility(
   const cumulativeIds = new Set<string>();
   const perTier: TierEligibility[] = [];
   for (let k = 0; k <= 3; k++) {
-    const tier = evidence[`tier${k}`] as CsdEvidenceTier | undefined;
+    const tier = ownValue(evidence, `tier${k}`) as CsdEvidenceTier | undefined;
     if (!tier) continue;
     perTier.push(evaluateTier(k, tier, index, cumulativeIds, requireVerifier));
-    for (const ref of tier.primitives ?? []) cumulativeIds.add(ref.id);
+    const primitives = (ownValue(tier, "primitives") ?? []) as NonNullable<CsdEvidenceTier["primitives"]>;
+    for (const ref of ownElements(primitives)) cumulativeIds.add(ownValue(ref, "id") as string);
   }
 
   // eligibleTier: highest N such that tiers 0..N all exist and are eligible.
