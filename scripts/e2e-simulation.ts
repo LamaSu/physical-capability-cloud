@@ -1,3 +1,4 @@
+import { createLocalStop, createRunGate, initSafetyGateway, CERTIFIED_COMMANDS, acceptRun, RUN_GRANT_TTL_MS } from "@pcc/kernel";
 /**
  * End-to-End Simulation
  *
@@ -178,8 +179,12 @@ async function main() {
 
   log("KERNEL", `Starting job ${jobId} on ${printAssignment.capabilityId}`);
 
-  const runner = new JobRunner(fdm, [power], camera, emitter);
+  const runStop = createLocalStop();
+  const gate = createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS });
+  const runner = new JobRunner(fdm, [power], camera, emitter, { gate });
+  const grant = acceptRun({ jobId, machineId: fdm.id, inputHash: cwm.steps[0].inputs![0].fileHash, requester: "operator", ttlMs: RUN_GRANT_TTL_MS });
   const result = await runner.run({
+    grant,
     jobId,
     stepId: "step_print",
     gcodeHash: cwm.steps[0].inputs![0].fileHash,

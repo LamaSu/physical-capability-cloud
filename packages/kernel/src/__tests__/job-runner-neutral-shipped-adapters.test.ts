@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /** Q14: every shipped machine adapter stays on the legacy command path. */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -92,7 +93,7 @@ describe("neutral commands: shipped adapters remain legacy", () => {
         jobId, stepId: "step", inputHash, inputData, tierLadder: ladder, assuranceTier: 2,
       } as unknown as JobConfig;
       const emitter = new EvidenceEmitter(`kernel-${adapter.id}`);
-      const result = await new JobRunner(adapter, [], null, emitter).run(config);
+      const result = await new JobRunner(adapter, [], null, emitter, { gate: testGate() }).run({ ...config, grant: testGrant(adapter, (config).jobId, (config).inputHash!) });
       expect(result.success).toBe(false);
       expect(execute.mock.calls.map(([command]) => command)).toStrictEqual([
         { type: "load_gcode", payload: { gcodeHash: inputHash, jobId } },
@@ -170,6 +171,7 @@ describe("neutral commands: shipped adapters remain legacy", () => {
       await device.quiesceEvidence();
       expect(evidence).not.toHaveBeenCalled();
       // As in H2: JobRunner sends only the legacy load_gcode.
+      Object.defineProperty(device, "type", { value: "fdm" });
       const execute = vi.spyOn(device, "execute").mockResolvedValue({ success: false, message: "stopped by the test" });
       const inputData = new Uint8Array([1, 3, 5, 7]);
       const inputHash = `sha256:${createHash("sha256").update(inputData).digest("hex")}`;
@@ -177,7 +179,7 @@ describe("neutral commands: shipped adapters remain legacy", () => {
       const config = {
         jobId, stepId: "step", inputHash, inputData, tierLadder: ladder, assuranceTier: 2,
       } as unknown as JobConfig;
-      const result = await new JobRunner(device, [], null, new EvidenceEmitter(`kernel-${device.id}`)).run(config);
+      const result = await new JobRunner(device, [], null, new EvidenceEmitter(`kernel-${device.id}`), { gate: testGate() }).run({ ...config, grant: testGrant(device, (config).jobId, (config).inputHash!) });
       expect(result.success).toBe(false);
       expect(execute.mock.calls.map(([command]) => command)).toStrictEqual([
         { type: "load_gcode", payload: { gcodeHash: inputHash, jobId } },

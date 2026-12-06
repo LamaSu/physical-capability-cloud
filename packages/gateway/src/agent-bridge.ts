@@ -13,6 +13,7 @@ import { MessageBus, PersistentMessageBus } from "@pcc/a2a";
 import type { A2AMessage, Conversation, AgentCard } from "@pcc/a2a";
 import { UserAgent } from "@pcc/agent-user";
 import { BrokerAgent } from "@pcc/agent-broker";
+import { emergencyStopState } from "./routes/device-relay.js";
 import { KernelAgent } from "@pcc/agent-kernel";
 import type { Capability } from "@pcc/spec";
 import { A2AMessageRepository } from "@pcc/store";
@@ -78,6 +79,7 @@ export async function initAgentBridge(): Promise<void> {
     if (demoSurfacesEnabled()) {
       _kernelAgent = new KernelAgent(_bus, {
         kernelId: "kernel-gateway",
+        stop: () => emergencyStopState("kernel-gateway"),
         name: "Gateway Kernel (Brooklyn)",
         location: { lat: 40.6892, lng: -73.9857 },
         capabilities: [defaultCap],

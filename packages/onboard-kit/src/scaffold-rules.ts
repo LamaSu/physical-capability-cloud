@@ -35,6 +35,7 @@ const RESERVED_VARIABLE_NAMES = new Set([
   "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
   "implements", "interface", "let", "package", "private", "protected", "public", "static", "arguments", "eval",
   "EvidenceEmitter", "JobRunner", "capabilities", "console", "evidenceEmitter", "jobRunner", "process",
+  "createLocalStop", "createRunGate", "initSafetyGateway", "runGate", "runStop",
 ]);
 const AGENT_VARIABLE_NAMES = new Set(["KernelAgent", "MessageBus", "bus", "kernelAgent", "profiles"]);
 const WINDOWS_DEVICE_NAMES = new Set([

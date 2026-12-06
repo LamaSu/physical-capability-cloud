@@ -99,6 +99,7 @@ async function run(config: OnboardConfig, mode: string | undefined, { job = fals
             jobId: "job_e2e_1",
             stepId: "step_e2e_1",
             capabilityType: config.capabilities[0].type,
+            gcodeHash: "sha256:" + "ab".repeat(32),
           },
           timestamp: new Date().toISOString(),
         });
@@ -155,7 +156,7 @@ describe("scaffold agent execution", () => {
     expect(result.intent).toMatchObject({
       type: "error",
       code: "job_failed",
-      message: expect.stringContaining("inputHash must be sha256: followed by 64 lowercase hex digits"),
+      message: expect.stringContaining("the prepare path needs input data"),
     });
     noDeviceRequest(result.requests);
   }, 60000);
