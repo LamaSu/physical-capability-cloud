@@ -14,12 +14,14 @@
  *                   excluded. Escrow totals are never summed: an active escrow can hold
  *                   released milestones. Challenge bonds are not milestone money and are
  *                   never read. A decided but unpaid release is reported apart, as an
- *                   upper bound (escrow #3356). A record, not a chain read.
+ *                   upper bound (escrow #3356). Only escrows whose own funding records place them on
+ *                   mainnet count; the rest are counted apart in notMoney, per chain class, never added.
+ *                   A record, not a chain read.
  *
  * "Gateway reachable" is a client fact (this DTO arriving proves it), so it is not a field.
  * The served build commit is on GET /api/health (N5), which the StatusBar already reads.
  */
-import type { ExecutionPhase } from "./job-execution.js";
+import type { EscrowChainClass, ExecutionPhase } from "./job-execution.js";
 
 export const PRODUCT_HOME_SCHEMA_ID = "pcc.product-home/v1" as const;
 
@@ -161,6 +163,7 @@ export interface ProductHomeHeldAmount {
 export interface ProductHomeEscrowHeld {
   state: "read";
   byCurrency: ProductHomeHeldAmount[];
+  notMoney: Array<{ chainClass: Exclude<EscrowChainClass, "mainnet">; escrows: number; milestones: number }>;
   /**
    * RELEASE_ALLOCATED milestones: the release is decided and the payout is outstanding. Each
    * amount is an UPPER BOUND on what the unit still holds (a partly paid allocation holds

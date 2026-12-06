@@ -621,7 +621,7 @@ it("MC5c: fundingPrepares has one bounded production writer", () => {
   const names = files.filter(p => /\bfundingPrepares\b|\bfunding_prepares\b/.test(readFileSync(p, "utf8")));
   expect(names.map(p => relative(root, p)).sort()).toEqual([
     "packages/db/src/migrate.ts", "packages/db/src/migrations/0007_buyer_funding.sql", "packages/db/src/schema/buyer-funding.ts",
-    "packages/gateway/src/readmodels/funding-status.ts", "packages/gateway/src/readmodels/recorded-deployment.ts",
+    "packages/gateway/src/readmodels/escrow-chain.ts", "packages/gateway/src/readmodels/funding-status.ts", "packages/gateway/src/readmodels/recorded-deployment.ts",
     "packages/gateway/src/services/buyer-funding-sweep.ts", "packages/gateway/src/services/buyer-funding-verifier.ts",
     "packages/gateway/src/services/paid-scope-activation-terms.ts", "packages/gateway/src/services/buyer-funding-prepare.ts",
     "packages/gateway/src/services/funding-prepare-ttl.ts",

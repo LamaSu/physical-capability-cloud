@@ -40,7 +40,7 @@ const escrow = (over: Record<string, unknown> = {}) => ({
 });
 const milestone = (over: Record<string, unknown> = {}) => ({ id: "ms-x", stepId: "step-x", amount: "12.50", status: "funded", ...over });
 const linked = (e = escrow(), ms: unknown[] = [milestone()]): SettlementSource => ({
-  link: "linked", basis: "negotiation_session_escrow_address", matches: ["negotiation_session_escrow_address"], escrow: e as any, milestones: ms as any,
+  link: "linked", chain: { chainId: 8453, chainClass: "mainnet", basis: "funding_record" }, basis: "negotiation_session_escrow_address", matches: ["negotiation_session_escrow_address"], escrow: e as any, milestones: ms as any,
 });
 const kj = (j: JobRow, s: SettlementSource | null = { link: "not_linked" }): KernelJobSource => ({
   job: j,
