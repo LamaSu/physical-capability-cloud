@@ -183,6 +183,7 @@ it("LD1: while both settlement reads are pending, the settlement page shows no q
   await renderPage(<SettlementPage />, false);
   await pause(50);
   absent(["$", "ops", "Unavailable", "Couldn't load", "No epochs yet", ...MOCK_SIGNS]);
+  expect(text()).not.toMatch(/\d/);
 });
 
 it("PC1: with a queue and one epoch in the replies, the settlement page shows their figures and the epoch's row", async () => {
@@ -219,6 +220,74 @@ it("ST2: when the queue refresh after a flush fails, the settlement page keeps t
   absent(["Couldn't load the settlement queue", ...MOCK_SIGNS]);
 });
 
+it("G1: when the queue refresh after a flush answers 200 without its fields, the settlement page dates the earlier figures by the earlier read", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-06T09:00:00.000Z"));
+  let reads = 0;
+  settlement(() => ++reads === 1 ? ok(QUEUE)() : ok({})(), ok({ epochs: [EPOCH] }), ok({}));
+  await renderPage(<SettlementPage />);
+  vi.setSystemTime(new Date("2026-12-06T09:05:00.000Z"));
+  await click("Flush 3 ops");
+  expect(text()).toContain(`Showing data from ${new Date("2026-12-06T09:00:00.000Z").toLocaleTimeString()}`);
+});
+
+it("G9a: when the query cache is cleared while the settlement page is open, the page shows no earlier queue figure while the new read is pending", async () => {
+  let reads = 0;
+  settlement(() => ++reads === 1 ? ok(QUEUE)() : new Promise(() => {}), ok({ epochs: [EPOCH] }));
+  await renderPage(<SettlementPage />);
+  await act(async () => { client.clear(); });
+  await renderPage(<SettlementPage />, false);
+  await pause(50);
+  absent(["$12.50"]);
+});
+
+it("G2a: when the queue reply has no pending count, the settlement page says it couldn't load the queue and doesn't throw", async () => {
+  settlement(ok({ batchEnabled: true, totalValue: "1", autoFlush: true, smartAccountAddress: null }), ok({ epochs: [EPOCH] }));
+  await renderPage(<SettlementPage />);
+  expect(text()).toContain("Couldn't load the settlement queue");
+});
+
+it("G2b: when the queue reply has no total value, the settlement page shows no NaN", async () => {
+  const { totalValue, ...queue } = QUEUE;
+  settlement(ok(queue), ok({ epochs: [EPOCH] }));
+  await renderPage(<SettlementPage />);
+  absent(["NaN"]);
+});
+
+it("G2c: when the queue reply has no batchEnabled flag, the settlement page says it couldn't load the queue and shows no Disabled status", async () => {
+  const { batchEnabled, ...queue } = QUEUE;
+  settlement(ok(queue), ok({ epochs: [EPOCH] }));
+  await renderPage(<SettlementPage />);
+  expect(text()).toContain("Couldn't load the settlement queue");
+  absent(["Disabled"]);
+});
+
+it("G8: when an epoch entry has no op count, the settlement page shows no NaN and says it couldn't load the epoch history", async () => {
+  const { totalIntents, ...epoch } = EPOCH;
+  settlement(ok(QUEUE), ok({ epochs: [epoch] }));
+  await renderPage(<SettlementPage />);
+  absent(["NaN"]);
+  expect(text()).toContain("Couldn't load the epoch history");
+});
+
+it("G8b: when an epoch entry has no batch list, the settlement page says it couldn't load the epoch history and doesn't throw", async () => {
+  const { batches, ...epoch } = EPOCH;
+  settlement(ok(QUEUE), ok({ epochs: [epoch] }));
+  await renderPage(<SettlementPage />);
+  expect(text()).toContain("Couldn't load the epoch history");
+});
+
+it("G4: when the epoch refresh fails after a read, the settlement page keeps the earlier epochs and says it couldn't refresh them", async () => {
+  let reads = 0;
+  settlement(ok(QUEUE), () => ++reads === 1 ? ok({ epochs: [EPOCH] })() : failed());
+  await renderPage(<SettlementPage />);
+  await act(async () => { await client.refetchQueries({ queryKey: ["settlementEpochs"] }); });
+  await idle();
+  expect(text()).toContain("Couldn't refresh the epoch history. Showing data from");
+  expect(text()).toContain("#9");
+  expect(text()).toContain("4 total ops");
+});
+
 it("MF2a: when the system read returns the gateway's reply without the page's fields, each missing value says Not reported and no fixed claim shows", async () => {
   fetchRoutes({ "GET /api/telemetry/system": ok(REAL_BODY) });
   await renderPage(<SystemDashboardPage />);
@@ -230,7 +299,7 @@ it("MF2a: when the system read returns the gateway's reply without the page's fi
   expect(text(panel("Sponsor Integrations")).split("Not reported")).toHaveLength(2);
   expect(text(metric("Escrow Activity", "Contract Type"))).toContain("Not reported");
   expect(text(metric("NEAR Intents", "Solver"))).toContain("Not reported");
-  absent(["0 Active", "0 Total", "Couldn't load the system overview", ...CLAIMS, ...FALLBACK_SIGNS]);
+  absent(["0 Active", "0 Total", "0 Ops", "Couldn't load the system overview", ...CLAIMS, ...FALLBACK_SIGNS]);
 });
 
 it("MF2b: when the system read answers 403 or 500 or the fetch fails, the system page says it couldn't load the overview and shows no card", async () => {

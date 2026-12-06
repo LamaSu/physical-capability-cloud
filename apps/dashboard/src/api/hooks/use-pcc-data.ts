@@ -393,7 +393,15 @@ export function useConversations() {
 export function useSettlementStatus() {
   return useQuery({
     queryKey: ["settlementStatus"],
-    queryFn: () => api.getSettlementStatus(),
+    queryFn: async () => {
+      const res = await api.getSettlementStatus();
+      if (typeof res?.batchEnabled !== "boolean" ||
+        typeof res?.pending !== "number" || !Number.isFinite(res.pending) ||
+        typeof res?.totalValue !== "string" || res.totalValue.length === 0 || /\D/.test(res.totalValue)) {
+        throw new Error("Couldn't read the settlement queue reply.");
+      }
+      return res;
+    },
     retry: 1,
     staleTime: 5_000,
   });
@@ -404,7 +412,10 @@ export function useSettlementEpochs() {
     queryKey: ["settlementEpochs"],
     queryFn: async () => {
       const res = await api.getSettlementEpochs();
-      if (!Array.isArray(res?.epochs)) throw new Error("Couldn't read the epoch history reply.");
+      if (!Array.isArray(res?.epochs) ||
+        !res.epochs.every((epoch) => isRecord(epoch) && typeof epoch.totalIntents === "number" && Array.isArray(epoch.batches))) {
+        throw new Error("Couldn't read the epoch history reply.");
+      }
       return res.epochs;
     },
     retry: 1,

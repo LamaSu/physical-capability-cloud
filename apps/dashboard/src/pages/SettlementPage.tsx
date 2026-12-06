@@ -13,15 +13,6 @@ import { UnavailableState, StaleNotice } from "../components/ReadState.js";
 
 // ── Types ───────────────────────────────────────────────────────
 
-interface QueueStatus {
-  batchEnabled: boolean;
-  pending: number;
-  totalValue: string;
-  oldestAge: number;
-  autoFlush: boolean;
-  smartAccountAddress: string | null;
-}
-
 interface BatchDetail {
   userOpHash: string;
   operationCount: number;
@@ -44,13 +35,8 @@ export function SettlementPage() {
   const setPageMeta = useUIStore((s) => s.setPageMeta);
   const statusQuery = useSettlementStatus();
   const epochsQuery = useSettlementEpochs();
-  const earlierStatus = React.useRef<QueueStatus | undefined>(undefined);
-  const validStatus = typeof statusQuery.data?.batchEnabled === "boolean";
-  if (validStatus) earlierStatus.current = statusQuery.data;
-  const status = validStatus ? statusQuery.data : earlierStatus.current;
-  const statusError = statusQuery.error ?? (statusQuery.isSuccess && !validStatus
-    ? new Error("Couldn't read the settlement queue reply.")
-    : null);
+  const status = statusQuery.data;
+  const statusError = statusQuery.error;
   const epochs = epochsQuery.data as EpochSummary[] | undefined;
   const [flushing, setFlushing] = React.useState(false);
   const [flushNotice, setFlushNotice] = React.useState<string | null>(null);
