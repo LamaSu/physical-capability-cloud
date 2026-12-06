@@ -315,6 +315,20 @@ describe("real-store loaders", () => {
     expect(all).toEqual(view(8453, "mainnet", "prepare_row"));
     expect(chain.resolveEscrowChain(copied, chain.buildEscrowChainIndex(partial))).toEqual(all);
   });
+  it("L2c reads the last job id of a full chunk", () => {
+    const copied = copyMainnet("chunk-last", "job-499");
+    const session = db().select().from(schema.negotiationSessions).where(eq(schema.negotiationSessions.id, "session-chunk-last")).get()!;
+    db().delete(schema.negotiationSessions).where(eq(schema.negotiationSessions.id, session.id)).run();
+    for (let i = 0; i <= 500; i++) {
+      db().insert(schema.negotiationSessions).values({ ...session, id: `chunk-last-session-${i}`, jobId: `job-${String(i).padStart(3, "0")}` }).run();
+    }
+    const all = chain.resolveEscrowChain(copied, chain.buildEscrowChainIndex(chain.readAllEscrowChainEvidence(db())));
+    const partial = chain.readEscrowChainEvidenceFor(db(), copied);
+    expect(partial.sessions).toHaveLength(501);
+    expect(partial.prepares).toEqual([{ jobId: "job-499", chainId: 8453, escrow: copied.contractAddress }]);
+    expect(all).toEqual(view(8453, "mainnet", "prepare_row"));
+    expect(chain.resolveEscrowChain(copied, chain.buildEscrowChainIndex(partial))).toEqual(all);
+  });
   it("H5 funded route testnet is counted apart while its mainnet copy is summed", async () => {
     vi.stubEnv("PCC_NETWORK", "base");
     const testnet = row();
@@ -335,20 +349,26 @@ describe("real-store loaders", () => {
     expect(read).toHaveBeenCalledOnce();
     expect(dto.escrowHeld).toEqual({ state: "unavailable", reason: expect.stringMatching(/could not be read/) });
   });
-  it("H7b a real all-evidence store read failure makes escrowHeld unavailable with a reason", async () => {
+  it.each(["negotiationSessions", "fundingPrepares", "escrowFunding"] as const)("H7b a real all-evidence %s read failure makes escrowHeld unavailable with a reason", async (tableName) => {
     const error = new Error("evidence unavailable");
+    const originalRead = chain.readAllEscrowChainEvidence;
+    let reading = false;
     const store = db();
     const select = store.select.bind(store);
     vi.spyOn(store, "select").mockImplementation((fields) => {
       const query = select(fields);
       const from = query.from.bind(query);
       vi.spyOn(query, "from").mockImplementation((table) => {
-        if (table === schema.escrowFunding) throw error;
+        if (reading && table === schema[tableName]) throw error;
         return from(table);
       });
       return query;
     });
-    const read = vi.spyOn(chain, "readAllEscrowChainEvidence");
+    const read = vi.spyOn(chain, "readAllEscrowChainEvidence").mockImplementation((...args) => {
+      reading = true;
+      try { return originalRead(...args); }
+      finally { reading = false; }
+    });
     const dto = await home();
     expect(read).toHaveBeenCalledOnce();
     expect(read.mock.results).toContainEqual({ type: "throw", value: error });
@@ -396,21 +416,27 @@ describe("real-store loaders", () => {
     expect(onReadError).toHaveBeenCalledWith("settlement", expect.objectContaining({ message: "evidence unavailable" }));
     expect(buildJobExecutionDTO(src, AS_OF).settlement).toMatchObject({ link: "unavailable", record: null, error: { code: "source_read_failed", message: expect.stringMatching(/settlement store could not be read/) } });
   });
-  it("X3b a real execution evidence store read failure remains a failed read with a reason", () => {
+  it.each(["negotiationSessions", "fundingPrepares", "escrowFunding"] as const)("X3b a real execution evidence %s read failure remains a failed read with a reason", (tableName) => {
     const onReadError = vi.fn();
     const error = new Error("evidence unavailable");
+    const originalRead = chain.readEscrowChainEvidenceFor;
+    let reading = false;
     const store = db();
     const select = store.select.bind(store);
     vi.spyOn(store, "select").mockImplementation((fields) => {
       const query = select(fields);
       const from = query.from.bind(query);
       vi.spyOn(query, "from").mockImplementation((table) => {
-        if (table === schema.escrowFunding) throw error;
+        if (reading && table === schema[tableName]) throw error;
         return from(table);
       });
       return query;
     });
-    const read = vi.spyOn(chain, "readEscrowChainEvidenceFor");
+    const read = vi.spyOn(chain, "readEscrowChainEvidenceFor").mockImplementation((...args) => {
+      reading = true;
+      try { return originalRead(...args); }
+      finally { reading = false; }
+    });
     const src = loadJobExecutionSources(getRepos().jobs.findById(seeded.jobId)! as JobRow, getRepos(), db(), { onReadError });
     expect(read).toHaveBeenCalled();
     expect(read.mock.results).toContainEqual({ type: "throw", value: error });
