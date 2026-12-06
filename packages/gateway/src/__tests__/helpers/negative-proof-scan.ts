@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, posix } from "node:path";
 import ts from "typescript";
 
 export const WRITE_METHODS = ["writeContract", "sendTransaction", "sendRawTransaction", "signTransaction", "prepareTransactionRequest", "deployContract", "encodeDeployData", "sendUserOp", "sendUserOperation", "sendCalls", "writeContracts", "writeContractSync", "sendTransactionSync", "sendRawTransactionSync", "sendCallsSync", "signAuthorization"] as const;
@@ -702,3 +702,143 @@ export function scanRuntimeSolcDependencies(root: string, files: string[]): Find
   return findings;
 }
 export function formatFindings(findings: Finding[]): string { return findings.map(f => `${f.rule} ${f.file}${f.line ? `:${f.line}` : ""} [${f.enclosing}] ${f.expression}${f.detail ? `\n  ${f.detail}` : ""}`).join("\n"); }
+
+
+export const VNEXT_FUNDING_SCOPE = ["packages/**", "apps/**", "scripts/**"];
+export const VNEXT_FUNDING_HOME = "packages/contracts/ts/vnext/";
+export const VNEXT_FUNDING_NAMES = [
+  "preflightVNextPlanJobFunding", "preflightVNextFunding", "resolveVNextBondExpectations", "checkVNextBond", "encodeFundCalldata",
+];
+export interface VNextFundingRecord { file: string; enclosing: string; kind: "encoding" | "reference" | "module"; name: string; count: number }
+export interface VNextFundingEntry extends VNextFundingRecord { why: string }
+export interface VNextFundingAllowlist { scope: string[]; home: string; names: string[]; entries: VNextFundingEntry[] }
+
+function isVNextFundingSource(file: string): boolean {
+  return /^(?:packages|apps|scripts)\//.test(file) && /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/.test(file)
+    && !file.endsWith(".d.ts") && !isTestPath(file);
+}
+function fundingName(expression: ts.Expression | undefined, at: ts.Node, follow = true): boolean {
+  if (!expression) return false;
+  expression = unwrap(expression);
+  if (literalName(expression)?.split("|").includes("fund")) return true;
+  if (ts.isConditionalExpression(expression)) {
+    return fundingName(expression.whenTrue, at, follow) || fundingName(expression.whenFalse, at, follow);
+  }
+  return follow && ts.isIdentifier(expression) && resolveBinding(expression.text, at).some(value =>
+    fundingName(value.expression, value.declaration ?? at, false));
+}
+function fundingModule(target: string, file: string): boolean {
+  return (target.startsWith("@pcc/contracts/") && target.includes("vnext"))
+    || (target.startsWith(".") && posix.normalize(posix.join(posix.dirname(file), target)).startsWith(VNEXT_FUNDING_HOME));
+}
+function ownDeclarationName(node: ts.Identifier): boolean {
+  const p = node.parent;
+  return (ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isVariableDeclaration(p)
+    || ts.isClassDeclaration(p) || ts.isClassExpression(p) || ts.isParameter(p) || ts.isMethodDeclaration(p)
+    || ts.isPropertyDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)
+    || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p) || ts.isTypeParameterDeclaration(p)
+    || ts.isEnumDeclaration(p)) && p.name === node;
+}
+function fundingIdentity(r: Pick<VNextFundingRecord, "file" | "enclosing" | "kind" | "name">): string {
+  return JSON.stringify([r.file, r.enclosing, r.kind, r.name]);
+}
+
+/** Enumerate fund encodings, guarded references and opaque SDK module access as a multiset. */
+export function scanVNextFunding(root: string, files: string[]): VNextFundingRecord[] {
+  const records: VNextFundingRecord[] = [];
+  for (const file of files.filter(isVNextFundingSource)) {
+    const text = readFileSync(join(root, file), "utf8");
+    if (!/fund|vnext/i.test(text)) continue;
+    const home = file.startsWith(VNEXT_FUNDING_HOME);
+    const add = (node: ts.Node, kind: VNextFundingRecord["kind"], name: string) => {
+      records.push({ file, enclosing: enclosingName(node), kind, name, count: 1 });
+    };
+    const walk = (node: ts.Node): void => {
+      if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
+        if (!(file === VNEXT_FUNDING_HOME + "index.ts" && ts.isExportSpecifier(node))) {
+          for (const name of new Set([node.propertyName?.text, node.name.text])) {
+            if (name && VNEXT_FUNDING_NAMES.includes(name)) add(node, "reference", name);
+          }
+        }
+        return;
+      }
+      if (ts.isBindingElement(node)) {
+        const name = node.propertyName ? staticPropertyName(node.propertyName) : ts.isIdentifier(node.name) ? node.name.text : undefined;
+        if (name && VNEXT_FUNDING_NAMES.includes(name)) add(node, "reference", name);
+        // A binding's local name is a declaration; its property name was counted above.
+        if (node.initializer) walk(node.initializer);
+        if (!ts.isIdentifier(node.name)) ts.forEachChild(node.name, walk);
+        return;
+      }
+      if (ts.isIdentifier(node) && VNEXT_FUNDING_NAMES.includes(node.text) && !ownDeclarationName(node)) add(node, "reference", node.text);
+      if (ts.isStringLiteralLike(node) && VNEXT_FUNDING_NAMES.includes(node.text)) {
+        const p = node.parent;
+        if ((ts.isElementAccessExpression(p) && p.argumentExpression === node)
+          || ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p)) && p.name === node)) add(node, "reference", node.text);
+      }
+      if (!home) {
+        const target = moduleImport(node);
+        if (target && fundingModule(target, file) && (
+          (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamespaceImport(node.importClause.namedBindings))
+          || (ts.isExportDeclaration(node) && !node.exportClause)
+          || ts.isCallExpression(node) || ts.isImportEqualsDeclaration(node)
+        )) add(node, "module", target);
+      }
+      if (ts.isObjectLiteralExpression(node) && fundingName(property(node, "functionName"), node)) {
+        const args = property(node, "args");
+        const empty = args && ts.isArrayLiteralExpression(unwrap(args)) && (unwrap(args) as ts.ArrayLiteralExpression).elements.length === 0;
+        if (!empty || node.properties.some(ts.isSpreadAssignment)) add(node, "encoding", "fund");
+      }
+      if (ts.isCallExpression(node)) {
+        const name = calleeName(node.expression);
+        if (["encodeFunctionData", "encodeFunctionCall", "getFunction"].includes(name ?? "") && fundingName(node.arguments[0], node)) add(node, "encoding", "fund");
+        const callee = unwrap(node.expression);
+        if (name === "fund" && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+          const owner = calleeName(callee.expression);
+          if (node.arguments.length >= 2 || ["write", "simulate", "estimateGas"].includes(owner ?? "")) add(node, "encoding", "fund");
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(parseSource(file, text));
+  }
+  const merged = new Map<string, VNextFundingRecord>();
+  for (const record of records) {
+    const identity = fundingIdentity(record), previous = merged.get(identity);
+    if (previous) previous.count++;
+    else merged.set(identity, record);
+  }
+  return [...merged.values()].sort((a, b) => fundingIdentity(a).localeCompare(fundingIdentity(b)));
+}
+
+export function compareVNextFunding(records: VNextFundingRecord[], section: unknown): Finding[] {
+  const findings: Finding[] = [];
+  const report = (rule: string, r: Partial<VNextFundingRecord>, detail: string) => findings.push({
+    rule, file: r.file ?? "<vnextFunding>", enclosing: r.enclosing ?? "<module>", expression: `${r.kind ?? "section"}: ${r.name ?? "vnextFunding"}`, detail,
+  });
+  const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const keys = (v: Record<string, unknown>, expected: string[]) => Object.keys(v).sort().join("|") === [...expected].sort().join("|");
+  if (!object(section) || !keys(section, ["scope", "home", "names", "entries"]) || !Array.isArray(section.entries)) {
+    report("E5-R3", {}, "invalid section shape");
+    return findings;
+  }
+  if (JSON.stringify(section.scope) !== JSON.stringify(VNEXT_FUNDING_SCOPE) || section.home !== VNEXT_FUNDING_HOME
+    || JSON.stringify(section.names) !== JSON.stringify(VNEXT_FUNDING_NAMES)) report("E5-R3", {}, "scope, home and names must be exact");
+  const entries: VNextFundingEntry[] = [];
+  for (const entry of section.entries) {
+    if (!object(entry) || !keys(entry, ["file", "enclosing", "kind", "name", "count", "why"])
+      || !["file", "enclosing", "name", "why"].every(key => typeof entry[key] === "string" && (entry[key] as string).trim().length > 0)
+      || !["encoding", "reference", "module"].includes(entry.kind as string)
+      || !Number.isSafeInteger(entry.count) || (entry.count as number) < 1) {
+      report("E5-R3", {}, "invalid entry shape");
+    } else entries.push(entry as unknown as VNextFundingEntry);
+  }
+  for (const record of records) {
+    const count = entries.filter(entry => fundingIdentity(entry) === fundingIdentity(record)).reduce((n, e) => n + e.count, 0);
+    if (count !== record.count) report("E5-R1", record, `scanned ${record.count}, listed ${count}`);
+  }
+  for (const entry of entries) {
+    if (!records.some(record => fundingIdentity(record) === fundingIdentity(entry))) report("E5-R2", entry, "listed site is absent");
+  }
+  return findings;
+}

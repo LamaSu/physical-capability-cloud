@@ -79,6 +79,9 @@ export function resolveVNextBondExpectations(p: {
   policies: Readonly<Record<string, CompiledVNextPolicy>>;
   jobId: string;
 }): VNextBondResolution {
+  if (p.plan.jobs.filter((j) => j.jobId === p.jobId).length !== 1) {
+    return { ok: false, reason: `job not in plan: ${p.jobId}` };
+  }
   if (!p.plan.bonds) return { ok: true, expected: [] };
   try {
     const resolve = (nodeId: string): VNextBondCovered => {
