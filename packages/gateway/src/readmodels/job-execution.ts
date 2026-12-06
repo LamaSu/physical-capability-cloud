@@ -35,6 +35,7 @@ import {
   isTerminalExecutionPhase,
   normalizeJobRowStatus,
   normalizeMoneyStatus,
+  type EscrowChainView,
   type CaptureCheckSummary,
   type CaptureCheckVerdict,
   type EvidenceAxis,
@@ -53,6 +54,8 @@ import {
 } from "@pcc/spec";
 import { timingSafeEqual } from "node:crypto";
 import { schema, eq, and, or, sql } from "@pcc/store";
+
+import { UNKNOWN_CHAIN, buildEscrowChainIndex, readEscrowChainEvidenceFor, resolveEscrowChain } from "./escrow-chain.js";
 
 // ── Source shapes (structural; the builder never touches the DB) ─────────────
 
@@ -122,6 +125,7 @@ export type SettlementSource =
       matches: SettlementLinkBasis[];
       escrow: EscrowRow;
       milestones: MilestoneRow[];
+      chain?: EscrowChainView;
       /**
        * How many jobs could claim a milestone for THIS job's step in `escrow`, this job
        * included: jobs with the escrow's CWM and this step, and jobs whose negotiation session
@@ -129,6 +133,12 @@ export type SettlementSource =
        */
       stepClaimants: number;
     };
+
+/** Attach chain evidence inside the caller's settlement read wrapper. */
+export function withEscrowChain(source: SettlementSource, db: JobExecutionDb): SettlementSource {
+  if (source.link !== "linked") return source;
+  return { ...source, chain: resolveEscrowChain(source.escrow, buildEscrowChainIndex(readEscrowChainEvidenceFor(db, source.escrow))) };
+}
 
 /** One source read: the value, or the fact that the read failed. */
 export type SourceRead<T> = { ok: true; value: T } | { ok: false };
@@ -442,6 +452,7 @@ function buildSettlement(job: JobRow, read: SourceRead<SettlementSource>): Settl
     escrowId: escrow.id,
     contractAddress: escrow.contractAddress,
     contractVersion: nonEmpty(escrow.version),
+    chain: s.chain ?? UNKNOWN_CHAIN,
     simulated,
     escrow: moneyView(escrow.status, "escrow_record"),
     milestoneMatch,
@@ -596,7 +607,7 @@ export function loadJobExecutionSources(
       }));
     }),
     captureVerdicts: attempt("capture_verdicts", () => repos.evidence.findCaptureVerdictsByJob(job.id) as CaptureVerdictRow[]),
-    settlement: attempt("settlement", () => resolveSettlement(job, repos, db)),
+    settlement: attempt("settlement", () => withEscrowChain(resolveSettlement(job, repos, db), db)),
   };
 }
 

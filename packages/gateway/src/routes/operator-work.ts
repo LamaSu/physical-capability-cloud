@@ -4,7 +4,7 @@
  *   GET /api/operator/work    OperatorWorkDTO: the caller's work across job offers, kernel
  *                             jobs and approvals, every field server-assigned
  *   GET /api/operator/income  OperatorIncomeDTO: what the escrow records show for the
- *                             caller's kernel jobs; totals sum every row across all pages
+ *                             caller's kernel jobs; totals sum every mainnet row across all pages
  *
  * Both are scoped to the caller's kernels: kernels whose recorded operatorAddress is the
  * caller's PROVEN wallet (SIWE: WP-A's req.provenWallet), compared as addresses. An API

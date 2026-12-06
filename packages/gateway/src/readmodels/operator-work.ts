@@ -43,6 +43,7 @@ import {
   MILESTONE_WORDS,
   buildSettlementAxis,
   resolveSettlement,
+  withEscrowChain,
   type JobExecutionDb,
   type JobExecutionRepos,
   type JobRow,
@@ -179,7 +180,7 @@ export function loadOperatorWorkSources(
     kernelIds.flatMap((id) => repos.jobs.findByKernel(id, opts.tenant) as JobRow[]).map((job): KernelJobSource => {
       const settlement = buildSettlementAxis(
         job,
-        attempt(`settlement:${job.id}`, () => resolveSettlement(job, repos, db)),
+        attempt(`settlement:${job.id}`, () => withEscrowChain(resolveSettlement(job, repos, db), db)),
       );
       // A linked record's money can be contested by a dispute on this job's milestone: read them.
       // A linked record without an escrow id cannot be checked, so it reads as a failed read.
@@ -248,6 +249,7 @@ const NO_PAY: OperatorWorkPay = Object.freeze({
   unit: null,
   funding: "unknown",
   fundingRef: null,
+  chainClass: null,
   basis: null,
 }) as OperatorWorkPay;
 
@@ -366,6 +368,7 @@ export function kernelJobPay(s: SettlementAxis, contest: FundingContest): Operat
     unit: null,
     funding: s.record.simulated ? "simulated" : recordFunding(s, contest),
     fundingRef: s.record.escrowId,
+    chainClass: s.record.simulated ? null : s.record.chain?.chainClass ?? "unknown",
     basis: "escrow_milestone_record",
   };
 }
@@ -387,6 +390,7 @@ export function offerPay(offer: JobOffer): OperatorWorkPay {
     unit: nonEmpty(p?.unit),
     funding: amount == null ? "unknown" : "declared_unfunded",
     fundingRef: null,
+    chainClass: null,
     basis: amount == null ? null : "job_offer_pricing",
   };
 }
@@ -741,6 +745,7 @@ export function buildOperatorIncomeDTO(
         amountBaseUnits: pay.amountBaseUnits,
         currency: pay.currency,
         decimals: pay.decimals,
+        chainClass: pay.chainClass,
         moneyStatus: settlement.record?.milestone?.status ?? null,
         payout: settlement.payout,
         simulated: settlement.record?.simulated === true,
@@ -754,10 +759,20 @@ export function buildOperatorIncomeDTO(
   // A stable order, so pages do not overlap or skip while the rows are unchanged.
   rows.sort((a, b) => (a.workRef < b.workRef ? -1 : a.workRef > b.workRef ? 1 : 0));
   const totals = new Map<string, OperatorIncomeTotal & { sum: bigint }>();
+  const notMoney = new Map<string, OperatorIncomeDTO["notMoneyTotals"][number]>();
+  const reasons = ["simulated", "testnet", "local", "unknown"] as const;
   let uncountedRows = 0;
   for (const r of rows) {
     if (r.amountBaseUnits == null || r.currency == null || r.decimals == null) {
       uncountedRows++;
+      continue;
+    }
+    const reason = r.simulated ? "simulated" : r.chainClass !== "mainnet" ? r.chainClass ?? "unknown" : null;
+    if (reason !== null) {
+      const key = `${reason}|${r.payout}`;
+      const entry = notMoney.get(key) ?? { reason, status: r.payout, rows: 0 };
+      entry.rows++;
+      notMoney.set(key, entry);
       continue;
     }
     const currency = r.currency.trim().toUpperCase();
@@ -783,6 +798,8 @@ export function buildOperatorIncomeDTO(
     nextOffset: shown.nextOffset,
     snapshot: shown.snapshot,
     totalsByStatus,
+    notMoneyTotals: [...notMoney.values()].sort((a, b) => reasons.indexOf(a.reason) - reasons.indexOf(b.reason)
+      || (a.status < b.status ? -1 : a.status > b.status ? 1 : 0)),
     uncountedRows,
     historyAvailable: false,
     reasonIfNot: INCOME_HISTORY_REASON,
