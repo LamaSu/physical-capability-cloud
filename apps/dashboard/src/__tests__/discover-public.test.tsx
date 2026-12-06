@@ -25,6 +25,7 @@ vi.mock("@pcc/ui", async (importOriginal) => ({
 }));
 
 import { App } from "../App.js";
+import { PCC_BETA_STATUS } from "../lib/positioning.js";
 import { adoptApiKey, useAuthStore } from "../stores/auth-store.js";
 import { useUIStore, type InterfaceMode } from "../stores/ui-store.js";
 
@@ -41,8 +42,13 @@ const CAP = {
   description: "Prints small brackets", queueDepth: 0,
   location: { lat: 12.3456, lng: 65.4321 }, locationPrecision: "approximate", locationCell: "tdr1w",
 };
+const TEAM_TEST_RECORDS = [
+  { ...CAP, id: "team-test-c1", name: "Team test record: bracket printing", description: "Synthetic machine capability description" },
+  { ...CAP, id: "team-test-c2", name: "Team test record: human work", type: "human-work", description: "Synthetic human work description" },
+];
 const modes: InterfaceMode[] = ["spatial", "agent", "dashboard"];
 type RecordedRequest = { method: string; pathname: string; search: string; authorization: boolean };
+let capabilityRecords: typeof CAP[];
 let requests: RecordedRequest[];
 let root: Root;
 let container: HTMLDivElement;
@@ -71,6 +77,7 @@ beforeEach(() => {
   useAuthStore.setState({ isAuthenticated: false, sessionToken: null });
   useUIStore.setState(useUIStore.getInitialState());
   requests = [];
+  capabilityRecords = [CAP];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const request = input instanceof Request ? input : null;
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, window.location.origin);
@@ -78,7 +85,7 @@ beforeEach(() => {
     requests.push({ method, pathname: url.pathname, search: url.search, authorization: new Headers(init.headers ?? request?.headers).has("authorization") });
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
     if (method === "GET") {
-      if (url.pathname === "/api/capabilities") return json({ items: [CAP], total: 1, offset: 0, limit: 200, hasMore: false });
+      if (url.pathname === "/api/capabilities") return json({ items: capabilityRecords, total: capabilityRecords.length, offset: 0, limit: 200, hasMore: false });
       if (url.pathname === "/api/kernels") return json({ kernels: [KERNEL] });
       if (url.pathname === "/api/auth/me") return json({ error: "session_required" }, 401);
     }
@@ -116,12 +123,13 @@ function marker(name: string) {
 async function expectDiscover() {
   await vi.waitFor(() => {
     expect(container.textContent).toContain("Bracket Printing");
-    expect(container.textContent).toContain("at North Shop · online");
+    expect(container.textContent).toContain("at North Shop");
   });
   expect(container.querySelector("aside")).not.toBeNull();
   expect(container.querySelector("main")).not.toBeNull();
+  expect(container.querySelector("main")!.textContent).not.toMatch(/online/i);
   expect(container.textContent).toContain("Discover Capabilities");
-  expect(container.textContent).toContain("Search the capabilities operators list on the network");
+  expect(container.textContent).toContain("Search published capability descriptions.");
   for (const name of ["login-page", "spatial-app", "agent-chat"]) expect(marker(name)).toBeNull();
 }
 
@@ -130,6 +138,28 @@ function button(text: string) {
 }
 
 describe("public Discover", () => {
+  it("two team test records show the beta status without a result count or heartbeat suffix", async () => {
+    capabilityRecords = TEAM_TEST_RECORDS;
+    await renderAt("/discover", "spatial");
+    await vi.waitFor(() => {
+      for (const record of TEAM_TEST_RECORDS) expect(container.querySelector("main")!.textContent).toContain(record.name);
+    });
+    const text = container.querySelector("main")!.textContent;
+    expect(text).toContain(PCC_BETA_STATUS);
+    expect(text).not.toMatch(/capabilit(y|ies) found/);
+    expect(text).not.toMatch(/online/i);
+  });
+
+  it("an empty team test registry explains capabilities and offers publishing guidance", async () => {
+    capabilityRecords = [];
+    await renderAt("/discover", "spatial");
+    await vi.waitFor(() => expect(container.querySelector("main")!.textContent).toContain("No capabilities listed yet"));
+    const text = container.querySelector("main")!.textContent;
+    expect(text).toContain("Nothing is published here yet. A capability can be a machine, a lab method, a software service or human work.");
+    expect(text).not.toContain(["onboard", "equipment"].join(" "));
+    expect(button("How to publish")).toBeDefined();
+  });
+
   it.each(modes)("V1: a visitor can discover in %s mode without changing it", async (mode) => {
     await renderAt("/discover", mode);
     await expectDiscover();
