@@ -8,6 +8,7 @@
  */
 
 import { type CSD, CsdSchema } from "./schema.js";
+import { assertNarrows } from "./profile-narrowing.js";
 
 // JSON imports resolved at build time via TypeScript's resolveJsonModule
 import fdmCsd from "../csds/fdm.csd.json" with { type: "json" };
@@ -324,6 +325,7 @@ export class CsdRegistry {
 
     // Recursively resolve the parent
     const parent = this.resolve(csd.baseDefinition);
+    assertNarrows(csd, parent);
 
     // Merge parameters: parent params, overridden by profile params with the same key
     const parentParamMap = new Map(parent.parameters.map((p) => [p.key, p]));

@@ -459,13 +459,13 @@ describe("CsdRegistry.resolve — baseDefinition inheritance", () => {
     pricing: { basePrice: "0.10", currency: "USDC", unit: "per page" },
   };
 
-  const profileCsd: CSD = {
+  const extensionCsd: CSD = {
     url: "pcc://capabilities/inkjet-print/v1",
     version: "1.0.0",
     status: "active",
     name: "Inkjet Print",
-    description: "Inkjet-specific profile",
-    kind: "profile",
+    description: "Inkjet-specific extension",
+    kind: "extension",
     baseDefinition: "pcc://capabilities/base-print/v1",
     parameters: [
       // Override existing param — remove A3 (not supported on inkjet)
@@ -504,7 +504,7 @@ describe("CsdRegistry.resolve — baseDefinition inheritance", () => {
   beforeEach(() => {
     registry = new CsdRegistry();
     registry.register(baseCsd);
-    registry.register(profileCsd);
+    registry.register(extensionCsd);
   });
 
   it("resolves a base CSD (no inheritance) as-is", () => {
@@ -514,15 +514,15 @@ describe("CsdRegistry.resolve — baseDefinition inheritance", () => {
     expect(resolved.constraints).toHaveLength(1);
   });
 
-  it("resolves a profile CSD applying baseDefinition", () => {
+  it("resolves an extension CSD applying baseDefinition", () => {
     const resolved = registry.resolve("pcc://capabilities/inkjet-print/v1");
 
-    // Profile name/pricing wins
+    // Extension name/pricing wins
     expect(resolved.name).toBe("Inkjet Print");
     expect(resolved.pricing.basePrice).toBe("0.08");
   });
 
-  it("merges parameters: profile overrides base params with same key", () => {
+  it("merges parameters: extension overrides base params with same key", () => {
     const resolved = registry.resolve("pcc://capabilities/inkjet-print/v1");
 
     // paperSize was overridden — should have only 2 options (no A3)
@@ -543,16 +543,16 @@ describe("CsdRegistry.resolve — baseDefinition inheritance", () => {
     expect(colorMode).toBeDefined();
   });
 
-  it("adds new parameters from profile not in base", () => {
+  it("adds new parameters from extension not in base", () => {
     const resolved = registry.resolve("pcc://capabilities/inkjet-print/v1");
 
-    // borderless is new in profile
+    // borderless is new in extension
     const borderless = resolved.parameters.find((p) => p.key === "borderless");
     expect(borderless).toBeDefined();
     expect(borderless?.type).toBe("boolean");
   });
 
-  it("merges constraints: profile adds new constraints to base constraints", () => {
+  it("merges constraints: extension adds new constraints to base constraints", () => {
     const resolved = registry.resolve("pcc://capabilities/inkjet-print/v1");
 
     // Should have base-c1 + inkjet-c1
