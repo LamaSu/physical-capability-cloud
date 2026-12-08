@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   __setPaidScopeActivationTermsForTest,
   configuredVNextChainId,
+  configuredVNextDeploymentRecord,
   paidScopeActivationTerms,
   vnextNetworkSlug,
   VNEXT_SCHEDULE_TUPLES,
@@ -42,6 +43,8 @@ const READ_FIELDS = [
   "scheduleId", "scheduleTestnetOnly",
   "challengeWindowSec", "appealWindowSec", "backupWindowSec", "emergencyReviewWindowSec", "minReclaimDelaySec", "maxReclaimDelaySec",
 ] as const;
+const OPTIONAL_READ_FIELDS = ["bondVault"] as const;
+const VALID_VAULT = `0x${"ab".repeat(20)}`;
 
 function mainnetRecord(): Record<string, unknown> {
   const record = { ...committed, chainId: 8453 };
@@ -166,7 +169,7 @@ interface NearMiss {
 }
 
 const nearMisses: NearMiss[] = [];
-for (const field of READ_FIELDS) {
+for (const field of [...READ_FIELDS, ...OPTIONAL_READ_FIELDS]) {
   const rule = schema.properties[field]!;
   if (schema.required.includes(field)) nearMisses.push({ field, constraint: "required", missing: true });
   nearMisses.push({ field, constraint: "type", value: rule.type === "string" ? 42 : "wrong-type" });
@@ -175,13 +178,13 @@ for (const field of READ_FIELDS) {
   }
   if (rule.enum) nearMisses.push({ field, constraint: "enum", value: `${rule.enum[0]}-unknown` });
   if (rule.pattern) {
-    const valid = String(committed[field]);
+    const valid = String(field === "bondVault" ? VALID_VAULT : committed[field]);
     const bad = `${valid.slice(0, -1)}g`;
     if (new RegExp(rule.pattern).test(bad)) throw new Error(`Near-miss does not violate ${field}'s schema pattern`);
     nearMisses.push({ field, constraint: "pattern", value: bad });
   }
-  if (rule.minLength !== undefined) nearMisses.push({ field, constraint: "minLength", value: String(committed[field]).slice(0, rule.minLength - 1) });
-  if (rule.maxLength !== undefined) nearMisses.push({ field, constraint: "maxLength", value: String(committed[field]) + "0".repeat(rule.maxLength + 1 - String(committed[field]).length) });
+  if (rule.minLength !== undefined) nearMisses.push({ field, constraint: "minLength", value: String(field === "bondVault" ? VALID_VAULT : committed[field]).slice(0, rule.minLength - 1) });
+  if (rule.maxLength !== undefined) nearMisses.push({ field, constraint: "maxLength", value: String(field === "bondVault" ? VALID_VAULT : committed[field]) + "0".repeat(rule.maxLength + 1 - String(field === "bondVault" ? VALID_VAULT : committed[field]).length) });
   if (rule.minimum !== undefined) nearMisses.push({ field, constraint: "minimum", value: rule.minimum - 1 });
   if (rule.maximum !== undefined) nearMisses.push({ field, constraint: "maximum", value: rule.maximum + 1 });
   if (rule.type === "integer") nearMisses.push({ field, constraint: "integer", value: 1.5 });
@@ -251,4 +254,23 @@ describe("hand-written reader / CANONICAL.schema.json structural agreement", () 
     }
     expect(warnings).toEqual([]);
   });
+});
+
+
+describe("C-1 optional deployment vault", () => {
+  it("C-1 reads a valid vault lowercased, including uppercase hex", () => {
+    expect(resolve({ ...mainnetRecord(), bondVault: `0x${"AB".repeat(20)}` })).toBe(8453);
+    expect(configuredVNextDeploymentRecord(dirs.at(-1)!)?.bondVault).toBe(VALID_VAULT);
+    expect(warnings).toEqual([]);
+  });
+  it("C-1 leaves bondVault absent when the record omits it", () => {
+    expect(resolve(mainnetRecord())).toBe(8453);
+    expect(Object.hasOwn(configuredVNextDeploymentRecord(dirs.at(-1)!)!, "bondVault")).toBe(false);
+  });
+  it.each([null, 12, "0x1234", `0x${"0".repeat(40)}`, `0x${"0".repeat(40)}`.toUpperCase(), `${VALID_VAULT}\n`])(
+    "C-1 refuses malformed or zero bondVault %j with R-d", (bondVault) => {
+      expect(resolve({ ...mainnetRecord(), bondVault })).toBeNull();
+      expect(warnings).toEqual([["vnext_record_refused R-d"]]);
+    },
+  );
 });
