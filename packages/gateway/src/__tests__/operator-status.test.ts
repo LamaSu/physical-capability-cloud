@@ -624,6 +624,18 @@ describe("GET /api/operators/:slug/status", () => {
     expect(body.readiness.openOffers).toBe(3);
   });
 
+  it("does not verify an unregistered kernel's run against another kernel's key", async () => {
+    seedAllSlots("kernel-keyed", "cap-keyed");
+    seedKernel("kernel-unkeyed", "Second Kernel");
+    seedCapability("cap-unkeyed", "kernel-unkeyed", "fdm", { availability: { mode: "always" } });
+    const keyA = deviceKey();
+    keyA.register("kernel-keyed");
+    seedRun("job-unkeyed", "kernel-unkeyed", "cap-unkeyed", keyA.sign(), { at: "2026-01-02T00:00:00.000Z" });
+    const body = (await status()).json();
+    expect(body.readiness.verifiedRun).toBe(false);
+    expect(body.readiness.runEvidence).toBe("unregistered-signer");
+  });
+
   it("response is cacheable (15s)", async () => {
     const res = await status();
     expect(res.headers["cache-control"]).toBe("public, max-age=15");
