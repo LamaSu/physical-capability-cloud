@@ -234,4 +234,96 @@ describe("CdpFundedKeyOnramp custody", () => {
     expect(permissionCard.contains(button("Revoke")!)).toBe(true);
     expect(button("Revoke")!.disabled).toBe(false);
   });
+
+  it("C9 keeps scoped keys unavailable after opening card checkout", async () => {
+    await createWallet();
+    failure = {
+      path: "/api/fiat-ramp/cdp/spend-permission", method: "POST", status: 410,
+      body: { error: "gone", message: "N217-SENTINEL-7f3a" },
+    };
+    await issue();
+    await click("Add funds with a card");
+    expect(elementsWithText("Open card checkout →")).toHaveLength(1);
+    expect(occurrences(SCOPED_KEYS_UNAVAILABLE)).toBe(1);
+    expect(host.querySelector('input[placeholder="Agent address (0x…)"]')).toBeNull();
+    expect(button("Issue scoped key")).toBeUndefined();
+    expect(calls.filter(({ path, method }) => path === "/api/fiat-ramp/cdp/spend-permission" && method === "POST")).toHaveLength(1);
+  });
+
+  it("C10 places the unavailable line directly below the Step 3 title", async () => {
+    await createWallet();
+    failure = {
+      path: "/api/fiat-ramp/cdp/spend-permission", method: "POST", status: 410,
+      body: { error: "gone", message: "N217-SENTINEL-7f3a" },
+    };
+    await issue();
+    const title = elementsWithText("Step 3 · Issue a scoped agent key (optional)")
+      .find((element) => element.children.length === 0);
+    expect(title).toBeDefined();
+    expect(title!.nextElementSibling?.textContent).toBe(SCOPED_KEYS_UNAVAILABLE);
+  });
+
+  it("C11 keeps the issue form and generic error for 404, 411 and 429", async () => {
+    for (const status of [404, 411, 429]) {
+      await resetView();
+      await createWallet();
+      failure = { path: "/api/fiat-ramp/cdp/spend-permission", method: "POST", status, body: {} };
+      await issue();
+      expect(host.textContent).toContain(`POST /api/fiat-ramp/cdp/spend-permission → ${status}`);
+      expect(button("Issue scoped key")).toBeDefined();
+      expect(occurrences(SCOPED_KEYS_UNAVAILABLE)).toBe(0);
+    }
+  });
+
+  it("C12 keeps scoped key controls after retrying a create that answered 410", async () => {
+    failure = { path: "/api/fiat-ramp/cdp/wallet", method: "POST", status: 410, body: {} };
+    await createWallet();
+    expect(host.textContent).toContain("POST /api/fiat-ramp/cdp/wallet → 410");
+    failure = null;
+    await click("Create wallet");
+    expect(host.querySelector('input[placeholder="Agent address (0x…)"]')).not.toBeNull();
+    expect(button("Issue scoped key")).toBeDefined();
+    expect(occurrences(SCOPED_KEYS_UNAVAILABLE)).toBe(0);
+  });
+
+  it("C13 keeps issue 410 details out of markup, attributes and dialogs", async () => {
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    try {
+      await createWallet();
+      failure = {
+        path: "/api/fiat-ramp/cdp/spend-permission", method: "POST", status: 410,
+        body: { error: "gone", message: "N217-SENTINEL-7f3a" },
+      };
+      await issue();
+      expect(host.innerHTML).not.toMatch(/N217-SENTINEL-7f3a|410|gone/i);
+      expect(alert).not.toHaveBeenCalled();
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
+  it("C14 shows exactly the generic 410 line for create, checkout and revoke", async () => {
+    const expectError = (message: string) => {
+      const error = host.querySelector(".text-rose-400\\/80");
+      expect(error).not.toBeNull();
+      expect(error!.textContent).toBe(message);
+    };
+
+    failure = { path: "/api/fiat-ramp/cdp/wallet", method: "POST", status: 410, body: {} };
+    await createWallet();
+    expectError("POST /api/fiat-ramp/cdp/wallet → 410");
+
+    await resetView();
+    await createWallet();
+    failure = { path: "/api/fiat-ramp/coinbase/onramp", method: "POST", status: 410, body: {} };
+    await click("Add funds with a card");
+    expectError("POST /api/fiat-ramp/coinbase/onramp → 410");
+
+    await resetView();
+    await createWallet();
+    await issue();
+    failure = { path: "/api/fiat-ramp/cdp/spend-permission/permission-1", method: "DELETE", status: 410, body: {} };
+    await click("Revoke");
+    expectError("DELETE /api/fiat-ramp/cdp/spend-permission/permission-1 → 410");
+  });
 });
