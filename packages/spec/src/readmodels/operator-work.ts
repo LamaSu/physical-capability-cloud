@@ -14,10 +14,10 @@
  *     as such in `sources`; it is never an empty list that looks like "no work".
  *
  * OperatorIncomeDTO lists what the gateway's escrow records show for the caller's kernel
- * jobs. Its totals sum every row across all pages, not only the page shown, and it says
- * plainly that no per-operator payout history exists yet.
+ * jobs. Its totals sum every mainnet row across all pages, not only the page shown, and
+ * count the other rows apart in notMoneyTotals. It says plainly that no per-operator payout history exists yet.
  */
-import type { MoneyStateView, PayoutState } from "./job-execution.js";
+import type { EscrowChainClass, MoneyStateView, PayoutState } from "./job-execution.js";
 
 export const OPERATOR_WORK_SCHEMA_ID = "pcc.operator-work/v1" as const;
 export const OPERATOR_INCOME_SCHEMA_ID = "pcc.operator-income/v1" as const;
@@ -143,6 +143,7 @@ export interface OperatorWorkPay {
   amountBaseUnits: string | null;
   currency: string | null;
   decimals: number | null;
+  chainClass: EscrowChainClass | null;
   /** How the source prices the work. `escrow_milestone`: this job's milestone in its escrow. */
   model: "fixed" | "quote_required" | "per_unit" | "escrow_milestone" | "unknown";
   unit: string | null;
@@ -306,6 +307,7 @@ export interface OperatorIncomeRow {
   amountBaseUnits: string | null;
   currency: string | null;
   decimals: number | null;
+  chainClass: EscrowChainClass | null;
   /** This job's milestone status through the canonical money map; null without a milestone. */
   moneyStatus: MoneyStateView | null;
   /** The execution read model's payout for the job (never `paid` from gateway records). */
@@ -341,8 +343,9 @@ export interface OperatorIncomeDTO {
   nextOffset: number | null;
   /** A digest of the whole sorted row list; send it as `?snapshot=` with each next page (409 list_changed when it moved). */
   snapshot: string;
-  /** Sums of every row (all pages, not only this one), per payout status and currency. */
+  /** Sums of every mainnet row (all pages, not only this one), per payout status and currency. Other rows with an amount are counted in notMoneyTotals. */
   totalsByStatus: OperatorIncomeTotal[];
+  notMoneyTotals: Array<{ reason: "simulated" | "testnet" | "local" | "unknown"; status: PayoutState; rows: number }>;
   /** Rows, across all pages, left out of the totals because their amount or decimals are unknown. */
   uncountedRows: number;
   /** False until a per-operator settlement index exists. */

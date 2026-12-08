@@ -15,6 +15,7 @@ import {
   isTerminalExecutionPhase,
   normalizeMoneyStatus,
   toBaseUnits,
+  type EscrowChainClass,
   type ExecutionPhase,
   type ProductHomeCapabilities,
   type ProductHomeCapabilityType,
@@ -41,6 +42,7 @@ export interface HomeJobRow {
 }
 export interface HomeEscrowRow {
   id: string;
+  chainClass?: EscrowChainClass | null;
   contractAddress?: string | null;
   currency?: string | null;
   status?: string | null;
@@ -143,6 +145,7 @@ export function buildEscrowHeld(src: { escrows: HomeEscrowRow[]; milestones: Hom
   type Sums = Map<string, { decimals: number; sum: bigint; milestones: number }>;
   const held: Sums = new Map();
   const releaseDecided: Sums = new Map();
+  const notMoney = new Map<Exclude<EscrowChainClass, "mainnet">, { escrows: Set<string>; milestones: number }>();
   let uncounted = 0;
   let unclassified = 0;
   for (const ms of src.milestones) {
@@ -167,6 +170,14 @@ export function buildEscrowHeld(src: { escrows: HomeEscrowRow[]; milestones: Hom
       uncounted++;
       continue;
     }
+    const chainClass = escrow?.chainClass ?? "unknown";
+    if (chainClass !== "mainnet") {
+      const entry = notMoney.get(chainClass) ?? { escrows: new Set<string>(), milestones: 0 };
+      entry.escrows.add(ms.escrowId);
+      entry.milestones++;
+      notMoney.set(chainClass, entry);
+      continue;
+    }
     const t = into.get(currency) ?? { decimals, sum: 0n, milestones: 0 };
     t.sum += BigInt(base);
     t.milestones++;
@@ -179,6 +190,10 @@ export function buildEscrowHeld(src: { escrows: HomeEscrowRow[]; milestones: Hom
   return {
     state: "read",
     byCurrency: list(held),
+    notMoney: (["testnet", "local", "unknown"] as const).flatMap((chainClass) => {
+      const entry = notMoney.get(chainClass);
+      return entry ? [{ chainClass, escrows: entry.escrows.size, milestones: entry.milestones }] : [];
+    }),
     releaseDecided: { byCurrency: list(releaseDecided), bound: "at_most" },
     uncountedMilestones: uncounted,
     unclassifiedMilestones: unclassified,

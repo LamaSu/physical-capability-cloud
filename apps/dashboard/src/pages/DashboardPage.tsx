@@ -35,11 +35,16 @@ function HeldInEscrow() {
             <div className="space-y-1">
               {held.byCurrency.length ? held.byCurrency.map((entry) => (
                 <div key={entry.currency}><AmountDisplay amount={entry.amountBaseUnits} decimals={entry.decimals} currency={entry.currency} size="md" /></div>
-              )) : <span className="text-lg text-white/70">{held.uncountedMilestones === 0 && held.unclassifiedMilestones === 0 && held.releaseDecided.byCurrency.length === 0 ? "None held" : "—"}</span>}
+              )) : <span className="text-lg text-white/70">{held.uncountedMilestones === 0 && held.unclassifiedMilestones === 0 && held.releaseDecided.byCurrency.length === 0 && !held.notMoney.some((entry) => entry.chainClass === "unknown") ? "None held" : "—"}</span>}
             </div>
             {held.releaseDecided.byCurrency.map((entry) => (
               <p key={entry.currency} className="text-xs text-white/40">
                 at most <AmountDisplay amount={entry.amountBaseUnits} decimals={entry.decimals} currency={entry.currency} size="sm" />, release decided, payout not finished
+              </p>
+            ))}
+            {held.notMoney.map((entry) => (
+              <p key={entry.chainClass} className="text-xs text-white/30">
+                {entry.escrows} escrow(s) {entry.chainClass === "testnet" ? "on a test network" : entry.chainClass === "local" ? "on a local chain" : "the records can't place on mainnet"} ({entry.milestones} milestone(s)): {entry.chainClass === "unknown" ? "not counted." : "not money, not counted."}
               </p>
             ))}
             {held.uncountedMilestones > 0 && <p className="text-xs text-white/30">{held.uncountedMilestones} milestone(s) couldn't be added to these figures.</p>}
@@ -47,7 +52,7 @@ function HeldInEscrow() {
             {held.excludedSimulatedEscrows > 0 && <p className="text-xs text-white/30">{held.excludedSimulatedEscrows} simulated escrow(s) left out.</p>}
           </>
         )}
-        <p className="text-xs text-white/30">From escrow records for every account; no chain read confirms it.</p>
+        <p className="text-xs text-white/30">From escrow records for every account, mainnet only; no chain read confirms it.</p>
       </div>
     </GlassPanel>
   );
