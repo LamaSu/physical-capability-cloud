@@ -226,10 +226,11 @@ export class CsdRegistry {
     query: string,
     opts?: { limit?: number; kind?: CSD["kind"] },
   ): Array<{ csd: CSD; score: number; usage: CsdUsage }> {
-    const limit = opts?.limit ?? 5;
+    const limit = (opts != null && Object.hasOwn(opts, "limit") ? opts.limit : undefined) ?? 5;
     const tokens = tokenize(query);
     let candidates: CSD[] = this.list();
-    if (opts?.kind) candidates = candidates.filter((c) => c.kind === opts.kind);
+    const kind = opts != null && Object.hasOwn(opts, "kind") ? opts.kind : undefined;
+    if (kind) candidates = candidates.filter((c) => c.kind === kind);
 
     // One bulk usage read avoids N round-trips on SQLite-backed implementations.
     const usageMap = this.usageRepo.getMany(candidates.map((c) => c.url));

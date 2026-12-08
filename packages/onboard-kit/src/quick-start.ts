@@ -7,7 +7,7 @@
 
 import { MessageBus } from "@pcc/a2a";
 import { KernelAgent } from "@pcc/agent-kernel";
-import { EvidenceEmitter, JobRunner } from "@pcc/kernel";
+import { EvidenceEmitter, JobRunner, CERTIFIED_COMMANDS, createLocalStop, createRunGate, initSafetyGateway, type LocalStop } from "@pcc/kernel";
 import type { Capability, BuiltinCapabilityType, AssuranceTier } from "@pcc/spec";
 import { ids } from "@pcc/spec";
 import { GenericHttpAdapter, type GenericHttpAdapterConfig } from "./templates/generic-http-adapter.js";
@@ -48,6 +48,7 @@ export interface QuickStartResult {
   bus: MessageBus;
   capability: Capability;
   jobRunner: JobRunner;
+  runStop: LocalStop;
   evidenceEmitter: EvidenceEmitter;
   stop: () => void;
 }
@@ -197,11 +198,13 @@ export async function quickStart(config: QuickStartConfig): Promise<QuickStartRe
     dispose: () => camera.dispose(),
   };
 
+  const runStop = createLocalStop();
   const jobRunner = new JobRunner(
     machineAdapter as any,
     [sensorAdapter as any],
     cameraAdapter as any,
     evidenceEmitter,
+    { gate: createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS }) },
   );
 
   // 4. Create agent
@@ -212,6 +215,7 @@ export async function quickStart(config: QuickStartConfig): Promise<QuickStartRe
     location,
     capabilities: [capability],
     mockPrintDuration: 3000,
+    stop: runStop.read,
     gatewayUrl,
   });
 
@@ -224,5 +228,5 @@ export async function quickStart(config: QuickStartConfig): Promise<QuickStartRe
     camera.dispose();
   };
 
-  return { kernelAgent, bus, capability, jobRunner, evidenceEmitter, stop };
+  return { kernelAgent, bus, capability, jobRunner, evidenceEmitter, stop, runStop };
 }

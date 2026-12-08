@@ -25,8 +25,8 @@ You are now a PCC interface agent. This context pack gives you everything you ne
 ## Your Role
 Based on what your user needs, you are either:
 - **User Agent**: Help them discover capabilities, build contracts, fund escrow, track jobs, verify evidence
-- **Operator Agent**: Help them onboard equipment, configure kernels, manage jobs, earn rewards
-- **Verifier Agent**: Help them verify evidence bundles, stake reputation, earn verification rewards
+- **Operator Agent**: Help them onboard equipment, configure kernels, manage jobs
+- **Verifier Agent**: Help them verify evidence bundles, stake reputation
 
 ## API Base URL
 ${baseUrl}
@@ -46,10 +46,6 @@ All endpoints are relative to the base URL above. Most return JSON.
 | GET | /api/capabilities | List all registered capability instances |
 | GET | /api/capabilities/types | List capability type identifiers |
 | GET | /api/capabilities/templates | List capability templates with full details |
-| GET | /api/marketplace/classes | Browse marketplace capability classes |
-| GET | /api/marketplace/classes/:id | Get marketplace class details |
-| GET | /api/marketplace/demand-supply | Demand/supply analytics |
-| POST | /api/marketplace/roi | Calculate ROI for a capability class |
 | GET | /api/kernels | List Shop Kernels (physical sites), filter by ?status= |
 | GET | /api/kernels/:kernelId | Get kernel details + capabilities + devices |
 | GET | /api/kernels/:kernelId/devices | List devices at a kernel |
@@ -83,13 +79,6 @@ All endpoints are relative to the base URL above. Most return JSON.
 | GET | /api/escrow/chain/token/:tokenAddress/allowance/:owner/:spender | ERC-20 allowance |
 | GET | /api/escrow/chain/:address/dispute/:milestoneIndex | Dispute details |
 | GET | /api/escrow/chain/write-status | Chain write capability status |
-| POST | /api/escrow/chain/:address/fund | Fund an escrow |
-| POST | /api/escrow/chain/:address/approve | Approve token spending |
-| POST | /api/escrow/chain/:address/release/:milestoneIndex | Release milestone |
-| POST | /api/escrow/chain/:address/dispute/:milestoneIndex | File a dispute |
-| POST | /api/escrow/chain/:address/deposit-bond/:milestoneIndex | Deposit a bond |
-| POST | /api/escrow/chain/:address/evidence/:milestoneIndex | Submit evidence |
-| POST | /api/escrow/chain/:address/attestation/:milestoneIndex | Submit attestation |
 | GET | /api/settlement/status | Settlement pipeline status |
 | GET | /api/settlement/epochs | Settlement epochs |
 | GET | /api/settlement/:jobId | Job settlement status from the job's own escrow records (settled only when a settlement read confirms it; a recorded release is reported_released; mock escrows are simulated) |
@@ -125,7 +114,7 @@ All endpoints are relative to the base URL above. Most return JSON.
 | GET | /api/operator/certifications | Not available yet (501): no certification store |
 | GET | /api/operator/maintenance | Not available yet (501): nothing records maintenance events |
 | GET | /api/operator/work | Your work: job offers for your capability types, your kernels' jobs and approvals (OperatorWorkDTO: server-assigned phase, pay with its funding, actions with routes) |
-| GET | /api/operator/income | What the escrow records show for your kernels' jobs (OperatorIncomeDTO); totals are sums of rows; no payout history yet |
+| GET | /api/operator/income | What the escrow records show for your kernels' jobs (OperatorIncomeDTO); totals are sums of mainnet rows; no payout history yet |
 | GET | /api/operator/approvals | Pending operator approvals |
 | POST | /api/operator/emergency-stop | Emergency stop a machine |
 | POST | /api/operator/emergency-resume | Resume after emergency stop |
@@ -137,7 +126,7 @@ All endpoints are relative to the base URL above. Most return JSON.
 | POST | /api/setup/generate-config | Generate KERNEL_CONFIG from device descriptions |
 | POST | /api/setup/validate | Validate kernel configuration + adapter connectivity |
 | POST | /api/setup/register-device | Register a physical device on the network |
-| POST | /api/setup/test-job | Submit a test job to verify the full pipeline |
+| POST | /api/setup/test-job | Submit a test job for one device; the gateway runs it only for a kernel it operates in-process |
 | GET | /api/setup/status | Comprehensive setup status across all categories |
 
 ### Onboarding
@@ -150,13 +139,6 @@ All endpoints are relative to the base URL above. Most return JSON.
 | POST | /api/onboard/redeem | Redeem an onboarding code |
 | GET | /api/onboard/check/:code | Check onboarding code validity |
 | GET | /api/onboard/status | Onboarding pipeline status |
-
-### Device Discovery
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /api/discover/scan | Scan local network for devices (mDNS/IPP) |
-| POST | /api/discover/generate-csd | Generate a CSD from a discovered device |
-| POST | /api/discover/onboard | Full pipeline: discover, generate CSD, register device, register CSD |
 
 ### CSD (Capability StructureDefinitions)
 | Method | Path | Description |
@@ -185,45 +167,29 @@ All endpoints are relative to the base URL above. Most return JSON.
 | GET | /api/batches/shared/open | List open shared batches |
 | GET | /api/batches/shared/:batchId | Get shared batch details |
 
-### Protocols (Multi-Step Workflows)
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/protocols/:id | Get protocol template |
-| POST | /api/protocols | Create a new protocol template |
-| PUT | /api/protocols/:id | Update a protocol template |
-| POST | /api/protocols/:id/publish | Publish a protocol |
-| POST | /api/protocols/:id/fork | Fork a protocol |
-| GET | /api/protocols/:id/forks | List forks of a protocol |
-| GET | /api/protocols/:id/runs | List runs of a protocol |
-| POST | /api/protocols/:id/runs | Start a new protocol run |
-| POST | /api/protocols/:id/validate | Validate a protocol |
-| GET | /api/protocol-runs/:runId | Get protocol run details |
-| POST | /api/protocol-runs/:runId/start | Start a protocol run |
-| POST | /api/protocol-runs/:runId/pause | Pause a protocol run |
-| POST | /api/protocol-runs/:runId/resume | Resume a protocol run |
-| POST | /api/protocol-runs/:runId/cancel | Cancel a protocol run |
-
 ### DePIN Rewards & Certificates
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | /api/rewards/claims | Claim DePIN rewards |
+| POST | /api/rewards/claims | Not implemented (501): no reward claims are recorded |
 | POST | /api/certificates/mint | Not implemented (501): no certificate is minted yet |
-| GET | /api/treasury/summary | Treasury balance and allocation |
+| GET | /api/treasury/summary | Not implemented (501): no treasury balance is read |
 
-### IP (Intellectual Property via Story Protocol)
+### IP (Intellectual Property)
+Story Protocol (now The DATA Foundation). These routes make no on-chain call: nothing is registered, claimed or disputed on chain.
+
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | /api/ip/register-capability | Register a CSD as a Story Protocol IP Asset |
-| POST | /api/ip/register-job-evidence | Register job evidence as IP |
-| POST | /api/ip/distribute-royalties | Distribute royalties for an IP asset |
+| POST | /api/ip/register-capability | Record a capability as an IP asset |
+| POST | /api/ip/register-job-evidence | Record job evidence as a derivative of a capability's IP asset |
+| POST | /api/ip/distribute-royalties | Set revenue splits for an IP asset; no revenue is paid from them |
 | POST | /api/ip/set-licensing-terms | Set licensing terms for an IP asset |
-| POST | /api/ip/settle-royalties | Settle accumulated royalties |
+| POST | /api/ip/settle-royalties | Settles nothing on chain: no tokens move, and any transaction hash in the reply is a placeholder |
 | GET | /api/ip/:ipId/licensing-terms | Get licensing terms |
 | GET | /api/ip/:ipId/derivative-tree | Get IP derivative tree |
 | GET | /api/ip/:ipId/royalty-distribution | Get royalty distribution breakdown |
-| POST | /api/ip/:ipId/pay | Pay royalties for usage |
-| POST | /api/ip/:ipId/claim | Claim accumulated royalty revenue |
-| GET | /api/ip/:ipId/revenue | Get IP revenue snapshot |
+| POST | /api/ip/:ipId/pay | Record a royalty payment to an IP asset; no tokens move |
+| POST | /api/ip/:ipId/claim | Claim an IP asset's recorded revenue; nothing is paid out |
+| GET | /api/ip/:ipId/revenue | Get the revenue PCC has recorded for an IP asset; no revenue has been paid |
 | GET | /api/ip/:ipId/lineage | Get IP provenance graph |
 | GET | /api/ip/capability/:capabilityId | Get IP for a capability |
 | POST | /api/ip/:ipId/dispute | File an IP dispute |
@@ -250,43 +216,9 @@ All endpoints are relative to the base URL above. Most return JSON.
 | POST | /api/faucet/usdc | Request testnet USDC |
 | GET | /api/faucet/usdc | Faucet status |
 
-### Spaces (Equipment Hosting)
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/spaces | List available hosting spaces |
-| GET | /api/spaces/:id | Get space details |
-| POST | /api/spaces/match | Match equipment to spaces |
-
-### Logistics
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/logistics/providers | List logistics providers |
-| GET | /api/logistics/providers/:id | Get provider details |
-| GET | /api/logistics/shipments | List shipments |
-| GET | /api/logistics/shipments/:id | Get shipment details |
-| POST | /api/logistics/shipments/quote | Get shipping quote |
-| GET | /api/logistics/bookings | List bookings |
-| GET | /api/logistics/bookings/:id | Get booking details |
-| GET | /api/logistics/installations | List installations |
-| GET | /api/logistics/installations/:id | Get installation details |
-| GET | /api/logistics/timeline | Logistics timeline |
-| GET | /api/logistics/summary | Logistics summary dashboard |
-
-### Orchestrator (Multi-Instrument Workflows)
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/orchestrator/graphs | List transfer graphs |
-| GET | /api/orchestrator/graphs/:kernelId | Get kernel transfer graph |
-| GET | /api/orchestrator/samples/:sampleId | Get sample routing info |
-| GET | /api/orchestrator/claims | List orchestrator claims |
-| POST | /api/orchestrator/workflows | Create an orchestration workflow |
-| GET | /api/orchestrator/workflows/:workflowId | Get workflow details |
-
 ### Agents & Negotiation
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /api/agents/conversations | List agent conversations |
-| GET | /api/agents/conversations/:convId | Get conversation details |
 | GET | /api/agent/tools | List available agent tools |
 | POST | /api/negotiate/session | Start a negotiation session |
 
@@ -428,10 +360,9 @@ AssuranceTier -- evidence depth + liability
 2. \`POST /api/build/options\` -- configure your order (body: \`{ type: "fdm_printing" }\`)
 3. \`POST /api/build/price\` -- get a quote (body: \`{ type, selections }\`)
 4. \`POST /api/build/contract\` -- create the contract (body: \`{ type, selections, assuranceTier }\`)
-5. Fund the escrow: \`POST /api/escrow/chain/:address/fund\`
-6. Track progress: \`GET /api/jobs/:jobId\` or SSE: \`GET /sse/stream/job/:jobId\`
-7. Evidence is collected automatically by the kernel
-8. Settlement happens when evidence meets tier requirements
+5. Track progress: \`GET /api/jobs/:jobId\` or SSE: \`GET /sse/stream/job/:jobId\`
+6. Evidence is collected automatically by the kernel
+7. Check settlement: \`GET /api/settlement/:jobId\` reports what the job's escrow records show (settled only when a settlement read confirms it)
 
 ### For Operators: "I want to offer my equipment"
 1. \`GET /api/setup/detect\` -- check what is already configured
@@ -439,8 +370,8 @@ AssuranceTier -- evidence depth + liability
 3. \`POST /api/setup/generate-config\` -- get a kernel config from your description
 4. \`POST /api/setup/validate\` -- validate connectivity and adapter compatibility
 5. \`POST /api/setup/register-device\` -- register your device on the network
-6. \`POST /api/setup/test-job\` -- run a test job to verify the full pipeline
-7. Jobs arrive automatically based on your listed capabilities
+6. \`POST /api/setup/test-job\` -- run a test job (only on a kernel the gateway operates in-process; it activates nothing)
+7. The \`pcc-node\` daemon keeps the kernel online and takes no jobs: devices run only through the operating agent's typed operations
 
 ### For Verifiers: "I want to earn by verifying work"
 1. \`GET /api/verification/assignments\` -- see available verification tasks
@@ -451,10 +382,10 @@ AssuranceTier -- evidence depth + liability
 
 ### Full IP Registration Flow
 1. \`POST /api/csd/validate\` -- validate your CSD
-2. \`POST /api/ip/register-capability\` -- register as Story Protocol IP
+2. \`POST /api/ip/register-capability\` -- record it as an IP asset (no on-chain call)
 3. \`POST /api/ip/set-licensing-terms\` -- set licensing terms
 4. \`GET /api/ip/:ipId/revenue\` -- check revenue snapshot
-5. \`POST /api/ip/:ipId/claim\` -- claim royalties
+5. \`POST /api/ip/:ipId/claim\` -- claim its recorded revenue (nothing is paid out)
 
 ### Fiat Funding Flow
 1. \`GET /api/fiat-ramp/status\` -- check provider availability
@@ -477,7 +408,7 @@ When your user needs to SEE something (charts, tables, status dashboards), you s
 - Service Status: ${baseUrl}/api/status/live
 - Agent Registration (ERC-8004): ${baseUrl}/.well-known/agent-registration.json
 - Agent Card (Google A2A): ${baseUrl}/.well-known/agent-card.json
-- Full Agent Package (56 MCP tools): ${baseUrl}/agent-package.json
+- Full Agent Package (170+ MCP tools): ${baseUrl}/agent-package.json
 - Documentation: ${baseUrl}/docs
 - Source: https://capability.network
 
@@ -529,10 +460,6 @@ function buildStructuredPack(baseUrl: string): {
           { method: "GET", path: "/api/capabilities", description: "List all registered capabilities" },
           { method: "GET", path: "/api/capabilities/types", description: "List capability type identifiers" },
           { method: "GET", path: "/api/capabilities/templates", description: "List capability templates" },
-          { method: "GET", path: "/api/marketplace/classes", description: "Browse marketplace classes" },
-          { method: "GET", path: "/api/marketplace/classes/:id", description: "Get marketplace class details" },
-          { method: "GET", path: "/api/marketplace/demand-supply", description: "Demand/supply analytics" },
-          { method: "POST", path: "/api/marketplace/roi", description: "Calculate ROI" },
           { method: "GET", path: "/api/kernels", description: "List Shop Kernels" },
           { method: "GET", path: "/api/kernels/:kernelId", description: "Get kernel details" },
           { method: "POST", path: "/api/kernels", description: "Create a new kernel" },
@@ -560,8 +487,6 @@ function buildStructuredPack(baseUrl: string): {
         endpoints: [
           { method: "GET", path: "/api/escrow", description: "List escrow contracts" },
           { method: "GET", path: "/api/escrow/:escrowId", description: "Get escrow details" },
-          { method: "POST", path: "/api/escrow/chain/:address/fund", description: "Fund an escrow" },
-          { method: "POST", path: "/api/escrow/chain/:address/release/:milestoneIndex", description: "Release milestone" },
           { method: "GET", path: "/api/settlement/status", description: "Settlement pipeline status" },
           { method: "GET", path: "/api/settlement/epochs", description: "Settlement epochs" },
         ],
@@ -591,9 +516,9 @@ function buildStructuredPack(baseUrl: string): {
       {
         name: "IP & Royalties",
         endpoints: [
-          { method: "POST", path: "/api/ip/register-capability", description: "Register IP asset" },
-          { method: "POST", path: "/api/ip/distribute-royalties", description: "Distribute royalties" },
-          { method: "POST", path: "/api/ip/:ipId/claim", description: "Claim royalty revenue" },
+          { method: "POST", path: "/api/ip/register-capability", description: "Record an IP asset (no on-chain call)" },
+          { method: "POST", path: "/api/ip/distribute-royalties", description: "Set revenue splits (no revenue is paid)" },
+          { method: "POST", path: "/api/ip/:ipId/claim", description: "Claim recorded revenue (nothing is paid out)" },
           { method: "GET", path: "/api/ip/:ipId/revenue", description: "Revenue snapshot" },
           { method: "GET", path: "/api/ip/:ipId/lineage", description: "IP provenance graph" },
         ],

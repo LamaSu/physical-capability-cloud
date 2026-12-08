@@ -15,7 +15,9 @@ const { operatorPolicies, pendingApprovals, toolCallRelay, executionScopes } = s
 /*
  * Board N31: every write here checks who may act on the kernel through auth/kernel-authority.ts
  * ("decide" for approve, reject, resume and policy writes; "stop_or_submit" for the e-stop and a
- * pending approval). The reads (GET policy, GET approvals) are unchanged here.
+ * pending approval). GET policy checks "read": the admin and the kernel's proven owner read the
+ * whole policy, and any other caller reads the emergency-stop bit alone. GET approvals is
+ * unchanged here.
  */
 
 /**
@@ -101,6 +103,10 @@ export async function operatorRoutes(app: FastifyInstance) {
   app.get<{ Params: { kernelId: string } }>(
     "/api/operator/policy/:kernelId",
     async (req, reply) => {
+      const refusal = refuseKernelAction(req, authorityOf(req), req.params.kernelId, "read");
+      if (refusal?.status === 503) return reply.code(503).send(refusal.body);
+      const stop = refusal ? emergencyStopState(req.params.kernelId) : null;
+      if (stop === "unavailable") return reply.code(503).send({ error: "read_failed", message: "The operator policy could not be read. Try again shortly." });
       let row;
       try {
         const { db } = getStore();
@@ -112,6 +118,10 @@ export async function operatorRoutes(app: FastifyInstance) {
         // an operator's real guardrails as the defaults.
         req.log.warn({ kernelId: req.params.kernelId, err }, "operator policy read failed");
         return reply.code(503).send({ error: "read_failed", message: "The operator policy could not be read. Try again shortly." });
+      }
+      if (stop !== null) {
+        if (!row) return { policy: { emergencyStop: false }, source: "default" };
+        return { policy: { emergencyStop: stop === "stopped" }, updatedAt: row.updatedAt };
       }
       if (!row) {
         return { policy: DEFAULT_OPERATOR_POLICY, source: "default" };
@@ -581,5 +591,46 @@ export async function operatorRoutes(app: FastifyInstance) {
     } catch {
       return reply.status(500).send({ error: "Failed to accept the scope" });
     }
+  });
+
+  const { buyerFundingAvailable, prepareRefusalAnswer, operatorPrepareView, servePrepareSignature } =
+    await import("../services/buyer-funding-prepare.js");
+
+  app.get<{ Params: { scopeId: string } }>("/api/operator/scopes/:scopeId/funding-prepare", async (req, reply) => {
+    if (!buyerFundingAvailable()) {
+      const answer = prepareRefusalAnswer("buyer_funding_unavailable");
+      return reply.code(answer.status).send(answer.body);
+    }
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const scope = getStore().db.select().from(executionScopes).where(eq(executionScopes.id, req.params.scopeId)).get();
+    if (!scope) {
+      const answer = prepareRefusalAnswer("scope_not_found");
+      return reply.code(answer.status).send(answer.body);
+    }
+    const refusal = refuseKernelAction(req, authority, scope.kernelId, "decide");
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
+    const answer = operatorPrepareView(scope.id);
+    if (answer.contentType) reply.type(answer.contentType);
+    return reply.code(answer.status).send(answer.body);
+  });
+
+  app.post<{ Params: { scopeId: string }; Body: { signature?: unknown } }>("/api/operator/scopes/:scopeId/funding-prepare/signature", async (req, reply) => {
+    if (!buyerFundingAvailable()) {
+      const answer = prepareRefusalAnswer("buyer_funding_unavailable");
+      return reply.code(answer.status).send(answer.body);
+    }
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const scope = getStore().db.select().from(executionScopes).where(eq(executionScopes.id, req.params.scopeId)).get();
+    if (!scope) {
+      const answer = prepareRefusalAnswer("scope_not_found");
+      return reply.code(answer.status).send(answer.body);
+    }
+    const refusal = refuseKernelAction(req, authority, scope.kernelId, "decide");
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
+    const answer = await servePrepareSignature(scope.id, req.body?.signature);
+    if (answer.contentType) reply.type(answer.contentType);
+    return reply.code(answer.status).send(answer.body);
   });
 }

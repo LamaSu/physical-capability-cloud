@@ -344,13 +344,15 @@ export class JobFacade extends BaseFacade {
         return { jobId, deviceId: null, status: "queued" as const, reason };
       };
 
-      const decision = localJobDispatchDecision(svc?.kernelId, kernelId, svc?.hasExplicitConfig ?? false, body.queueOnly);
+      const decision = localJobDispatchDecision(svc?.kernelId, kernelId, svc?.hasExplicitConfig ?? false, body.queueOnly, svc?.usesTestSigner);
       if (!decision.ok) return queued(decision.reason);
 
       // Local kernel: fire-and-forget via KernelService
       try {
         const result = await svc!.submitJob({ jobId, kernelId, stepId, deviceId, gcodeHash, assuranceTier, localRunAuthority });
         if (result.status === "refused") {
+          if (result.reason === "program_hash_required") throw new ConflictError("Nothing was sent to the device: a job runs on this gateway only with a gcodeHash of the form sha256: followed by 64 lowercase hex digits, and this job's gcodeHash is missing or in another form.", "program_hash_required");
+          if (result.reason === "job_id_required") throw new ConflictError("Nothing was sent: a job runs on this gateway only with a jobId that is a non-empty string, and this job's jobId is empty or not a string.", "job_id_required");
           throw new ConflictError("This gateway does not run the named device.", "device_not_runnable_here");
         }
         // The stop or operator switch may have changed during safety preflight.

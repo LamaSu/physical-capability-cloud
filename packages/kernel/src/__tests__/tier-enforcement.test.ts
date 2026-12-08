@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * Tests for assurance tier enforcement in the job pipeline.
  *
@@ -404,14 +405,14 @@ describe("JobRunner — tier gating", () => {
       ];
 
       const machine = makeMockMachine(machineEvents);
-      const runner = new JobRunner(machine, [], null, emitter);
+      const runner = new JobRunner(machine, [], null, emitter, { gate: testGate() });
 
       const result = await runner.run({
         jobId: "job-tier0-001",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 0,
-      });
+       grant: testGrant(machine, "job-tier0-001", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       expect(result.success).toBe(true);
       expect(result.bundleId).toBeDefined();
@@ -425,14 +426,14 @@ describe("JobRunner — tier gating", () => {
 
       const machine = makeMockMachine(machineEvents);
       const sensor = makeMockSensor();
-      const runner = new JobRunner(machine, [sensor], null, emitter);
+      const runner = new JobRunner(machine, [sensor], null, emitter, { gate: testGate() });
 
       await runner.run({
         jobId: "job-tier0-nosensors",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 0,
-      });
+       grant: testGrant(machine, "job-tier0-nosensors", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       // Sensor startRecording should NOT be called for tier 0
       expect(sensor.startRecording).not.toHaveBeenCalled();
@@ -449,14 +450,14 @@ describe("JobRunner — tier gating", () => {
 
       const machine = makeMockMachine(machineEvents);
       const sensor = makeMockSensor();
-      const runner = new JobRunner(machine, [sensor], null, emitter);
+      const runner = new JobRunner(machine, [sensor], null, emitter, { gate: testGate() });
 
       const result = await runner.run({
         jobId: "job-tier1-001",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 1,
-      });
+       grant: testGrant(machine, "job-tier1-001", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       expect(result.success).toBe(true);
       // Sensors should have been started and stopped
@@ -473,14 +474,14 @@ describe("JobRunner — tier gating", () => {
       ];
 
       const machine = makeMockMachine(machineEvents);
-      const runner = new JobRunner(machine, [], null, emitter);
+      const runner = new JobRunner(machine, [], null, emitter, { gate: testGate() });
 
       const result = await runner.run({
         jobId: "job-tier1-warn",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 1,
-      });
+       grant: testGrant(machine, "job-tier1-warn", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       // Job still succeeds — tier check is advisory, not gating
       expect(result.success).toBe(true);
@@ -501,14 +502,14 @@ describe("JobRunner — tier gating", () => {
       const machine = makeMockMachine(machineEvents);
       const sensor = makeMockSensor();
       const camera = makeMockCamera();
-      const runner = new JobRunner(machine, [sensor], camera, emitter);
+      const runner = new JobRunner(machine, [sensor], camera, emitter, { gate: testGate() });
 
       const result = await runner.run({
         jobId: "job-tier2-001",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 2,
-      });
+       grant: testGrant(machine, "job-tier2-001", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       expect(result.success).toBe(true);
       // Camera should have been used for before-snapshot and inspection
@@ -529,14 +530,14 @@ describe("JobRunner — tier gating", () => {
 
       const machine = makeMockMachine(machineEvents);
       const sensor = makeMockSensor();
-      const runner = new JobRunner(machine, [sensor], null, emitter); // no camera
+      const runner = new JobRunner(machine, [sensor], null, emitter, { gate: testGate() }); // no camera
 
       const result = await runner.run({
         jobId: "job-tier2-nocam",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 2,
-      });
+       grant: testGrant(machine, "job-tier2-nocam", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       // Job fails — tier 2 requirements are enforced as a hard gate
       expect(result.success).toBe(false);
@@ -558,14 +559,14 @@ describe("JobRunner — tier gating", () => {
         dispose: vi.fn().mockResolvedValue(undefined),
       };
 
-      const runner = new JobRunner(machine, [], null, emitter);
+      const runner = new JobRunner(machine, [], null, emitter, { gate: testGate() });
 
       const result = await runner.run({
         jobId: "job-load-fail",
         stepId: "step-1",
         gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
         assuranceTier: 0,
-      });
+       grant: testGrant(machine, "job-load-fail", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to load G-code");

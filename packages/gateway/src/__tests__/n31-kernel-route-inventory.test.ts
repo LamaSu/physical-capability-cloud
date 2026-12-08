@@ -58,11 +58,11 @@ const ROUTE_RECEIVER = "app";
  * two is a duplicate to classify.
  */
 const NOT_A_ROUTE: Record<string, string> = {
-  "routes/courier-jobs.ts store.patch(req.params.id, poster, req.body || {})":
+  "routes/courier-jobs.ts store.patch(req.params.id, caller, req.body || {})":
     "the job-offers store's patch (getJobOffersStore), a data write",
-  "routes/job-offers.ts store.patch(req.params.id, poster, { pricing: b.pricing, deadlineIso: b.deadline, validUntil: b.validUntil, requirements: b.requirements, })":
+  "routes/job-offers.ts store.patch(req.params.id, caller, { pricing: b.pricing, deadlineIso: b.deadline, validUntil: b.validUntil, requirements: b.requirements, })":
     "the job-offers store's patch (getJobOffersStore), a data write",
-  'services/courier-jobs-store.ts store.patch(id, poster, { ...(patch.feeUSD !== undefined ? { pricing: { amount: patch.feeUSD ?? 0, currency: "USD", model: "fixed", }, } : {}), ...(patch.validUntil !== undefined ? { validUntil: patch.validUntil } : {}), ...(Object.keys(requirements).length > 0 ? { requirements } : {}), })':
+  'services/courier-jobs-store.ts store.patch(id, caller, { ...(patch.feeUSD !== undefined ? { pricing: { amount: patch.feeUSD ?? 0, currency: "USD", model: "fixed", }, } : {}), ...(patch.validUntil !== undefined ? { validUntil: patch.validUntil } : {}), ...(Object.keys(requirements).length > 0 ? { requirements } : {}), })':
     "the job-offers store's patch (getJobOffersStore), a data write",
   "routes/registry-snapshot.ts getRegistrySnapshotStore().put(registryDigest, bytes)": "the registry snapshot store's put, a content write",
   "routes/storage.ts storage.put(bytes, { mediaType })": "the content store's put, a content write",
@@ -817,6 +817,7 @@ describe("N31 route inventory: packages/gateway/src", () => {
       "PATCH /api/operator/policy/:kernelId",
       "POST /api/kernels/:kernelId/capabilities",
       "POST /api/kernels/:kernelId/heartbeat",
+      "POST /api/operator/payout/:kernelId/revoke",
       "POST /api/relay/:kernelId/camera/frame",
       "POST /api/relay/:kernelId/chat",
       "POST /api/relay/:kernelId/chat/respond",
@@ -826,6 +827,7 @@ describe("N31 route inventory: packages/gateway/src", () => {
       "POST /api/relay/:kernelId/tool-call/:callId/start",
       "POST /api/relay/:kernelId/tool-result",
       "PUT /api/kernels/:kernelId/agent-package/configure",
+      "PUT /api/operator/payout/:kernelId",
       "PUT /api/operator/policy/:kernelId",
     ]);
   });

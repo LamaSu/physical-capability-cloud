@@ -21,11 +21,14 @@ import { createOperationIdTransform } from "./openapi/operation-id.js";
 import websocket from "@fastify/websocket";
 import { initStore, closeStore, getRepos, getStore } from "./db.js";
 import { resolveListenHost } from "./config/listen-host.js";
+import { isAdminCaller } from "./auth/admin-caller.js";
+import { isTenantEnforceOn } from "./config/tenant-enforce.js";
 import { shouldSeedDemoData, warnInvalidSeedDataOverride } from "./config/seed-policy.js";
 import { capabilityRoutes } from "./routes/capabilities.js";
 import { graphSearchRoutes } from "./routes/graph-search.js";
 import { buildRoutes } from "./routes/build.js";
 import { jobRoutes } from "./routes/jobs.js";
+import { jobFundingRoutes } from "./routes/job-funding.js";
 import { kernelRoutes } from "./routes/kernels.js";
 import { escrowRoutes } from "./routes/escrow.js";
 import { settlementReadRoutes } from "./routes/settlement-read.js";
@@ -40,6 +43,7 @@ import { startRoutes } from "./routes/start.js";
 import { marketplaceRoutes } from "./routes/marketplace.js";
 import { spaceRoutes } from "./routes/spaces.js";
 import { operatorRoutes } from "./routes/operator.js";
+import { kernelPayoutRoutes } from "./routes/kernel-payout.js";
 import { operatorWorkRoutes } from "./routes/operator-work.js";
 import { productHomeRoutes } from "./routes/product-home.js";
 import { operatorsPublicRoutes } from "./routes/operators-public.js";
@@ -48,6 +52,8 @@ import { operatorStatusRoutes } from "./routes/operator-status.js";
 import { capabilityAvailabilityRoutes } from "./routes/capability-availability.js";
 import { captureRoutes } from "./routes/capture.js";
 import { toolCatalogRoutes } from "./routes/tool-catalog.js";
+import { kitRoutes } from "./routes/kits.js";
+import { operatorBindingRoutes } from "./routes/operator-binding.js";
 import { composeRoutes } from "./routes/compose.js";
 import { agentPlanRoutes } from "./routes/agent-plans.js";
 import { registrySnapshotRoutes } from "./routes/registry-snapshot.js";
@@ -57,6 +63,7 @@ import { capture3dRoutes } from "./routes/capture-3d.js";
 import { captureSimRoutes } from "./routes/capture-sim.js";
 import { pizzaDemoRoutes } from "./routes/pizza-demo.js";
 import { negotiationRoutes } from "./routes/negotiation.js";
+import { buyerFundingRoutes } from "./routes/buyer-funding.js";
 import { a2aTasksRoutes } from "./routes/a2a-tasks.js";
 import { kernelAgentPackageRoutes } from "./routes/kernel-agent-package.js";
 import { sdkRoutes } from "./routes/sdk.js";
@@ -81,6 +88,7 @@ import { wellKnownAeoRoutes } from "./routes/well-known-aeo.js";
 import { appsHttpMcpRoutes, httpMcpRoutes } from "./mcp/http-mcp-server.js";
 import { docsHttpMcpRoutes } from "./mcp/docs-mcp-server.js";
 import { jwksRoutes } from "./routes/jwks.js";
+import { settlementRecheckKitRoutes } from "./routes/settlement-recheck-kit.js";
 import { initSigningKey } from "./signing-key.js";
 import { feedbackRoutes } from "./routes/feedback.js";
 import { identifyDeviceRoutes } from "./routes/identify-device.js";
@@ -172,6 +180,8 @@ import { traceIdPlugin } from "./middleware/trace-id.js";
 import { agentFeedbackRoutes } from "./routes/agent-feedback.js";
 import { funnelTrackerPlugin } from "./services/funnel-tracker.js";
 import { adminObservabilityRoutes } from "./routes/admin-observability.js";
+import { adminPostureRoutes } from "./routes/admin-posture.js";
+import { logBootPosture } from "./services/posture.js";
 import { setSessionStore } from "@pcc/orchestrator-sdk";
 import { OrchestratorSessionStore } from "./services/orchestrator-session-store.js";
 import { startEventBusOtelBridge } from "./services/event-bus-otel-bridge.js";
@@ -204,9 +214,10 @@ export async function createGateway(port = 3200) {
   app.log.info(isRelayGateOpen()
     ? "[relay] The device relay is open."
     : "[relay] The device relay is admin-only.");
-  const dispatch = localJobDispatchDecision(kernelService.kernelId, kernelService.kernelId, kernelService.hasExplicitConfig);
+  const dispatch = localJobDispatchDecision(kernelService.kernelId, kernelService.kernelId, kernelService.hasExplicitConfig, undefined, kernelService.usesTestSigner);
   app.log.info({ queueOnly: jobSubmitQueueOnly(), localDispatch: dispatch.ok, reason: dispatch.ok ? undefined : dispatch.reason },
     "[jobs] Effective local dispatch policy");
+  logBootPosture(app.log);
 
   // Sentry error handler — captures Fastify errors and attaches request context
   // Must be registered before other error handlers
@@ -217,16 +228,22 @@ export async function createGateway(port = 3200) {
   }
 
   // Global error handler — intercepts known client errors (malformed bodies, etc.)
-  // and returns a clean 400 instead of letting them bubble as 500s to Sentry.
+  // and returns a clean 4xx reply instead of letting them bubble as 500s to Sentry.
   // Registered after Sentry so Sentry's onError hook still fires for 500s.
   app.setErrorHandler((error, request, reply) => {
     if (isWalletRequest(request.url)) {
       const status = (error.statusCode ?? 500) >= 500 ? 500 : 400;
       return reply.status(status).send({ error: status === 500 ? "internal_error" : "invalid_request" });
     }
-    // FST_ERR_CTP_BODY_TOO_LARGE or body size mismatch
+    // FST_ERR_CTP_BODY_TOO_LARGE: the body is over the route's limit
+    if (error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+      return reply.status(413).send({
+        error: "payload_too_large",
+        message: "Request body is too large",
+      });
+    }
+    // FST_ERR_CTP_INVALID_CONTENT_LENGTH or another Content-Length mismatch
     if (
-      error.code === "FST_ERR_CTP_BODY_TOO_LARGE" ||
       error.code === "FST_ERR_CTP_INVALID_CONTENT_LENGTH" ||
       error.code === "FST_ERR_CTP_BODY_SIZE_MISMATCH" ||
       (error.message && (error.message.includes("Content-Length") || error.message.includes("body size")))
@@ -364,7 +381,7 @@ export async function createGateway(port = 3200) {
         version: process.env.npm_package_version ?? "0.1.0",
         description:
           "Agent-native API for discovering and invoking physical capabilities. " +
-          "See https://capability.network/agent-package.json for the 254-tool agent package.",
+          "See https://capability.network/agent-package.json for the agent package.",
       },
       servers: [{ url: gatewayUrlForOpenApi }],
       components: {
@@ -483,6 +500,7 @@ export async function createGateway(port = 3200) {
   // A2A v1.0 JWKS endpoint (public, before auth, serves the verification
   // key for the agent card's JWS signature)
   await app.register(jwksRoutes);
+  await app.register(settlementRecheckKitRoutes);
   // Agent context pack (public, before auth — this is the primary product)
   await app.register(contextPackRoutes);
   // Bug reports / feedback (public, before auth)
@@ -659,6 +677,7 @@ export async function createGateway(port = 3200) {
   // apiGate (caller is authenticated) + admin-allowlisted. 404 unless
   // PCC_FUNNEL_ENABLED=true.
   await app.register(adminObservabilityRoutes);
+  await app.register(adminPostureRoutes);
 
   // REST routes
   await app.register(capabilityRoutes);
@@ -669,11 +688,12 @@ export async function createGateway(port = 3200) {
   await app.register(graphSearchRoutes);
   await app.register(buildRoutes);
   await app.register(jobRoutes);
+  await app.register(jobFundingRoutes);
   await app.register(kernelRoutes);
   await app.register(escrowRoutes);
   // Settlement READ routes (#573) — receipt/lifecycle/provenance to gen-UI
   // contract v1.4. Answers 503 INDEX_NOT_READY until a SettlementUnitReader is
-  // registered (gated on escrow's deployed V-next address, artifact D).
+  // registered.
   await app.register(settlementReadRoutes);
   await app.register(pccProtocolRoutes);
   await app.register(agentRoutes);
@@ -692,6 +712,9 @@ export async function createGateway(port = 3200) {
   await app.register(startRoutes);
   await app.register(marketplaceRoutes);
   await app.register(toolCatalogRoutes);
+  // Capability Kit registry (kits K1 slice 1): write-once, verified, durable-volume backed.
+  await app.register(kitRoutes);
+  await app.register(operatorBindingRoutes);
   await app.register(composeRoutes);
   // R9: externally authored plans. Validate is a live read; accept is money-path (the scope checker
   // default-denies it) and answers 503 until the R13 store, #349, the evidence map, the fee policy and
@@ -702,6 +725,7 @@ export async function createGateway(port = 3200) {
   await app.register(registrySnapshotRoutes);
   await app.register(spaceRoutes);
   await app.register(operatorRoutes);
+  await app.register(kernelPayoutRoutes);
   await app.register(walletsRoutes);
   await app.register(walletFaucetRoutes);
   await app.register(operatorWorkRoutes);
@@ -726,6 +750,7 @@ export async function createGateway(port = 3200) {
   await app.register(diagnosticLogRoutes);
   await app.register(supportMessageRoutes);
   await app.register(negotiationRoutes);
+  await app.register(buyerFundingRoutes);
   // A2A v1.0 JSON-RPC adapter — POST /a2a/tasks/send
   await app.register(a2aTasksRoutes);
   await app.register(kernelAgentPackageRoutes);
@@ -886,11 +911,16 @@ export async function createGateway(port = 3200) {
   // Agent bridge status endpoint
   app.get("/api/agents/status", async () => getAgentStatus());
   app.get("/api/agents/cards", async () => ({ cards: getAgentCards() }));
-  app.get("/api/agents/live/conversations", async () => ({
-    conversations: getConversations(),
-    source: isAgentBridgeReady() ? "live" : "mock",
-  }));
-  app.get("/api/agents/live/messages", async (req) => {
+  // Admins only: 403 before any read. Under TENANT_ENFORCE every caller receives 403.
+  app.get("/api/agents/live/conversations", async (req, reply) => {
+    if (isTenantEnforceOn() || !isAdminCaller(req)) return reply.code(403).send({ error: "forbidden" });
+    return {
+      conversations: getConversations(),
+      source: isAgentBridgeReady() ? "live" : "mock",
+    };
+  });
+  app.get("/api/agents/live/messages", async (req, reply) => {
+    if (isTenantEnforceOn() || !isAdminCaller(req)) return reply.code(403).send({ error: "forbidden" });
     const limit = parseInt((req.query as Record<string, string>).limit ?? "50", 10);
     return {
       messages: getRecentMessages(limit),
@@ -974,7 +1004,6 @@ export async function createGateway(port = 3200) {
             documentation: "https://capability.network/docs",
             agentPackage: {
               url: "https://capability.network/agent-package.json",
-              toolCount: 254,
             },
             a2aAgentCard:
               "https://capability.network/.well-known/agent-card.json",
@@ -982,7 +1011,6 @@ export async function createGateway(port = 3200) {
               "https://capability.network/.well-known/agent-skills/index.json",
             mcp: {
               transport: "stdio",
-              toolCount: 77,
               discovery: "https://capability.network/.well-known/mcp",
               serverCard:
                 "https://capability.network/.well-known/mcp/server-card.json",
@@ -1118,6 +1146,23 @@ export async function createGateway(port = 3200) {
         }
       } catch (err) {
         console.warn("[gateway] settlement-keeper start failed:", err);
+      }
+
+      try {
+        const { startBuyerFundingSweep } = await import(
+          "./services/buyer-funding-sweep.js"
+        );
+        const handle = startBuyerFundingSweep({
+          info: (m) => app.log.info(`[buyer-funding-sweep] ${m}`),
+          warn: (m) => app.log.warn(`[buyer-funding-sweep] ${m}`),
+        });
+        if (handle.started) {
+          console.log(
+            `[gateway] buyer-funding-sweep started (interval=${handle.intervalSec}s)`,
+          );
+        }
+      } catch {
+        console.warn("[gateway] buyer-funding-sweep start failed");
       }
 
       const address = await app.listen({ port, host });

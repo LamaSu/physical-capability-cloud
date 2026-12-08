@@ -117,8 +117,8 @@ These selectors are how **participation** is expressed. A clause that applies on
 | `pass_through` | `cost: Amount`, `markupBps: bps`, `costRef: Id \| null` | `cost + floor(cost × markupBps / 10000)`. `costRef` names the quote the cost came from. |
 | `percent` | `bps: bps`, `of: "gross" \| "net"`, `min: Amount \| null`, `max: Amount \| null`, `rateSource: RateSource \| null` | Proportional share of the base (§4.3), then clamped to `[min, max]`. |
 | `residual` | (none) | Whatever of the unit's net is left after every other clause (§4.4). |
-| `metered` | `rate: Amount`, `meter: Id` | **Refused** (`ECONOMICS_UNDECIDED_OD4`). Metering across jobs is an open operator decision. |
-| `downstream` | `bps: bps`, `horizon: Id` | **Refused** (`ECONOMICS_UNDECIDED_OD4`). Revenue participation in future deals is an open operator decision. |
+| `metered` | `rate: Amount`, `meter: Id` | **Refused** (`ECONOMICS_UNDECIDED_OD4`). Metering across jobs isn't supported yet. |
+| `downstream` | `bps: bps`, `horizon: Id` | **Refused** (`ECONOMICS_UNDECIDED_OD4`). A share of revenue in later deals isn't supported yet. |
 
 If `min` and `max` are both set, `min <= max`. A `percent` rule with `bps = 0` and no `min` is refused as meaningless (`SCHEMA_INVALID`).
 
@@ -191,7 +191,7 @@ A `distribution` payee is the licensor's own declared division of the payment, f
 
 For every other rule kind, "equal" means equal in every field. A license states its percent directly, so a required `percent` rule's `rateSource` must be `null` (schema). A `per: "agreement"` requirement needs a `fixed` or `pass_through` rule (schema), as its clause does (§2.4). `requirementId`s are unique within a license, and `party`s are unique within one `distribution` (schema). Every `distribution` party must be a party of the agreement (`UNKNOWN_REFERENCE`).
 
-`fieldsOfUse` and `regions` hold ids or `"*"`, meaning any. `authority` says how the licensor's right to license the subject is established. It is set by the server resolver, not by the licensor: `registry-anchored` means the licensor holds the subject's registered identity (ContributorNFT / IP registration with the published schedule), and `externally-attested` means an off-platform attestation.
+`fieldsOfUse` and `regions` hold ids or `"*"`, meaning any. `authority` says how the licensor's right to license the subject is established. It is set by the server resolver, not by the licensor. `registry-anchored` means an IP anchor (§9) links the subject to this license's `licenseId@version` and terms hash, and the binding checks that link at accept. `externally-attested` means an off-platform attestation. No check for one exists yet, so the binding refuses a license that claims it (§9).
 
 ### 2.6 Intended use
 
@@ -468,6 +468,7 @@ A valid agreement's ids are printable ASCII, and its labels exclude control char
 - `rightsTermsHash = H("PCC:rights-terms:v1", { licenses, use })`. This covers the rights facts only.
 - `economicTermsHash = H("PCC:economic-terms:v1", { currency, payer, parties, units, splits, clauses, fee })`. This covers the payment facts only.
 - `agreementHash = H("PCC:economic-agreement:v1", { agreementId, version, supersedes, asOf, terms, economicTermsHash, rightsTermsHash })`.
+- `licenseTermsHash(license) = H("PCC:license-terms:v1", license)`, over one license normalized as above, without its `authority`. It covers `licenseId`, `version`, `label`, `licensor`, `subject`, `class`, `shareAlikeTag`, `grants`, `requires`, `validFrom` and `validUntil`. `authority` is PCC's label for how the right is established, so an IP's holder mints over the terms alone. An IP anchor carries this hash (§9). It is not §12.1's `licenseHash`, which hashes a license as written, authority included.
 
 A change to any rights fact moves `rightsTermsHash` and leaves `economicTermsHash` alone. A change to any payment fact does the reverse. Both move `agreementHash`. **Accepting an agreement means binding `agreementHash`** into the funded deal (composition's accepted-plan compiler owns where). The two terms hashes do not cover the envelope (`asOf`, `version`, `supersedes`, `terms`), and `asOf` decides which licenses are in force and which rate a schedule gives. They are carried beside `agreementHash` only so that a mismatch can say which half moved. A version changed after acceptance therefore no longer matches what was accepted: `verifyAcceptedAgreement(accepted, agreement)`, given the three accepted hashes, answers `AGREEMENT_HASH_MISMATCH` with `changed` listing what moved: `rights`, `economics`, or `envelope` when neither terms hash moved but the agreement's own fields did.
 
@@ -545,9 +546,16 @@ At accept time the accepted-plan compiler asks economics to split each unit's ne
 | `UNIT_SET_MISMATCH`, `GROSS_MISMATCH` | The units are not the plan's nodes, or a gross is not the server's quote. |
 | `UNIT_FACTS_MISMATCH` | A unit's components (with their uses) or measures are not what the server says runs in it. A licensed component therefore cannot be left out or under-counted. |
 | `QUOTE_NOT_COVERED` | A unit's gross is less than its operator's live quote. |
+| `LICENSE_NOT_CURRENT`, `LICENSE_UNANCHORED`, `LICENSE_ATTESTATION_UNSUPPORTED` | A license fails the IP anchor checks below. Those checks also answer `LICENSE_MISMATCH` and `PARTY_MISMATCH`. |
 | `COMPILE_REFUSED` | The compile, given the server's fee, schedules, rate facts, authority floor and forbidden recipients, refuses. The detail lists the codes. |
 | `FEE_RULE_DIVERGED` | The compile's per-unit fee differs from the plan's. |
 | `OPERATOR_BELOW_QUOTE` | The unit pays the operator's payout address less than `quote − floor(quote × feeBps / 10000)`. |
+
+**IP anchors.** Under OD-4, an IP's NFT links it to its license terms, and any agreement that uses what the IP covers must carry those terms. An anchor is the server's record of that link: `{ subject, licenseId, version, termsHash, nft: { chainId, contract, tokenId }, payTo }`, where `payTo` is the IP's payout wallet. The server facts hold anchors as `ipAnchors`, at most one per subject. The list is optional, and absent means none. Each anchor must name a license the registry holds at `licenseId@version` for the same subject, or every split is refused (`SERVER_FACTS_INVALID`). `termsHash` is that license's `licenseTermsHash` (§6). After the unit checks and before the compile, with or without accepted hashes, the binding checks, in this order:
+1. Each component a unit uses that has an anchor, in `ref` order. Every license the agreement cites for it must be the anchor's `licenseId@version` (`LICENSE_NOT_CURRENT`), even when another version is registered and in force. Its `licenseTermsHash` must equal the anchor's `termsHash` (`LICENSE_MISMATCH`). Its licensor's registry address must be the anchor's `payTo` (`PARTY_MISMATCH`), so the licensor is paid at the IP's wallet. A used component with an anchor and no license is refused by the compile (`RIGHTS_UNKNOWN`).
+2. Each license the agreement cites, in `licenseId@version` order. One at `externally-attested` is refused (`LICENSE_ATTESTATION_UNSUPPORTED`), because no check for an outside attestation exists yet. One at `registry-anchored` needs an anchor for its subject that names its `licenseId@version` and terms hash (`LICENSE_UNANCHORED`).
+
+The binding reads no chain: `ipAnchors` comes from the server, like the rest of the facts. Only the licensor is paid at the anchor's wallet. A distribution's parties are paid at their registry addresses.
 
 **The operator's quote is its price for its own work.** What an agreement adds (licenses, modules, methods, the composer's margin) is on top of the quote, paid by the buyer. It is never taken out of the operator's price.
 - Each plan unit carries the operator's live `quote`. `g`, what the buyer funds, is the agreement's unit gross.
@@ -560,15 +568,64 @@ On success it returns each unit's payouts in plan order, with `agreementHash` an
 
 ## 10. What is out of scope in v1
 
-- Cross-job metering and downstream revenue participation (refused, OD-4).
+- Cross-job metering and a share of later revenue (`metered`, `downstream`). They aren't supported yet, so they are refused (`ECONOMICS_UNDECIDED_OD4`). Under OD-4, an IP's royalties are paid in each contract that uses the IP.
 - Currency conversion and tax.
 - Any rule an agent writes as code.
 - An exact rate for an `exponential-decay` segment below its starting rate (unverifiable, §2.4).
 - A required scheduled royalty over units in different value bands (§2.4). New rule kinds are added to this document and to the compiler together, with golden vectors, under a new domain version.
 
-## 12. Kit licenses and the lineage split
+## 11. Templates
 
-Section 11 is reserved for agreement templates.
+An agreement template has an immutable, versioned economic identity and an explicit list of the values an agent may fill. It does not add a payment rule or a second compiler. The five current examples from `AGREEMENT_TEMPLATES` remain the source of the bodies, in their original order, and their ordinary `EconomicAgreementV1` hashes do not change.
+
+### 11.1 Shape, catalog and hash
+
+`AgreementTemplateV1` is a strict object with exactly `{ schema: "pcc.agreement-template.v1", templateId: Id, version: integer 1 .. 2^53 − 1, title: string, summary: string, slots: SlotV1[], body: EconomicAgreementV1 }`. `title` and `summary` are nonempty presentation strings. The body must satisfy the entire strict economic-agreement schema, including its rule refinements. All five catalog versions start at 1. A slot is exactly `{ name, kind, default, paths }`, with name matching `^[a-z][A-Za-z0-9]{0,63}$`, and kind `party`, `unit`, `amount`, `bps` or the reserved `license`. `default` is the body's present value: an Id for party/unit, an Amount string for amount, or an integer 0..10000 for bps. License slots are always refused in v1, even if no value is supplied. `paths` is a nonempty list of RFC 6901 JSON pointers into `body`, strictly ascending without repeats when compared as JavaScript strings (by UTF-16 code unit, which is byte order for the ASCII pointers of every edit surface); pointer escapes are `~0` for `~` and `~1` for `/`. A malformed template, including an unsorted or repeated pointer within a slot, is `TEMPLATE_SCHEMA_INVALID`.
+
+`AGREEMENT_TEMPLATES_V1` is the deep-frozen, readonly catalog `{ template, templateHash, compileOptions }[]`, in the exact order of the existing five examples. Each `template` copies its entry's `templateId`, `title`, `summary`, and unchanged `build()` body and declares the edit slots below. Its compilation options have the same values as the corresponding existing example; the printer carries its published-schedule example. Nothing here modifies `AGREEMENT_TEMPLATES`, its callers or the preview route's template-building behavior.
+
+The hash is exactly `templateHash(t) = H("PCC:agreement-template:v1", { templateId: t.templateId, version: t.version, slots: t.slots, body: t.body })`, with §6's `H` and `canonicalize`. The domain is exported as `AGREEMENT_TEMPLATE_DOMAIN`. The lowercase result is `0x` plus 64 hex digits. The `schema`, `title` and `summary` fields are **excluded**. Hash the body's actual array orders and fields, not a separately normalized compiler agreement: `canonicalize` sorts object keys, but never sorts arrays. Any change to a hashed field makes a different template hash. The new `agreement-templates-v1.json` fixture records every slot and pointer, plus hashes and compiled examples; the original economics goldens remain authoritative for the default bodies.
+
+### 11.2 Edit surfaces and fixed positions
+
+A slot may name only these positions, where `i`, `j` and `k` are decimal array indices (without leading zeros):
+
+- `party`: `/payer`, `/parties/i/partyId`, `/clauses/i/to/party`, `/splits/i/members/j/to/party`.
+- `unit`: `/units/i/unitRef`, `/clauses/i/appliesTo/units/k`.
+- `amount`: `/units/i/gross`, or `/clauses/i/rule/amount`, `/clauses/i/rule/rate`, `/clauses/i/rule/cost`, `/clauses/i/rule/min`, `/clauses/i/rule/max`, `/clauses/i/rule/cap`.
+- `bps`: `/clauses/i/rule/bps` or `/clauses/i/rule/markupBps`.
+
+Each pointer is checked in this order, and gets at most one of these three codes: a path not in those forms, or at a fixed position (below), is `SLOT_PATH_FORBIDDEN`; otherwise a path in one form but declared with another kind is `SLOT_KIND_MISMATCH`, even when its position does not exist; otherwise a position that does not exist, or whose current value does not equal the declared default, is `SLOT_DEFAULT_MISMATCH`. In particular, null optional rule limits are not editable amount slots. A pointer may appear in only one slot (`SLOT_PATH_DUPLICATE`), and a name may appear only once (`SLOT_NAME_DUPLICATE`).
+
+Some otherwise well-typed leaves are **always fixed**: any `payTo`, the entire `/licenses` subtree, every rule leaf in a clause with non-null `underLicense`, and every rule leaf in a percent clause with non-null `rateSource`. Slots may not change an address, a license's licensor, distribution, required payment, authority, or a published schedule's accepted rate. A license's reference is reserved too: merely changing that reference in a pure function would leave its embedded server-registry license object out of sync, so a `license` slot is `SLOT_KIND_RESERVED`. A party whose id is named inside any embedded license as licensor or distribution member cannot be made a party slot, because that fixed license reference could not follow the changed id: such a slot is `SLOT_PATH_FORBIDDEN`, with the slot's path `["slots", name]`.
+
+For each `party` slot, its paths must be **exactly** the editable party reference positions whose value equals its default, including `/payer` where relevant. For each `unit` slot, its paths must be exactly the unit reference positions whose value equals its default, including every `appliesTo.units` occurrence. Any difference from that exact list, a missing or an extra path, is `SLOT_PATHS_INCOMPLETE` with the slot's path `["slots", name]`; an extra path also gets its own refusal from the path rules above. Match positions, not equal-looking strings elsewhere: `role`, `subject`, `clauseId`, `costRef`, a component ref, or arbitrary text is not a party/unit reference. In the deck example, `contractor` and `lumber` also occur as clause ids, `lumber` as a subject and `insurer` as a role; in the lab example `model-author` also occurs as a role. None of those other occurrences is slotted.
+
+Every catalog example declares the payer, every other party eligible under these fixed-license rules, each unit reference and unit gross, and every free rule amount or bps (including each non-null `min`, `max`, `cap`). These rules, plus the exact slot declarations in `agreement-templates-v1.json`, determine the catalog; no rule, split weight, license content, address or protocol term can be introduced through a slot.
+
+### 11.3 Validation and instantiation
+
+`validateTemplate(input: unknown)` first makes one defensive plain-JSON copy by §3's "Reading the input" rules (`snapshotJson`), then parses the strict shape and checks every position, kind, default and coverage rule above. It returns `{ ok: true, template }` (the parsed copy), or `{ ok: false, refusals }`; it never throws. A malformed copy, extra field, invalid rule or malformed pointer list is `TEMPLATE_SCHEMA_INVALID`. Validation does not compile, and no catalog validation assertion runs at module load.
+
+`instantiateTemplate(template, params)` validates the template first and propagates its refusals unchanged. `params` is copied once, before use, by §3's "Reading the input" rules, and must be a plain JSON object. Only its own enumerable string keys are read; a non-enumerable string key is ignored. Null, an array, an unsupported prototype, an enumerable accessor property (its getter is never called, whether or not it would throw), a symbol key, an undefined member value or other non-JSON data is `PARAMS_INVALID`, never an exception. An unknown key, including an own `__proto__` or `payTo`, is `SLOT_UNKNOWN`. A missing slot key uses the declared default. A party or unit value must match §1's `Id` grammar, an amount must match §1's `Amount` grammar, and bps must be an integer from 0 through 10000. Any wrong type (including an object with `{ partyId, payTo }`, any array or a number given for an amount) is `SLOT_VALUE_INVALID`. A bare `0x` plus 40 hex digits in a party or unit slot is instead `SLOT_VALUE_ADDRESS`. A `wallet:0x...` prefixed string is an Id, not an address to use for payment.
+
+Apply each valid value to all and only the slot's declared pointers in a fresh body copy, without changing any authority-bearing position. Two parties or units ending with the same ID/ref, whether both slots were filled or one was already present, are one `SLOT_ID_COLLISION` at `["params"]`, however many ids collide; a filled body with a collision is not parsed, so it never also gets `INSTANCE_SCHEMA_INVALID`. When a party value **differs** from the default, set `payTo` to `null` and `label` to the new party id on the party row that the slot's own `/parties/i/partyId` pointer names (never on a row found by searching for the value). The pure function never reads an address registry and never infers an address from a `wallet:` id. If the value equals the default, preserve the original party's `payTo` and label exactly. The server's registry supplies the new address at binding time; meanwhile a paid party without one compiles to `UNRESOLVED_PARTY`. The final filled body must parse as `EconomicAgreementV1`, including all refinements, or is `INSTANCE_SCHEMA_INVALID` at `[]`. On success return `{ ok: true, agreement }` with no provenance fields added to the agreement IR.
+
+Therefore, for a body without a repeated `partyId` or `unitRef` (one with a repeat is `SLOT_ID_COLLISION` even at the defaults), `instantiateTemplate(t, {})` is deep-equal to `t.body` and has its identical canonical bytes and default compiled `agreementHash`. `agreementId`, `asOf`, `terms.acceptBy`, license terms and all un-slotted fields remain unchanged. The preview route may re-time a built example **after** building it; that is separate from template instantiation and its identity check.
+
+### 11.4 Origin proof and refusal identity
+
+`verifyTemplateOrigin(agreement, { templateKey, templateHash, params }, catalog = AGREEMENT_TEMPLATES_V1)` is pure and never throws. It reads `templateKey`, `templateHash` and `params` once each, as own data properties of the origin object; an accessor or an inherited field counts as missing (so a missing `params` is `PARAMS_INVALID`). First find the catalog entry whose key is the literal `templateId@version`, else `TEMPLATE_UNKNOWN`. Compare the supplied template hash exactly to that entry's hash, else `TEMPLATE_HASH_MISMATCH`. Re-instantiate the entry with those parameters, propagating any validation/instantiation refusals, then compare `canonicalize` of the resulting agreement to the **one canonical JSON snapshot** of the supplied agreement, before any server retiming or license rebinding. Any difference or unreadable agreement is `TEMPLATE_ORIGIN_MISMATCH`; identical bytes return `{ ok: true }`. A title or summary change does not alter the template hash. Origin is provenance, not a new payment term or an accepted-agreement hash: v1 adds no database column, migration, store write, or IR field.
+
+The `catalog` argument is caller input too. If it is an array and `templateKey` is a string, it is iterated once, with `for (const entry of catalog)`, and from each entry in turn `template` and `templateHash` are each read once, the `template` value is copied by §3's "Reading the input" rules, and, until an entry has matched, that entry's key is formed from the copy as `${copy.templateId}@${copy.version}` by ordinary property reads, so a copy that is a number, a string or `{}` has the key `undefined@undefined`, and a `null` copy throws. The first entry whose copy has the requested key is used; the hash comparison and the re-instantiation use only that copy and that one hash value. Any other catalog matches nothing. If `Array.isArray(catalog)` or the iteration throws, or, for any entry, reading either field or copying its `template` throws or fails, or forming a key throws, the result is `TEMPLATE_UNKNOWN` at `["origin"]`; the read and the copy are checked even when an earlier entry matched.
+
+The complete separate closed `TEMPLATE_REFUSAL_CODES` list is: `TEMPLATE_SCHEMA_INVALID`, `SLOT_KIND_RESERVED`, `SLOT_NAME_DUPLICATE`, `SLOT_PATH_DUPLICATE`, `SLOT_PATH_FORBIDDEN`, `SLOT_KIND_MISMATCH`, `SLOT_DEFAULT_MISMATCH`, `SLOT_PATHS_INCOMPLETE`, `PARAMS_INVALID`, `SLOT_UNKNOWN`, `SLOT_VALUE_INVALID`, `SLOT_VALUE_ADDRESS`, `SLOT_ID_COLLISION`, `INSTANCE_SCHEMA_INVALID`, `TEMPLATE_UNKNOWN`, `TEMPLATE_HASH_MISMATCH`, `TEMPLATE_ORIGIN_MISMATCH`.
+
+Each template refusal is `{ code, message, path: string[] }`. Its identity is `(code, path)`; keep the first message for a duplicate identity and sort by code, then by path element by element, comparing elements as JavaScript strings (by UTF-16 code unit, which is byte order for ASCII), a prefix first. The path is `[]` for the template as a whole and for `INSTANCE_SCHEMA_INVALID`, `["slots", name]` or `["slots", name, jsonPointer]` for a slot, `["params"]` for `PARAMS_INVALID` and `SLOT_ID_COLLISION`, `["params", key]` for one parameter, or `["origin"]` for an origin failure. Compiler `REFUSAL_CODES`, compiler refusal sorting/phases and human wording remain separate and unchanged; template refusals never enter `CompileResult`.
+
+`GET /api/economics/templates` lists the five catalog entries in order, giving `templateId`, `title`, `summary`, `version`, `templateHash`, and `slots` projected as `{ name, kind, default }` with no pointer paths. This is discovery only; adding `{ templateId, params }` to the preview POST and persisting verified origin belong to later work.
+
+## 12. Kit licenses and the lineage split
 
 A Kit version (a capability or terms template) carries an ordinary License (§2.5). Its only payment requirement, when it has one, is a percent of the gross of every unit that runs the kit, paid to the kit's fork lineage. The compile pays it as payout legs in the unit's release, like any other required payment. There is no second ledger and no claim step. The functions below are in `economics/kits.ts`, and each is pure.
 
@@ -585,13 +642,13 @@ A Kit version (a capability or terms template) carries an ordinary License (§2.
 - **Where kits use it.** A Kit manifest (`pcc.capability-kit/v1`) pins its License by this hash, in `economics.economicTermsHash` (kits #4102). The field shares its name with an agreement's `economicTermsHash` (§6), but it holds a different value, under a different domain.
 - **Result:** `{ ok: true, hash }`, or `{ ok: false, reason }`. The reason is free text, not a code.
 
-Example: this License's canonical JSON is 788 bytes. Its one requirement is `kitRoyaltyRequirement({ bps: 50, lineage: ["carol", "bob", "ann"] })` (§12.2).
+Example: this License's canonical JSON is 792 bytes. Its one requirement is `kitRoyaltyRequirement({ bps: 50, lineage: ["carol", "bob", "ann"] })` (§12.2).
 
 ```
-{"authority":"registry-anchored","class":"permissive","grants":{"commercialUse":true,"compose":true,"fieldsOfUse":["*"],"modify":true,"regions":["*"],"resell":true},"label":"Kit license","licenseId":"kit-license","licensor":"carol","requires":{"attribution":true,"payments":[{"payee":{"distribution":[{"party":"ann","role":null,"subject":null,"weight":1},{"party":"bob","role":null,"subject":null,"weight":2},{"party":"carol","role":null,"subject":null,"weight":4}]},"per":"using-unit","requirementId":"kit-royalty","role":"protocol-author","rule":{"bps":50,"kind":"percent","max":null,"min":null,"of":"gross","rateSource":null}}]},"shareAlikeTag":null,"subject":"kit:sha256:abababababababababababababababababababababababababababababababab","validFrom":null,"validUntil":null,"version":1}
+{"authority":"counterparty-accepted","class":"permissive","grants":{"commercialUse":true,"compose":true,"fieldsOfUse":["*"],"modify":true,"regions":["*"],"resell":true},"label":"Kit license","licenseId":"kit-license","licensor":"carol","requires":{"attribution":true,"payments":[{"payee":{"distribution":[{"party":"ann","role":null,"subject":null,"weight":1},{"party":"bob","role":null,"subject":null,"weight":2},{"party":"carol","role":null,"subject":null,"weight":4}]},"per":"using-unit","requirementId":"kit-royalty","role":"protocol-author","rule":{"bps":50,"kind":"percent","max":null,"min":null,"of":"gross","rateSource":null}}]},"shareAlikeTag":null,"subject":"kit:sha256:abababababababababababababababababababababababababababababababab","validFrom":null,"validUntil":null,"version":1}
 ```
 
-Its `licenseHash` is `0x1112bfa7d0da2195b118df02734b16a1d7ba93848157ec7eacd5922974b83686`.
+Its `licenseHash` is `0x4b3817d000e55d778ebef804b324c677a3fd87e5bf977031ea64b8521e51c44c`.
 
 ### 12.2 The lineage and its distribution
 
@@ -640,7 +697,7 @@ A refused input answers `{ ok: false, reason }`, with a free-text reason.
 
 **The one-unit agreement** is `kitSplitAgreement(gross, input)`:
 - One unit, `job`, at the given gross. It uses the kit component `kit:kit-split` once.
-- The kit's License, `kit-license` version 1, whose licensor is `lineage[0]`. It is `permissive` and `registry-anchored`. It grants commercial use, composing, reselling and modifying in any field of use and region, requires attribution, and has one payment requirement: `kitRoyaltyRequirement({ bps: licenseBps, lineage })`.
+- The kit's License, `kit-license` version 1, whose licensor is `lineage[0]`. It is `permissive` and `counterparty-accepted`. It grants commercial use, composing, reselling and modifying in any field of use and region, requires attribution, and has one payment requirement: `kitRoyaltyRequirement({ bps: licenseBps, lineage })`.
 - A split, `lineage`, whose members are the distribution's parties at their weights.
 - The clause `kit-royalty`: a `percent` of `gross` at `licenseBps`, paid to the split `lineage` in every unit that uses the kit, under `kit-license` version 1.
 - The clause `operator`: the `residual`, paid to `kit-split:operator`.

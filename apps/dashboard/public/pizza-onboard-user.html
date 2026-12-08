@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="robots" content="noindex">
 <title>PCC · Order Pizza with an Agent</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -177,9 +178,10 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,va
 <div class="toast" id="toast"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="/demo-gate.js" data-base-param="api"></script>
 <script>
 const STEPS=["I'm hungry","Live"];
-const PROD="https://capability.network";
+const PROD=location.origin;
 
 function apiBase(){
   const q=new URLSearchParams(location.search).get("api");
@@ -270,8 +272,11 @@ function go(n){
   S.step=Math.max(0,Math.min(1,n)); maxReached=Math.max(maxReached,S.step);
   renderStepper(); renderStep(); window.scrollTo({top:0,behavior:"smooth"});
 }
+Promise.resolve(window.pccDemoGate).then((state) => {
+if (state === "off") return;
 $("#nextBtn").onclick=()=>go(S.step+1);
 $("#backBtn").onclick=()=>go(S.step-1);
+});
 
 function bootstrapPrompt(key){
   return `You are my pizza-ordering agent on PCC (Physical Capability Cloud) — a live control plane for real-world manufacturing and delivery. Your job: order me a pizza and get it delivered, end to end, using the live API.
@@ -279,7 +284,7 @@ function bootstrapPrompt(key){
 API base: ${PROD}
 Auth: send header  Authorization: Bearer ${key}  on EVERY request.
 
-First, fetch ${PROD}/agent-package.json — it lists ~219 REST tools with input schemas and endpoint mappings. Use it whenever you need an exact request shape.
+First, fetch ${PROD}/agent-package.json — it lists 170+ REST tools with input schemas and endpoint mappings. Use it whenever you need an exact request shape.
 
 Then do this:
 1. Discover pizza: GET /api/capabilities/by-type/pizza  → pick one (cheapest / nearest). Note its id + kernelId.
@@ -298,7 +303,15 @@ async function runLive(){
   function rowEl(label){const el=document.createElement("div");el.className="call run";el.innerHTML=`<span class="dot"></span><span class="lab">${esc(label)}</span><span class="st">···</span>`;log.appendChild(el);return el;}
   function finishRow(el,kind,note){el.className="call "+kind;el.querySelector(".st").textContent=kind==="ok"?"✓":"failed";if(note)el.querySelector(".lab").title=note;}
   async function step(label,fn,{critical=false}={}){const el=rowEl(label);try{const r=await fn();finishRow(el,"ok");return r;}catch(e){finishRow(el,critical?"fail":"ok",e&&e.message);if(critical)throw e;return null;}}
-  async function post(path,body){const r=await fetch(base+path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});if(!r.ok)throw new Error(path+" → "+r.status);return r.json().catch(()=>({}));}
+  async function post(path,body){const r=await fetch(base+path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});if(!r.ok){
+    if(r.status===409){
+      const j=await r.json().catch(()=>({}));
+      if(j&&typeof j==="object"&&!Array.isArray(j)&&j.error==="feature_paused"&&typeof j.message==="string"&&j.message.length>0){
+        const error=new Error(j.message);error.featurePaused=true;throw error;
+      }
+    }
+    throw new Error(path+" → "+r.status);
+  }return r.json().catch(()=>({}));}
 
   try{
     await step("Provisioning your PCC agent + API key",async()=>{
@@ -346,7 +359,7 @@ function showLiveSuccess(){
 function showLiveError(e){
   $("#liveTitle").textContent="Hit a snag.";
   $("#liveSub").style.display="none";
-  $("#liveResult").innerHTML=`<div class="err-box">✕ ${esc(e&&e.message||"something went wrong")}<br><br>Tap retry to provision again.</div>
+  $("#liveResult").innerHTML=`<div class="err-box">✕ ${esc(e&&e.message||"something went wrong")}${e&&e.featurePaused?"":"<br><br>Tap retry to provision again."}</div>
     <div class="nav"><span></span><button class="btn primary" id="retryBtn">Retry →</button></div>`;
   $("#retryBtn").onclick=()=>{liveStarted=false;renderStep();};
 }
@@ -359,7 +372,10 @@ function renderQR(id,text){
   el.innerHTML=`<a href="${esc(text)}" style="font-family:var(--mono);font-size:11px;color:#0a0c10;text-decoration:underline;display:block;padding:18px 10px;max-width:150px;word-break:break-all">${esc(text)}</a>`;
 }
 
+Promise.resolve(window.pccDemoGate).then((state) => {
+if (state === "off") return;
 renderStepper(); renderStep();
+});
 </script>
 </body>
 </html>

@@ -155,7 +155,7 @@ export function matchedDagFromCapabilityNodes(
     return node;
   });
   const edges = nodes.flatMap((n) => (n.dependencies ?? []).map((dep) => ({ from: dep, to: n.id })));
-  return { requestId, goal: opts.goal, nodes: mapped, edges };
+  return { requestId, goal: Object.hasOwn(opts, "goal") ? opts.goal : undefined, nodes: mapped, edges };
 }
 
 export interface RequestCommitmentReport {

@@ -104,7 +104,7 @@ PCC ships a library-only durable execution package at `packages/workflow/` — e
 - **Migration roadmap (3 phases, follow-up PRs after the Wave 3 PR merges)**:
   1. **Phase 1** — wrap `escrow.ts` `/fund`/`/release`/`/dispute` routes as Activities (~300 LOC + ~200 LOC route changes; LOW breaking risk; HTTP shape unchanged).
   2. **Phase 2** — replace `protocol-runner.ts` `runs: Map` with an EventStore-backed `Workflow` subclass (~500 LOC; MEDIUM breaking risk; in-flight runs need drain-before-deploy).
-  3. **Phase 3** — add `GET /api/protocols/:id/cwl` endpoint via `cwlExport` (~80 LOC route + ~50 LOC adapter; ZERO breaking risk; new endpoint).
+  3. **Phase 3** — none for now: `/api/protocols/*` serves only built-in example templates, and it answers 501 unless `PCC_DEMO_ROUTES=1`.
 - **v0.1 limitations** (warn before adopting): `ctx.sleep(id, ms)` throws `NotImplementedError` (durable timers land in v0.2 — use `setTimeout` inside `ctx.step` for non-durable delays); no child workflows (`ctx.startChild` lands in v0.2); single-process signal delivery only (no horizontal scaling of the gateway against one SQLite file); no per-activity `timeoutMs` yet. Full list in `packages/workflow/CHANGELOG.md`.
 - **Operational note**: `@pcc/workflow` reads NO env vars itself — consumers must pass `path` to `openSqliteStore({ path })`. Recommended convention: `process.env.WORKFLOW_DB_PATH ?? '/data/workflow.sqlite'` (gateway). Railway requires a mounted volume — see `docs/DEPLOY.md` for the deploy-side note.
 
@@ -297,7 +297,7 @@ Scoped to your kernels (kernels whose `operatorAddress` is your API key's operat
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/operator/work` | Your work: open job offers for your capability types, offers your kernels claimed, your kernels' jobs and pending approvals. Returns `OperatorWorkDTO` `{schemaId, asOf, kernels, items, total, truncated, sources}`; each item has `phase` + `phaseSource` (who asserted it), `pay` with its `funding` (`escrowed`, `declared_unfunded`, `simulated` or `unknown`; a declared price is never income), and `actions[]` with the route to call. `?limit=` 1-500 (default 200). |
-| GET | `/api/operator/income` | What the escrow records show for your kernels' jobs. Returns `OperatorIncomeDTO` `{rows, totalsByStatus, uncountedRows, historyAvailable: false, reasonIfNot}`; totals are sums of rows only, and no gateway record makes a payout `paid`. |
+| GET | `/api/operator/income` | What the escrow records show for your kernels' jobs. Returns `OperatorIncomeDTO` `{rows, totalsByStatus, notMoneyTotals, uncountedRows, historyAvailable: false, reasonIfNot}`; totals are sums of rows only, and only of rows whose own funding records place their escrow on mainnet (each row's `chainClass`); simulated, test-network, local and unknown-chain rows are counted in `notMoneyTotals`, never summed; no gateway record makes a payout `paid`. |
 
 ### Product Home
 
@@ -305,7 +305,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/product/home` | Returns `ProductHomeDTO` `{schemaId, asOf, kernels, capabilities, jobs, settlementNetwork, escrowHeld}`. `kernels`: `online` / `stale` / `other` by the kernel read model's heartbeat rule (stated in `rule`). `capabilities`: listed capabilities and how many sit on an online kernel, `byType`; a listing is not a promise of capacity. `jobs`: counts `byPhase` (execution phases) and `active` (known and not finished). `settlementNetwork`: the network this gateway is configured for (`basis: "gateway_config"`), not proof that an escrow lives there. `escrowHeld`: sums of milestone amounts in held states per currency, in base units, mock escrows excluded, bonds never counted; a milestone counts only when its escrow record also says the escrow holds the funds (`heldEscrowStatuses`), and any other is counted apart in `unclassifiedMilestones` (the default V1/V2 path never marks an escrow row funded); a decided but unpaid release (`RELEASE_ALLOCATED`) is reported apart in `releaseDecided` as an upper bound (`bound: "at_most"`), never added to held; `confirmation: "record_only"` (no chain read). Under `TENANT_ENFORCE`, job counts are your tenant's and `escrowHeld` is unavailable (escrow records carry no tenant). `cache-control: no-store`. |
+| GET | `/api/product/home` | Returns `ProductHomeDTO` `{schemaId, asOf, kernels, capabilities, jobs, settlementNetwork, escrowHeld}`. `kernels`: `online` / `stale` / `other` by the kernel read model's heartbeat rule (stated in `rule`). `capabilities`: listed capabilities and how many sit on an online kernel, `byType`; a listing is not a promise of capacity. `jobs`: counts `byPhase` (execution phases) and `active` (known and not finished). `settlementNetwork`: the network this gateway is configured for (`basis: "gateway_config"`), not proof that an escrow lives there. `escrowHeld`: sums of milestone amounts in held states per currency, in base units, mock escrows excluded, bonds never counted; only escrows whose own funding records place them on mainnet count, and any other held or release-decided milestone is counted apart in `notMoney` per chain class (`testnet`, `local`, `unknown`), with no amount, never added; a milestone counts only when its escrow record also says the escrow holds the funds (`heldEscrowStatuses`), and any other is counted apart in `unclassifiedMilestones` (the default V1/V2 path never marks an escrow row funded); a decided but unpaid release (`RELEASE_ALLOCATED`) is reported apart in `releaseDecided` as an upper bound (`bound: "at_most"`), never added to held; `confirmation: "record_only"` (no chain read). Under `TENANT_ENFORCE`, job counts are your tenant's and `escrowHeld` is unavailable (escrow records carry no tenant). `cache-control: no-store`. |
 
 ### Escrow & Settlement
 
@@ -415,16 +415,12 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET | `/health` | Gateway healthcheck (bare alias of `/api/health`; same JSON payload — not the SPA shell). Also reports the served build: `commit` (the full git SHA a build argument named, recorded in the image at build time, or `null`), `commitSource` (`build_argument` or `unknown`), `buildArg`, `sourceDigest` (digest of the source the image was built from; CI checks it against the commit before pushing, and `scripts/verify-build-source.sh` checks any served gateway), `sourceDigestSpec`, and `deployMetadata.railwayGitCommitSha` (host metadata, never reported as `commit`); see `docs/DEPLOY.md`. |
 | GET | `/api/status` | Detailed status. |
 | GET | `/.well-known/agent-registration.json` | ERC-8004 Agent Registration File (PUBLIC). |
-| GET | `/agent-package.json` | The agent package (250+ tools) for any LLM (PUBLIC). |
+| GET | `/agent-package.json` | The agent package (170+ tools) for any LLM (PUBLIC). |
 | GET/POST | `/api/sensors/*` | Sensor channels, readings, anomalies. |
 | GET/POST | `/api/zk/*` | ZK proof creation and verification. |
-| GET/POST | `/api/logistics/*` | Shipments, bookings, installations. |
-| GET/POST | `/api/spaces/*` | Equipment hosting spaces. |
-| GET/POST | `/api/marketplace/*` | Capability marketplace listings. |
-| GET/POST | `/api/discover/*` | Device discovery (mDNS/IPP) + auto-onboarding. |
-| GET/POST | `/api/protocols/*` | Protocol templates (DAG workflows). |
-| GET/POST | `/api/orchestrator/*` | Multi-instrument transfer graphs. |
 | GET/POST | `/api/batches/*` | Batch manifests (HPLC, multi-sample). |
+
+Demo-only route families: `/api/marketplace/*` (except its four listing and order writes), `/api/spaces/*`, `/api/logistics/*`, the `/api/orchestrator/` graphs, samples, claims and workflows routes, `/api/protocols*`, `/api/protocol-runs/*`, `/api/automation-status*`, `/api/transfer-agents`, `/api/agents/conversations*`, `/api/discover/*` and `/api/registry/attestations*` serve built-in example data only when `PCC_DEMO_ROUTES=1`. Otherwise each answers 501 `not_available`. Only NODE_ENV=test or NODE_ENV=development honors the flag; production, an unset NODE_ENV and any other value ignore it. Neither `pnpm --filter @pcc/gateway dev` nor `start` sets NODE_ENV, so run them with NODE_ENV=development for the flag to work; root `pnpm dev` (turbo) passes neither variable to the gateway. The ratchet test n34-routes-fabrication-ratchet.test.ts refuses new module-scope rows and value-producing `Math.random` in `packages/gateway/src/routes/`.
 
 ---
 
@@ -605,12 +601,13 @@ curl -X POST https://capability.network/api/wizard/sessions/$SESSION_ID/complete
 
 For operators who prefer CLI:
 ```bash
-pip install "pcc-node[crypto]>=0.1.1"
-# until 0.1.1 is on PyPI: python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@dcc44db9a4065985207b2739fa3cce11f54a6ff5#subdirectory=packages/pcc-node"
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"
 pcc-node start
 ```
 
-This auto-detects hardware, generates Ed25519 keys, registers the kernel with the API key you give it (`PCC_API_KEY` or `--api-key`), and starts a daemon that keeps the kernel online. Without a key it stops: the gateway refuses to provision one without an email, so provision it first (`POST /api/auth/provision`). From 0.1.1 the daemon takes no jobs: jobs run through the operating agent's typed operations. Set `PCC_BASE` and `PCC_API_KEY` env vars if not using defaults.
+This auto-detects hardware, generates Ed25519 keys, registers the kernel with the API key you give it (`PCC_API_KEY` or `--api-key`), and starts a daemon that keeps the kernel online. Without a key it stops: the gateway refuses to provision one without an email, so provision it first (`POST /api/auth/provision`). The daemon takes no jobs: jobs run through the operating agent's typed operations. Set `PCC_BASE` and `PCC_API_KEY` env vars if not using defaults.
+
+After an earlier pcc-node install, pip may keep that copy, because both report the same version: run the install line again with `--force-reinstall --no-deps` after `install`.
 
 ---
 
@@ -705,7 +702,7 @@ All facade responses use the `Result<T>` pattern: `{success: true, data: T}` or 
 ```typescript
 {
   id: string;
-  jobId: string;
+  jobId?: string;
   status: "created"|"funded"|"active"|"completed"|"disputed"|"refunded";
   totalAmount: string;               // USDC amount
   currency: string;
@@ -943,9 +940,9 @@ Connect the PCC MCP server to Claude Code or any MCP-compatible client.
 
 ---
 
-## 10. Agent Package (250+ Tools)
+## 10. Agent Package (170+ Tools)
 
-The agent package is a single JSON file any LLM can consume, containing 250+ tools (the exact count is its `toolCount`) with input schemas and endpoint mappings. It is the load-bearing piece of the **Claude Max front door**: drop the JSON into a Claude conversation and Claude can transact on the user's behalf without further hand-holding.
+The agent package is a single JSON file any LLM can consume, containing 170+ tools (the exact count is its `toolCount`) with input schemas and endpoint mappings. It is the load-bearing piece of the **Claude Max front door**: drop the JSON into a Claude conversation and Claude can transact on the user's behalf without further hand-holding.
 
 > **Claude Max quickstart**: visit `https://capability.network/start` for the three-card landing (Code / Desktop / Web). Per-surface walkthroughs live in `docs/quickstart/`.
 
@@ -1026,8 +1023,7 @@ curl -N -H "Authorization: Bearer $PCC_KEY" \
 ### Install and run
 
 ```bash
-pip install "pcc-node[crypto]>=0.1.1"
-# until 0.1.1 is on PyPI: python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@dcc44db9a4065985207b2739fa3cce11f54a6ff5#subdirectory=packages/pcc-node"
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"
 pcc-node start
 ```
 
@@ -1036,7 +1032,9 @@ This single command:
 2. Generates Ed25519 signing keys
 3. Uses the API key you give it (`PCC_API_KEY` or `--api-key`); without one it stops, because the gateway refuses to provision a key without an email
 4. Registers a kernel
-5. Starts a daemon that keeps the kernel online. From 0.1.1 it takes no jobs: they run through the operating agent's typed operations
+5. Starts a daemon that keeps the kernel online. It takes no jobs: they run through the operating agent's typed operations
+
+After an earlier pcc-node install, pip may keep that copy, because both report the same version: run the install line again with `--force-reinstall --no-deps` after `install`.
 
 ### Commands
 

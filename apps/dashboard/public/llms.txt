@@ -11,7 +11,7 @@ API call. Start by fetching the agent package, provision a key, then discover an
 
 ## Start here (fetch these first)
 
-- [Agent package — 254 tools for any LLM](https://capability.network/agent-package.json): Single JSON file with every tool's name, description, input_schema, and endpoint. Load it, present tools to your model, call the mapped endpoint. The `system_prompt` field contains the self-onboarding flow.
+- [Agent package — 170+ tools for any LLM](https://capability.network/agent-package.json): Single JSON file with every tool's name, description, input_schema, and endpoint. Load it, present tools to your model, call the mapped endpoint. The `system_prompt` field contains the self-onboarding flow.
 - [ERC-8004 Agent Registration](https://capability.network/.well-known/agent-registration.json): On-chain identity / discovery file (public).
 - [Capability types](https://capability.network/api/capabilities/types): The list of capability type strings (public).
 - MCP server (Streamable HTTP): https://capability.network/mcp
@@ -47,26 +47,26 @@ Agents can compose an interactive dashboard for a physical task by calling the M
 2. Set `Authorization: Bearer <api_key>` on every subsequent request.
 3. `GET /api/capabilities/types` then `GET /api/capabilities` — discover what exists.
 4. `POST /api/build/options` → `POST /api/build/price` → `POST /api/build/contract` — assemble a settleable contract for a capability type.
-5. Follow the contract's returned settlement instructions; an existing on-chain escrow is funded at `POST /api/escrow/chain/:address/fund`. Submit work with `POST /api/jobs/submit`, then poll `GET /api/jobs/:jobId` or subscribe to `GET /sse/stream/job/:jobId`.
+5. Follow the contract's returned settlement instructions. Submit work with `POST /api/jobs/submit`, then poll `GET /api/jobs/:jobId` or subscribe to `GET /sse/stream/job/:jobId`.
 
 ## Publishing a capability (become a provider)
 
 There are three "lanes" — three economic-agent shapes:
 
-- Machine — a robot, printer, instrument, or lab. Bound by an adapter (`octoprint`, `modbus`, `opcua`, `sila`, `generic-http`, `mock`). The `pcc-node` daemon polls for jobs and runs them locally; your endpoint never faces the network.
+- Machine — a robot, printer, instrument, or lab. Bound by an adapter (`octoprint`, `modbus`, `opcua`, `sila`, `generic-http`, `mock`). `pcc-node` keeps the kernel online and takes no jobs: devices run only through the operating agent's typed operations.
 - Human skill — a person offering a skill. Gets pinged, accepts within a window, finishes by a deadline.
 - Asset — a thing that posts outbound demand on its own behalf, bidding for capabilities within an owner-set budget.
 
-Flow: `POST /api/auth/provision` → `POST /api/onboard/analyze` (AI capability analysis) → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (prove → auto-activate).
+Flow: `POST /api/auth/provision` → `POST /api/onboard/analyze` (AI capability analysis) → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).
 
-CLI alternative: `pip install pcc-node && pcc-node start` auto-detects hardware, generates keys, provisions, registers, and starts the job daemon.
+CLI alternative: install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. `pcc-node start` needs an API key: provision one first (`POST /api/auth/provision`) and pass it as `PCC_API_KEY` or `--api-key`. It auto-detects hardware, creates the node's signing key if there is none, registers the kernel and keeps it online. It takes no jobs.
 
 ## Core API surface
 
 - Discovery: `GET /api/capabilities`, `GET /api/capabilities/by-type/:type`, `GET /api/capabilities/search?q=`, `GET /api/capabilities/:id`
 - Kernels (sites): `GET /api/kernels`, `GET /api/kernels/:id`, `POST /api/kernels`
 - Jobs: `POST /api/jobs/submit`, `GET /api/jobs/:id`, `PATCH /api/jobs/:id/status`
-- Escrow & settlement (Base Sepolia, USDC, milestone): `POST /api/escrow/chain/:address/fund`, `POST /api/escrow/chain/:address/release/:milestoneIndex`, `POST /api/escrow/chain/:address/dispute/:milestoneIndex`
+- Escrow & settlement (Base Sepolia, USDC, milestone): `GET /api/escrow`, `GET /api/escrow/:escrowId`, `GET /api/escrow/chain/:address/state`, `GET /api/escrow/chain/:address/events`
 - Evidence & compliance (ALCOA+, assurance tiers 0–3): `GET /api/jobs/:id/evidence`, `GET /api/capabilities/:id/compliance`, `GET /api/jobs/:id/drift-alerts`
 - Real-time: Server-Sent Events at `GET /sse/stream/job/:id`, `/sse/stream/kernel/:id`, `/sse/notifications`
 
@@ -80,8 +80,8 @@ CLI alternative: `pip install pcc-node && pcc-node start` auto-detects hardware,
 ## Notes for agents
 
 - Authentication: hiring and other protected operations require `Authorization: Bearer <key>`. Public discovery includes `POST /ask`, capability types, well-known catalogs/cards, the agent package, and the MCP transport endpoint.
-- Settlement is real milestone escrow; funds release only when evidence meets the contracted assurance tier.
-- The MCP server exposes 254 real tools over Streamable HTTP at `https://capability.network/mcp`. A stdio transport remains available by running `packages/mcp-server/dist/index.js` from a cloned, built repository with `PCC_URL=https://capability.network`.
+- Settlement isn't wired to job offers yet: no gateway route settles an offer or pays its operator, and a tier above 0 needs a committed evidence program that most capability types don't have.
+- The MCP server exposes 170+ real tools over Streamable HTTP at `https://capability.network/mcp`. A stdio transport remains available by running `packages/mcp-server/dist/index.js` from a cloned, built repository with `PCC_URL=https://capability.network`.
 - A second, read-only MCP surface at `https://capability.network/mcp/docs` serves PCC's documentation as MCP resources (`docs://pcc/agent-guide`, `docs://pcc/api`, `docs://pcc/quickstart`) plus a `search_docs` tool — use it to learn the API before calling the product server to act on it.
 - Full human + agent integration guide is served by the gateway; this file is the short index.
 

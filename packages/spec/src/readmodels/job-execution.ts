@@ -282,6 +282,15 @@ export interface MoneyStateView {
   known: boolean;
 }
 
+export const ESCROW_CHAIN_CLASSES = ["mainnet", "testnet", "local", "unknown"] as const;
+export type EscrowChainClass = (typeof ESCROW_CHAIN_CLASSES)[number];
+
+export interface EscrowChainView {
+  chainId: number | null;
+  chainClass: EscrowChainClass;
+  basis: "funding_record" | "prepare_row" | "none";
+}
+
 export interface SettlementRecordView {
   /**
    * `gateway_escrow_record`: the gateway's own record of a V2/V3 escrow. It is updated
@@ -291,6 +300,7 @@ export interface SettlementRecordView {
   escrowId: string;
   contractAddress: string;
   contractVersion: string | null;
+  chain?: EscrowChainView;
   /** True for a mock-settlement escrow: there is no contract and no money. */
   simulated: boolean;
   escrow: MoneyStateView;

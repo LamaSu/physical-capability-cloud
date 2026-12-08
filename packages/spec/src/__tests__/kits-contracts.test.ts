@@ -56,9 +56,9 @@ import { computeCsdEligibility } from "../evidence/eligibility.js";
 import { canonicalize } from "../util/canonical.js";
 
 /**
- * Run `fn` with the named primitives' verifiers marked live, then restore them. No tier 1-3 set is
- * executable with today's registry (ident.registered_key, which every live tier-1 primitive depends
- * on, is a stub), so the positive tier 1-3 cases need this to exist at all.
+ * Run `fn` with the named primitives' verifiers marked live, then restore them. A set that names a stub
+ * (here ident.registered_key) is not executable with today's registry, so the cases that need such a
+ * set to be executable use this.
  */
 function withLiveVerifiers<T>(ids: string[], fn: () => T): T {
   const touched = EVIDENCE_PRIMITIVES.filter((p) => ids.includes(p.id));
@@ -1040,8 +1040,8 @@ describe("astra pack 112b", () => {
     expect(evidenceIsExecutable(2, [{ id: "approval.expert" }])).toBe(false);
     expect(evidenceIsExecutable(2, [payer, { id: "capture.photo_nonced" }])).toBe(false);
     expect(evidenceIsExecutable(2, [payer, { id: "made.up_primitive" }])).toBe(false);
-    // Today no tier 1 set is executable: receipt.kernel_signed and confirm.execution_mode depend on the stub
-    // ident.registered_key.
+    // A tier 1 set that names the stub ident.registered_key is not executable. Since vocabulary v3 (N395),
+    // neither receipt.kernel_signed nor confirm.execution_mode depends on it, even transitively.
     const chain = [{ id: "ident.registered_key" }, { id: "receipt.kernel_signed" }, { id: "confirm.execution_mode" }];
     expect(evidenceIsExecutable(1, chain)).toBe(false);
   });
@@ -1090,8 +1090,8 @@ describe("astra pack 112b", () => {
     expect(evidenceIsExecutable(0, [])).toBe(true);
     expect(evidenceIsExecutable(0, [{ id: "decl.self_attested" }])).toBe(true);
     withLiveVerifiers(["ident.registered_key"], () => {
-      // receipt.kernel_signed without ident.registered_key is dropped, and confirm.execution_mode with it.
-      expect(evidenceIsExecutable(1, [{ id: "receipt.kernel_signed" }, gate])).toBe(false);
+      // Since vocabulary v3 (N395) receipt.kernel_signed has no dependency: the receipt and the gate are executable.
+      expect(evidenceIsExecutable(1, [{ id: "receipt.kernel_signed" }, gate])).toBe(true);
       // A complete chain plus the gate at tier 0 and 1: everything named sits in some tier.
       expect(evidenceIsExecutable(1, [{ id: "ident.registered_key" }, { id: "receipt.kernel_signed" }, gate])).toBe(true);
     });
@@ -1105,7 +1105,7 @@ describe("astra pack 112b", () => {
   it("the executable flag must equal evidenceIsExecutable, in both directions, and funded kinds need it true", () => {
     const payer = { id: "approval.payer" };
     const truthful = "executable must be true exactly when requiredPrimitives is a complete tier-eligible set with live verifiers (evidenceIsExecutable)";
-    // A funded offer with an executable requirement: the tier 0 floor (no tier 1-3 set is executable today).
+    // A funded offer with an executable requirement: the tier 0 floor.
     expect(parses({ ...fundedOffer(), evidence: evidence(0, []) })).toBe(true);
     expect(parses({ ...fundedOffer(), evidence: evidence(0, [{ id: "decl.self_attested" }]) })).toBe(true);
     // Payer approval alone at tier 2 is not executable, so a funded offer cannot carry it.

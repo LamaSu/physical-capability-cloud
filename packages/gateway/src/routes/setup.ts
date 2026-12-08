@@ -330,7 +330,7 @@ export async function setupRoutes(app: FastifyInstance) {
       const svc = getKernelService();
       kernelServiceReady = true;
       const devices = await svc.listDevices();
-      localDispatch = localJobDispatchDecision(svc.kernelId, svc.kernelId, svc.hasExplicitConfig).ok
+      localDispatch = localJobDispatchDecision(svc.kernelId, svc.kernelId, svc.hasExplicitConfig, undefined, svc.usesTestSigner).ok
         && devices.some((d) => d.type === "machine" && svc.hasRunner(d.id));
       kernelServiceDevices = devices.map((d) => ({
         id: d.id,
@@ -677,8 +677,9 @@ export async function setupRoutes(app: FastifyInstance) {
         }
 
         // Auto-create capability rows for each capability the device contributes to
-        if (capabilities && capabilities.length > 0) {
+        if (Array.isArray(capabilities)) {
           for (const capType of capabilities) {
+            if (typeof capType !== "string" || capType === "") continue;
             const capId = `cap-${kernelId}-${capType}`;
             // Only insert if it doesn't already exist
             const existingCap = repos.capabilities.findById(capId);
@@ -946,9 +947,10 @@ export async function setupRoutes(app: FastifyInstance) {
     // it for real; there is no self-attest fallback.
 
     // Submit the job
-    // A setup test is also a physical job: queue-only mode and the kernel's
-    // emergency stop apply before entering the in-process runtime.
-    const dispatch = localJobDispatchDecision(svc.kernelId, kernelId, svc.hasExplicitConfig, queueOnly);
+    // A setup test is also a physical job: queue-only mode, the kernel's
+    // emergency stop and, in production, the kernel's signer (N267) apply
+    // before entering the in-process runtime.
+    const dispatch = localJobDispatchDecision(svc.kernelId, kernelId, svc.hasExplicitConfig, queueOnly, svc.usesTestSigner);
     if (!dispatch.ok) return queuedResponse(dispatch.reason);
 
     let submitResult: Awaited<ReturnType<typeof svc.submitJob>>;
@@ -971,7 +973,10 @@ export async function setupRoutes(app: FastifyInstance) {
         duration: Date.now() - startTime,
       });
     }
-    if (submitResult.status === "refused") return notRunnableHere();
+    if (submitResult.status === "refused") {
+      if (submitResult.reason === "program_hash_required") return reply.code(409).send({ error: "program_hash_required", message: `Nothing was sent to device "${deviceId}" on kernel "${kernelId}": a job runs on this gateway only with a program hash of the form sha256: followed by 64 lowercase hex digits, and this test job carries none.`, kernelId, deviceId, ran: false, passed: false });
+      return notRunnableHere();
+    }
     // The runtime repeats the guard after its asynchronous admission check.
     if (submitResult.status === "queued") return queuedResponse(submitResult.reason);
 

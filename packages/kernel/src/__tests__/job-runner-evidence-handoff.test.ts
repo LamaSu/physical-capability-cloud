@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * JobRunner evidence stays with its job across a session handoff, a step key and a
  * physical device (#502 round 3, astra pack 172).
@@ -249,7 +250,7 @@ describe("R7: an event that arrives late is recorded under its own job, never un
     ["job B starts while job A is still signing its bundle", "signing"],
   ] as const)("%s", async (_how, when) => {
     let runB: Promise<JobResult> | undefined;
-    const startB = () => new JobRunner(machine, [], null, emitter).run({ jobId: "job-r7-B", stepId: STEP, gcodeHash: gcode(72), assuranceTier: 1 });
+    const startB = () => new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r7-B", stepId: STEP, gcodeHash: gcode(72), assuranceTier: 1 , grant: testGrant(machine, "job-r7-B", gcode(72)!) });
     const emitter = new EvidenceEmitter(KERNEL_ID, async (digest) => {
       if (when === "signing" && runB === undefined) runB = startB();
       return { signer: ZERO_SIGNER, algorithm: "secp256k1", value: `sig_${digest.slice(0, 16)}` };
@@ -274,7 +275,7 @@ describe("R7: an event that arrives late is recorded under its own job, never un
       quiesceEvidence: () => owed,
     });
 
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-r7-A", stepId: STEP, gcodeHash: gcode(71), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r7-A", stepId: STEP, gcodeHash: gcode(71), assuranceTier: 1 , grant: testGrant(machine, "job-r7-A", gcode(71)!) }));
     if (when === "returned") runB = startB();
     await drive(machine.started(2)); // job B is executing, its evidence window open
     await vi.advanceTimersByTimeAsync(LATE_MS); // A's late completion has fired by now, whichever run held the window
@@ -305,9 +306,9 @@ describe("R8: two runs of one (jobId, stepId) on disjoint adapters", () => {
     const cameraA = testCamera("camera-r8-A", false);
     const cameraB = testCamera("camera-r8-B");
 
-    const runA = new JobRunner(machineA, [], cameraA, emitter).run({ jobId: "job-r8", stepId: STEP, gcodeHash: gcode(81), assuranceTier: 2 });
+    const runA = new JobRunner(machineA, [], cameraA, emitter, { gate: testGate() }).run({ jobId: "job-r8", stepId: STEP, gcodeHash: gcode(81), assuranceTier: 2 , grant: testGrant(machineA, "job-r8", gcode(81)!) });
     await drive(machineA.started(1)); // job A is executing, its step registered
-    const b = await drive(new JobRunner(machineB, [], cameraB, emitter).run({ jobId: "job-r8", stepId: STEP, gcodeHash: gcode(82), assuranceTier: 2 }));
+    const b = await drive(new JobRunner(machineB, [], cameraB, emitter, { gate: testGate() }).run({ jobId: "job-r8", stepId: STEP, gcodeHash: gcode(82), assuranceTier: 2 , grant: testGrant(machineB, "job-r8", gcode(82)!) }));
     releaseA.resolve();
     const a = await drive(runA);
 
@@ -337,9 +338,9 @@ describe("R9: two adapter objects for one physical device", () => {
     const wrapper1 = testMachine("machine-r9-wrapper-1", { source: device, stream, onLoad, holdStart: new Map([[1, releaseA.promise]]) });
     const wrapper2 = testMachine("machine-r9-wrapper-2", { source: device, stream, onLoad, holdStart: new Map([[1, releaseB.promise]]) });
 
-    const runA = new JobRunner(wrapper1, [], null, emitter).run({ jobId: "job-r9-A", stepId: STEP, gcodeHash: gcode(91), assuranceTier: 0 });
+    const runA = new JobRunner(wrapper1, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r9-A", stepId: STEP, gcodeHash: gcode(91), assuranceTier: 0 , grant: testGrant(wrapper1, "job-r9-A", gcode(91)!) });
     await drive(wrapper1.started(1));
-    const runB = new JobRunner(wrapper2, [], null, emitter).run({ jobId: "job-r9-B", stepId: STEP, gcodeHash: gcode(92), assuranceTier: 0 });
+    const runB = new JobRunner(wrapper2, [], null, emitter, { gate: testGate() }).run({ jobId: "job-r9-B", stepId: STEP, gcodeHash: gcode(92), assuranceTier: 0 , grant: testGrant(wrapper2, "job-r9-B", gcode(92)!) });
     await drive(Promise.race([wrapper2.started(1), runB])); // B is executing, or was refused
     stream.emit(evidence("execution_completed", "printer-r9", "controller", { print: "the device's only one" }));
     releaseA.resolve();
@@ -382,7 +383,7 @@ describe("R10: an addEvent still hashing when a failed run returns", () => {
     machine.failing = "start";
 
     const result = await drive(
-      new JobRunner(machine, [], null, emitter, { evidenceSettleTimeoutMs: 100 }).run({ jobId: "job-r10", stepId: STEP, gcodeHash: gcode(101), assuranceTier: 1 }),
+      new JobRunner(machine, [], null, emitter, { gate: testGate(), evidenceSettleTimeoutMs: 100 }).run({ jobId: "job-r10", stepId: STEP, gcodeHash: gcode(101), assuranceTier: 1 , grant: testGrant(machine, "job-r10", gcode(101)!) }),
     );
     expect(result).toMatchObject({ success: false, error: "Failed to start: start refused" });
     expect(held, "addEvent calls still hashing when run() returned").toBe(1);
@@ -421,7 +422,7 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     });
     const started = Date.now();
 
-    const result = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-hook", stepId: STEP, gcodeHash: gcode(201), assuranceTier: 1 }));
+    const result = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-hook", stepId: STEP, gcodeHash: gcode(201), assuranceTier: 1 , grant: testGrant(machine, "job-hook", gcode(201)!) }));
 
     expect(result).toMatchObject({ success: true });
     expect(machine.quiesceCalls).toBe(1);
@@ -436,7 +437,7 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     const machine = testMachine(`machine-hook-stuck-${tier}`, { quiesceEvidence: () => new Promise<void>(() => {}) });
     const camera = testCamera(`camera-hook-stuck-${tier}`);
 
-    const run = track(new JobRunner(machine, [], camera, emitter).run({ jobId: `job-hook-stuck-${tier}`, stepId: STEP, gcodeHash: gcode(202), assuranceTier: tier }));
+    const run = track(new JobRunner(machine, [], camera, emitter, { gate: testGate() }).run({ jobId: `job-hook-stuck-${tier}`, stepId: STEP, gcodeHash: gcode(202), assuranceTier: tier , grant: testGrant(machine, `job-hook-stuck-${tier}`, gcode(202)!) }));
     await vi.advanceTimersByTimeAsync(0);
     expect(machine.quiesceCalls, "the run is quiescing").toBe(1);
     await vi.advanceTimersByTimeAsync(14_999);
@@ -455,25 +456,25 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     const answer = deferred();
     let calls = 0;
     const machine = testMachine("machine-hook-late", { quiesceEvidence: () => (++calls === 1 ? answer.promise : Promise.resolve()) });
-    const a = await drive(new JobRunner(machine, [], null, emitter, { evidenceQuiesceTimeoutMs: 1_000 }).run({ jobId: "job-hook-late-A", stepId: STEP, gcodeHash: gcode(206), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate(), evidenceQuiesceTimeoutMs: 1_000 }).run({ jobId: "job-hook-late-A", stepId: STEP, gcodeHash: gcode(206), assuranceTier: 1 , grant: testGrant(machine, "job-hook-late-A", gcode(206)!) }));
     expect(a).toMatchObject({ success: false, error: "evidence did not quiesce within 1000 ms" });
     const commandsOfA = [...machine.commands];
     const jobB = { jobId: "job-hook-late-B", stepId: STEP, gcodeHash: gcode(207), assuranceTier: 1 as const };
 
-    expect(await drive(new JobRunner(machine, [], null, emitter).run(jobB))).toEqual({
+    expect(await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ ...jobB, grant: testGrant(machine, (jobB).jobId, (jobB).gcodeHash!) }))).toEqual({
       success: false,
       error: "adapter machine-hook-late is still quiescing after job job-hook-late-A",
       busy: { reason: "quiescing", adapterId: "machine-hook-late", jobId: "job-hook-late-A" },
       durationMs: 0,
     });
     await vi.advanceTimersByTimeAsync(3_600_000);
-    expect((await drive(new JobRunner(machine, [], null, emitter).run(jobB))).busy?.reason, "an hour on").toBe("quiescing");
+    expect((await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ ...jobB, grant: testGrant(machine, (jobB).jobId, (jobB).gcodeHash!) }))).busy?.reason, "an hour on").toBe("quiescing");
     expect(machine.commands, "commands sent while the device was quiescing").toEqual(commandsOfA);
     expect(registerStep.mock.calls.map(([jobId]) => jobId), "steps registered").toEqual(["job-hook-late-A"]);
 
     answer.resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(await drive(new JobRunner(machine, [], null, emitter).run(jobB))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ ...jobB, grant: testGrant(machine, (jobB).jobId, (jobB).gcodeHash!) }))).toMatchObject({ success: true });
   });
 
   it("fails the run with the error of a quiesceEvidence that rejects; the next attempt asks again, and runs once that resolves", async () => {
@@ -483,14 +484,14 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     let calls = 0;
     const machine = testMachine("machine-hook-rejects", { quiesceEvidence: async () => (++calls === 1 ? Promise.reject(new Error("printer offline")) : undefined) });
 
-    const result = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-hook-rejects", stepId: STEP, gcodeHash: gcode(203), assuranceTier: 1 }));
+    const result = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-hook-rejects", stepId: STEP, gcodeHash: gcode(203), assuranceTier: 1 , grant: testGrant(machine, "job-hook-rejects", gcode(203)!) }));
     expect(result).toEqual({ success: false, error: "printer offline", durationMs: expect.any(Number) });
     expect(bundles).toEqual([]);
 
     const next = { jobId: "job-hook-rejects-next", stepId: STEP, gcodeHash: gcode(208), assuranceTier: 1 as const };
-    expect((await drive(new JobRunner(machine, [], null, emitter).run(next))).busy?.reason, "the device is quiescing; the refusal asks again").toBe("quiescing");
+    expect((await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ ...next, grant: testGrant(machine, (next).jobId, (next).gcodeHash!) }))).busy?.reason, "the device is quiescing; the refusal asks again").toBe("quiescing");
     expect(calls).toBe(2);
-    expect(await drive(new JobRunner(machine, [], null, emitter).run(next))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ ...next, grant: testGrant(machine, (next).jobId, (next).gcodeHash!) }))).toMatchObject({ success: true });
   });
 
   type Missing = "machine" | "sensor" | "camera";
@@ -519,7 +520,7 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     if (hook === undefined) delete target.quiesceEvidence;
     else target.quiesceEvidence = hook;
 
-    const result = await drive(new JobRunner(machine, [sensor as never], camera, emitter).run({ jobId: "job-no-hook", stepId: STEP, gcodeHash: gcode(209), assuranceTier: 2 }));
+    const result = await drive(new JobRunner(machine, [sensor as never], camera, emitter, { gate: testGate() }).run({ jobId: "job-no-hook", stepId: STEP, gcodeHash: gcode(209), assuranceTier: 2 , grant: testGrant(machine, "job-no-hook", gcode(209)!) }));
 
     expect(result).toEqual({ success: false, error: `adapter ${String(target.id)} has no quiesceEvidence(), so its evidence cannot be bound to a job`, durationMs: 0 });
     expect(machine.commands, "commands sent").toEqual([]);
@@ -533,12 +534,12 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     const machine = testMachine("machine-noisy");
     const noise = setInterval(() => machine.emit(evidence("execution_progress", machine.id, "controller", { tick: true })), 200);
 
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-noisy", stepId: STEP, gcodeHash: gcode(205), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-noisy", stepId: STEP, gcodeHash: gcode(205), assuranceTier: 1 , grant: testGrant(machine, "job-noisy", gcode(205)!) }));
     expect(a, "round 3 failed this run at the quiesce bound: the device was never quiet").toMatchObject({ success: true, durationMs: 0 });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(emitter.getEvents("job-noisy", STEP).map((e) => e.payload), "payloads recorded under the job").not.toContainEqual(expect.objectContaining({ tick: true }));
 
-    const next = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-noisy-next", stepId: STEP, gcodeHash: gcode(206), assuranceTier: 1 }));
+    const next = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-noisy-next", stepId: STEP, gcodeHash: gcode(206), assuranceTier: 1 , grant: testGrant(machine, "job-noisy-next", gcode(206)!) }));
     clearInterval(noise);
     expect(next).toMatchObject({ success: true });
   });
@@ -552,13 +553,13 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
     machine.failing = "start";
     const started = Date.now();
 
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-fails-then-quiesces", stepId: STEP, gcodeHash: gcode(210), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-fails-then-quiesces", stepId: STEP, gcodeHash: gcode(210), assuranceTier: 1 , grant: testGrant(machine, "job-fails-then-quiesces", gcode(210)!) }));
     expect(a).toMatchObject({ success: false, error: "Failed to start: start refused" });
     expect(Date.now() - started, "run() returned after the hook").toBe(500);
     expect(machine.quiesceCalls).toBe(1);
 
     machine.failing = null;
-    expect(await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-fails-then-quiesces-next", stepId: STEP, gcodeHash: gcode(211), assuranceTier: 1 }))).toMatchObject({
+    expect(await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-fails-then-quiesces-next", stepId: STEP, gcodeHash: gcode(211), assuranceTier: 1 , grant: testGrant(machine, "job-fails-then-quiesces-next", gcode(211)!) }))).toMatchObject({
       success: true,
     });
   });
@@ -566,12 +567,12 @@ describe("Quiescence: a job's window stays open until its adapters are done", ()
   it("after a job that succeeded, an event its device emits later is dropped and does not hold the next job up", async () => {
     const emitter = new EvidenceEmitter(KERNEL_ID);
     const machine = testMachine("machine-late-after-success");
-    const a = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-late-A", stepId: STEP, gcodeHash: gcode(212), assuranceTier: 1 }));
+    const a = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-late-A", stepId: STEP, gcodeHash: gcode(212), assuranceTier: 1 , grant: testGrant(machine, "job-late-A", gcode(212)!) }));
     expect(a.success).toBe(true);
     machine.emit(evidence("execution_completed", machine.id, "controller", { late: "after close" }));
     expect(console.warn).toHaveBeenCalledWith(`[evidence-session] dropped a execution_completed event from adapter ${machine.id}: no job is recording it`);
 
-    const b = await drive(new JobRunner(machine, [], null, emitter).run({ jobId: "job-late-B", stepId: STEP, gcodeHash: gcode(213), assuranceTier: 1 }));
+    const b = await drive(new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: "job-late-B", stepId: STEP, gcodeHash: gcode(213), assuranceTier: 1 , grant: testGrant(machine, "job-late-B", gcode(213)!) }));
     expect(b, "round 3 refused B for a quiet period after that event").toMatchObject({ success: true });
     const payloads = ["job-late-A", "job-late-B"].flatMap((jobId) => emitter.getEvents(jobId, STEP).map((e) => e.payload));
     expect(payloads, "payloads recorded under either job").not.toContainEqual(expect.objectContaining({ late: "after close" }));
@@ -588,14 +589,14 @@ describe("Step lease: an active (jobId, stepId) is refused, never overwritten", 
     const machineB = testMachine("machine-lease-B");
     const job = { jobId: "job-lease", stepId: STEP, assuranceTier: 1 as const };
 
-    const runA = new JobRunner(machineA, [], null, emitter).run({ ...job, gcodeHash: gcode(301) });
+    const runA = new JobRunner(machineA, [], null, emitter, { gate: testGate() }).run({ ...job, gcodeHash: gcode(301) , grant: testGrant(machineA, (job).jobId, gcode(301)!) });
     await drive(machineA.started(1));
-    const refused = await drive(new JobRunner(machineB, [], null, emitter).run({ ...job, gcodeHash: gcode(302) }));
+    const refused = await drive(new JobRunner(machineB, [], null, emitter, { gate: testGate() }).run({ ...job, gcodeHash: gcode(302) , grant: testGrant(machineB, (job).jobId, gcode(302)!) }));
     expect(refused).toEqual({ success: false, error: "step step-1 of job job-lease is already running", busy: { reason: "step", jobId: "job-lease", stepId: STEP }, durationMs: 0 });
     releaseA.resolve();
     expect(await drive(runA)).toMatchObject({ success: true });
 
-    expect(await drive(new JobRunner(machineB, [], null, emitter).run({ ...job, gcodeHash: gcode(302) }))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machineB, [], null, emitter, { gate: testGate() }).run({ ...job, gcodeHash: gcode(302) , grant: testGrant(machineB, (job).jobId, gcode(302)!) }))).toMatchObject({ success: true });
     expect(bundles.map((bundle) => bundle.events.map((e) => (e.payload as { gcodeHash?: string }).gcodeHash))).toEqual([
       [gcode(301), gcode(301), gcode(301)],
       [gcode(302), gcode(302), gcode(302)],
@@ -606,10 +607,10 @@ describe("Step lease: an active (jobId, stepId) is refused, never overwritten", 
     const releaseA = deferred();
     const machineA = testMachine("machine-lease-emitter-A", { holdStart: new Map([[1, releaseA.promise]]) });
     const job = { jobId: "job-lease-emitters", stepId: STEP, gcodeHash: gcode(303), assuranceTier: 1 as const };
-    const runA = new JobRunner(machineA, [], null, new EvidenceEmitter(KERNEL_ID)).run(job);
+    const runA = new JobRunner(machineA, [], null, new EvidenceEmitter(KERNEL_ID), { gate: testGate() }).run({ ...job, grant: testGrant(machineA, (job).jobId, (job).gcodeHash!) });
     await drive(machineA.started(1));
 
-    const other = await drive(new JobRunner(testMachine("machine-lease-emitter-B"), [], null, new EvidenceEmitter(KERNEL_ID)).run(job));
+    const other = await drive(new JobRunner(testMachine("machine-lease-emitter-B"), [], null, new EvidenceEmitter(KERNEL_ID), { gate: testGate() }).run({ ...job, grant: testGrant(testMachine("machine-lease-emitter-B"), (job).jobId, (job).gcodeHash!) }));
     expect(other).toMatchObject({ success: true });
     releaseA.resolve();
     expect(await drive(runA)).toMatchObject({ success: true });
@@ -630,12 +631,12 @@ describe("Step lease: an active (jobId, stepId) is refused, never overwritten", 
     if (ending.status) Object.assign(machine, { getStatus: async () => ending.status, getProgress: async () => 50 });
     const job = { jobId: "job-lease-ends", stepId: STEP, gcodeHash: gcode(304), assuranceTier: 1 as const };
 
-    const first = await drive(new JobRunner(machine, [], null, emitter, ending.options).run(job));
+    const first = await drive(new JobRunner(machine, [], null, emitter, { ...ending.options, gate: testGate() }).run({ ...job, grant: testGrant(machine, (job).jobId, (job).gcodeHash!) }));
     expect(first.success).toBe(false);
     expect(first.busy).toBeUndefined();
 
     hashing.gate = null;
-    const again = await drive(new JobRunner(testMachine(`machine-lease-ends-${slug}-next`), [], null, emitter).run(job));
+    const again = await drive(new JobRunner(testMachine(`machine-lease-ends-${slug}-next`), [], null, emitter, { gate: testGate() }).run({ ...job, grant: testGrant(testMachine(`machine-lease-ends-${slug}-next`), (job).jobId, (job).gcodeHash!) }));
     expect(again).toMatchObject({ success: true });
   });
 
@@ -651,18 +652,18 @@ describe("Step lease: an active (jobId, stepId) is refused, never overwritten", 
     machineA.failing = "start";
     const job = { jobId: "job-lease-settling", stepId: STEP, assuranceTier: 1 as const };
 
-    const runA = track(new JobRunner(machineA, [], null, emitter, { evidenceSettleTimeoutMs: 1_000 }).run({ ...job, gcodeHash: gcode(305) }));
+    const runA = track(new JobRunner(machineA, [], null, emitter, { gate: testGate(), evidenceSettleTimeoutMs: 1_000 }).run({ ...job, gcodeHash: gcode(305) , grant: testGrant(machineA, (job).jobId, gcode(305)!) }));
     await vi.advanceTimersByTimeAsync(0);
     expect(runA.outcome, "job A failed, and is settling").toBeUndefined();
 
     const machineB = testMachine("machine-lease-settling-B");
-    const during = await drive(new JobRunner(machineB, [], null, emitter).run({ ...job, gcodeHash: gcode(306) }));
+    const during = await drive(new JobRunner(machineB, [], null, emitter, { gate: testGate() }).run({ ...job, gcodeHash: gcode(306) , grant: testGrant(machineB, (job).jobId, gcode(306)!) }));
     expect(during.busy).toEqual({ reason: "step", jobId: "job-lease-settling", stepId: STEP });
 
     hashHeld.resolve();
     await vi.advanceTimersByTimeAsync(0);
     expect(runA.outcome).toMatchObject({ success: false, error: "Failed to start: start refused" });
-    expect(await drive(new JobRunner(machineB, [], null, emitter).run({ ...job, gcodeHash: gcode(306) }))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machineB, [], null, emitter, { gate: testGate() }).run({ ...job, gcodeHash: gcode(306) , grant: testGrant(machineB, (job).jobId, gcode(306)!) }))).toMatchObject({ success: true });
     expect(emitter.getEvents("job-lease-settling", STEP).map((e) => (e.payload as { gcodeHash?: string }).gcodeHash)).toEqual([gcode(306), gcode(306), gcode(306)]);
     expect(bundles).toHaveLength(1);
   });
@@ -687,9 +688,9 @@ describe("Device lock: an adapter's device is its evidence source's (kernelId, d
     const job = (n: number) => ({ jobId: `job-device-${n}`, stepId: STEP, gcodeHash: gcode(400 + n), assuranceTier: 1 as const });
 
     // Job A's camera does not confirm in time: A fails at the bound, and the device stays quiescing.
-    const runA = new JobRunner(machineA, [], cameraOnDevice("camera-object-A", answer.promise), emitter, { evidenceQuiesceTimeoutMs: 1_000 }).run(job(1));
+    const runA = new JobRunner(machineA, [], cameraOnDevice("camera-object-A", answer.promise), emitter, { gate: testGate(), evidenceQuiesceTimeoutMs: 1_000 }).run({ ...job(1), grant: testGrant(machineA, (job(1)).jobId, (job(1)).gcodeHash!) });
     await drive(machineA.started(1));
-    const held = await drive(new JobRunner(machineB, [], cameraOnDevice("camera-object-B"), emitter).run(job(2)));
+    const held = await drive(new JobRunner(machineB, [], cameraOnDevice("camera-object-B"), emitter, { gate: testGate() }).run({ ...job(2), grant: testGrant(machineB, (job(2)).jobId, (job(2)).gcodeHash!) }));
     expect(held.busy).toEqual({ reason: "adapter", adapterId: "camera-object-B", jobId: "job-device-1" });
     expect(machineB.commands, "commands sent to the refused job's machine").toEqual([]);
 
@@ -697,13 +698,13 @@ describe("Device lock: an adapter's device is its evidence source's (kernelId, d
     expect(await drive(runA)).toMatchObject({ success: false, error: "evidence did not quiesce within 1000 ms" });
     // A machine object that says it is the same device.
     const machineOnDevice = testMachine("machine-object", { source: device, stream });
-    const quiescing = await drive(new JobRunner(machineOnDevice, [], null, emitter).run(job(3)));
+    const quiescing = await drive(new JobRunner(machineOnDevice, [], null, emitter, { gate: testGate() }).run({ ...job(3), grant: testGrant(machineOnDevice, (job(3)).jobId, (job(3)).gcodeHash!) }));
     expect(quiescing.busy).toEqual({ reason: "quiescing", adapterId: "machine-object", jobId: "job-device-1" });
     expect(machineOnDevice.commands, "commands sent through the machine object").toEqual([]);
 
     answer.resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(await drive(new JobRunner(machineOnDevice, [], null, emitter).run(job(3)))).toMatchObject({ success: true });
+    expect(await drive(new JobRunner(machineOnDevice, [], null, emitter, { gate: testGate() }).run({ ...job(3), grant: testGrant(machineOnDevice, (job(3)).jobId, (job(3)).gcodeHash!) }))).toMatchObject({ success: true });
   });
 
   it("lets adapters on different devices run at once, including one deviceId under two kernelIds", async () => {
@@ -715,7 +716,7 @@ describe("Device lock: an adapter's device is its evidence source's (kernelId, d
       testMachine("machine-free-3", { source: { deviceId: "printer-1", deviceType: "controller", kernelId: "another-kernel" }, holdStart: new Map([[1, releases[2]!.promise]]) }),
     ];
 
-    const runs = machines.map((machine, i) => new JobRunner(machine, [], null, emitter).run({ jobId: `job-free-${i}`, stepId: STEP, gcodeHash: gcode(410 + i), assuranceTier: 1 }));
+    const runs = machines.map((machine, i) => new JobRunner(machine, [], null, emitter, { gate: testGate() }).run({ jobId: `job-free-${i}`, stepId: STEP, gcodeHash: gcode(410 + i), assuranceTier: 1 , grant: testGrant(machine, `job-free-${i}`, gcode(410 + i)!) }));
     for (const machine of machines) await drive(machine.started(1)); // all three are executing at once
     for (const release of releases) release.resolve();
     for (const run of runs) expect(await drive(run)).toMatchObject({ success: true });
@@ -737,7 +738,7 @@ describe("Closed before it settles: an event after quiescence is the next job's 
     const machine = testMachine("machine-settling");
     const camera = testCamera("camera-settling");
 
-    const run = track(new JobRunner(machine, [], camera, emitter).run({ jobId: "job-settling", stepId: STEP, gcodeHash: gcode(501), assuranceTier: 2 }));
+    const run = track(new JobRunner(machine, [], camera, emitter, { gate: testGate() }).run({ jobId: "job-settling", stepId: STEP, gcodeHash: gcode(501), assuranceTier: 2 , grant: testGrant(machine, "job-settling", gcode(501)!) }));
     await vi.advanceTimersByTimeAsync(1_000); // every event came at once: the run has quiesced, and settles
     expect(held, "the inspection's addEvent, still hashing").toBe(1);
     expect(run.outcome).toBeUndefined();

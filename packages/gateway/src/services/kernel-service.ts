@@ -6,7 +6,7 @@
  * then coordinates job submission, status tracking, and device health checks.
  */
 
-import { JobRunner } from "@pcc/kernel";
+import { JobRunner, createRunGate, CERTIFIED_COMMANDS, acceptRun, RUN_GRANT_TTL_MS, type RunGate } from "@pcc/kernel";
 import { EvidenceEmitter } from "@pcc/kernel";
 import { createAdaptersFromConfig, loadKernelConfig } from "@pcc/kernel";
 import { initSafetyGateway, getSafetyGateway } from "@pcc/kernel";
@@ -120,6 +120,7 @@ const JOB_ADAPTER_MEMORY = 1000;
 const DEVICE_HEALTH_TIMEOUT_MS = 2_000;
 
 export class KernelService {
+  private readonly gate: RunGate;
   private runners: Map<string, JobRunner> = new Map();
   private machines: Map<string, MachineAdapter> = new Map();
   /** Metadata captured when the runtime adapter is installed, including DB devices. */
@@ -146,7 +147,14 @@ export class KernelService {
     this.emitter = new EvidenceEmitter(this.config.kernelId);
     // Initialize the safety gateway before any adapters or runners are created.
     // This guarantees the singleton exists before submitJob can be called.
-    initSafetyGateway();
+    this.gate = createRunGate({
+      safety: initSafetyGateway(),
+      stop: () => {
+        const decision = localJobDispatchDecision(this.config.kernelId, this.config.kernelId, this.hasExplicitConfig, undefined, this.usesTestSigner);
+        return decision.ok ? "clear" : decision.reason === "emergency_stop" ? "stopped" : "unavailable";
+      },
+      certified: CERTIFIED_COMMANDS,
+    });
     this.initAdapters();
     // Also load any DB-registered devices for this kernel so test-job runs the
     // adapter registered for the operator's device, not the KERNEL_CONFIG mock
@@ -161,6 +169,12 @@ export class KernelService {
   /** The kernel this in-process service runs jobs for (from KERNEL_CONFIG). */
   get kernelId(): string {
     return this.config.kernelId;
+  }
+
+  /** True while this emitter signs with the TEST-ONLY zero-address key.
+   * The gateway holds no kernel key (N267, Q3), so production dispatch refuses every run here. */
+  get usesTestSigner(): boolean {
+    return this.emitter.isTestSigner();
   }
 
   /**
@@ -184,6 +198,7 @@ export class KernelService {
         adapters.sensors,
         adapters.cameras[0] ?? null,
         this.emitter,
+        { gate: this.gate },
       );
       this.runners.set(machine.id, runner);
       const device = this.config.devices.find((d) => d.id === machine.id);
@@ -244,6 +259,7 @@ export class KernelService {
           this.sensors,
           this.cameras[0] ?? null,
           this.emitter,
+          { gate: this.gate },
         );
         this.runners.set(m.id, runner);
         this.runnerDevices.set(m.id, { id: m.id, type: "machine", adapterType: row.adapterType });
@@ -323,27 +339,22 @@ export class KernelService {
    * Submit a job to a device. The actual execution is fire-and-forget;
    * this method returns immediately with { jobId, deviceId, status }.
    *
-   * Admission control runs synchronously first via SafetyGateway.validateOnly()
-   * (circuit-breaker fast-fail + governor): if the governor denies the command
-   * or the device's breaker is already open, an error is thrown immediately and
-   * no job is accepted. The real runner.run() executes out-of-band below and
-   * reports its true success/failure back to the breaker via
-   * recordDeviceSuccess()/recordDeviceFailure() — so a device that keeps failing
-   * actually trips the breaker and blocks subsequent jobs.
+   * Preflight is admission only and records no device outcome. The run gate
+   * records start's failure and the run's completion, and nothing else.
    */
   async submitJob(params: SubmitJobParams): Promise<
     { jobId: string; deviceId: string; status: "accepted" } |
     { jobId: string; deviceId: null; status: "queued"; reason: LocalRunQueueReason } |
-    { jobId: string; deviceId: null; status: "refused"; reason: "device_not_runnable_here" }
+    { jobId: string; deviceId: null; status: "refused"; reason: "device_not_runnable_here" | "program_hash_required" | "job_id_required" }
   > {
     const { jobId, stepId, gcodeHash, assuranceTier = 0 } = params;
-    let decision = localJobDispatchDecision(this.config.kernelId, params.kernelId, this.hasExplicitConfig);
+    let decision = localJobDispatchDecision(this.config.kernelId, params.kernelId, this.hasExplicitConfig, undefined, this.usesTestSigner);
     const queued = () => {
       if (decision.ok) throw new Error("local_dispatch_not_blocked");
       return { jobId, deviceId: null, status: "queued" as const, reason: decision.reason };
     };
     const refreshDecision = () => {
-      decision = localJobDispatchDecision(this.config.kernelId, params.kernelId, this.hasExplicitConfig);
+      decision = localJobDispatchDecision(this.config.kernelId, params.kernelId, this.hasExplicitConfig, undefined, this.usesTestSigner);
       return decision.ok;
     };
     // A route cannot bypass local identity, the operator's queue-only switch,
@@ -361,6 +372,13 @@ export class KernelService {
       return { jobId, deviceId: null, status: "queued", reason: "no_device_selected" };
     }
 
+    if (typeof gcodeHash !== "string" || !/^sha256:[0-9a-f]{64}$/.test(gcodeHash)) {
+      return { jobId, deviceId: null, status: "refused", reason: "program_hash_required" };
+    }
+    if (typeof jobId !== "string" || jobId.length === 0) {
+      return { jobId, deviceId: null, status: "refused", reason: "job_id_required" };
+    }
+
     const runner = this.runners.get(deviceId)!;
     // The adapter this runner drives, captured with it in this same turn (both
     // maps are only ever set together): the post-run simulation check must
@@ -374,17 +392,13 @@ export class KernelService {
     const gateway = getSafetyGateway();
     const cmdClass = params.scopeId ? "scoped" : "safe";
 
-    // We validate synchronously before accepting the job (not fire-and-forget).
-    // This is admission control ONLY — the circuit breaker's fast-fail plus the
-    // governor's 5-check pipeline. The real runner.run() executes out-of-band
-    // below; its true success/failure is fed back to the breaker via
-    // recordDeviceSuccess()/recordDeviceFailure() so real device failures count.
+    // Admission is checked before accepting the job and records no outcome.
     const preflightCmd = {
       commandId: `preflight:${jobId}`,
       deviceId,
       class: cmdClass as "safe" | "scoped",
       type: "submit_job",
-      params: { jobId, stepId, gcodeHash: gcodeHash ?? `sha256:${jobId}`, assuranceTier },
+      params: { jobId, stepId, gcodeHash, assuranceTier },
       agentDid: params.agentDid ?? "kernel-service",
       scopeId: params.scopeId,
     };
@@ -463,6 +477,7 @@ export class KernelService {
             lifecycleSpan.end();
             return;
           }
+          const grant = acceptRun({ jobId, machineId: deviceId, inputHash: gcodeHash, requester: params.agentDid ?? "kernel-service", ttlMs: RUN_GRANT_TTL_MS });
           // Telemetry: job execution starting only after the final dispatch guard.
           pipelineTelemetry.emit(jobId, "job_started", "completed", { metadata: { deviceId } });
           dispatched = true;
@@ -470,7 +485,8 @@ export class KernelService {
             .run({
               jobId,
               stepId,
-              gcodeHash: (gcodeHash ?? `sha256:${jobId}`) as `sha256:${string}`,
+              grant,
+              gcodeHash: gcodeHash as `sha256:${string}`,
               assuranceTier: assuranceTier as 0 | 1 | 2 | 3,
               // Bridge job-runner phase events to gateway telemetry
               onPhase: (jid, phase, status, meta) => {
@@ -479,16 +495,6 @@ export class KernelService {
             })
             .then(async (result) => {
               this.runningJobs.delete(jobId);
-              // Feed the REAL execution outcome into the safety breaker. Admission
-              // used validateOnly (which records nothing), so this is the only
-              // place a genuine device success/failure reaches the breaker. A busy
-              // refusal is neither: the runner refused before commanding the device,
-              // because another job holds it (#5205), so it records nothing.
-              if (result.success) {
-                gateway.recordDeviceSuccess(deviceId);
-              } else if (result.busy === undefined) {
-                gateway.recordDeviceFailure(deviceId);
-              }
               try {
                 const repos = getRepos();
                 if (result.success) {
@@ -537,8 +543,6 @@ export class KernelService {
             })
             .catch((err: unknown) => {
               this.runningJobs.delete(jobId);
-              // A rejected runner.run() is a real device failure — record it.
-              gateway.recordDeviceFailure(deviceId);
               try {
                 const repos = getRepos();
                 repos.jobs.updateStatus(jobId, "failed");
@@ -562,13 +566,15 @@ export class KernelService {
         blockDispatch();
         return queued();
       }
+      const grant = acceptRun({ jobId, machineId: deviceId, inputHash: gcodeHash, requester: params.agentDid ?? "kernel-service", ttlMs: RUN_GRANT_TTL_MS });
       // Telemetry: job execution starting (fallback path)
       pipelineTelemetry.emit(jobId, "job_started", "completed", { metadata: { deviceId } });
       runner
         .run({
           jobId,
           stepId,
-          gcodeHash: (gcodeHash ?? `sha256:${jobId}`) as `sha256:${string}`,
+          grant,
+          gcodeHash: gcodeHash as `sha256:${string}`,
           assuranceTier: assuranceTier as 0 | 1 | 2 | 3,
           // Bridge job-runner phase events to gateway telemetry (fallback path)
           onPhase: (jid, phase, status, meta) => {
@@ -577,13 +583,6 @@ export class KernelService {
         })
         .then(async (result) => {
           this.runningJobs.delete(jobId);
-          // Feed the REAL execution outcome into the safety breaker (fallback path).
-          // A busy refusal never commanded the device, so it records nothing (#5205).
-          if (result.success) {
-            gateway.recordDeviceSuccess(deviceId);
-          } else if (result.busy === undefined) {
-            gateway.recordDeviceFailure(deviceId);
-          }
           try {
             const repos = getRepos();
             if (result.success) {
@@ -626,8 +625,6 @@ export class KernelService {
         })
         .catch(() => {
           this.runningJobs.delete(jobId);
-          // A rejected runner.run() is a real device failure — record it (fallback path).
-          gateway.recordDeviceFailure(deviceId);
           try {
             const repos = getRepos();
             repos.jobs.updateStatus(jobId, "failed");

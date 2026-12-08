@@ -2,7 +2,7 @@
 
 MCP server for the Physical Capability Cloud — invoke physical capabilities, query Shop Kernels, build contracts, manage milestone escrow, and run the full Capture Verification Protocol from any MCP-compatible client (Claude Desktop, Claude Code, Cursor, Goose, ChatGPT Apps).
 
-PCC is AWS for the physical world. Shop Kernels are availability zones. Capabilities are billable units (3D printing, CNC milling, HPLC analysis). Assurance Tiers are SLAs. Settlement happens on-chain (Base Sepolia) when evidence meets tier requirements. This MCP server exposes 72 of the gateway's most-used endpoints over stdio so any agent can drive the network the same way a human dashboard would — discover a capability, negotiate a deal, commit it to escrow, and track settlement, all as tool calls.
+PCC connects agents to Shop Kernels: the sites whose machines and people do physical work. Capabilities are billable units (3D printing, CNC milling, HPLC analysis). Assurance Tiers are SLAs. Settlement happens on-chain (Base Sepolia) when evidence meets tier requirements. This MCP server exposes 72 of the gateway's most-used endpoints over stdio so any agent can drive the network the same way a human dashboard would — discover a capability, negotiate a deal, commit it to escrow, and track settlement, all as tool calls.
 
 Live gateway: **https://capability.network**
 
@@ -62,11 +62,15 @@ PCC_URL=http://localhost:3200 pcc jobs list
 |---|---|---|
 | `PCC_URL` | `https://pcc-gateway-production.up.railway.app` | Gateway base URL. Production is `https://capability.network`. |
 | `PCC_API_KEY` | none | Bearer token sent on every API call (provisioned via `POST /api/auth/provision`). Optional for public endpoints; required for write operations. |
+| `PCC_BUYER_CHAIN_ID` | `84532` | The buyer tools' chain. Only `84532` (Base Sepolia, a test network) and `31337` (a local anvil chain) are accepted. |
+| `PCC_BUYER_PRIVATE_KEY` | none | A dedicated test-network wallet's key, for the buyer tools. Never use a wallet that holds real funds. |
+| `PCC_BUYER_SIGNER_URL` | none | An external signer's JSON-RPC URL (https, or http on localhost), used with `PCC_BUYER_ADDRESS` instead of a key. |
+| `PCC_BUYER_ADDRESS` | none | The external signer's wallet address. |
 
 The server logs the resolved gateway URL to stderr on boot. MCP protocol
 traffic uses stdin/stdout — stderr is safe for logs.
 
-## Tool catalog (72 tools)
+## Tool catalog (80 tools)
 
 Organized by capability domain. Every tool name is prefixed `pcc_` so it does
 not collide with other MCP servers in the same client.
@@ -96,7 +100,7 @@ transact end-to-end — are Discovery, Contract building, **Negotiation**, and
 |---|---|
 | `pcc_build_options` | Available configuration options for a capability type given partial selections. |
 | `pcc_calculate_price` | Price quote for a complete parameter selection. |
-| `pcc_build_contract` | Full contract object ready for escrow funding. |
+| `pcc_build_contract` | Full unsigned contract object. Building it funds nothing. |
 
 ### Negotiation (7)
 
@@ -114,6 +118,10 @@ auto-expire after 30 minutes; committed sessions are immutable. Requires
 | `pcc_negotiate_review` | Generate on-chain-ready contract terms from the quote (→ reviewing). |
 | `pcc_negotiate_commit` | Lock in — creates the job, execution scope, and milestone escrow (→ committed). |
 | `pcc_negotiate_cancel` | Cancel a non-committed session. |
+
+### Buyer (3)
+
+`pcc_buyer_sign_in`, `pcc_buyer_sign_out` and `pcc_buyer_order_status`. Sign-in proves the buyer's wallet with Sign-In with Ethereum and keeps the gateway's session key in this process's memory only. While it is held, every call sends it in place of `PCC_API_KEY`, so a negotiation can name the proven wallet as its buyer, and a tool that needs an operator key is refused until sign-out. Sign-out asks the gateway to revoke the session. The order status reads the gateway's stored funding records; a verification is a past check at a block, not a live balance. These tools move no funds, and sign-in accepts only a test network.
 
 ### Workflows (1)
 
@@ -146,7 +154,7 @@ auto-expire after 30 minutes; committed sessions are immutable. Requires
 | `pcc_depin_stats` | DePIN reward epochs + kernel certificates + treasury balance. |
 | `pcc_subnet_status` | PCC agent network status — active agents, types, conversations. |
 | `pcc_get_agent_identity` | ERC-8004 identity for a kernel or agent. |
-| `pcc_get_reputation` | Reputation scores by agent/tag (quality, uptime, assurance). |
+| `pcc_get_reputation` | The composition reputation PCC records for an agent or kernel: its score and its most recent changes. An id PCC has never seen reads as neutral. |
 
 ### ERC-8004 agent registration (1)
 
@@ -163,7 +171,7 @@ auto-expire after 30 minutes; committed sessions are immutable. Requires
 | `pcc_setup_validate_config` | Validate a kernel config (or the currently loaded one). |
 | `pcc_setup_register_device` | Register a physical device under a kernel. |
 | `pcc_setup_health_check` | Health checks across devices (or a single device). |
-| `pcc_setup_test_job` | Submit a test job end-to-end to verify the pipeline. |
+| `pcc_setup_test_job` | Submit a test job for one device on a kernel. The gateway runs it only for a kernel it operates in-process; for any other kernel it refuses and runs nothing. The test-job handler includes ran and passed in its replies; authentication and other earlier refusals may omit them. |
 | `pcc_setup_generate_env` | Generate a `.env` file (dev/testnet/mainnet profiles). Local, no gateway call. |
 | `pcc_setup_status` | Status across all categories — gateway, DB, adapters, chain, storage, identity. |
 
@@ -175,15 +183,17 @@ auto-expire after 30 minutes; committed sessions are immutable. Requires
 | `pcc_csd_get` | A CSD by canonical URI. |
 | `pcc_csd_register` | Register a new CSD; validates against the CSD schema. |
 
-### Story Protocol IP and royalties (5)
+### IP records (5)
+
+Story Protocol (now The DATA Foundation). These tools make no on-chain call: nothing is registered, claimed or disputed on chain.
 
 | Tool | One-line |
 |---|---|
-| `pcc_ip_register_capability` | Register a CSD as a Story Protocol IP Asset; enables programmable royalties. |
-| `pcc_ip_revenue_snapshot` | Total accumulated revenue + unclaimed balance for an IP Asset. |
-| `pcc_ip_claim` | Claim accumulated revenue from an IP Royalty Vault. |
-| `pcc_ip_lineage` | Full ancestor + descendant lineage graph for an IP Asset. |
-| `pcc_ip_set_splits` | Configure revenue splits across the 10-role ContributorRole taxonomy. |
+| `pcc_ip_register_capability` | Record a CSD as an IP asset. Any id or transaction hash it returns is a placeholder, and no royalty is paid. |
+| `pcc_ip_revenue_snapshot` | The revenue PCC has recorded for an IP asset. No revenue has been paid: any figure it returns is a placeholder. |
+| `pcc_ip_claim` | Claim an IP asset's recorded revenue. Nothing is paid out: any amount or transaction hash it returns is a placeholder. |
+| `pcc_ip_lineage` | The IP links PCC has recorded in this process for an IP asset: direct parents and up to two descendant levels from job-evidence records. |
+| `pcc_ip_set_splits` | Configure revenue splits for an IP asset. Splits must sum to 100. No revenue is paid from them today. |
 
 ### Sovereign Wealth Fund (3)
 
@@ -243,11 +253,11 @@ allowlist:
 | **exec** | `pcc_setup_test_job`, `pcc_discover_onboard`, `pcc_build_contract`, `pcc_compile_workflow`, `pcc_capture_challenge`, `pcc_negotiate_create`, `pcc_negotiate_commit` | Triggers gateway-side execution or compilation. `pcc_negotiate_commit` also creates a milestone escrow — treat as money-adjacent. |
 | **credential / network** | `pcc_create_onramp_session`, `pcc_submit_withdrawal`, `pcc_send_enterprise_payout`, `pcc_ip_claim`, `pcc_ip_set_splits`, `pcc_ip_register_capability` | Moves real money or sets royalty splits. Always require explicit user approval. |
 
+`pcc_buyer_sign_in` signs with the buyer's wallet and mints a session key: treat it as credential-class and require the user's approval. `pcc_buyer_sign_out` revokes that key.
+
 Tool inputs are validated twice — by Zod schemas in this server (which
 generates JSON Schema for MCP clients) and again by the gateway server-side.
-This server is a thin transport layer; it does not store credentials or
-hold session state. Bearer tokens flow from `PCC_API_KEY` through the
-request and are never persisted.
+This server is a thin transport layer and persists no credentials. The buyer tools hold one session key in memory while signed in; nothing else holds session state. Bearer tokens are never written to disk or logged.
 
 Every gateway call goes over HTTPS to `PCC_URL`. The server logs only the
 resolved gateway URL on boot — never request bodies or response payloads.

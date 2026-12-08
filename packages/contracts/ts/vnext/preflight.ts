@@ -48,6 +48,7 @@ import {
 } from "viem";
 import { VNextSettlementEscrowABI, VNextSettlementEscrowFactoryABI } from "./abi.js";
 import { VNEXT, checkAcceptance, type CompiledVNextPolicy, type PolicyAcceptance } from "./compiler.js";
+import { checkVNextBond, type VNextBondTerms } from "./bond.js";
 
 const ATTESTER_ABI = parseAbi(["function enabled() view returns (bool)"]);
 const ERC20_ABI = parseAbi([
@@ -125,6 +126,7 @@ export async function preflightVNextFunding(
     compiled: CompiledVNextPolicy;
     acceptance: PolicyAcceptance;
     sender: Address;
+    bonds?: VNextBondTerms;
     /** Pin a specific block. Default: the latest block, read once at the start. */
     blockNumber?: bigint;
   },
@@ -132,6 +134,7 @@ export async function preflightVNextFunding(
   // Frozen before the first await: nothing the caller does to its own objects from here on is judged (F2).
   const c: CompiledVNextPolicy = structuredClone(p.compiled);
   const acceptance: PolicyAcceptance = structuredClone(p.acceptance);
+  const bonds = p.bonds === undefined ? undefined : structuredClone(p.bonds);
   const sender = p.sender;
   const requestedBlockNumber = p.blockNumber; // read at the call, like every other input (sol, 26d follow-up)
   const fundArgs = [c.configs, acceptance] as const;
@@ -326,6 +329,11 @@ export async function preflightVNextFunding(
     const allowance = (await read(c.token, ERC20_ABI, "allowance", [c.identity.payer, c.escrow])) as bigint;
     return [allowance >= c.totalGross, `allowance ${allowance}; needs ${c.totalGross}`];
   });
+
+  for (const expected of bonds?.expected ?? []) {
+    const i = c.unitIds.findIndex((id) => same(id, expected.unitId));
+    await probe(`operator bond units[${i}]`, () => checkVNextBond(c, bonds!.vault, expected, read));
+  }
 
   // 7. the authority: simulate the exact signed call from the actual sender, at the pinned block (by hash)
   let simulation: { ok: boolean; error?: string };

@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * PrinterLogAdapter's polling state machine (astra pack 190, MEDIUMs tracked as follow-ups):
  * its timer polls never overlap, so the chain keeps the log's order; a poll that fails during
@@ -980,7 +981,7 @@ describe("PrinterLogAdapter under JobRunner (astra pack 196): its start at step 
     const bundles: EvidenceBundle[] = [];
     emitter.onBundle((bundle) => bundles.push(bundle));
     const run = (jobId: string, n: number) =>
-      new JobRunner(machine, [log], null, emitter).run({ jobId, stepId: "step-1", gcodeHash: `sha256:${n.toString(16).padStart(64, "0")}` as SHA256, assuranceTier: 1 });
+      new JobRunner(machine, [log], null, emitter, { gate: testGate() }).run({ jobId, stepId: "step-1", gcodeHash: `sha256:${n.toString(16).padStart(64, "0")}` as SHA256, assuranceTier: 1 , grant: testGrant(machine, jobId, `sha256:${n.toString(16).padStart(64, "0")}` as SHA256) });
 
     const r1 = await run("job-1", 1);
     const r2 = await run("job-2", 2); // step 6's stop fails at its final poll; the failure path's retry is refused (latched, astra pack 208)

@@ -142,12 +142,18 @@ function validateCommittedRecord(slug: string, record: Record<string, unknown>):
 }
 
 describe("V-next CANONICAL record schema", () => {
-  it("describes every key serialized by the Solidity writer, and requires every property", () => {
+  it("describes every key serialized by the Solidity writer, and requires every written key", () => {
     expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
     expect(schema.additionalProperties).toBe(false);
     const properties = Object.keys(schema.properties ?? {}).sort();
-    expect(properties).toEqual(writerKeys(readFileSync(WRITER_PATH, "utf8")));
-    expect([...(schema.required ?? [])].sort()).toEqual(properties);
+    const written = writerKeys(readFileSync(WRITER_PATH, "utf8"));
+    expect(properties.filter((key) => key !== "bondVault")).toEqual(written);
+    expect([...(schema.required ?? [])].sort()).toEqual(written);
+  });
+
+  it("C-6 bondVault is the sole optional property and has the factory address rule", () => {
+    expect(Object.keys(schema.properties!).filter((key) => !schema.required!.includes(key))).toEqual(["bondVault"]);
+    expect(schema.properties!.bondVault).toEqual(schema.properties!.factory);
   });
 
   it("bounds every hex-pattern string and non-const integer property", () => {

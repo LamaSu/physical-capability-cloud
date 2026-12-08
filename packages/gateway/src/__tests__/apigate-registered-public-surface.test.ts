@@ -60,6 +60,7 @@ let adminDeclarations: typeof import("../middleware/api-gate.js").ADMIN_KEY_ROUT
 type Matcher = (url: string, method?: string) => boolean;
 let isPublicRoute: Matcher;
 let validatesPresentedCredential: Matcher;
+let isOfferDetailRead: Matcher;
 let acceptsAdminKey: Matcher;
 const environmentKeys = ["PCC_DB_PATH", "NODE_ENV", "PCC_SEED_DATA", "SERVE_DASHBOARD", "DASHBOARD_PATH"] as const;
 const savedEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
@@ -80,6 +81,7 @@ beforeAll(async () => {
   declarations = gate.PUBLIC_ROUTES;
   adminDeclarations = gate.ADMIN_KEY_ROUTES;
   validatesPresentedCredential = gate.validatesPresentedCredential;
+  isOfferDetailRead = gate.isOfferDetailRead;
   acceptsAdminKey = gate.acceptsAdminKey;
 
   // Close before the second boot because createGateway initialises a shared database store.
@@ -253,7 +255,7 @@ const EXPECTED_DECLARATIONS = [
   [["GET"],"follow-get","prefix","/api/waitlist",null,null,"public beta waitlist count (GET /api/waitlist/count)"],
   [["GET"],"follow-get","prefix","/api/admin/feedback",null,null,"admin feedback export, authenticated by X-Admin-Token in the route"],
   [["GET"],"follow-get","prefix","/api/onboard/check/",null,null,"invite-code validation"],
-  [["GET"],"follow-get","prefix","/api/onboard/chat",null,null,"onboarding chat health and conversation reads"],
+  [["GET"],"follow-get","exact","/api/onboard/chat/health",null,null,"onboarding chat health"],
   [["GET"],"follow-get","prefix","/api/dht/",null,null,"DHT discovery (distributed capability queries)"],
   [["GET"],"follow-get","prefix","/api/marketplace/",null,null,"marketplace browsing (see what's available)"],
   [["GET"],"follow-get","prefix","/.well-known/",null,null,"discovery documents"],
@@ -272,6 +274,7 @@ const EXPECTED_DECLARATIONS = [
   [["GET"],"follow-get","exact","/api/capabilities",null,null,"capability listing (creating one is not public)"],
   [["GET"],"follow-get","exact","/api/capabilities/types",null,null,"capability type discovery"],
   [["GET"],"follow-get","exact","/api/artifacts",null,null,"UI-artifact discovery (public listing)"],
+  [["GET"],"follow-get","exact","/api/kits",null,null,"Capability Kit listing and search (publishing and forking stay authenticated)"],
   [["GET"],"follow-get","regex",null,"^\\/api\\/capabilities\\/[^/]+(?:\\/button|\\/td)?$","","capability detail, button and thing-description reads"],
   [["GET"],"follow-get","regex",null,"^\\/api\\/operators\\/[^/]+\\/ratings$","","operator rating reads"],
   [["GET"],"follow-get","regex",null,"^\\/api\\/kernels\\/[^/]+\\/agent-card\\.json$","","per-kernel A2A agent card (federated discovery)"],
@@ -279,6 +282,7 @@ const EXPECTED_DECLARATIONS = [
   [["GET"],"follow-get","regex",null,"^\\/api\\/courier-jobs\\/(?:jobs\\/)?[^/]+$","","courier-job detail reads (legacy v0.2 public GET)"],
   [["GET"],"authenticated","regex",null,"^\\/api\\/artifacts\\/[^/]+$","","UI-artifact recall (the route enforces visibility; HEAD preserves SIWE ownership)"],
   [["GET"],"follow-get","regex",null,"^\\/api\\/compose\\/registry-snapshot(?:\\/[^/]+)?$","","public compiler-ABI registry snapshot"],
+  [["GET"],"follow-get","regex",null,"^\\/api\\/kits\\/[^/]+$","","Capability Kit detail by digest (the route rejects a malformed digest)"],
   [["POST"],null,"exact","/api/auth/provision",null,null,"self-service key provisioning: how a caller gets a key"],
   [["POST"],null,"exact","/api/auth/verify",null,null,"SIWE signature verify -> session: the login endpoint itself"],
   [["POST"],null,"exact","/api/waitlist",null,null,"public beta waitlist signup"],
@@ -317,8 +321,11 @@ const EXPECTED_TEMPLATE_INTERSECTIONS: string[] = [
   "GET /api/kernels/:kernelId/agent-package/suggest AMBIGUOUS",
   "GET /api/kernels/:kernelId/devices AMBIGUOUS",
   "GET /api/kernels/:kernelId/jobs AMBIGUOUS",
+  "GET /api/kernels/:kernelId/payout AMBIGUOUS",
   "GET /api/kernels/:kernelId/sdk/:language AMBIGUOUS",
   "GET /api/kernels/marketplace/:kernelId AMBIGUOUS",
+  "GET /api/kits/:digest INTERSECTS",
+  "GET /api/kits/:digest/operators AMBIGUOUS",
   "GET /api/marketplace/classes/:id INTERSECTS",
   "GET /api/marketplace/listings/:id INTERSECTS",
   "GET /api/marketplace/orders/:id INTERSECTS",
@@ -350,8 +357,11 @@ const EXPECTED_TEMPLATE_INTERSECTIONS: string[] = [
   "HEAD /api/kernels/:kernelId/agent-package/suggest AMBIGUOUS",
   "HEAD /api/kernels/:kernelId/devices AMBIGUOUS",
   "HEAD /api/kernels/:kernelId/jobs AMBIGUOUS",
+  "HEAD /api/kernels/:kernelId/payout AMBIGUOUS",
   "HEAD /api/kernels/:kernelId/sdk/:language AMBIGUOUS",
   "HEAD /api/kernels/marketplace/:kernelId AMBIGUOUS",
+  "HEAD /api/kits/:digest INTERSECTS",
+  "HEAD /api/kits/:digest/operators AMBIGUOUS",
   "HEAD /api/marketplace/classes/:id INTERSECTS",
   "HEAD /api/marketplace/listings/:id INTERSECTS",
   "HEAD /api/marketplace/orders/:id INTERSECTS",
@@ -423,6 +433,8 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "GET /api/job-offers/open",
   "GET /api/kernels",
   "GET /api/kernels/:kernelId/agent-card.json",
+  "GET /api/kits",
+  "GET /api/kits/:digest",
   "GET /api/marketplace/categories",
   "GET /api/marketplace/classes",
   "GET /api/marketplace/classes/:id",
@@ -431,7 +443,6 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "GET /api/marketplace/listings/:id",
   "GET /api/marketplace/orders",
   "GET /api/marketplace/orders/:id",
-  "GET /api/onboard/chat/:id",
   "GET /api/onboard/chat/health",
   "GET /api/onboard/check/:code",
   "GET /api/onboard/registrations",
@@ -469,6 +480,8 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "HEAD /api/job-offers/open",
   "HEAD /api/kernels",
   "HEAD /api/kernels/:kernelId/agent-card.json",
+  "HEAD /api/kits",
+  "HEAD /api/kits/:digest",
   "HEAD /api/marketplace/categories",
   "HEAD /api/marketplace/classes",
   "HEAD /api/marketplace/classes/:id",
@@ -477,7 +490,6 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "HEAD /api/marketplace/listings/:id",
   "HEAD /api/marketplace/orders",
   "HEAD /api/marketplace/orders/:id",
-  "HEAD /api/onboard/chat/:id",
   "HEAD /api/onboard/chat/health",
   "HEAD /api/onboard/check/:code",
   "HEAD /api/onboard/registrations",
@@ -506,9 +518,11 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
 const EXPECTED_ADMIN_KEY_DECLARATIONS = [
   [["POST", "GET", "HEAD"], "regex", null, "^\\/api\\/operator\\/jobs\\/[^/]+\\/receipt$", "", "N149 gateway receipts: the receipt route also accepts the gateway admin secret itself"],
   [["POST"], "exact", "/api/admin/settlement-challenges", null, null, "N149 one-use settlement challenge issuance: also accepts the gateway admin secret itself"],
+  [["GET"], "exact", "/api/admin/posture", null, null, "N237 posture read: also accepts the gateway admin secret itself"],
 ];
 
 const EXPECTED_ADMIN_KEY_SURFACE = [
+  "GET /api/admin/posture",
   "GET /api/operator/jobs/:jobId/receipt",
   "HEAD /api/operator/jobs/:jobId/receipt",
   "POST /api/admin/settlement-challenges",
@@ -516,6 +530,20 @@ const EXPECTED_ADMIN_KEY_SURFACE = [
 ];
 
 describe("N43: the registered /api/* surface the gate's allowlist opens", () => {
+  it("N367 G2: only the six public offer detail routes authenticate detail readers", () => {
+    expect(surfaceOf(bootRoutes, (r) => isOfferDetailRead(samplePath(r.url), r.method))).toEqual([
+      "GET /api/courier-jobs/:id",
+      "GET /api/courier-jobs/jobs/:id",
+      "GET /api/job-offers/:id",
+      "HEAD /api/courier-jobs/:id",
+      "HEAD /api/courier-jobs/jobs/:id",
+      "HEAD /api/job-offers/:id",
+    ]);
+    for (const route of bootRoutes.filter((r) => isOfferDetailRead(samplePath(r.url), r.method))) {
+      expect(isPublic(route), `${route.method} ${route.url}`).toBe(true);
+    }
+  });
+
   it("DECLARATIONS: methods, HEAD policy, match, literal path, regex source/flags and why are pinned", () => {
     expect(declarations).toBeInstanceOf(Array);
     expect(Object.isFrozen(declarations)).toBe(true);
@@ -829,6 +857,7 @@ const EXPECTED_PUBLIC_NON_API_MATCHES: string[] = [
   "GET /.well-known/mcp",
   "GET /.well-known/mcp-registry-auth",
   "GET /.well-known/mcp/server-card.json",
+  "GET /.well-known/pcc-settlement-recheck.json",
   "GET /docs",
   "GET /docs/agent-guide",
   "GET /docs/api",
@@ -853,6 +882,7 @@ const EXPECTED_PUBLIC_NON_API_MATCHES: string[] = [
   "HEAD /.well-known/mcp",
   "HEAD /.well-known/mcp-registry-auth",
   "HEAD /.well-known/mcp/server-card.json",
+  "HEAD /.well-known/pcc-settlement-recheck.json",
   "HEAD /docs",
   "HEAD /docs/agent-guide",
   "HEAD /docs/api",

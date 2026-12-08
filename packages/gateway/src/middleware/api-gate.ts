@@ -89,7 +89,7 @@ const PUBLIC_READ_PREFIXES: PublicRead[] = [
   // must bypass apiGate here. Mirrors the waitlist admin-token pattern.
   { methods: GET, match: "prefix", path: "/api/admin/feedback", why: "admin feedback export, authenticated by X-Admin-Token in the route" },
   { methods: GET, match: "prefix", path: "/api/onboard/check/", why: "invite-code validation" },
-  { methods: GET, match: "prefix", path: "/api/onboard/chat", why: "onboarding chat health and conversation reads" },
+  { methods: GET, match: "exact", path: "/api/onboard/chat/health", why: "onboarding chat health" },
   { methods: GET, match: "prefix", path: "/api/dht/", why: "DHT discovery (distributed capability queries)" },
   { methods: GET, match: "prefix", path: "/api/marketplace/", why: "marketplace browsing (see what's available)" },
   // apiGate never judges a path outside /api/ (its hook returns first); these
@@ -122,6 +122,7 @@ const PUBLIC_READ_EXACT: PublicRead[] = [
   { methods: GET, match: "exact", path: "/api/capabilities", why: "capability listing (creating one is not public)" },
   { methods: GET, match: "exact", path: "/api/capabilities/types", why: "capability type discovery" },
   { methods: GET, match: "exact", path: "/api/artifacts", why: "UI-artifact discovery (public listing)" },
+  { methods: GET, match: "exact", path: "/api/kits", why: "Capability Kit listing and search (publishing and forking stay authenticated)" },
 ];
 
 // ── Public READS: regexes (GET) ─────────────────────────────────────
@@ -149,6 +150,7 @@ const PUBLIC_READ_REGEX: PublicRead[] = [
   // D2 compiler ABI: the snapshot and its historical recall by digest. The
   // sibling /api/compose/:id stays gated (its second segment is never this literal).
   { methods: GET, match: "regex", path: /^\/api\/compose\/registry-snapshot(?:\/[^/]+)?$/, why: "public compiler-ABI registry snapshot" },
+  { methods: GET, match: "regex", path: /^\/api\/kits\/[^/]+$/, why: "Capability Kit detail by digest (the route rejects a malformed digest)" },
 ];
 
 // ── PUBLIC-BY-DESIGN writes ─────────────────────────────────────────
@@ -198,6 +200,7 @@ export const PUBLIC_ROUTES: readonly PublicRoute[] = Object.freeze([
 export const ADMIN_KEY_ROUTES = Object.freeze([
   Object.freeze({ methods: Object.freeze(["POST", "GET", "HEAD"] as const), match: "regex" as const, path: /^\/api\/operator\/jobs\/[^/]+\/receipt$/, why: "N149 gateway receipts: the receipt route also accepts the gateway admin secret itself" }),
   Object.freeze({ methods: POST, match: "exact" as const, path: "/api/admin/settlement-challenges", why: "N149 one-use settlement challenge issuance: also accepts the gateway admin secret itself" }),
+  Object.freeze({ methods: Object.freeze(["GET"] as const), match: "exact" as const, path: "/api/admin/posture", why: "N237 posture read: also accepts the gateway admin secret itself" }),
 ]);
 
 function pathMatches(entry: PublicRoute, path: string): boolean {
@@ -237,6 +240,18 @@ export function validatesPresentedCredential(url: string, method?: string): bool
       && !(m === "HEAD" && "head" in entry && entry.head === "authenticated")
       && pathMatches(entry, path),
   );
+}
+
+/**
+ * GET or HEAD of one job offer or one courier job (N367). A detail read checks a presented
+ * Authorization header as a private route does; one without that header goes on with no caller.
+ */
+export function isOfferDetailRead(url: string, method?: string): boolean {
+  const m = (method ?? "").toUpperCase();
+  if (m !== "GET" && m !== "HEAD") return false;
+  const path = url.split("?")[0];
+  return !PUBLIC_READ_EXACT.some((entry) => entry.path === path)
+    && (/^\/api\/job-offers\/[^/]+$/.test(path) || /^\/api\/courier-jobs\/(?:jobs\/)?[^/]+$/.test(path));
 }
 
 /** True only for the explicitly listed methods and paths in the private admin-key table. */
@@ -296,7 +311,8 @@ async function apiGateImpl(app: FastifyInstance) {
         message: "Send the key as Authorization: Bearer <key>; X-PCC-API-Key is not read." });
     }
     // A presented credential on create must be validated even though create is public.
-    if (isPublicRoute(req.url, req.method) && !(optionalCreate && req.headers.authorization !== undefined)) return;
+    // A detail read is authenticated as a private read is; one without an Authorization header goes on with no caller.
+    if (isPublicRoute(req.url, req.method) && !isOfferDetailRead(req.url, req.method) && !(optionalCreate && req.headers.authorization !== undefined)) return;
 
     // These private settlement routes also accept the gateway admin secret itself.
     if (acceptsAdminKey(req.url, req.method) && hasSingleValidAdminKey(req)) return;
@@ -325,6 +341,8 @@ async function apiGateImpl(app: FastifyInstance) {
         req.headers.authorization === `Bearer ${session.token}` ? "bearer-session" : "cookie");
       return;
     }
+
+    if (isOfferDetailRead(req.url, req.method) && req.headers.authorization === undefined) return;
 
     // No auth — reject
     return reply.status(401).send({

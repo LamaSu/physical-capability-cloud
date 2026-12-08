@@ -14,6 +14,7 @@ import { getStore } from "../db.js";
 import { tenantOpts } from "../config/tenant-enforce.js";
 import { getActiveNetwork } from "../chain-client.js";
 import { buildProductHomeDTO, type ProductHomeSources } from "../readmodels/product-home.js";
+import { buildEscrowChainIndex, readAllEscrowChainEvidence, resolveEscrowChain } from "../readmodels/escrow-chain.js";
 import type { SourceRead } from "../readmodels/job-execution.js";
 
 export async function productHomeRoutes(app: FastifyInstance) {
@@ -52,21 +53,26 @@ export async function productHomeRoutes(app: FastifyInstance) {
             ),
       escrow: tenant
         ? { ok: false, withheld: "Escrow records carry no tenant, so a tenant-scoped held total cannot be computed." }
-        : attempt("escrow", () => ({
-            escrows: (db ?? fail())
-              .select({
-                id: schema.escrows.id,
-                contractAddress: schema.escrows.contractAddress,
-                currency: schema.escrows.currency,
-                status: schema.escrows.status,
-              })
-              .from(schema.escrows)
-              .all(),
-            milestones: (db ?? fail())
-              .select({ escrowId: schema.escrowMilestones.escrowId, amount: schema.escrowMilestones.amount, status: schema.escrowMilestones.status })
-              .from(schema.escrowMilestones)
-              .all(),
-          })),
+        : attempt("escrow", () => {
+            const index = buildEscrowChainIndex(readAllEscrowChainEvidence(db ?? fail()));
+            return {
+              escrows: (db ?? fail())
+                .select({
+                  id: schema.escrows.id,
+                  version: schema.escrows.version,
+                  cwmId: schema.escrows.cwmId,
+                  contractAddress: schema.escrows.contractAddress,
+                  currency: schema.escrows.currency,
+                  status: schema.escrows.status,
+                })
+                .from(schema.escrows)
+                .all().map((escrow) => ({ ...escrow, chainClass: resolveEscrowChain(escrow, index).chainClass })),
+              milestones: (db ?? fail())
+                .select({ escrowId: schema.escrowMilestones.escrowId, amount: schema.escrowMilestones.amount, status: schema.escrowMilestones.status })
+                .from(schema.escrowMilestones)
+                .all(),
+            };
+          }),
       network: getActiveNetwork(),
     };
 

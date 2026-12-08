@@ -116,10 +116,10 @@ describe("jobs", () => {
 
 describe("escrowHeld", () => {
   const escrows = [
-    { id: "e-usdc", contractAddress: "0x3333333333333333333333333333333333333333", currency: "USDC", status: "funded" },
-    { id: "e-eur", contractAddress: "0x4444444444444444444444444444444444444444", currency: "EUR", status: "funded" },
-    { id: "e-mock", contractAddress: "mock-escrow-abc", currency: "USDC", status: "funded" },
-    { id: "e-doge", contractAddress: "0x5555555555555555555555555555555555555555", currency: "DOGE", status: "funded" },
+    { id: "e-usdc", contractAddress: "0x3333333333333333333333333333333333333333", currency: "USDC", status: "funded", chainClass: "mainnet" as const },
+    { id: "e-eur", contractAddress: "0x4444444444444444444444444444444444444444", currency: "EUR", status: "funded", chainClass: "mainnet" as const },
+    { id: "e-mock", contractAddress: "mock-escrow-abc", currency: "USDC", status: "funded", chainClass: "mainnet" as const },
+    { id: "e-doge", contractAddress: "0x5555555555555555555555555555555555555555", currency: "DOGE", status: "funded", chainClass: "mainnet" as const },
   ];
 
   it("sums MILESTONE amounts in held states per currency, never escrow totals", () => {
@@ -226,7 +226,7 @@ describe("escrowHeld", () => {
 describe("held money needs an escrow record that holds it (self-found after #409 r2)", () => {
   // The gateway's default V1/V2 path (paid-job-flow.ts) writes the escrow "created" with milestones
   // "pending", then "evidence_submitted" on evidence; no writer ever moves an escrow row to "funded".
-  const v2 = { id: "e-v2", contractAddress: "0x6666666666666666666666666666666666666666", currency: "USDC", status: "created" };
+  const v2 = { id: "e-v2", contractAddress: "0x6666666666666666666666666666666666666666", currency: "USDC", status: "created", chainClass: "mainnet" as const };
 
   it("an escrow record that never says funded: its evidence_submitted milestone is unclassified, not held", () => {
     const h = buildEscrowHeld({ escrows: [v2], milestones: [{ escrowId: "e-v2", amount: "12.50", status: "evidence_submitted" }] });
@@ -343,7 +343,7 @@ describe("GET /api/product/home on a real store", () => {
     expect(dto.settlementNetwork.basis).toBe("gateway_config");
   });
 
-  it("NEGATIVE (self-found after #409 r2): a real V1/V2 escrow the gateway never marked funded holds no money after evidence; a funded one does", async () => {
+  it("H6 a funded legacy escrow is counted apart as unknown chain", async () => {
     const { getStore } = await import("../../db.js");
     const repos = getStore().repos;
     const escrowRow = (id: string, address: string, status: string) =>
@@ -359,7 +359,8 @@ describe("GET /api/product/home on a real store", () => {
     repos.escrows.insert(escrowRow("esc-v3-real", "0x8888888888888888888888888888888888888888", "funded"));
     repos.escrows.insertMilestone({ id: "ms-v3-real", escrowId: "esc-v3-real", stepId: "step-1", amount: "12.50", status: "funded", bondAmount: "0" } as any);
     const dto = (await app.inject({ method: "GET", url: "/api/product/home" })).json();
-    expect(dto.escrowHeld.byCurrency).toEqual([{ currency: "USDC", decimals: 6, amountBaseUnits: "12500000", milestones: 1 }]);
+    expect(dto.escrowHeld.byCurrency).toEqual([]);
+    expect(dto.escrowHeld.notMoney).toEqual([{ chainClass: "unknown", escrows: 1, milestones: 1 }]);
     expect(dto.escrowHeld.unclassifiedMilestones).toBe(1);
   });
 
