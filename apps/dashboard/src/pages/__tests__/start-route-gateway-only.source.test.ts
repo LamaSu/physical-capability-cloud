@@ -12,13 +12,17 @@ function readSource(path: string): string {
   return readFileSync(resolve(sourceRoot, path), "utf8");
 }
 
+function isScanned(name: string): boolean {
+  return /\.[jt]sx?$/.test(name) && !/\.(?:test|spec)\./.test(name);
+}
+
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) {
       return entry.name === "__tests__" ? [] : sourceFiles(path);
     }
-    return entry.isFile() && /\.[jt]sx?$/.test(entry.name) && !/\.(?:test|spec)\./.test(entry.name)
+    return entry.isFile() && isScanned(entry.name)
       ? [path]
       : [];
   });
@@ -58,6 +62,13 @@ describe("gateway-only /start route", () => {
   });
 
   it("S3: dashboard source has no router link to /start", () => {
+    for (const name of ["a.ts", "a.tsx", "a.js", "a.jsx"]) {
+      expect(isScanned(name), name).toBe(true);
+    }
+    for (const name of ["a.test.tsx", "a.spec.js", "a.css", "a.json"]) {
+      expect(isScanned(name), name).toBe(false);
+    }
+
     for (const fixture of [
       '<Link to="/start">',
       'navigate("/start")',
@@ -85,6 +96,25 @@ describe("gateway-only /start route", () => {
       'location.replace("/start")',
     ]) {
       expect(routerStart(fixture).length > 0, fixture).toBe(false);
+    }
+
+    for (const [fixture, count] of [
+      ['<NavLink to="start">', 1],
+      ['{ path: "start" }', 1],
+      ['{ to: "start" }', 1],
+      ['<Route path={"start"} />', 1],
+      ["<Route path='start/details' />", 1],
+      ['<Route path={`start`} />', 1],
+      ['<Link to="start?mode=chat">', 1],
+      ['{ to: "start#intro" }', 1],
+      ['<Link to={`start${search}`}>', 1],
+      ['{ path : "start" }', 1],
+      ['<Route path= {"start"} />', 1],
+      ['<Route path={ "start" } />', 1],
+      ['<Route path="starter" />', 0],
+      ['{ to: "start-here" }', 0],
+    ] as const) {
+      expect(routerStart(fixture).length, fixture).toBe(count);
     }
 
     const apiLines = [
