@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { constants } from "node:fs";
 import { createJobJournal, JOURNAL_STATES, JournalError, type JournalCode, type JournalState, type SignedMilestonePackage } from "../src/journal.js";
 import type { ReceiptEnvelope, RelayEvidenceBundle } from "../src/gateway-client.js";
+import type { ClaimFunding, JournalMetadata } from "../src/journal.js";
 
 let dir: string;
 const jobId = "job-journal-1";
@@ -120,6 +121,92 @@ describe("job journal", () => {
       await expect(journal.reserveUnit("new-job", unit)).rejects.toMatchObject({ code, message: code });
       expect(await journal.has("new-job")).toBe(false);
       expect(await journal.list()).toEqual([]);
+    },
+  );
+
+  it.each([["empty", ""], ["torn", '{"record":{"kind":"open"']] as const)(
+    "R2 C1: another legacy job's %s first session record binds no unit, so a new unit is reserved and no journal changes", async (_kind, bytes) => {
+      const journal = createJobJournal(dir, time);
+      const unit = publicWord();
+      await journal.append("legacy-job", "interrupted");
+      await fs.mkdir(journal.sessionDirectory("legacy-job"), { mode: 0o700 });
+      await fs.writeFile(join(journal.sessionDirectory("legacy-job"), "00000000.json"), bytes, { mode: 0o600 });
+      const before = await fs.readFile(journal.journalPath("legacy-job"), "utf8");
+      expect(await journal.reserveUnit("new-job", unit)).toBe(true);
+      expect(await fs.readFile(journal.journalPath("legacy-job"), "utf8")).toBe(before);
+      expect(await journal.has("new-job")).toBe(false);
+      const marker = join(journal.directory, `.unit-${unit.slice(2)}.used.json`);
+      expect(JSON.parse(await fs.readFile(marker, "utf8")))
+        .toEqual({ version: 1, jobId: "new-job", settlementUnitId: unit });
+    },
+  );
+
+  it("R2: a job that a valid reservation marker names is never rescanned, so its corrupt artifact cannot block a new unit", async () => {
+    const journal = createJobJournal(dir, time);
+    expect(await journal.reserveUnit("marked-job", publicWord())).toBe(true);
+    await journal.append("marked-job", "bundle_saved");
+    await fs.writeFile(journal.bundlePath("marked-job"), '{"events":', { mode: 0o600 });
+    expect(await journal.reserveUnit("new-job", publicWord())).toBe(true);
+  });
+
+  it.each(["wrong-version", "extra-key", "other-unit"] as const)(
+    "R2: a %s marker names no job, so that job keeps the legacy check", async (kind) => {
+      const journal = createJobJournal(dir, time);
+      await journal.initialize();
+      const unit = publicWord();
+      const invalid = kind === "wrong-version" ? { version: 2, jobId: "marked-job", settlementUnitId: unit }
+        : kind === "extra-key" ? { version: 1, jobId: "marked-job", settlementUnitId: unit, extra: true }
+          : { version: 1, jobId: "marked-job", settlementUnitId: publicWord() };
+      await fs.writeFile(join(journal.directory, `.unit-${unit.slice(2)}.used.json`), JSON.stringify(invalid), { mode: 0o600 });
+      await journal.append("marked-job", "bundle_saved");
+      await fs.writeFile(journal.bundlePath("marked-job"), '{"events":', { mode: 0o600 });
+      const newUnit = publicWord();
+      await expect(journal.reserveUnit("new-job", newUnit)).rejects.toMatchObject({ code: "journal_invalid" });
+      await fs.writeFile(journal.bundlePath("marked-job"), JSON.stringify({ events: [] }));
+      expect(await journal.reserveUnit("new-job", newUnit)).toBe(true);
+    },
+  );
+
+  it.each(["torn JSON", "symlink", "insecure mode", "oversized"] as const)(
+    "R2 round 2: another unit's %s reservation marker read failure cannot block a new reservation", async (kind) => {
+      const journal = createJobJournal(dir, time);
+      await journal.initialize();
+      const foreignUnit = publicWord();
+      const marker = join(journal.directory, `.unit-${foreignUnit.slice(2)}.used.json`);
+      const value = JSON.stringify({ version: 1, jobId: "foreign-job", settlementUnitId: foreignUnit });
+      if (kind === "symlink") {
+        const target = join(dir, "foreign-marker-target");
+        await fs.writeFile(target, value, { mode: 0o600 });
+        await fs.symlink(target, marker);
+      } else {
+        const bytes = kind === "torn JSON" ? '{"version":'
+          : kind === "oversized" ? `${value}${" ".repeat(2_049)}` : value;
+        await fs.writeFile(marker, bytes, { mode: 0o600 });
+        if (kind === "insecure mode") await fs.chmod(marker, 0o644);
+        if (kind === "oversized") expect((await fs.stat(marker)).size).toBeGreaterThan(2_048);
+      }
+      const before = await fs.readFile(marker);
+      const newUnit = publicWord();
+      await expect(journal.reserveUnit("new-job", newUnit)).resolves.toBe(true);
+      expect(await journal.has("new-job")).toBe(false);
+      expect(await journal.list()).toEqual([]);
+      expect(await fs.readFile(marker)).toEqual(before);
+      expect(JSON.parse(await fs.readFile(join(journal.directory, `.unit-${newUnit.slice(2)}.used.json`), "utf8")))
+        .toEqual({ version: 1, jobId: "new-job", settlementUnitId: newUnit });
+    },
+  );
+
+  it.each(["0xBAD", `0x${"A".repeat(64)}`])(
+    "R2 X14: a legacy first session record that parses with the malformed unit id %s still fails closed", async (settlementUnitId) => {
+      const journal = createJobJournal(dir, time);
+      const unit = publicWord();
+      await journal.append("legacy-job", "interrupted");
+      await fs.mkdir(journal.sessionDirectory("legacy-job"), { mode: 0o700 });
+      await fs.writeFile(join(journal.sessionDirectory("legacy-job"), "00000000.json"),
+        JSON.stringify({ record: { kind: "open", binding: { settlementUnitId } } }), { mode: 0o600 });
+      await expect(journal.reserveUnit("new-job", unit)).rejects.toMatchObject({ code: "journal_invalid" });
+      await expect(fs.stat(join(journal.directory, `.unit-${unit.slice(2)}.used.json`)))
+        .rejects.toMatchObject({ code: "ENOENT" });
     },
   );
 
@@ -586,5 +673,110 @@ describe("job journal", () => {
       return readFile(...args);
     });
     await expect(createJobJournal(dir, time).initialize()).rejects.toMatchObject({ code: "data_dir_locked" });
+  });
+  it.each([
+    "spend_not_approved", "idempotency_conflict", "reconciliation_required",
+    "kernel_unowned", "kernel_mismatch", "job_not_active",
+    "carrier_record_ownership_mismatch", "carrier_not_configured",
+    "missing_fields", "invalid_parcel", "invalid_document_hash",
+    "provider_mode_not_production", "weight_exceeds_ceiling", "rate_exceeds_ceiling",
+  ])("F5: refuses a record carrying the parked carrier code %s as journal_invalid", async (code) => {
+    const journal = createJobJournal(dir, time);
+    await journal.initialize();
+    await fs.writeFile(journal.journalPath(jobId), `${JSON.stringify({ at, jobId, state: "abandoned", code })}\n`, { mode: 0o600 });
+    await expect(journal.read(jobId)).rejects.toMatchObject({ code: "journal_invalid" });
+  });
+
+  it.each(["receipt_exists", "receipt_signer_unavailable", "kernel_emergency_stopped"])(
+    "F5: still reads a record carrying the live receipt code %s", async (code) => {
+      const journal = createJobJournal(dir, time);
+      await journal.initialize();
+      await fs.writeFile(journal.journalPath(jobId), `${JSON.stringify({ at, jobId, state: "abandoned", code })}\n`, { mode: 0o600 });
+      expect(await journal.read(jobId)).toEqual([{ at, jobId, state: "abandoned", code }]);
+    },
+  );
+
+  it("a claimed record round-trips gateway funding with the block number as a decimal string", async () => {
+    const funding: ClaimFunding = {
+      source: "gateway", fundedAt: 1_792_083_600, operator: `0x${"a".repeat(40)}`,
+      escrowAddress: `0x${"b".repeat(40)}`, chainId: 84532,
+      fundingBlockNumber: "18446744073709551615", fundingBlockHash: publicWord(),
+    };
+    const original = createJobJournal(dir, time);
+    await original.append(jobId, "claimed", undefined, { funding });
+    const record = { at, jobId, state: "claimed", funding };
+    expect(await original.read(jobId)).toEqual([record]);
+    expect(JSON.parse((await fs.readFile(original.journalPath(jobId), "utf8")).trim()).funding.fundingBlockNumber)
+      .toBe("18446744073709551615");
+    await original.close();
+    const restarted = createJobJournal(dir, time);
+    expect((await restarted.read(jobId))[0]).toEqual(record);
+    await restarted.close();
+  });
+
+  it("a claimed record round-trips manifest funding", async () => {
+    const original = createJobJournal(dir, time);
+    const funding: ClaimFunding = { source: "manifest" };
+    await original.append(jobId, "claimed", undefined, { funding });
+    const record = { at, jobId, state: "claimed", funding };
+    expect(await original.read(jobId)).toEqual([record]);
+    await original.close();
+    const restarted = createJobJournal(dir, time);
+    expect((await restarted.read(jobId))[0]).toEqual(record);
+    await restarted.close();
+  });
+
+  it.each<[string, JournalState, Record<string, unknown>]>([
+    ["on a printing record", "printing", {}],
+    ["a numeric block number", "claimed", { fundingBlockNumber: 7 }],
+    ["a block number with a leading zero", "claimed", { fundingBlockNumber: "01" }],
+    ["a block number above uint64", "claimed", { fundingBlockNumber: "18446744073709551616" }],
+    ["an uppercase operator", "claimed", { operator: `0x${"A".repeat(40)}` }],
+    ["an extra key", "claimed", { extra: true }],
+    ["a missing key", "claimed", { fundingBlockHash: undefined }],
+    ["an unknown source", "claimed", { source: "other" }],
+    ["facts on a manifest source", "claimed", { source: "manifest" }],
+    ["a fundedAt below the protocol range", "claimed", { fundedAt: 1_599_999_999 }],
+  ])("refuses claim funding %s on append and on read without persisting it", async (_label, state, change) => {
+    const funding = {
+      source: "gateway", fundedAt: 1_792_083_600, operator: `0x${"a".repeat(40)}`,
+      escrowAddress: `0x${"b".repeat(40)}`, chainId: 84532,
+      fundingBlockNumber: "18446744073709551615", fundingBlockHash: publicWord(), ...change,
+    };
+    const journal = createJobJournal(dir, time);
+    await expect(journal.append(jobId, state, undefined, { funding } as JournalMetadata))
+      .rejects.toMatchObject({ code: "journal_invalid" });
+    expect(await journal.has(jobId)).toBe(false);
+    expect(await fs.readdir(journal.directory)).toEqual([".lock"]);
+    await fs.writeFile(journal.journalPath(jobId), `${JSON.stringify({ at, jobId, state, funding })}\n`, { mode: 0o600 });
+    await expect(journal.read(jobId)).rejects.toMatchObject({ code: "journal_invalid" });
+  });
+
+  it("review A5: append snapshots claim funding once, so a value that changes after validation is never written", async () => {
+    const journal = createJobJournal(dir, time);
+    let reads = 0;
+    const funding = {
+      source: "gateway", fundedAt: 1_792_083_600, operator: `0x${"a".repeat(40)}`,
+      escrowAddress: `0x${"b".repeat(40)}`, chainId: 84532, fundingBlockHash: publicWord(),
+      get fundingBlockNumber() { reads++; return reads === 1 ? "18446744073709551615" : "01"; },
+    };
+    await journal.append(jobId, "claimed", undefined, { funding } as unknown as JournalMetadata);
+    expect(reads).toBe(1);
+    expect((await journal.read(jobId))[0]!.funding).toMatchObject({ fundingBlockNumber: "18446744073709551615" });
+    await journal.close();
+  });
+
+  it("review A6: refuses claim funding with fundedAt at 2^32 on append and on read", async () => {
+    const funding = {
+      source: "gateway", fundedAt: 2 ** 32, operator: `0x${"a".repeat(40)}`,
+      escrowAddress: `0x${"b".repeat(40)}`, chainId: 84532,
+      fundingBlockNumber: "18446744073709551615", fundingBlockHash: publicWord(),
+    };
+    const journal = createJobJournal(dir, time);
+    await expect(journal.append(jobId, "claimed", undefined, { funding } as JournalMetadata))
+      .rejects.toMatchObject({ code: "journal_invalid" });
+    expect(await journal.has(jobId)).toBe(false);
+    await fs.writeFile(journal.journalPath(jobId), `${JSON.stringify({ at, jobId, state: "claimed", funding })}\n`, { mode: 0o600 });
+    await expect(journal.read(jobId)).rejects.toMatchObject({ code: "journal_invalid" });
   });
 });

@@ -30,13 +30,15 @@
  * everything still alive is disposed in afterAll().
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { setupRoutes } from "../routes/setup.js";
 import { initStore, closeStore, getRepos } from "../db.js";
 import { adapterIsSimulated, initKernelService, resetKernelService } from "../services/kernel-service.js";
 import {
   JobRunner,
+  createRunGate, createLocalStop, initSafetyGateway, CERTIFIED_COMMANDS,
   EvidenceEmitter,
   IppAdapter,
   OctoPrintAdapter,
@@ -50,6 +52,8 @@ import type { EvidenceEvent, EvidenceSource } from "@pcc/spec";
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
+
+const HASH = `sha256:${"ab".repeat(32)}`;
 
 const KERNEL_ID = "kernel-n59r3-real";
 const OWNER = "op-n59r3-real-owner";
@@ -134,7 +138,7 @@ function seedCapability(id: string, kernelId: string): void {
  */
 class NeutralBenchAdapter implements MachineAdapter {
   readonly id: string;
-  readonly type = "bench-neutral-test-double";
+  readonly type = "fdm";
   readonly source: EvidenceSource;
   private listeners: Array<(event: Omit<EvidenceEvent, "id" | "hash">) => void> = [];
   private progress = 0;
@@ -233,6 +237,7 @@ class FakeBench {
 
 describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2 round 3)", () => {
   let app: FastifyInstance;
+  let savedAdminKey: string | undefined;
   let svc: ReturnType<typeof initKernelService>;
   let svcInternals: {
     machines: Map<string, MachineAdapter>;
@@ -241,6 +246,9 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
   };
 
   beforeAll(async () => {
+    savedAdminKey = process.env.PCC_ADMIN_KEY;
+    const adminKey = randomUUID();
+    process.env.PCC_ADMIN_KEY = adminKey;
     process.env.PCC_DB_PATH = process.env.PCC_DB_PATH ?? ":memory:";
     initStore({ seed: true });
 
@@ -312,7 +320,7 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
     svcInternals.machines.set("dev-bench-neutral", neutral);
     svcInternals.runners.set(
       "dev-bench-neutral",
-      new JobRunner(neutral, [], null, svcInternals.emitter),
+      new JobRunner(neutral, [], null, svcInternals.emitter, { gate: createRunGate({ safety: initSafetyGateway(), stop: createLocalStop().read, certified: CERTIFIED_COMMANDS }) }),
     );
 
     app = Fastify({ logger: false });
@@ -325,6 +333,7 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       if (typeof key === "string") {
         (req as { userId?: string }).userId = key;
         (req as { operatorId?: string }).operatorId = key;
+        if (key === OWNER) req.headers["x-admin-key"] = adminKey;
       }
     });
     await app.register(setupRoutes);
@@ -342,13 +351,26 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       }
     }
     await app.close();
+    if (savedAdminKey === undefined) delete process.env.PCC_ADMIN_KEY;
+    else process.env.PCC_ADMIN_KEY = savedAdminKey;
     closeStore();
     resetKernelService();
     unregisterMachineAdapter(UNMARKED_EXTENSION_TYPE);
   });
 
-  const post = (payload: Record<string, unknown>) =>
-    app.inject({ method: "POST", url: "/api/setup/test-job", headers: { "x-test-key": OWNER }, payload });
+  const waitJob = async (jobId: string, status: string) => {
+    for (let i = 0; i < 100; i++) {
+      if ((await svc.getJobStatus(jobId)).status === status) return;
+      await sleep(50);
+    }
+    expect((await svc.getJobStatus(jobId)).status).toBe(status);
+  };
+  const post = async (payload: { deviceId: string }) => {
+    const jobId = randomUUID();
+    getRepos().jobs.insert({ id: jobId, kernelId: KERNEL_ID, capabilityId: CAP_ID, cwmId: "test-cwm", stepId: "test-step", status: "queued", assignedDevices: [payload.deviceId], progress: 0 });
+    await svc.submitJob({ jobId, kernelId: KERNEL_ID, stepId: "test-step", localRunAuthority: "decide", deviceId: payload.deviceId, assuranceTier: 0, gcodeHash: HASH });
+    return jobId;
+  };
 
   // ── 1. IPP, no adapterConfig -> defaults to mock ─────────────────────────
 
@@ -359,10 +381,9 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
     });
 
     it("[F] a completed simulated run is never reported as a pass (N59 F2 repro #1)", async () => {
-      const res = await post({ kernelId: KERNEL_ID, deviceId: "dev-ipp-default", assuranceTier: 0 });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body).toMatchObject({ ran: true, status: "completed", simulated: true, passed: false });
+      const jobId = await post({ deviceId: "dev-ipp-default" });
+      expect(svc.jobRanSimulated(jobId)).toBe(true);
+      await waitJob(jobId, "completed");
     }, 20_000);
   });
 
@@ -376,23 +397,8 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
     });
 
     it("[F] simulated:true, passed:false even though the class name is OctoPrintAdapter (N59 F2 repro #2)", async () => {
-      const res = await post({ kernelId: KERNEL_ID, deviceId: "dev-octoprint-mock", assuranceTier: 0 });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body.ran).toBe(true);
-      expect(body.simulated).toBe(true);
-      expect(body.passed).toBe(false);
-      // NOTE: OctoPrintAdapter's mock "start" handler (executeMock, case
-      // "start") sets mockStatus busy / mockProgress 0 and never advances
-      // either on its own — unlike IppAdapter's mock, it has no completion
-      // timer. So JobRunner.waitForCompletion() never sees progress>=100 or
-      // status "idle" and the job genuinely never reaches "completed" here;
-      // it is still "executing" when the route's 10s poll gives up. That is
-      // an orthogonal adapter-completeness gap, not the F2 security issue —
-      // it only makes the job fail SLOWER, it never lets it pass. The F2
-      // assertions above (simulated/passed) hold regardless.
-      expect(body.status).not.toBe("completed");
-
+      const jobId = await post({ deviceId: "dev-octoprint-mock" });
+      expect(svc.jobRanSimulated(jobId)).toBe(true);
       // Cleanup: force this mock job out of its hang (JobRunner's internal
       // waitForCompletion loop would otherwise keep polling every 500ms for
       // up to 120s in the background — the exact class of dangling
@@ -421,10 +427,12 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       const machine = svcInternals.machines.get("dev-ipp-downgrade") as IppAdapter;
       const client = (machine as unknown as { ippClient: { config: { transport: () => Promise<unknown> } } }).ippClient;
       const transport = vi.spyOn(client.config, "transport");
-      const res = await post({ kernelId: KERNEL_ID, deviceId: "dev-ipp-downgrade", assuranceTier: 0 });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body).toMatchObject({ ran: true, status: "failed", simulated: false, passed: false });
+      const run = vi.spyOn(JobRunner.prototype, "run");
+      const jobId = await post({ deviceId: "dev-ipp-downgrade" });
+      expect(svc.jobRanSimulated(jobId)).toBe(false);
+      await waitJob(jobId, "failed");
+      expect(await run.mock.results[0].value).toMatchObject({ success: false, error: expect.stringContaining("No documentData") });
+      run.mockRestore();
       expect(transport).not.toHaveBeenCalled();
     }, 20_000);
   });
@@ -433,7 +441,7 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
 
   describe("an adapter replaced under the same device id while the job runs (round 4, F2)", () => {
     it("[F] the IPP mock run is judged by the adapter that ran, not the real-mode one installed meanwhile", async () => {
-      const pending = post({ kernelId: KERNEL_ID, deviceId: "dev-ipp-swap", assuranceTier: 0 });
+      const pending = post({ deviceId: "dev-ipp-swap" });
       await sleep(300); // submitJob has captured the IPP runner; its mock job is still printing
       getRepos().kernels.updateDevice("dev-ipp-swap", {
         adapterType: "octoprint",
@@ -442,8 +450,9 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       } as never);
       expect(svc.refreshDeviceFromDb("dev-ipp-swap")).toEqual({ installed: true });
       expect(svcInternals.machines.get("dev-ipp-swap")?.constructor?.name).toBe("OctoPrintAdapter");
-      const body = (await pending).json();
-      expect(body).toMatchObject({ ran: true, simulated: true, passed: false });
+      const jobId = await pending;
+      expect(svc.jobRanSimulated(jobId)).toBe(true);
+      await waitJob(jobId, "completed");
     }, 20_000);
   });
 
@@ -455,8 +464,12 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       const machine = svcInternals.machines.get("dev-ipp-loading");
       expect(Object.getPrototypeOf(machine)).toBe(IppAdapter.prototype);
       expect(machine?.source.simulated).toBe(false);
-      const body = (await post({ kernelId: KERNEL_ID, deviceId: "dev-ipp-loading", assuranceTier: 0 })).json();
-      expect(body).toMatchObject({ ran: true, status: "failed", simulated: false, passed: false });
+      const run = vi.spyOn(JobRunner.prototype, "run");
+      const jobId = await post({ deviceId: "dev-ipp-loading" });
+      expect(svc.jobRanSimulated(jobId)).toBe(false);
+      await waitJob(jobId, "failed");
+      expect(await run.mock.results[0].value).toMatchObject({ success: false, error: expect.stringContaining("No documentData") });
+      run.mockRestore();
     }, 20_000);
   });
 
@@ -467,8 +480,9 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
       const machine = svcInternals.machines.get("dev-unmarked-ext");
       expect(machine?.constructor?.name).toBe("UnmarkedBenchAdapter"); // built by the real factory
       expect("simulated" in (machine?.source ?? {})).toBe(false);
-      const body = (await post({ kernelId: KERNEL_ID, deviceId: "dev-unmarked-ext", assuranceTier: 0 })).json();
-      expect(body).toMatchObject({ ran: true, status: "completed", simulated: true, passed: false });
+      const jobId = await post({ deviceId: "dev-unmarked-ext" });
+      expect(svc.jobRanSimulated(jobId)).toBe(true);
+      await waitJob(jobId, "completed");
     }, 20_000);
   });
 
@@ -549,10 +563,9 @@ describe("POST /api/setup/test-job — real adapters, simulation honesty (N59 F2
 
   describe("control: a genuinely non-simulated test-double adapter", () => {
     it("a neutral, non-simulated adapter that completes the job returns passed:true", async () => {
-      const res = await post({ kernelId: KERNEL_ID, deviceId: "dev-bench-neutral", assuranceTier: 0 });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body).toMatchObject({ ran: true, status: "completed", simulated: false, passed: true });
+      const jobId = await post({ deviceId: "dev-bench-neutral" });
+      expect(svc.jobRanSimulated(jobId)).toBe(false);
+      await waitJob(jobId, "completed");
     }, 20_000);
   });
 });

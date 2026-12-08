@@ -177,7 +177,7 @@ export interface ValidateOptions {
 /**
  * Validate a plan's structure and field grammars. Returns the list of violations (empty = valid).
  * Structure (ids, types, evidence, edges, acyclicity) is always checked; provider bindings only when
- * `opts.bindings !== false`.
+ * `opts.bindings`, read as an own property, is not `false`.
  */
 /**
  * The FIXED SUFFIX of the one violation the digest-degrade paths key on. Node ids are
@@ -190,7 +190,7 @@ export interface ValidateOptions {
 export const DIGEST_VIOLATION_SUFFIX = ": matched node missing/invalid matchedCapabilityDigest (0x + 64 hex)";
 
 export function validatePlan(dag: MatchedDAG, opts: ValidateOptions = {}): string[] {
-  const checkBindings = opts.bindings !== false;
+  const checkBindings = (Object.hasOwn(opts, "bindings") ? opts.bindings : undefined) !== false;
   const v: string[] = [];
   if (!ID_PATTERN.test(dag?.requestId ?? "")) v.push("requestId: must be 1-128 printable ASCII characters");
   if (dag?.verificationProgramHash !== undefined && !DIGEST_PATTERN.test(dag.verificationProgramHash))
@@ -293,7 +293,7 @@ function hasSettlementAddress(dag: MatchedDAG): boolean {
  * over a malformed plan is meaningless, and callers must not be able to mistake one for a root.
  */
 export function deriveCapabilityContractRoot(dag: MatchedDAG, opts: DeriveOptions = {}): string {
-  const version = opts.version ?? 2;
+  const version = (Object.hasOwn(opts, "version") ? opts.version : undefined) ?? 2;
   if (version === 2 && dag?.verificationProgramHash !== undefined) throw new Error(`INVALID_PLAN: ${PROGRAM_REQUIRES_V3}`);
   if (version === 2 && hasSettlementAddress(dag)) throw new Error(`INVALID_PLAN: ${SETTLEMENT_ADDRESS_REQUIRES_V3}`);
   // Structure only — provider bindings are not part of the contract (see ValidateOptions.bindings).
@@ -307,7 +307,7 @@ export function deriveCapabilityContractRoot(dag: MatchedDAG, opts: DeriveOption
  * ordering throughout, so the same matched plan always yields the same roots regardless of input order.
  */
 export function deriveCompositionCommitment(dag: MatchedDAG, opts: DeriveOptions = {}): CommitmentResult {
-  const version = opts.version ?? 2;
+  const version = (Object.hasOwn(opts, "version") ? opts.version : undefined) ?? 2;
   const violations = validatePlan(dag);
   if (version === 2 && dag?.verificationProgramHash !== undefined) violations.push(PROGRAM_REQUIRES_V3);
   if (version === 2 && hasSettlementAddress(dag)) violations.push(SETTLEMENT_ADDRESS_REQUIRES_V3);

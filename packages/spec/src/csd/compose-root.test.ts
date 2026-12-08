@@ -577,3 +577,41 @@ describe("inc-3a re-audit F1: missing required Option field rejects (not coerced
     );
   });
 });
+
+describe("N503 P1: deriveComposition reads its options only as own properties", () => {
+  // A closure that never matches: one empty record. Checked, it rejects; ignored, nothing changes.
+  const closure = { records: [new Uint8Array(0)] };
+  it("O1.i: an inherited serializedClosure is ignored", () => {
+    const { plan, m1 } = fixtureA();
+    expect(deriveComposition(plan, m1, Object.create({ serializedClosure: closure }))).toEqual(deriveComposition(plan, m1));
+  });
+  it("O1.ii: an own serializedClosure that is undefined is ignored", () => {
+    const { plan, m1 } = fixtureA();
+    expect(deriveComposition(plan, m1, { serializedClosure: undefined })).toEqual(deriveComposition(plan, m1));
+  });
+  it("O1.iii: an own serializedClosure is checked", () => {
+    const { plan, m1 } = fixtureA();
+    expectReject(() => deriveComposition(plan, m1, { serializedClosure: closure }), "CLOSURE_SERIALIZED_MISMATCH");
+  });
+  it("O1.iv: an own serializedClosure on a frozen object with no prototype is checked", () => {
+    const { plan, m1 } = fixtureA();
+    const bare = Object.freeze(Object.assign(Object.create(null), { serializedClosure: closure }));
+    expectReject(() => deriveComposition(plan, m1, bare), "CLOSURE_SERIALIZED_MISMATCH");
+  });
+  it("O1.v: no options checks no serializedClosure", () => {
+    const { plan, m1 } = fixtureA();
+    expect(deriveComposition(plan, m1, undefined)).toEqual(deriveComposition(plan, m1));
+  });
+  it("O1.vi: an own serializedClosure is read once", () => {
+    const { plan, m1 } = fixtureA();
+    let reads = 0;
+    const options = {
+      get serializedClosure() {
+        reads++;
+        return closure;
+      },
+    };
+    expectReject(() => deriveComposition(plan, m1, options), "CLOSURE_SERIALIZED_MISMATCH");
+    expect(reads).toBe(1);
+  });
+});

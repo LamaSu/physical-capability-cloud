@@ -10,7 +10,7 @@ Full API reference, DTOs, MCP tools, operator onboarding, and environment variab
 - §5. Safety & Compliance
 - §6. Settlement & Payments
 - §7. MCP Server (63 Tools)
-- §8. Agent Package (237 Tools)
+- §8. Agent Package (170+ Tools)
 - §9. Environment Variables
 - §10. SSE Streams (Real-Time Events)
 - §11. pcc-node (Python Operator Node)
@@ -121,7 +121,7 @@ Scoped to your kernels (kernels whose `operatorAddress` is your API key's operat
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/operator/work` | Your work: open job offers for your capability types, offers your kernels claimed, your kernels' jobs and pending approvals. Returns `OperatorWorkDTO` `{schemaId, asOf, kernels, items, total, truncated, sources}`; each item has `phase` + `phaseSource` (who asserted it), `pay` with its `funding` (`escrowed`, `declared_unfunded`, `simulated` or `unknown`; a declared price is never income), and `actions[]` with the route to call. `?limit=` 1-500 (default 200). |
-| GET | `/api/operator/income` | What the escrow records show for your kernels' jobs. Returns `OperatorIncomeDTO` `{rows, totalsByStatus, uncountedRows, historyAvailable: false, reasonIfNot}`; totals are sums of rows only, and no gateway record makes a payout `paid`. |
+| GET | `/api/operator/income` | What the escrow records show for your kernels' jobs. Returns `OperatorIncomeDTO` `{rows, totalsByStatus, notMoneyTotals, uncountedRows, historyAvailable: false, reasonIfNot}`; totals are sums of rows only, and only of rows whose own funding records place their escrow on mainnet (each row's `chainClass`); simulated, test-network, local and unknown-chain rows are counted in `notMoneyTotals`, never summed; no gateway record makes a payout `paid`. |
 
 ### Product Home
 
@@ -129,7 +129,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/product/home` | Returns `ProductHomeDTO` `{schemaId, asOf, kernels, capabilities, jobs, settlementNetwork, escrowHeld}`. `kernels`: `online` / `stale` / `other` by the kernel read model's heartbeat rule (stated in `rule`). `capabilities`: listed capabilities and how many sit on an online kernel, `byType`; a listing is not a promise of capacity. `jobs`: counts `byPhase` (execution phases) and `active` (known and not finished). `settlementNetwork`: the network this gateway is configured for (`basis: "gateway_config"`), not proof that an escrow lives there. `escrowHeld`: sums of milestone amounts in held states per currency, in base units, mock escrows excluded, bonds never counted; a milestone counts only when its escrow record also says the escrow holds the funds (`heldEscrowStatuses`), and any other is counted apart in `unclassifiedMilestones` (the default V1/V2 path never marks an escrow row funded); a decided but unpaid release (`RELEASE_ALLOCATED`) is reported apart in `releaseDecided` as an upper bound (`bound: "at_most"`), never added to held; `confirmation: "record_only"` (no chain read). Under `TENANT_ENFORCE`, job counts are your tenant's and `escrowHeld` is unavailable (escrow records carry no tenant). `cache-control: no-store`. |
+| GET | `/api/product/home` | Returns `ProductHomeDTO` `{schemaId, asOf, kernels, capabilities, jobs, settlementNetwork, escrowHeld}`. `kernels`: `online` / `stale` / `other` by the kernel read model's heartbeat rule (stated in `rule`). `capabilities`: listed capabilities and how many sit on an online kernel, `byType`; a listing is not a promise of capacity. `jobs`: counts `byPhase` (execution phases) and `active` (known and not finished). `settlementNetwork`: the network this gateway is configured for (`basis: "gateway_config"`), not proof that an escrow lives there. `escrowHeld`: sums of milestone amounts in held states per currency, in base units, mock escrows excluded, bonds never counted; only escrows whose own funding records place them on mainnet count, and any other held or release-decided milestone is counted apart in `notMoney` per chain class (`testnet`, `local`, `unknown`), with no amount, never added; a milestone counts only when its escrow record also says the escrow holds the funds (`heldEscrowStatuses`), and any other is counted apart in `unclassifiedMilestones` (the default V1/V2 path never marks an escrow row funded); a decided but unpaid release (`RELEASE_ALLOCATED`) is reported apart in `releaseDecided` as an upper bound (`bound: "at_most"`), never added to held; `confirmation: "record_only"` (no chain read). Under `TENANT_ENFORCE`, job counts are your tenant's and `escrowHeld` is unavailable (escrow records carry no tenant). `cache-control: no-store`. |
 
 ### Escrow & Settlement
 
@@ -239,15 +239,9 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET | `/health` | Gateway healthcheck (same payload as `/api/health`). Also reports the served build: `commit` (the full git SHA a build argument named, recorded in the image at build time, or `null`), `commitSource` (`build_argument` or `unknown`), `buildArg`, `sourceDigest` (digest of the source the image was built from; CI checks it against the commit before pushing, and `scripts/verify-build-source.sh` checks any served gateway), `sourceDigestSpec`, and `deployMetadata.railwayGitCommitSha` (host metadata, never reported as `commit`); see `docs/DEPLOY.md`. |
 | GET | `/api/status` | Detailed status. |
 | GET | `/.well-known/agent-registration.json` | ERC-8004 Agent Registration File (PUBLIC). |
-| GET | `/agent-package.json` | 218-tool agent package for any LLM (PUBLIC). |
+| GET | `/agent-package.json` | Agent package for any LLM (PUBLIC). |
 | GET/POST | `/api/sensors/*` | Sensor channels, readings, anomalies. |
 | GET/POST | `/api/zk/*` | ZK proof creation and verification. |
-| GET/POST | `/api/logistics/*` | Shipments, bookings, installations. |
-| GET/POST | `/api/spaces/*` | Equipment hosting spaces. |
-| GET/POST | `/api/marketplace/*` | Capability marketplace listings. |
-| GET/POST | `/api/discover/*` | Device discovery (mDNS/IPP) + auto-onboarding. |
-| GET/POST | `/api/protocols/*` | Protocol templates (DAG workflows). |
-| GET/POST | `/api/orchestrator/*` | Multi-instrument transfer graphs. |
 | GET/POST | `/api/batches/*` | Batch manifests (HPLC, multi-sample). |
 
 ---
@@ -526,7 +520,7 @@ All facade responses use the `Result<T>` pattern: `{success: true, data: T}` or 
 ```typescript
 {
   id: string;
-  jobId: string;
+  jobId?: string;
   status: "created"|"funded"|"active"|"completed"|"disputed"|"refunded";
   totalAmount: string;               // USDC amount
   currency: string;
@@ -771,9 +765,9 @@ For the full contributor-economics surface (REST endpoints, DSL, walkthrough), s
 
 ---
 
-## 8. Agent Package (248 Tools)
+## 8. Agent Package (170+ Tools)
 
-The agent package is a single JSON file any LLM can consume, containing 248 tools with input schemas and endpoint mappings (v2.13.0 — bumped to 248 in June 2026 after adding 11 tools for the channels substrate, suggest-templates, operator status, and the composition engine surface; previous bumps: 237 trilobio operator helpers in May 2026; 218 contributor-economics consolidation; 226 metadata; 233 hamilton + role flows).
+The agent package is a single JSON file any LLM can consume, containing 170+ tools with input schemas and endpoint mappings (v2.13.0 — bumped to 248 in June 2026 after adding 11 tools for the channels substrate, suggest-templates, operator status, and the composition engine surface; previous bumps: 237 trilobio operator helpers in May 2026; 218 contributor-economics consolidation; 226 metadata; 233 hamilton + role flows).
 
 **Fetch it**:
 ```bash
@@ -1156,7 +1150,7 @@ if (!lint.valid) throw new Error(lint.errors.join(", "));
 
 The Trilobio adapter implementation itself lives in `@pcc/kernel` — this helper package is configuration helpers + a published, stable shape for operator config.
 
-The same four helpers are surfaced as agent-package tools (see §8) so external LLMs can discover them: `pcc_trilobio_build_config`, `pcc_trilobio_validate_options`, `pcc_trilobio_validate_script`, `pcc_trilobio_capability_template`.
+The agent package carries none of these helpers as tools: no gateway route serves them yet.
 
 #### Trilobio API specifics
 

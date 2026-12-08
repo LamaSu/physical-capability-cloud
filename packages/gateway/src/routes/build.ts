@@ -17,8 +17,8 @@ const validator = new ContractValidator();
  * Routes used to throw on this path → Fastify default error handler →
  * 500 to the buyer. Now we surface a clear 404 with the reason.
  */
-function sendMissing(reply: FastifyReply, reason: string): void {
-  reply.status(404).send({
+function sendMissing(reply: FastifyReply, reason: string): FastifyReply {
+  return reply.status(404).send({
     error: "capability_not_buildable",
     message: reason,
   });
@@ -235,7 +235,7 @@ export async function buildRoutes(app: FastifyInstance) {
         description:
           "Synchronously builds a contract for the given capability type with " +
           "the provided parameter selections and assurance tier (0-3). Returns " +
-          "an unsigned contract ready for escrow funding via /api/escrow/fund.",
+          "an unsigned contract. Building it creates no escrow and funds nothing.",
         body: {
           type: "object",
           additionalProperties: false,

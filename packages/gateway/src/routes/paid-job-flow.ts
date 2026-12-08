@@ -66,7 +66,8 @@ import {
   waitForReceipt,
   GAS_LIMITS,
 } from "../contracts/escrow-client.js";
-import { driveSettlement } from "../services/settlement-crank.js";
+import { driveSettlement, type DriveSettlementResult } from "../services/settlement-crank.js";
+import { resolveEscrowDrive } from "../services/escrow-drive-gate.js";
 import { buildJobSettlementRead, loadLegacySettlement } from "../readmodels/legacy-settlement.js";
 import { JOB_READ_REFUSAL } from "../readmodels/job-execution.js";
 import {
@@ -83,9 +84,12 @@ import {
 import { withSignerLock } from "../contracts/signer-lock.js";
 import { emergencyStopState } from "./device-relay.js";
 import { canDispatchJobLocally } from "../services/local-job-dispatch.js";
-import { authorityOf } from "../auth/kernel-authority.js";
+import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED, provenByCookieOnly } from "../auth/kernel-authority.js";
+import { gateJobRead, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { bindBuyer } from "../auth/buyer-identity.js";
 import { isMockSettlement } from "../services/settlement-mode.js";
+import { BuyerFundingSelectionError, commitBuyerFundingSelection } from "../services/buyer-funding-prepare.js";
+import { ESCROW_BUYER_FUNDED } from "../services/buyer-funded-escrow.js";
 import {
   acceptanceFor,
   buyerFundingRefusal,
@@ -106,6 +110,18 @@ import { DEFAULT_OPERATOR_POLICY, SESSION_TTL_MS } from "@pcc/spec";
 const { negotiationSessions, operatorPolicies, executionScopes, toolCallRelay } = schema;
 
 const resolver = new TemplateResolver();
+
+export function refusedEscrowDrive(address: string, reason: string): DriveSettlementResult {
+  return {
+    escrowAddress: address,
+    milestoneIdx: 0,
+    finalStatus: "Unfunded",
+    outcome: "blocked",
+    settled: false,
+    steps: [],
+    reason,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -282,6 +298,15 @@ export async function createJobFromSession(
   escrowStatus: string;
   /** N133: "active" only when the kernel's operator accepted and the buyer funded it. */
   scopeStatus: string;
+  fundingMode?: undefined;
+} | {
+  jobId: string;
+  scopeId: string;
+  escrowId: null;
+  escrowAddress: null;
+  escrowStatus: null;
+  scopeStatus: string;
+  fundingMode: "vnext_buyer";
 }> {
   const repos = getRepos();
   const { db } = getStore();
@@ -321,302 +346,306 @@ export async function createJobFromSession(
   // Job id is needed BEFORE escrow creation so V2 milestones can bind it on-chain
   // (keccak256(bytes(jobId)) is stored per-milestone for EAS payload validation).
   const jobId = session.jobId ?? `job-${crypto.randomUUID().slice(0, 12)}`;
+  const buyerFunding = commitBuyerFundingSelection(session.kernelId, buyer);
 
   // ── 1. Create or reference escrow ──────────────────────────────────
   const escrowId = `esc-${crypto.randomUUID().slice(0, 12)}`;
-  let escrowAddress: string;
-  let escrowStatus: string;
+  let escrowAddress: string | null = null;
+  let escrowStatus: string | null = null;
 
-  if (isMockSettlement()) {
-    escrowAddress = `mock-escrow-${Date.now().toString(36)}`;
-    escrowStatus = "funded";
-  } else {
-    // Real on-chain escrow via PCCProtocol factory
-    const network = process.env.PCC_NETWORK ?? "base-sepolia";
-    const pk = process.env.PCC_GATEWAY_PRIVATE_KEY as `0x${string}` | undefined;
-    if (!pk) throw new Error("PCC_GATEWAY_PRIVATE_KEY required for real settlement");
-
-    const deployment = getDeployment(network);
-    const account = privateKeyToAccount(pk);
-    const walletClient = createWalletClient({
-      account,
-      chain: deployment.chain,
-      transport: http(deployment.rpcUrl),
-    });
-    const publicClient = createPublicClient({
-      chain: deployment.chain,
-      transport: http(deployment.rpcUrl),
-    });
-
-    // Token: chain-config mockUSDC for this network FIRST (the token the payer
-    // actually holds), with MOCK_USDC_ADDRESS env as a fallback only where
-    // chain-config has no token (e.g. localhost). resolveMockUSDCAddress is the
-    // SAME resolver approveToken uses, so the escrow's `_token`, the approve
-    // target, and the fund pull all reference one token. A polluted env
-    // (MOCK_USDC_ADDRESS = Flow-EVM 0x5f2eb54d… on base-sepolia) no longer wins
-    // and strands fund() against a token the payer holds 0 of. Both V1
-    // createEscrow and V2 createEscrowV2 take the same (payer, arbiter, token,
-    // cwmId) shape; only the factory + fn name differ.
-    const tokenAddr = resolveMockUSDCAddress(network);
-    if (!tokenAddr) {
-      throw new Error(
-        `No MockUSDC token resolvable for network ${network} ` +
-          `(no chain-config mockUSDC and MOCK_USDC_ADDRESS env unset)`,
-      );
-    }
-    const cwmIdBytes = keccak256(toBytes(`pcc-session-${session.id}-${Date.now()}`));
-
-    if (useV3ModeA()) {
-      // ── V3 Mode-A (payer-approval, oracle-free) ─────────────────────────
-      // Deploy a MilestoneEscrowV3 clone via the V3 factory, add each milestone
-      // (V2 ABI works on V3 — identical addMilestone shape), THEN fund the escrow
-      // upfront (approveToken + fund) so it is ready for approveAndRelease at
-      // /complete. payer == arbiter == operator == the gateway signer, same as V2.
-      // Funding upfront (unlike V1/V2, which fund elsewhere) matches Mode A: the
-      // gateway holds the payer key and releases its own escrowed USDC on approval.
-      // Per-env V3 factory override (staging isolation): a non-prod deployment can
-      // point at its OWN factory — one bound to a throwaway staging oracle — via
-      // MILESTONE_ESCROW_FACTORY_V3, so the prod oracle trust root is never shared
-      // across environments. Falls back to the chain-config (prod) address when unset.
-      // See docs/ORACLE-TRUST-ARCHITECTURE.md.
-      const factoryAddrV3 =
-        (process.env.MILESTONE_ESCROW_FACTORY_V3 as `0x${string}` | undefined) ??
-        getContractAddress(network, "milestoneEscrowFactoryV3");
-
-      let totalFundAmount = 0n;
-      for (const ms of normalizedMilestones) {
-        totalFundAmount += parseUnits(ms.amount, 6);
-      }
-
-      escrowAddress = await withSignerLock(async () => {
-        // createEscrowV3 handles the factory write + EscrowCreated decode.
-        const addr = await createEscrowV3(
-          account.address, // payer  = gateway signer
-          account.address, // arbiter = gateway signer
-          tokenAddr,
-          cwmIdBytes,
-          factoryAddrV3,
-        );
-        console.log(
-          `[paid-job] Created on-chain V3 (Mode A) escrow: ${addr} (token: ${tokenAddr})`,
-        );
-
-        // Every milestone pays the gateway signer.
-        // requiredTier is carried for parity; Mode A ignores it at release.
-        for (const ms of normalizedMilestones) {
-          const stepIdBytes = keccak256(toBytes(ms.stepId));
-          const addTx = await walletClient.writeContract({
-            address: addr as `0x${string}`,
-            abi: MilestoneEscrowV2ABI,
-            functionName: "addMilestone",
-            args: [
-              stepIdBytes,
-              account.address,
-              parseUnits(ms.amount, 6),
-              parseUnits(ms.bondAmount ?? "0.00", 6),
-              BigInt(ms.challengeWindowSeconds ?? 0),
-              assuranceTier,
-              jobId,
-            ],
-            gas: GAS_LIMITS.addMilestone,
-          });
-          const addReceipt = await publicClient.waitForTransactionReceipt({ hash: addTx, timeout: 90_000 });
-          if (addReceipt.status !== "success") {
-            throw new Error(
-              `V3 addMilestone reverted (stepId=${ms.stepId}, tx=${addTx}, escrow ${addr})`,
-            );
-          }
-          console.log(
-            `[paid-job] V3 milestone added on-chain: stepId=${ms.stepId} amount=${ms.amount} (tx: ${addTx})`,
-          );
-        }
-
-        // Fund the escrow upfront: approve the escrow to pull totalFundAmount of
-        // the token, then fund(). Both use the MockUSDC / V2-fund ABIs which are
-        // byte-identical on V3. The escrow is now settle-ready for /complete.
-        const approveTx = await walletClient.writeContract({
-          address: tokenAddr,
-          abi: MockUSDCABI,
-          functionName: "approve",
-          args: [addr as `0x${string}`, totalFundAmount],
-          gas: GAS_LIMITS.approve,
-        });
-        const approveReceipt = await publicClient.waitForTransactionReceipt({ hash: approveTx, timeout: 90_000 });
-        if (approveReceipt.status !== "success") {
-          throw new Error(`V3 approve reverted (tx=${approveTx}, escrow ${addr})`);
-        }
-
-        const fundTx = await walletClient.writeContract({
-          address: addr as `0x${string}`,
-          abi: MilestoneEscrowV3ABI,
-          functionName: "fund",
-          args: [],
-          gas: GAS_LIMITS.fund,
-        });
-        const fundReceipt = await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 90_000 });
-        if (fundReceipt.status !== "success") {
-          throw new Error(`V3 fund reverted (tx=${fundTx}, escrow ${addr})`);
-        }
-        console.log(
-          `[paid-job] V3 escrow ${addr} funded upfront (${normalizedMilestones.length} milestone(s), ${totalFundAmount} base units)`,
-        );
-
-        return addr;
-      });
+  if (buyerFunding === null) {
+    if (isMockSettlement()) {
+      escrowAddress = `mock-escrow-${Date.now().toString(36)}`;
       escrowStatus = "funded";
     } else {
+      // Real on-chain escrow via PCCProtocol factory
+      const network = process.env.PCC_NETWORK ?? "base-sepolia";
+      const pk = process.env.PCC_GATEWAY_PRIVATE_KEY as `0x${string}` | undefined;
+      if (!pk) throw new Error("PCC_GATEWAY_PRIVATE_KEY required for real settlement");
 
-    // V2 (EAS): deploy an EAS-gated MilestoneEscrowV2 via the V2 factory.
-    // V1 (default): legacy createEscrow on the V1 protocol. Branch-by-abstraction
-    // on useEasV2() so existing deployments are untouched.
-    const v2 = useEasV2();
-    const factoryAddr = v2
-      ? getContractAddress(network, "milestoneEscrowFactoryV2")
-      : getContractAddress(network, "pccProtocol");
-    const factoryAbi = v2 ? PCCProtocolV2ABI : PCCProtocolABI;
-    const createFn = v2 ? "createEscrowV2" : "createEscrow";
+      const deployment = getDeployment(network);
+      const account = privateKeyToAccount(pk);
+      const walletClient = createWalletClient({
+        account,
+        chain: deployment.chain,
+        transport: http(deployment.rpcUrl),
+      });
+      const publicClient = createPublicClient({
+        chain: deployment.chain,
+        transport: http(deployment.rpcUrl),
+      });
 
-    // P0-1 + P2 settlement robustness. Three layers, all needed because the hot
-    // signer is shared and the public RPC is flaky:
-    //   (P2) withSignerLock serializes the WHOLE create->addMilestone sequence so
-    //        concurrent createJobFromSession requests can't read the same
-    //        getTransactionCount(pending) and collide on the nonce window.
-    //   (P0-1) explicit monotonic nonces WITHIN the locked sequence so create and
-    //        addMilestone can't share a nonce on RPC propagation lag.
-    //   (retry) if an addMilestone tx is DROPPED by the flaky RPC (receipt never
-    //        arrives within the window), the escrow ends up with too few milestones.
-    //        Retrying the milestone alone risks a duplicate (the dropped tx could
-    //        still mine), so we ABANDON the empty escrow and mint a FRESH one.
-    //        Abandoned escrows are inert (never funded, never referenced). A reverted
-    //        tx (vs a drop) is a real contract error and throws immediately.
-    const MAX_CREATE_ATTEMPTS = 3;
-    escrowAddress = await withSignerLock(async () => {
-      let lastAddr = "";
-      for (let attempt = 1; attempt <= MAX_CREATE_ATTEMPTS; attempt++) {
-        let nonce = await publicClient.getTransactionCount({
-          address: account.address,
-          blockTag: "pending",
-        });
-
-        const txHash = await walletClient.writeContract({
-          address: factoryAddr,
-          abi: factoryAbi,
-          functionName: createFn,
-          args: [account.address, account.address, tokenAddr, cwmIdBytes],
-          nonce: nonce++,
-          gas: GAS_LIMITS.createEscrow,
-        });
-        const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
-        const addr = extractEscrowCreatedAddress(receipt.logs, factoryAbi as typeof PCCProtocolV2ABI);
-        lastAddr = addr;
-        console.log(
-          `[paid-job] Created on-chain ${v2 ? "V2 (EAS) " : ""}escrow: ${addr} (tx: ${txHash}, token: ${tokenAddr}, attempt ${attempt}/${MAX_CREATE_ATTEMPTS})`,
-        );
-
-        // V1 has no on-chain milestones to add — the escrow IS the result.
-        if (!v2) return addr;
-
-        // createEscrowV2 mints an EMPTY escrow; without >=1 milestone fund() reverts.
-        // Add each milestone in sequence on the same (locked) signer, BEFORE fund().
-        // Every milestone pays the gateway signer.
-        let dropped = false;
-        for (const ms of normalizedMilestones) {
-          const stepIdBytes = keccak256(toBytes(ms.stepId));
-          const addTx = await walletClient.writeContract({
-            address: addr as `0x${string}`,
-            abi: MilestoneEscrowV2ABI,
-            functionName: "addMilestone",
-            args: [
-              stepIdBytes,
-              account.address,
-              parseUnits(ms.amount, 6),
-              parseUnits(ms.bondAmount ?? "0.00", 6),
-              BigInt(ms.challengeWindowSeconds ?? 0),
-              assuranceTier, // requiredTier (0-3); the smoke quote uses tier 0
-              jobId,
-            ],
-            nonce: nonce++,
-            gas: GAS_LIMITS.addMilestone,
-          });
-          // Drop vs revert: a dropped tx never produces a receipt -> waitForTransactionReceipt
-          // times out (caught -> retry with a fresh escrow). A mined-but-reverted tx is a real
-          // contract error -> throw immediately.
-          let addReceipt;
-          try {
-            addReceipt = await publicClient.waitForTransactionReceipt({ hash: addTx, timeout: 90_000 });
-          } catch {
-            dropped = true;
-            break;
-          }
-          if (addReceipt.status !== "success") {
-            throw new Error(
-              `addMilestone reverted (stepId=${ms.stepId}, tx=${addTx}, escrow ${addr})`,
-            );
-          }
-          console.log(
-            `[paid-job] V2 milestone added on-chain: stepId=${ms.stepId} amount=${ms.amount} tier=${assuranceTier} (tx: ${addTx})`,
-          );
-        }
-
-        if (!dropped) {
-          // Every addMilestone receipt mined with status "success" -> the milestones
-          // ARE on-chain. Do NOT re-read getMilestoneCount to "confirm": the public
-          // load-balanced RPC serves reads from a replica that lags the just-mined
-          // write, returning a phantom 0 that falsely abandons a VALID escrow (verified
-          // 2026-06-15 — 4/4 such "abandoned" escrows read getMilestoneCount=1 on-chain
-          // moments later). The mined receipts are the authoritative confirmation;
-          // read-lag is a consumer concern (/state + the smoke poll the count).
-          console.log(
-            `[paid-job] V2 escrow ${addr}: ${normalizedMilestones.length} milestone(s) added, receipts confirmed (attempt ${attempt}/${MAX_CREATE_ATTEMPTS})`,
-          );
-          return addr;
-        }
-
-        // Only reached when an addMilestone tx was genuinely DROPPED (its receipt timed
-        // out) -> that escrow is missing a milestone, so abandon it and mint a fresh one.
-        console.warn(
-          `[paid-job] escrow ${addr} had a dropped addMilestone tx (attempt ${attempt}/${MAX_CREATE_ATTEMPTS}) — retrying with a fresh escrow`,
+      // Token: chain-config mockUSDC for this network FIRST (the token the payer
+      // actually holds), with MOCK_USDC_ADDRESS env as a fallback only where
+      // chain-config has no token (e.g. localhost). resolveMockUSDCAddress is the
+      // SAME resolver approveToken uses, so the escrow's `_token`, the approve
+      // target, and the fund pull all reference one token. A polluted env
+      // (MOCK_USDC_ADDRESS = Flow-EVM 0x5f2eb54d… on base-sepolia) no longer wins
+      // and strands fund() against a token the payer holds 0 of. Both V1
+      // createEscrow and V2 createEscrowV2 take the same (payer, arbiter, token,
+      // cwmId) shape; only the factory + fn name differ.
+      const tokenAddr = resolveMockUSDCAddress(network);
+      if (!tokenAddr) {
+        throw new Error(
+          `No MockUSDC token resolvable for network ${network} ` +
+            `(no chain-config mockUSDC and MOCK_USDC_ADDRESS env unset)`,
         );
       }
-      throw new Error(
-        `createEscrowV2 + addMilestone could not land milestones after ${MAX_CREATE_ATTEMPTS} attempts ` +
-          `(last escrow ${lastAddr}). The signer-lock serialized the writes but the RPC kept dropping txs — ` +
-          `a dedicated RPC with failover is the durable fix (board P2).`,
-      );
+      const cwmIdBytes = keccak256(toBytes(`pcc-session-${session.id}-${Date.now()}`));
+
+      if (useV3ModeA()) {
+        if (buyerFunding !== null) throw new BuyerFundingSelectionError(ESCROW_BUYER_FUNDED);
+        // ── V3 Mode-A (payer-approval, oracle-free) ─────────────────────────
+        // Deploy a MilestoneEscrowV3 clone via the V3 factory, add each milestone
+        // (V2 ABI works on V3 — identical addMilestone shape), THEN fund the escrow
+        // upfront (approveToken + fund) so it is ready for approveAndRelease at
+        // /complete. payer == arbiter == operator == the gateway signer, same as V2.
+        // Funding upfront (unlike V1/V2, which fund elsewhere) matches Mode A: the
+        // gateway holds the payer key and releases its own escrowed USDC on approval.
+        // Per-env V3 factory override (staging isolation): a non-prod deployment can
+        // point at its OWN factory — one bound to a throwaway staging oracle — via
+        // MILESTONE_ESCROW_FACTORY_V3, so the prod oracle trust root is never shared
+        // across environments. Falls back to the chain-config (prod) address when unset.
+        // See docs/ORACLE-TRUST-ARCHITECTURE.md.
+        const factoryAddrV3 =
+          (process.env.MILESTONE_ESCROW_FACTORY_V3 as `0x${string}` | undefined) ??
+          getContractAddress(network, "milestoneEscrowFactoryV3");
+
+        let totalFundAmount = 0n;
+        for (const ms of normalizedMilestones) {
+          totalFundAmount += parseUnits(ms.amount, 6);
+        }
+
+        escrowAddress = await withSignerLock(async () => {
+          // createEscrowV3 handles the factory write + EscrowCreated decode.
+          const addr = await createEscrowV3(
+            account.address, // payer  = gateway signer
+            account.address, // arbiter = gateway signer
+            tokenAddr,
+            cwmIdBytes,
+            factoryAddrV3,
+          );
+          console.log(
+            `[paid-job] Created on-chain V3 (Mode A) escrow: ${addr} (token: ${tokenAddr})`,
+          );
+
+          // Every milestone pays the gateway signer.
+          // requiredTier is carried for parity; Mode A ignores it at release.
+          for (const ms of normalizedMilestones) {
+            const stepIdBytes = keccak256(toBytes(ms.stepId));
+            const addTx = await walletClient.writeContract({
+              address: addr as `0x${string}`,
+              abi: MilestoneEscrowV2ABI,
+              functionName: "addMilestone",
+              args: [
+                stepIdBytes,
+                account.address,
+                parseUnits(ms.amount, 6),
+                parseUnits(ms.bondAmount ?? "0.00", 6),
+                BigInt(ms.challengeWindowSeconds ?? 0),
+                assuranceTier,
+                jobId,
+              ],
+              gas: GAS_LIMITS.addMilestone,
+            });
+            const addReceipt = await publicClient.waitForTransactionReceipt({ hash: addTx, timeout: 90_000 });
+            if (addReceipt.status !== "success") {
+              throw new Error(
+                `V3 addMilestone reverted (stepId=${ms.stepId}, tx=${addTx}, escrow ${addr})`,
+              );
+            }
+            console.log(
+              `[paid-job] V3 milestone added on-chain: stepId=${ms.stepId} amount=${ms.amount} (tx: ${addTx})`,
+            );
+          }
+
+          // Fund the escrow upfront: approve the escrow to pull totalFundAmount of
+          // the token, then fund(). Both use the MockUSDC / V2-fund ABIs which are
+          // byte-identical on V3. The escrow is now settle-ready for /complete.
+          const approveTx = await walletClient.writeContract({
+            address: tokenAddr,
+            abi: MockUSDCABI,
+            functionName: "approve",
+            args: [addr as `0x${string}`, totalFundAmount],
+            gas: GAS_LIMITS.approve,
+          });
+          const approveReceipt = await publicClient.waitForTransactionReceipt({ hash: approveTx, timeout: 90_000 });
+          if (approveReceipt.status !== "success") {
+            throw new Error(`V3 approve reverted (tx=${approveTx}, escrow ${addr})`);
+          }
+
+          const fundTx = await walletClient.writeContract({
+            address: addr as `0x${string}`,
+            abi: MilestoneEscrowV3ABI,
+            functionName: "fund",
+            args: [],
+            gas: GAS_LIMITS.fund,
+          });
+          const fundReceipt = await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 90_000 });
+          if (fundReceipt.status !== "success") {
+            throw new Error(`V3 fund reverted (tx=${fundTx}, escrow ${addr})`);
+          }
+          console.log(
+            `[paid-job] V3 escrow ${addr} funded upfront (${normalizedMilestones.length} milestone(s), ${totalFundAmount} base units)`,
+          );
+
+          return addr;
+        });
+        escrowStatus = "funded";
+      } else {
+
+      // V2 (EAS): deploy an EAS-gated MilestoneEscrowV2 via the V2 factory.
+      // V1 (default): legacy createEscrow on the V1 protocol. Branch-by-abstraction
+      // on useEasV2() so existing deployments are untouched.
+      const v2 = useEasV2();
+      const factoryAddr = v2
+        ? getContractAddress(network, "milestoneEscrowFactoryV2")
+        : getContractAddress(network, "pccProtocol");
+      const factoryAbi = v2 ? PCCProtocolV2ABI : PCCProtocolABI;
+      const createFn = v2 ? "createEscrowV2" : "createEscrow";
+
+      // P0-1 + P2 settlement robustness. Three layers, all needed because the hot
+      // signer is shared and the public RPC is flaky:
+      //   (P2) withSignerLock serializes the WHOLE create->addMilestone sequence so
+      //        concurrent createJobFromSession requests can't read the same
+      //        getTransactionCount(pending) and collide on the nonce window.
+      //   (P0-1) explicit monotonic nonces WITHIN the locked sequence so create and
+      //        addMilestone can't share a nonce on RPC propagation lag.
+      //   (retry) if an addMilestone tx is DROPPED by the flaky RPC (receipt never
+      //        arrives within the window), the escrow ends up with too few milestones.
+      //        Retrying the milestone alone risks a duplicate (the dropped tx could
+      //        still mine), so we ABANDON the empty escrow and mint a FRESH one.
+      //        Abandoned escrows are inert (never funded, never referenced). A reverted
+      //        tx (vs a drop) is a real contract error and throws immediately.
+      const MAX_CREATE_ATTEMPTS = 3;
+      escrowAddress = await withSignerLock(async () => {
+        let lastAddr = "";
+        for (let attempt = 1; attempt <= MAX_CREATE_ATTEMPTS; attempt++) {
+          let nonce = await publicClient.getTransactionCount({
+            address: account.address,
+            blockTag: "pending",
+          });
+
+          const txHash = await walletClient.writeContract({
+            address: factoryAddr,
+            abi: factoryAbi,
+            functionName: createFn,
+            args: [account.address, account.address, tokenAddr, cwmIdBytes],
+            nonce: nonce++,
+            gas: GAS_LIMITS.createEscrow,
+          });
+          const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+          const addr = extractEscrowCreatedAddress(receipt.logs, factoryAbi as typeof PCCProtocolV2ABI);
+          lastAddr = addr;
+          console.log(
+            `[paid-job] Created on-chain ${v2 ? "V2 (EAS) " : ""}escrow: ${addr} (tx: ${txHash}, token: ${tokenAddr}, attempt ${attempt}/${MAX_CREATE_ATTEMPTS})`,
+          );
+
+          // V1 has no on-chain milestones to add — the escrow IS the result.
+          if (!v2) return addr;
+
+          // createEscrowV2 mints an EMPTY escrow; without >=1 milestone fund() reverts.
+          // Add each milestone in sequence on the same (locked) signer, BEFORE fund().
+          // Every milestone pays the gateway signer.
+          let dropped = false;
+          for (const ms of normalizedMilestones) {
+            const stepIdBytes = keccak256(toBytes(ms.stepId));
+            const addTx = await walletClient.writeContract({
+              address: addr as `0x${string}`,
+              abi: MilestoneEscrowV2ABI,
+              functionName: "addMilestone",
+              args: [
+                stepIdBytes,
+                account.address,
+                parseUnits(ms.amount, 6),
+                parseUnits(ms.bondAmount ?? "0.00", 6),
+                BigInt(ms.challengeWindowSeconds ?? 0),
+                assuranceTier, // requiredTier (0-3); the smoke quote uses tier 0
+                jobId,
+              ],
+              nonce: nonce++,
+              gas: GAS_LIMITS.addMilestone,
+            });
+            // Drop vs revert: a dropped tx never produces a receipt -> waitForTransactionReceipt
+            // times out (caught -> retry with a fresh escrow). A mined-but-reverted tx is a real
+            // contract error -> throw immediately.
+            let addReceipt;
+            try {
+              addReceipt = await publicClient.waitForTransactionReceipt({ hash: addTx, timeout: 90_000 });
+            } catch {
+              dropped = true;
+              break;
+            }
+            if (addReceipt.status !== "success") {
+              throw new Error(
+                `addMilestone reverted (stepId=${ms.stepId}, tx=${addTx}, escrow ${addr})`,
+              );
+            }
+            console.log(
+              `[paid-job] V2 milestone added on-chain: stepId=${ms.stepId} amount=${ms.amount} tier=${assuranceTier} (tx: ${addTx})`,
+            );
+          }
+
+          if (!dropped) {
+            // Every addMilestone receipt mined with status "success" -> the milestones
+            // ARE on-chain. Do NOT re-read getMilestoneCount to "confirm": the public
+            // load-balanced RPC serves reads from a replica that lags the just-mined
+            // write, returning a phantom 0 that falsely abandons a VALID escrow (verified
+            // 2026-06-15 — 4/4 such "abandoned" escrows read getMilestoneCount=1 on-chain
+            // moments later). The mined receipts are the authoritative confirmation;
+            // read-lag is a consumer concern (/state + the smoke poll the count).
+            console.log(
+              `[paid-job] V2 escrow ${addr}: ${normalizedMilestones.length} milestone(s) added, receipts confirmed (attempt ${attempt}/${MAX_CREATE_ATTEMPTS})`,
+            );
+            return addr;
+          }
+
+          // Only reached when an addMilestone tx was genuinely DROPPED (its receipt timed
+          // out) -> that escrow is missing a milestone, so abandon it and mint a fresh one.
+          console.warn(
+            `[paid-job] escrow ${addr} had a dropped addMilestone tx (attempt ${attempt}/${MAX_CREATE_ATTEMPTS}) — retrying with a fresh escrow`,
+          );
+        }
+        throw new Error(
+          `createEscrowV2 + addMilestone could not land milestones after ${MAX_CREATE_ATTEMPTS} attempts ` +
+            `(last escrow ${lastAddr}). The signer-lock serialized the writes but the RPC kept dropping txs — ` +
+            `a dedicated RPC with failover is the durable fix (board P2).`,
+        );
+      });
+      escrowStatus = "created";
+      } // end V1/V2 branch (else of useV3ModeA)
+    }
+
+    const totalPrice = quote?.totalPrice as string ?? "10.00";
+    const currency = quote?.currency as string ?? "USDC";
+    const deadline = (contractTerms?.deadline as string) ?? new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+
+    repos.escrows.insert({
+      id: escrowId,
+      cwmId: session.cwmId ?? `cwm-${crypto.randomUUID().slice(0, 12)}`,
+      contractAddress: escrowAddress,
+      payer: session.userAgentId,
+      totalAmount: totalPrice,
+      currency,
+      status: escrowStatus,
+      createdAt: now,
+      deadline,
+      // V3 dispatch: settled-later routes/facades read this and pick the V3
+      // write helpers (submitAttestationV3 / releaseMilestoneV3) vs V2.
+      version: useV3ModeA() ? "v3" : "v2",
     });
-    escrowStatus = "created";
-    } // end V1/V2 branch (else of useV3ModeA)
-  }
 
-  const totalPrice = quote?.totalPrice as string ?? "10.00";
-  const currency = quote?.currency as string ?? "USDC";
-  const deadline = (contractTerms?.deadline as string) ?? new Date(Date.now() + 24 * 60 * 60_000).toISOString();
-
-  repos.escrows.insert({
-    id: escrowId,
-    cwmId: session.cwmId ?? `cwm-${crypto.randomUUID().slice(0, 12)}`,
-    contractAddress: escrowAddress,
-    payer: session.userAgentId,
-    totalAmount: totalPrice,
-    currency,
-    status: escrowStatus,
-    createdAt: now,
-    deadline,
-    // V3 dispatch: settled-later routes/facades read this and pick the V3
-    // write helpers (submitAttestationV3 / releaseMilestoneV3) vs V2.
-    version: useV3ModeA() ? "v3" : "v2",
-  });
-
-  // Insert milestones (DB rows mirror the normalized set used on-chain above).
-  for (const ms of normalizedMilestones) {
-    repos.escrows.insertMilestone({
-      id: `ms-${crypto.randomUUID().slice(0, 12)}`,
-      escrowId,
-      stepId: ms.stepId,
-      amount: ms.amount,
-      status: escrowStatus === "funded" ? "funded" : "pending",
-      bondAmount: ms.bondAmount,
-    });
+    // Insert milestones (DB rows mirror the normalized set used on-chain above).
+    for (const ms of normalizedMilestones) {
+      repos.escrows.insertMilestone({
+        id: `ms-${crypto.randomUUID().slice(0, 12)}`,
+        escrowId,
+        stepId: ms.stepId,
+        amount: ms.amount,
+        status: escrowStatus === "funded" ? "funded" : "pending",
+        bondAmount: ms.bondAmount,
+      });
+    }
   }
 
   // ── 2. Create the job ──────────────────────────────────────────────
@@ -716,14 +745,18 @@ export async function createJobFromSession(
   pipelineTelemetry.emit(jobId, "job_submit", "completed", {
     metadata: {
       sessionId: session.id,
-      escrowId,
+      escrowId: buyerFunding === null ? escrowId : null,
       scopeId,
       kernelId: session.kernelId,
       capabilityType: session.capabilityType,
       mockSettlement: isMockSettlement(),
       scopeStatus,
+      ...(buyerFunding !== null ? { fundingMode: "vnext_buyer" } : {}),
     },
   });
+
+  if (buyerFunding !== null) return { jobId, scopeId, escrowId: null, escrowAddress: null, escrowStatus: null, scopeStatus, fundingMode: "vnext_buyer" };
+  if (escrowAddress === null || escrowStatus === null) throw new Error("createJobFromSession: escrow fields unset");
 
   return {
     jobId,
@@ -962,6 +995,7 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
               : result.scopeStatus === "awaiting_funding"
                 ? "Fast-track job created. Its scope waits for the buyer's own funding of the escrow."
                 : "Fast-track job created. The kernel's operator does not accept this buyer: its scope is not live.",
+        ...(result.fundingMode === "vnext_buyer" ? { fundingMode: "vnext_buyer" } : {}),
       });
     } catch (err) {
       return reply.status(500).send({
@@ -988,6 +1022,10 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
     };
   }>("/api/jobs/:jobId/complete", async (req, reply) => {
     const { jobId } = req.params;
+    // Only the job's parties (its buyer and its kernel's operator) or the admin may complete it.
+    const gate = gateJobRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "Job not found" });
+    if (gate.as !== "admin" && provenByCookieOnly(authorityOf(req))) return reply.status(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
     const body = (req.body ?? {}) as Record<string, unknown>;
     // Set once we've won the completion claim below, so a failure before
     // evidence is durably recorded can release the claim (see the catch).
@@ -1369,39 +1407,10 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
         }
       }
 
-      // ── 4a-V2. On-chain evidence leg via the settlement crank (V2 path) ──
-      // driveSettlement reads the milestone's receipt-confirmed on-chain state,
-      // funds it if needed, and submits the evidence hash — mapping the contract's
-      // own dedup reverts to already-done, so this is safe to re-run. It returns the
-      // on-chain stepId (the oracle binds its EAS mint to it) and stops at
-      // needs_input:eas_uid; the UID is minted at 4b and bound at 4c.
-      //
-      // This replaces the former one-shot submitEvidence. We no longer swallow the
-      // result and silently fall back to V1: expected reverts are handled INSIDE the
-      // crank, and an unexpected chain error (RPC down) leaves the job recoverable at
-      // 'evidence_submitted' for resume-settlement to re-drive — it is not hidden.
       const hasRealEscrow =
         !!escrowAddress && escrowAddress.startsWith("0x") && !escrowAddress.startsWith("mock");
 
       // V3 Mode-A (oracle-free approveAndRelease) settlement REMOVED per owner directive — everything through the oracle. V3 escrows now settle via the oracle-attested Mode-B dispatch below.
-
-      let onChainStepId: `0x${string}` | undefined;
-      let evidenceTxHash: string | null = null;
-      if (useEasV2() && hasRealEscrow && escrowWriteEnabled()) {
-        try {
-          const drive = await driveSettlement(escrowAddress as `0x${string}`, 0, {
-            evidenceBundleHash: bundleHash as `0x${string}`,
-          });
-          onChainStepId = (drive.stepId as `0x${string}` | undefined) ?? undefined;
-          evidenceTxHash = drive.steps.find((s) => s.action === "submitEvidence")?.txHash ?? null;
-        } catch (evErr) {
-          // The milestone stays where the crank left it on-chain; a fresh read on the
-          // next drive (4c below, or resume-settlement) resumes it. Surface, don't hide.
-          pipelineTelemetry.emit(jobId, "settlement_claim", "failed", {
-            metadata: { path: "crank-evidence", error: evErr instanceof Error ? evErr.message : String(evErr) },
-          });
-        }
-      }
 
       // ── 4b. Oracle verification ─────────────────────────────────────
       // Every settlement must pass through the PCC Verification Oracle.
@@ -1419,9 +1428,10 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
           ? {
               mintEasAttestation: true,
               schemaUid: process.env.PCC_EVIDENCE_SCHEMA_UID,
-              // Prefer the real on-chain stepId; fall back to the job's stepId
-              // string (hashed by the oracle) when no real escrow is available.
-              stepId: onChainStepId ?? job.stepId,
+              // The job's stepId string: the oracle hashes it (keccak256 of its UTF-8
+              // bytes) exactly as the escrow derived the milestone's stepId at creation.
+              // Never the bytes32 read from the chain, which it would hash again.
+              stepId: job.stepId,
             }
           : {}),
       });
@@ -1432,6 +1442,52 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
           reason: oracleResponse.result.reason,
           checks: oracleResponse.result.checks,
         });
+      }
+
+      // The chain takes the pinned digest as bytes32 (the same 0x<hex> /complete's
+      // V3 path submits and the oracle attests), never the sha256:-tagged string.
+      const chainEvidenceHash = (
+        bundleHash.startsWith("sha256:") ? `0x${bundleHash.slice("sha256:".length)}` : bundleHash
+      ) as `0x${string}`;
+      // All drive sites in this request share the first eligible site's answer.
+      let escrowDrive: ReturnType<typeof resolveEscrowDrive> | undefined;
+
+      // EAS UID to bind on-chain: prefer the oracle-minted UID (orchestrated
+      // path), fall back to a caller-supplied body.easUid (explicit bind).
+      const oracleEasUid = oracleResponse.easAttestation?.easUid;
+      const bodyEasUid = typeof body.easUid === "string" ? body.easUid : undefined;
+      const easUid = (oracleEasUid ?? bodyEasUid) as `0x${string}` | undefined;
+
+      // ── 4a-V2. On-chain evidence leg via the settlement crank (V2 path) ──
+      // Runs only after the oracle verified the evidence (4b). driveSettlement reads
+      // the milestone's on-chain state, funds it if needed, submits the evidence,
+      // binds the UID when supplied, and releases if the challenge window allows.
+      // One drive per /complete: 4c reuses its result and drives only if this leg
+      // threw. Without a UID it stops at needs_input:eas_uid. A V3 escrow gets no
+      // inputs here: 4c's V3 branch submits evidence and waits before it binds.
+      //
+      // This replaces the former one-shot submitEvidence. We no longer swallow the
+      // result and silently fall back to V1: expected reverts are handled INSIDE the
+      // crank, and an unexpected chain error (RPC down) leaves the job recoverable at
+      // 'evidence_submitted' for resume-settlement to re-drive — it is not hidden.
+      let evidenceTxHash: string | null = null;
+      let legDrive: DriveSettlementResult | null = null;
+      if (useEasV2() && hasRealEscrow && escrowWriteEnabled()) {
+        try {
+          const gate = escrowDrive ??= resolveEscrowDrive({ cwmId: sessionRow?.cwmId, address: escrowAddress as string });
+          const evidenceLeg =
+            gate.drive && gate.version === "v3" ? {} : { evidenceBundleHash: chainEvidenceHash, easUid };
+          legDrive = gate.drive
+            ? await driveSettlement(escrowAddress as `0x${string}`, 0, evidenceLeg)
+            : refusedEscrowDrive(escrowAddress as string, gate.reason);
+          evidenceTxHash = legDrive.steps.find((s) => s.action === "submitEvidence")?.txHash ?? null;
+        } catch (evErr) {
+          // The milestone stays where the crank left it on-chain; a fresh read on the
+          // next drive (4c below, or resume-settlement) resumes it. Surface, don't hide.
+          pipelineTelemetry.emit(jobId, "settlement_claim", "failed", {
+            metadata: { path: "crank-evidence", error: evErr instanceof Error ? evErr.message : String(evErr) },
+          });
+        }
       }
 
       // Store the attestation for potential on-chain submission
@@ -1470,12 +1526,6 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
             attestationTxHash: null as string | null,
           };
 
-          // EAS UID to bind on-chain: prefer the oracle-minted UID (orchestrated
-          // path), fall back to a caller-supplied body.easUid (explicit bind).
-          const oracleEasUid = oracleResponse.easAttestation?.easUid;
-          const bodyEasUid = typeof body.easUid === "string" ? body.easUid : undefined;
-          const easUid = (oracleEasUid ?? bodyEasUid) as `0x${string}` | undefined;
-
           if (easUid) easBridge.attestationUid = easUid;
 
           // Bind the attestation on-chain against a REAL escrow with write enabled
@@ -1483,12 +1533,11 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
           // Dispatch on the escrow's DB version: V3 escrows (created via the V3
           // factory) settle through the oracle-attested Mode-B path (submitEvidenceV3
           // → submitAttestationV3); V2 escrows route through the idempotent settlement
-          // crank (driveSettlement), which is V2-only. Falls back to V2 when the row
-          // is missing.
+          // crank (driveSettlement), which is V2-only. Refusals report a blocked
+          // drive with no escrow version and leave settlement resumable.
           if (easUid && hasRealEscrow && escrowWriteEnabled() && escrowAddress) {
-            const escrowRow = repos.escrows.findByContractAddress(escrowAddress);
-            const escrowVersion =
-              (escrowRow?.version as "v2" | "v3" | null | undefined) ?? "v2";
+            const gate = escrowDrive ??= resolveEscrowDrive({ cwmId: sessionRow?.cwmId, address: escrowAddress });
+            const escrowVersion = gate.drive ? gate.version : null;
             if (escrowVersion === "v3") {
               // V3 requires the evidence hash on-chain BEFORE the attestation binds —
               // submitAttestation reverts "Evidence not submitted" otherwise. Submit the
@@ -1518,15 +1567,14 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
               easBridge.attestationTxHash = submitted.transactionHash;
               easBridge.escrowVersion = escrowVersion;
             } else {
-              // V2: the idempotent settlement crank binds the attestation (and, for a
-              // zero-window tier-0 milestone, releases). Passing BOTH the evidence hash
-              // and the UID makes the drive self-healing — if 4a's evidence submit did
-              // not land it resubmits evidence first, then binds. A re-run maps
-              // "Attestation already used" / "Evidence not submitted" to already-done.
-              const drive = await driveSettlement(escrowAddress as `0x${string}`, 0, {
-                evidenceBundleHash: bundleHash as `0x${string}`,
+              // V2: one drive per /complete binds the attestation and, when the
+              // challenge window allows, releases. Report 4a's result; only drive
+              // here if that leg threw, carrying both the evidence hash and UID
+              // so recovery can submit any missing evidence before binding.
+              const drive = legDrive ?? (gate.drive ? await driveSettlement(escrowAddress as `0x${string}`, 0, {
+                evidenceBundleHash: chainEvidenceHash,
                 easUid,
-              });
+              }) : refusedEscrowDrive(escrowAddress, gate.reason));
               const attestStep = drive.steps.find((s) => s.action === "submitAttestation");
               // The attestation is on-chain once the milestone reached Attested or beyond.
               easBridge.submitted = drive.finalStatus === "Attested" || drive.settled;
@@ -1653,6 +1701,10 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
   // two concurrent resumes collapse to [200, 409].
   app.post<{ Params: { jobId: string } }>("/api/jobs/:jobId/resume-settlement", async (req, reply) => {
     const { jobId } = req.params;
+    // Only the job's parties (its buyer and its kernel's operator) or the admin may resume its settlement.
+    const gate = gateJobRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "Job not found" });
+    if (gate.as !== "admin" && provenByCookieOnly(authorityOf(req))) return reply.status(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
     // Set true once we hold the 'completing' claim, so a later failure can release
     // it back to 'evidence_submitted' (keeping the job recoverable, never trapped).
     let reclaimed = false;
@@ -1784,6 +1836,7 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
       const hasRealEscrow =
         !!escrowAddress && escrowAddress.startsWith("0x") && !escrowAddress.startsWith("mock");
       const v2ChainDrive = useEasV2() && hasRealEscrow && escrowWriteEnabled();
+      let escrowDrive: ReturnType<typeof resolveEscrowDrive> | undefined;
 
       // First chain pass: read the milestone's TRUE on-chain state and advance it —
       // fund + submit evidence if they never landed, and (the core recovery) RELEASE
@@ -1794,9 +1847,10 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
       let chainSettled = false;
       if (v2ChainDrive) {
         try {
-          const d1 = await driveSettlement(escrowAddress as `0x${string}`, 0, {
+          const gate = escrowDrive ??= resolveEscrowDrive({ cwmId: tierSessionRow?.cwmId, address: escrowAddress as string });
+          const d1 = gate.drive ? await driveSettlement(escrowAddress as `0x${string}`, 0, {
             evidenceBundleHash: chainEvidenceHash,
-          });
+          }) : refusedEscrowDrive(escrowAddress as string, gate.reason);
           onChainStepId = (d1.stepId as `0x${string}` | undefined) ?? undefined;
           chainOutcome = d1.outcome;
           chainSettled = d1.settled;
@@ -1894,10 +1948,11 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
         const easUid = oracleResponse.easAttestation?.easUid as `0x${string}` | undefined;
         if (easUid) {
           try {
-            const d2 = await driveSettlement(escrowAddress as `0x${string}`, 0, {
+            const gate = escrowDrive ??= resolveEscrowDrive({ cwmId: tierSessionRow?.cwmId, address: escrowAddress as string });
+            const d2 = gate.drive ? await driveSettlement(escrowAddress as `0x${string}`, 0, {
               evidenceBundleHash: chainEvidenceHash,
               easUid,
-            });
+            }) : refusedEscrowDrive(escrowAddress as string, gate.reason);
             chainOutcome = d2.outcome;
             chainSettled = d2.settled;
           } catch (e2) {

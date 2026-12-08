@@ -16,6 +16,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 // ---------------------------------------------------------------------------
 
 // ── Hoist mock function refs so they are available when vi.mock factories run ─
+const HASH = `sha256:${"ab".repeat(32)}`;
+
 const {
   mockStartSpan,
   mockStartSpanManual,
@@ -338,6 +340,8 @@ describe("KernelService.submitJob — Sentry spans", () => {
     const svc = getKernelService();
 
     await svc.submitJob({
+      gcodeHash: HASH,
+      localRunAuthority: "decide",
       jobId: "job-tracing-ks-001",
       kernelId: mockKernelConfig.kernelId,
       stepId: "step-ks-tracing",
@@ -359,6 +363,8 @@ describe("KernelService.submitJob — Sentry spans", () => {
     const svc = getKernelService();
 
     await svc.submitJob({
+      gcodeHash: HASH,
+      localRunAuthority: "decide",
       jobId: "job-tracing-ks-002",
       kernelId: mockKernelConfig.kernelId,
       stepId: "step-ks-attrs",

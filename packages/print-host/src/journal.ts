@@ -17,13 +17,20 @@ export const SUBMIT_CODES = [
   "package_inputs_missing", "submit_disabled", "package_invalid", "submit_absent",
   "submit_rpc_unavailable", "submit_refused", "submit_caps_exceeded", "submit_unknown",
   "submit_unreconciled", "receipt_conflict", "receipt_mismatch",
+  "receipt_kernel_mismatch", "receipt_invalid_package_body", "receipt_invalid_package_signatures", "receipt_invalid_settlement_unit",
+  "funding_source_manifest",
 ] as const;
 export type JournalCode = GwCode | "no_bundle" | "busy_retry_limit" | "host_shutdown" | typeof SUBMIT_CODES[number];
 export interface PackageHashes { packageDigest: string; evidenceBlockHash: string }
 export interface TransactionHash { transactionHash: string }
-export type JournalMetadata = PackageHashes | TransactionHash;
+export type ClaimFunding = { source: "manifest" } | {
+  source: "gateway"; fundedAt: number; operator: string; escrowAddress: string; chainId: number;
+  fundingBlockNumber: string; fundingBlockHash: string;
+};
+export interface ClaimMetadata { funding: ClaimFunding }
+export type JournalMetadata = PackageHashes | TransactionHash | ClaimMetadata;
 export type SignedMilestonePackage = Awaited<ReturnType<typeof signMilestonePackage>>;
-export interface JournalRecord extends Partial<PackageHashes & TransactionHash> { at: string; jobId: string; state: JournalState; code?: JournalCode }
+export interface JournalRecord extends Partial<PackageHashes & TransactionHash & ClaimMetadata> { at: string; jobId: string; state: JournalState; code?: JournalCode }
 
 export type JournalErrorCode =
   | "journal_bad_id" | "journal_bad_directory" | "journal_bad_file" | "journal_invalid"
@@ -67,21 +74,33 @@ const codes = new Set<string>([
   "malformed_response", "job_not_found", "settlement_owned_status", "job_kernel_changed",
   "invalid_status", "payload_too_large", "bad_bundle", "stored_mismatch", "not_stored",
   "evidence_refused", "indeterminate", "no_bundle", "busy_retry_limit", "host_shutdown",
-  "spend_not_approved", "idempotency_conflict", "reconciliation_required",
-  "kernel_unowned", "kernel_mismatch", "job_not_active",
-  "carrier_record_ownership_mismatch", "carrier_not_configured",
-  "missing_fields", "invalid_parcel", "invalid_document_hash",
-  "provider_mode_not_production", "weight_exceeds_ceiling", "rate_exceeds_ceiling",
   "receipt_exists", "receipt_signer_unavailable", "kernel_emergency_stopped",
 ]);
 const states = new Set<string>(JOURNAL_STATES);
 const interruptedStates = new Set<JournalState>(["claimed", "in_progress_reported", "printing"]);
-function validMetadata(state: unknown, value: Partial<PackageHashes & TransactionHash>): boolean {
+function validClaimFunding(value: unknown): value is ClaimFunding {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const funding = value as Record<string, unknown>;
+  const keys = Object.keys(funding).sort().join(",");
+  if (funding.source === "manifest") return keys === "source";
+  return funding.source === "gateway"
+    && keys === "chainId,escrowAddress,fundedAt,fundingBlockHash,fundingBlockNumber,operator,source"
+    && Number.isSafeInteger(funding.fundedAt) && (funding.fundedAt as number) >= 1_600_000_000 && (funding.fundedAt as number) < 2 ** 32
+    && typeof funding.operator === "string" && /^0x[0-9a-f]{40}$/.test(funding.operator)
+    && typeof funding.escrowAddress === "string" && /^0x[0-9a-f]{40}$/.test(funding.escrowAddress)
+    && Number.isSafeInteger(funding.chainId) && (funding.chainId as number) > 0
+    && typeof funding.fundingBlockNumber === "string" && /^(0|[1-9][0-9]{0,19})$/.test(funding.fundingBlockNumber)
+    && BigInt(funding.fundingBlockNumber) <= 2n ** 64n - 1n
+    && typeof funding.fundingBlockHash === "string" && /^0x[0-9a-f]{64}$/.test(funding.fundingBlockHash);
+}
+
+function validMetadata(state: unknown, value: Partial<PackageHashes & TransactionHash & ClaimMetadata>): boolean {
   const valid = (word: unknown) => typeof word === "string" && /^0x[0-9a-f]{64}$/.test(word);
   const packageValid = state === "package_built" ? valid(value.packageDigest) && valid(value.evidenceBlockHash)
     : !Object.hasOwn(value, "packageDigest") && !Object.hasOwn(value, "evidenceBlockHash");
   return packageValid && (!Object.hasOwn(value, "transactionHash")
-    || (state === "submit_attempted" && valid(value.transactionHash)));
+    || (state === "submit_attempted" && valid(value.transactionHash)))
+    && (!Object.hasOwn(value, "funding") || (state === "claimed" && validClaimFunding(value.funding)));
 }
 
 function isMissing(error: unknown): boolean {
@@ -262,7 +281,7 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
         try { record = JSON.parse(line); } catch { throw new JournalError("journal_invalid"); }
         if (typeof record !== "object" || record === null || Array.isArray(record)) throw new JournalError("journal_invalid");
         const value = record as Record<string, unknown>;
-        if (Object.keys(value).some((key) => !["at", "jobId", "state", "code", "packageDigest", "evidenceBlockHash", "transactionHash"].includes(key))
+        if (Object.keys(value).some((key) => !["at", "jobId", "state", "code", "packageDigest", "evidenceBlockHash", "transactionHash", "funding"].includes(key))
           || value.jobId !== jobId || typeof value.at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at)
           || !Number.isFinite(Date.parse(value.at)) || typeof value.state !== "string" || !states.has(value.state)
           || (Object.hasOwn(value, "code") && (typeof value.code !== "string" || !codes.has(value.code)))
@@ -276,13 +295,27 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
 
   async function appendRaw(jobId: string, state: JournalState, code?: JournalCode, metadata?: JournalMetadata): Promise<void> {
     // Snapshot before validation so an accessor or concurrent caller cannot
-    // substitute non-hash text between the check and JSON serialization.
-    const publicHashes: Partial<PackageHashes & TransactionHash> = {};
+    // substitute unvalidated values between the check and JSON serialization.
+    const publicHashes: Partial<PackageHashes & TransactionHash & ClaimMetadata> = {};
     if (metadata !== undefined) {
-      for (const key of Object.keys(metadata)) {
-        if (!["packageDigest", "evidenceBlockHash", "transactionHash"].includes(key)) throw new JournalError("journal_invalid");
-        publicHashes[key as keyof typeof publicHashes] = (metadata as unknown as Record<string, string>)[key];
-      }
+      try {
+        if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) throw new JournalError("journal_invalid");
+        for (const key of Object.keys(metadata)) {
+          if (!["packageDigest", "evidenceBlockHash", "transactionHash", "funding"].includes(key)) throw new JournalError("journal_invalid");
+          const value = (metadata as unknown as Record<string, unknown>)[key];
+          if (key === "funding") {
+            if (typeof value !== "object" || value === null || Array.isArray(value)) throw new JournalError("journal_invalid");
+            const funding: Record<string, unknown> = {};
+            for (const field of Object.keys(value)) {
+              if (!["source", "fundedAt", "operator", "escrowAddress", "chainId", "fundingBlockNumber", "fundingBlockHash"].includes(field)) throw new JournalError("journal_invalid");
+              funding[field] = (value as Record<string, unknown>)[field];
+            }
+            publicHashes.funding = funding as ClaimFunding;
+          } else {
+            publicHashes[key as keyof (PackageHashes & TransactionHash)] = value as string;
+          }
+        }
+      } catch { throw new JournalError("journal_invalid"); }
     }
     if (!states.has(state) || (code !== undefined && !codes.has(code)) || !validMetadata(state, publicHashes)) throw new JournalError("journal_invalid");
     const at = new Date(clock()).toISOString();
@@ -364,7 +397,7 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
     try { return await result; } catch (error) { throw safe(error, fallback); }
   }
 
-  async function readPrivateArtifact(filePath: string, limit: number): Promise<unknown | undefined> {
+  async function readPrivateArtifact(filePath: string, limit: number, unparseable: "invalid" | "absent" = "invalid"): Promise<unknown | undefined> {
     await checkDirectory();
     let before;
     try { before = await fs.lstat(filePath); } catch (error) { if (isMissing(error)) return undefined; throw error; }
@@ -386,7 +419,7 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
         }
         if (length > limit) throw new JournalError("journal_invalid");
         try { return JSON.parse(bytes.subarray(0, length).toString("utf8")); }
-        catch { throw new JournalError("journal_invalid"); }
+        catch { if (unparseable === "absent") return undefined; throw new JournalError("journal_invalid"); }
       } finally { bytes.fill(0); }
     } finally { await handle.close(); }
   }
@@ -424,7 +457,7 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
     try { stat = await fs.lstat(dir); } catch (error) { if (isMissing(error)) return false; throw error; }
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== expectedUid
       || (stat.mode & 0o777) !== 0o700) throw new JournalError("journal_bad_directory");
-    const opened = await readPrivateArtifact(join(dir, "00000000.json"), 128 * 1024);
+    const opened = await readPrivateArtifact(join(dir, "00000000.json"), 128 * 1024, "absent");
     return object(opened) && object(opened.record) && opened.record.kind === "open"
       && boundUnit(opened.record.binding) === unit;
   }
@@ -449,7 +482,22 @@ export function createJobJournal(dataDir: string, clock: () => number = Date.now
     // only its temporary file. Both retain the funded unit, failing closed.
     const tempPrefix = `${markerId}.used.json.tmp-`;
     if ((await fs.readdir(directory)).some((name) => name.startsWith(tempPrefix))) return false;
+    const markedJobs = new Set<string>();
+    for (const name of await fs.readdir(directory)) {
+      const matched = /^\.unit-([0-9a-f]{64})\.used\.json$/.exec(name);
+      if (!matched) continue;
+      const markerUnit = `0x${matched[1]}`;
+      let foreign: unknown;
+      try { foreign = await readArtifact(`.unit-${matched[1]}`, ".used.json", 2_048); }
+      catch { continue; }
+      if (object(foreign) && Object.keys(foreign).sort().join(",") === "jobId,settlementUnitId,version"
+        && foreign.version === 1 && foreign.settlementUnitId === markerUnit
+        && typeof foreign.jobId === "string" && jobFileStem(foreign.jobId) !== undefined) {
+        markedJobs.add(foreign.jobId);
+      }
+    }
     for (const record of await listRaw()) {
+      if (markedJobs.has(record.jobId)) continue;
       if (await priorJobUsesUnit(record.jobId, settlementUnitId)) return false;
     }
     await saveArtifact(markerId, ".used.json", { version: 1, jobId, settlementUnitId });

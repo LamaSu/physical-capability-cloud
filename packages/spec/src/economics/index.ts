@@ -13,9 +13,11 @@ export * from "./refusals.js";
 export {
   AGREEMENT_DOMAIN,
   ECONOMIC_TERMS_DOMAIN,
+  LICENSE_TERMS_DOMAIN,
   RIGHTS_TERMS_DOMAIN,
   domainHash,
   hashNormalizedAgreement,
+  licenseTermsHash,
   normalizeAgreement,
   type AgreementHashes,
 } from "./hash.js";
@@ -25,6 +27,7 @@ export * from "./simulate.js";
 export * from "./bind.js";
 export * from "./adapters.js";
 export * from "./examples.js";
+export * from "./templates.js";
 export * from "./kits.js";
 export * from "./preview.js";
 export * from "./rates.js";

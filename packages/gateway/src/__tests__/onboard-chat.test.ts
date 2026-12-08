@@ -26,6 +26,7 @@ import {
   _resetAgentPackageCache,
 } from "../routes/onboard-chat.js";
 import { initStore, closeStore } from "../db.js";
+import { __resetOnboardChatForTest } from "../middleware/security-hardening.js";
 
 // ---------------------------------------------------------------------------
 // Mocks — keep the runtime narrow so the route can wire its own DB safely.
@@ -74,6 +75,7 @@ describe("/api/onboard/chat — registration + schema", () => {
   const savedKey = process.env.ANTHROPIC_API_KEY;
 
   beforeEach(async () => {
+    __resetOnboardChatForTest();
     delete process.env.ANTHROPIC_API_KEY;
     _resetAnthropicCache();
     _resetAgentPackageCache();
@@ -144,6 +146,8 @@ describe("/api/onboard/chat — no API key path (placeholder mode)", () => {
   const savedKey = process.env.ANTHROPIC_API_KEY;
 
   beforeEach(async () => {
+    __resetOnboardChatForTest();
+    vi.stubEnv("PCC_ADMIN_KEY", "synthetic-chat-admin-secret");
     delete process.env.ANTHROPIC_API_KEY;
     _resetAnthropicCache();
     _resetAgentPackageCache();
@@ -173,6 +177,21 @@ describe("/api/onboard/chat — no API key path (placeholder mode)", () => {
     expect(body.toolCalls).toEqual([]);
   });
 
+  it("states that registration is unavailable when no API key is configured", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/onboard/chat",
+      payload: { message: "I fix bikes" },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.assistant).toBe(
+      "Onboarding chat isn't fully configured on this gateway yet \u2014 the operator hasn't set ANTHROPIC_API_KEY. " +
+      "Registration isn't available here yet.",
+    );
+    expect(body.needsApiKey).toBe(true);
+  });
+
   it("persists the placeholder turn so a follow-up call sees history", async () => {
     const first = await app.inject({
       method: "POST",
@@ -182,7 +201,7 @@ describe("/api/onboard/chat — no API key path (placeholder mode)", () => {
     const id = first.json().conversationId as string;
 
     // Fetch the saved conversation
-    const lookup = await app.inject({ method: "GET", url: `/api/onboard/chat/${id}` });
+    const lookup = await app.inject({ method: "GET", url: `/api/onboard/chat/${id}`, headers: { "x-admin-key": "synthetic-chat-admin-secret" } });
     expect(lookup.statusCode).toBe(200);
     const conv = lookup.json();
     expect(conv.conversationId).toBe(id);
@@ -201,7 +220,7 @@ describe("/api/onboard/chat — no API key path (placeholder mode)", () => {
     expect(second.statusCode).toBe(200);
     expect(second.json().conversationId).toBe(id);
 
-    const lookup2 = await app.inject({ method: "GET", url: `/api/onboard/chat/${id}` });
+    const lookup2 = await app.inject({ method: "GET", url: `/api/onboard/chat/${id}`, headers: { "x-admin-key": "synthetic-chat-admin-secret" } });
     expect(lookup2.json().messages.length).toBe(4);
   });
 
@@ -216,6 +235,7 @@ describe("/api/onboard/chat — tool execution dispatch (no LLM, mocked client)"
   const savedKey = process.env.ANTHROPIC_API_KEY;
 
   beforeEach(async () => {
+    __resetOnboardChatForTest();
     process.env.ANTHROPIC_API_KEY = "test-key";
     _resetAnthropicCache();
     _resetAgentPackageCache();
@@ -262,6 +282,7 @@ describe.skipIf(!RUN_LIVE)("/api/onboard/chat — live LLM smoke (requires ANTHR
   let app: FastifyInstance;
 
   beforeEach(async () => {
+    __resetOnboardChatForTest();
     _resetAnthropicCache();
     _resetAgentPackageCache();
     app = await buildApp();

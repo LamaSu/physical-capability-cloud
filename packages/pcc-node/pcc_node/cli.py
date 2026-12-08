@@ -8,6 +8,16 @@ Commands:
   pcc-node ui      -- Dynamic UI server (serve, open, list, submissions)
 """
 
+# `python -m pcc_node.cli` runs this module as __main__, which would execute the CLI's imports and
+# dispatch with NO spawn guard installed (verdicts 105k/105l HIGH 3). Refuse here, ABOVE the imports,
+# so not even an import-time spawn in a dependency runs. The guarded entries are the `pcc-node`
+# console script and `python -m pcc_node` (both go through pcc_node._entry.run).
+if __name__ == "__main__":
+    raise SystemExit(
+        "Refused: run pcc-node via the 'pcc-node' command or 'python -m pcc_node', which install the "
+        "runtime spawn guard first. 'python -m pcc_node.cli' does not and is not a supported entry."
+    )
+
 import json
 import logging
 import os
@@ -20,7 +30,7 @@ import click
 from . import __version__
 from .config import ConfigFileError, NodeConfig, generate_config, save_config, load_config, load_config_data
 from .crypto import CompromisedKeyError, CryptoUnavailableError, KeyFileError, load_or_create_keys
-from .daemon import run_daemon, is_running, read_state
+from .daemon import FirstHeartbeatError, run_daemon, is_running, read_state
 from .detect import detect_all
 from .discovery import (
     discover_network,
@@ -32,10 +42,12 @@ from .register import (
     provision_api_key,
     register_kernel,
     register_devices,
-    register_signing_key,
+    PERMANENT_REFUSAL_EXIT,
     RegistrationError,
+    FeaturePausedError,
+    is_feature_paused,
+    usable_message,
 )
-from .log_capture import LogSigningRefused
 
 
 def _setup_logging(verbose):
@@ -63,7 +75,7 @@ def _setup_logging(verbose):
 DIAG_ACK_PATH = os.path.expanduser("~/.pcc-node/diagnostics-acknowledged")
 
 
-def _maybe_prompt_diagnostics(config):
+def _maybe_prompt_diagnostics(config, config_file="./pcc-node.json"):
     """First-run banner: explain auto-diagnostics and let operator opt in/out.
 
     Shown once per machine (sentinel at ~/.pcc-node/diagnostics-acknowledged).
@@ -71,7 +83,25 @@ def _maybe_prompt_diagnostics(config):
     operators can say no here or run `pcc-node feedback off` later.
     """
     if os.path.exists(DIAG_ACK_PATH):
+        try:
+            with open(DIAG_ACK_PATH) as f:
+                recorded = "".join(f).strip()
+        except (OSError, UnicodeError):
+            recorded = ""
+        if recorded not in ("mode=errors", "mode=periodic"):
+            config.diagnostics_mode = "off"
         return  # already acknowledged, don't nag
+
+    if not _interactive():
+        config.diagnostics_mode = "off"
+        path = os.path.abspath(config_file)
+        if not all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-" for c in path):
+            path = "'" + path.replace("'", "'\"'\"'") + "'"
+        click.echo(
+            "  No terminal to ask about auto-diagnostics, so they are off for this run. "
+            f"To turn them on: pcc-node feedback on --config-file {path}"
+        )
+        return
 
     click.echo("")
     click.echo("─" * 64)
@@ -335,7 +365,12 @@ def main(ctx, verbose):
     help="Register with the public PCC network without asking",
 )
 def start(config_file, pcc_base, api_key, kernel_id, discover, subnet, yes):
-    """Detect hardware, register on PCC, and start the node daemon."""
+    """Detect hardware, register on PCC, and start the node daemon.
+
+    Exit status 78 means the gateway refused the registration in a way a restart cannot fix
+    (HTTP 403, or 409 for a kernel bound to another key). A supervisor should not restart
+    the node on it; under systemd, set RestartPreventExitStatus=78.
+    """
     # The existing config, read once through the checked loader: it names the
     # gateway, so an unusable one stops the node before anything else.
     config_data = _existing_config_data(config_file)
@@ -438,7 +473,12 @@ def start(config_file, pcc_base, api_key, kernel_id, discover, subnet, yes):
     # Provision API key if missing
     if not config.pcc_api_key:
         click.echo("Provisioning API key...")
-        config.pcc_api_key = provision_api_key(config.pcc_base)
+        try:
+            config.pcc_api_key = provision_api_key(config.pcc_base)
+        except FeaturePausedError as exc:
+            click.echo(str(exc), err=True)
+            click.echo("Set PCC_API_KEY env var or use --api-key.", err=True)
+            sys.exit(1)
         if not config.pcc_api_key:
             raise click.ClickException(
                 "Could not provision API key. Set PCC_API_KEY env var or use --api-key."
@@ -448,14 +488,21 @@ def start(config_file, pcc_base, api_key, kernel_id, discover, subnet, yes):
     # not go on to register devices, save config, or print "Node running" (item 133, board N119).
     click.echo("Registering on PCC network...")
     try:
-        register_kernel(config.pcc_base, config.pcc_api_key, config)
+        register_kernel(config.pcc_base, config.pcc_api_key, config, signer=(public_key, secret_key))
     except RegistrationError as exc:
+        message = usable_message(exc.data) if is_feature_paused(exc.status, exc.data) else None
+        if message is not None:
+            click.echo(message, err=True)
+            click.echo("The node is NOT registered. Not starting.", err=True)
+            sys.exit(1)
         click.echo(
             f"Registration failed (HTTP {exc.status}) at {config.pcc_base}: {exc.data}. "
             "The node is NOT registered; check the API key and gateway. Not starting.",
             err=True,
         )
-        sys.exit(1)
+        if exc.hint:
+            click.echo("  " + exc.hint, err=True)
+        sys.exit(PERMANENT_REFUSAL_EXIT if exc.permanent else 1)
 
     # Devices reference the kernel, so register them only after the authenticated
     # kernel registration succeeds.
@@ -466,39 +513,55 @@ def start(config_file, pcc_base, api_key, kernel_id, discover, subnet, yes):
         devices,
     )
 
-    # Prove possession of the node's Ed25519 signing key (Option C, #52 producer
-    # lane). Fail-soft: a genuine ed25519 node registers its signer so the oracle
-    # can verify its machine logs; an HMAC dev-fallback node cannot prove one, so
-    # we skip WITH a clear message rather than crash the daemon (its settlement /
-    # signing path simply stays unavailable). No HMAC value is ever sent as ed25519.
-    try:
-        register_signing_key(
-            config.pcc_base,
-            config.pcc_api_key,
-            config.kernel_id,
-            public_key,
-            secret_key,
-        )
-    except LogSigningRefused as exc:
-        click.echo(f"  Skipping signing-key registration (dev key): {exc}")
-
     # No capability announcement: this node takes no jobs (verdict 68d, finding 3).
 
     # First-run diagnostics banner (no-op if already acknowledged)
-    _maybe_prompt_diagnostics(config)
+    _maybe_prompt_diagnostics(config, config_file)
 
     # Save config
     saved_path = save_config(config, config_file)
     click.echo(f"  Config saved to {saved_path}")
 
-    # Start daemon
-    click.echo("")
-    click.echo("Node running. It keeps the kernel online and does not take jobs: devices run only through the operating agent's typed operations.")
-    click.echo(f"  Dashboard: {config.pcc_base}/operator")
-    click.echo("  Press Ctrl+C to stop.")
-    click.echo("")
+    # Start daemon. It registers the kernel again; "Node running" is printed only once that
+    # registration succeeded and the daemon is up, and a refusal there ends `start` with exit 1,
+    # or 78 when a restart cannot fix it
+    # (ChatGPT r3 finding 1): a launcher must not read a node that never ran as started.
+    def _say_running():
+        click.echo("")
+        click.echo("Node running. It keeps the kernel online and does not take jobs: devices run only through the operating agent's typed operations.")
+        click.echo(f"  Dashboard: {config.pcc_base}/operator")
+        click.echo("  Press Ctrl+C to stop.")
+        click.echo("")
 
-    run_daemon(config)
+    try:
+        run_daemon(config, on_running=_say_running)
+    except RegistrationError as exc:
+        message = usable_message(exc.data) if is_feature_paused(exc.status, exc.data) else None
+        if message is not None:
+            click.echo(message, err=True)
+            click.echo(
+                "The first registration succeeded, but the daemon's own registration did not, "
+                "so the daemon did not start and the node is not running.",
+                err=True,
+            )
+            sys.exit(1)
+        click.echo(
+            f"Registration failed (HTTP {exc.status}) at {config.pcc_base}: {exc.data}. "
+            "The first registration succeeded, but the daemon's own registration did not, so the daemon "
+            "did not start and the node is not running; check the API key and gateway, then run pcc-node start again.",
+            err=True,
+        )
+        if exc.hint:
+            click.echo("  " + exc.hint, err=True)
+        sys.exit(PERMANENT_REFUSAL_EXIT if exc.permanent else 1)
+    except FirstHeartbeatError:
+        click.echo(
+            f"The kernel registered at {config.pcc_base}, but its first heartbeat was not confirmed, "
+            "so the daemon did not start and the node is not running; check the API key and gateway, "
+            "then run pcc-node start again.",
+            err=True,
+        )
+        sys.exit(1)
 
 
 @main.command("discover")
@@ -920,6 +983,13 @@ def feedback_cmd(config_file, mode, interval):
     from .config import save_config as _sc
     _sc(cfg, config_path)
 
+    try:
+        os.makedirs(os.path.dirname(DIAG_ACK_PATH), exist_ok=True)
+        with open(DIAG_ACK_PATH, "w") as f:
+            f.write(f"mode={cfg.diagnostics_mode}\n")
+    except OSError:
+        pass
+
     if mode == "off":
         click.echo("Diagnostic feedback: DISABLED")
         click.echo("No diagnostics will be sent automatically.")
@@ -1284,7 +1354,7 @@ def support_cmd(message, config_file, pcc_base, api_key, attach_logs, check):
 
     running, _ = _is_running()
     sys_info = {
-        "platform": plat.platform(),
+        "platform": "-".join(part for part in (plat.system(), plat.release(), plat.machine()) if part),
         "nodeVersion": "0.1.0",
         "daemonRunning": running,
     }
@@ -1322,7 +1392,3 @@ def support_cmd(message, config_file, pcc_base, api_key, attach_logs, check):
         click.echo(f"Failed to send message (HTTP {status})")
         if isinstance(body, dict):
             click.echo(f"  {body.get('error', body)}")
-
-
-if __name__ == "__main__":
-    main()

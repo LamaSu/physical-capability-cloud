@@ -24,21 +24,19 @@ import {
   type PublicClient,
   type WalletClient,
 } from "viem";
-import { AcceptedPolicyDigestInputError, computeAcceptedPolicyDigest } from "../evidence/accepted-policy.js";
+import { AcceptedPolicyDigestInputError, acceptedPolicyDigestOfRoots } from "../evidence/accepted-policy.js";
 import { computeTermsHashV21, TermsHashV21Error } from "./terms-hash-v21.js";
 import { assertChain, describeRevert, pinBlock, pinnedReader } from "./chain.js";
 import { refuse } from "./errors.js";
 import { parsePreparePayload, type PreparePayload } from "./payload.js";
-import { resolvePins, type FundingPins } from "./pins.js";
+import { reclaimWindowFor, resolvePins, type FundingPins } from "./pins.js";
 import {
   ECDSA_S_MAX,
   ESCROW_ABI,
   FACTORY_ABI,
   JOB_POLICY_FIELDS,
-  MAX_RECLAIM_DELAY,
   MAX_PAYOUT_LEGS,
   MAX_UNITS,
-  MIN_RECLAIM_DELAY,
   POLICY_VERSION,
   acceptanceDigest,
   domainSeparator,
@@ -54,10 +52,11 @@ import {
   type JobPolicyMessage,
   type JobPolicyTypedData,
   type PayoutEntry,
+  type PolicyIdentity,
   type UnitConfig,
 } from "./vnext.js";
 
-/** Seconds the acceptance must outlive the latest block, and the slack kept above the 10-day reclaim floor. */
+/** Seconds the acceptance must outlive the latest block, and the slack kept above the chain's reclaim floor (reclaimWindowFor). */
 export const DEFAULT_MARGIN_SECONDS = 300n;
 
 /**
@@ -137,7 +136,7 @@ export interface PrepareFundingArgs {
    */
   allowUnchecked?: boolean;
   /**
-   * Extra pins by chain id; required for the factory until a V-next deployment is pinned in this module.
+   * Extra pins by chain id; required for the factory on a chain with no built-in one (VNEXT_FACTORY has only 84532).
    * Every pin, especially the factory, must come from the caller's own trusted configuration,
    * never from the gateway payload or any gateway response.
    */
@@ -170,6 +169,8 @@ export interface PreparedFunding {
   readonly chainId: bigint;
   readonly factory: Address;
   readonly implementation: Address;
+  /** The factory's PolicyIdentity with prePolicyRoot recomputed from fund.configs: exactly what prepareFunding asked the pinned factory to predict, and what ensureEscrow sends to createEscrow. */
+  readonly identity: PolicyIdentity;
   readonly escrow: Address;
   readonly usdc: Address;
   readonly payer: Address;
@@ -282,30 +283,35 @@ function copyExpectations(raw: unknown): FundingExpectations {
     if (!Array.isArray(e.compositionRoots) || e.compositionRoots.length === 0) refuse("BAD_EXPECTATION", "expect.compositionRoots must be a non-empty bytes32 array or the literal unchecked");
     compositionRoots = Array.from(e.compositionRoots, (root, i) => hash(root, `compositionRoots[${i}]`));
   }
-  const compositionSchemaVersion = e.compositionSchemaVersion;
+  const compositionSchemaVersion = Object.hasOwn(e, "compositionSchemaVersion") ? e.compositionSchemaVersion : undefined;
   if (compositionSchemaVersion !== undefined &&
       (typeof compositionSchemaVersion !== "number" || !Number.isInteger(compositionSchemaVersion) ||
        compositionSchemaVersion < 0 || compositionSchemaVersion > 65_535)) {
     refuse("BAD_EXPECTATION", "expect.compositionSchemaVersion must be an integer in [0, 65535]");
   }
-  const chainId = e.chainId === undefined ? undefined : uint256(e.chainId, "chainId");
-  const payer = e.payer === undefined ? undefined : address(e.payer, "payer");
+  const rawChainId = Object.hasOwn(e, "chainId") ? e.chainId : undefined;
+  const chainId = rawChainId === undefined ? undefined : uint256(rawChainId, "chainId");
+  const rawPayer = Object.hasOwn(e, "payer") ? e.payer : undefined;
+  const payer = rawPayer === undefined ? undefined : address(rawPayer, "payer");
   if (chainId === 0n) refuse("BAD_EXPECTATION", "expect.chainId must be a positive uint256 bigint");
-  const unitCount = e.unitCount;
+  const unitCount = Object.hasOwn(e, "unitCount") ? e.unitCount : undefined;
   if (unitCount !== undefined && (typeof unitCount !== "number" || !Number.isInteger(unitCount) || unitCount < 1 || unitCount > MAX_UNITS)) {
     refuse("BAD_EXPECTATION", `expect.unitCount must be an integer in [1, ${MAX_UNITS}]`);
   }
-  const unitGross = e.unitGross === undefined ? undefined : uint256(e.unitGross, "unitGross");
-  const earliestReclaimAt = e.earliestReclaimAt === undefined ? undefined : uint256(e.earliestReclaimAt, "earliestReclaimAt");
+  const rawUnitGross = Object.hasOwn(e, "unitGross") ? e.unitGross : undefined;
+  const unitGross = rawUnitGross === undefined ? undefined : uint256(rawUnitGross, "unitGross");
+  const rawEarliestReclaimAt = Object.hasOwn(e, "earliestReclaimAt") ? e.earliestReclaimAt : undefined;
+  const earliestReclaimAt = rawEarliestReclaimAt === undefined ? undefined : uint256(rawEarliestReclaimAt, "earliestReclaimAt");
   if (earliestReclaimAt !== undefined && earliestReclaimAt > e.latestReclaimAt) {
     refuse("BAD_EXPECTATION", "expect.earliestReclaimAt must not exceed expect.latestReclaimAt");
   }
   let unitPayouts: PayoutEntry[] | undefined;
-  if (e.unitPayouts !== undefined) {
-    if (!Array.isArray(e.unitPayouts) || e.unitPayouts.length < 1 || e.unitPayouts.length > MAX_PAYOUT_LEGS) {
+  const rawUnitPayouts = Object.hasOwn(e, "unitPayouts") ? e.unitPayouts : undefined;
+  if (rawUnitPayouts !== undefined) {
+    if (!Array.isArray(rawUnitPayouts) || rawUnitPayouts.length < 1 || rawUnitPayouts.length > MAX_PAYOUT_LEGS) {
       refuse("BAD_EXPECTATION", `expect.unitPayouts must contain 1..${MAX_PAYOUT_LEGS} payout entries`);
     }
-    unitPayouts = Array.from(e.unitPayouts, (entry: unknown, i) => {
+    unitPayouts = Array.from(rawUnitPayouts, (entry: unknown, i) => {
       const field = `unitPayouts[${i}]`;
       if (typeof entry !== "object" || entry === null || Array.isArray(entry) ||
           ![Object.prototype, null].includes(Object.getPrototypeOf(entry))) {
@@ -319,6 +325,7 @@ function copyExpectations(raw: unknown): FundingExpectations {
       return { recipient: address(leg.recipient, `${field}.recipient`), amount: uint256(leg.amount, `${field}.amount`) };
     });
   }
+  const rawJobPolicyHash = Object.hasOwn(e, "jobPolicyHash") ? e.jobPolicyHash : undefined;
   return { jobId: e.jobId, operator, payees, maxFeeBps: e.maxFeeBps, feeRecipients, tiers,
     latestReclaimAt: e.latestReclaimAt, termsHash, acceptedPolicyDigest, compositionRoots,
     ...(compositionSchemaVersion === undefined ? {} : { compositionSchemaVersion }),
@@ -328,7 +335,7 @@ function copyExpectations(raw: unknown): FundingExpectations {
     ...(unitGross === undefined ? {} : { unitGross }),
     ...(unitPayouts === undefined ? {} : { unitPayouts }),
     ...(earliestReclaimAt === undefined ? {} : { earliestReclaimAt }),
-    ...(e.jobPolicyHash === undefined ? {} : { jobPolicyHash: hash(e.jobPolicyHash, "jobPolicyHash") }) };
+    ...(rawJobPolicyHash === undefined ? {} : { jobPolicyHash: hash(rawJobPolicyHash, "jobPolicyHash") }) };
 }
 
 function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex): void {
@@ -337,8 +344,10 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
   const mismatch = (field: string, got: unknown, want: unknown): never =>
     refuse("INTENT_MISMATCH", `${field} is ${display(got)}; the buyer expects ${display(want)}`);
   const expectedJob = jobIdHashOf(e.jobId);
-  if (e.chainId !== undefined && p.chainId !== e.chainId) mismatch("chainId", p.chainId, e.chainId);
-  if (e.payer !== undefined && !same(m.payer, e.payer)) mismatch("payer", m.payer, e.payer);
+  const chainId = Object.hasOwn(e, "chainId") ? e.chainId : undefined;
+  if (chainId !== undefined && p.chainId !== chainId) mismatch("chainId", p.chainId, chainId);
+  const payer = Object.hasOwn(e, "payer") ? e.payer : undefined;
+  if (payer !== undefined && !same(m.payer, payer)) mismatch("payer", m.payer, payer);
   if (!same(m.jobIdHash, expectedJob)) mismatch("jobId (message.jobIdHash)", m.jobIdHash, expectedJob);
   if (!same(m.operator, e.operator)) mismatch("operator", m.operator, e.operator);
   let checkedTermsHash: Hex | undefined;
@@ -361,22 +370,27 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
   let checkedDigest: Hex | undefined;
   if (typeof e.acceptedPolicyDigest === "object") {
     try {
-      checkedDigest = computeAcceptedPolicyDigest({ termsHash: checkedTermsHash!.toLowerCase() as Hex,
-        subjectBlockHash: e.acceptedPolicyDigest.subjectBlockHash.toLowerCase() as Hex,
-        bindingsRoot: e.acceptedPolicyDigest.bindingsRoot.toLowerCase() as Hex });
+      checkedDigest = acceptedPolicyDigestOfRoots(checkedTermsHash!.toLowerCase(),
+        e.acceptedPolicyDigest.subjectBlockHash.toLowerCase(),
+        e.acceptedPolicyDigest.bindingsRoot.toLowerCase());
     } catch (error) {
       if (error instanceof AcceptedPolicyDigestInputError) refuse("INTENT_MISMATCH", `acceptedPolicyDigest: ${error.message}`);
       throw error;
     }
   } else if (e.acceptedPolicyDigest !== "unchecked") checkedDigest = e.acceptedPolicyDigest;
   if (checkedDigest !== undefined && !same(m.acceptedPolicyDigest, checkedDigest)) mismatch("acceptedPolicyDigest", m.acceptedPolicyDigest, checkedDigest);
-  if (e.unitCount !== undefined && p.fund.configs.length !== e.unitCount) mismatch("unitCount (fund.configs.length)", p.fund.configs.length, e.unitCount);
+  const unitCount = Object.hasOwn(e, "unitCount") ? e.unitCount : undefined;
+  if (unitCount !== undefined && p.fund.configs.length !== unitCount) mismatch("unitCount (fund.configs.length)", p.fund.configs.length, unitCount);
+  const unitGross = Object.hasOwn(e, "unitGross") ? e.unitGross : undefined;
+  const unitPayouts = Object.hasOwn(e, "unitPayouts") ? e.unitPayouts : undefined;
+  const earliestReclaimAt = Object.hasOwn(e, "earliestReclaimAt") ? e.earliestReclaimAt : undefined;
+  const compositionSchemaVersion = Object.hasOwn(e, "compositionSchemaVersion") ? e.compositionSchemaVersion : undefined;
   p.fund.configs.forEach((c, i) => {
-    if (e.unitGross !== undefined && c.g !== e.unitGross) mismatch(`unitGross (fund.configs[${i}].g)`, c.g, e.unitGross);
-    if (e.unitPayouts !== undefined) {
-      if (c.payouts.length !== e.unitPayouts.length) mismatch(`unitPayouts (fund.configs[${i}].payouts.length)`, c.payouts.length, e.unitPayouts.length);
+    if (unitGross !== undefined && c.g !== unitGross) mismatch(`unitGross (fund.configs[${i}].g)`, c.g, unitGross);
+    if (unitPayouts !== undefined) {
+      if (c.payouts.length !== unitPayouts.length) mismatch(`unitPayouts (fund.configs[${i}].payouts.length)`, c.payouts.length, unitPayouts.length);
       c.payouts.forEach((leg, j) => {
-        const expected = e.unitPayouts![j]!;
+        const expected = unitPayouts![j]!;
         if (!same(leg.recipient, expected.recipient)) mismatch(`unitPayouts (fund.configs[${i}].payouts[${j}].recipient)`, leg.recipient, expected.recipient);
         if (leg.amount !== expected.amount) mismatch(`unitPayouts (fund.configs[${i}].payouts[${j}].amount)`, leg.amount, expected.amount);
       });
@@ -391,11 +405,12 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
       if (!e.tiers.includes(c[field])) mismatch(`tiers (fund.configs[${i}].${field})`, c[field], e.tiers);
     }
     if (c.reclaimAt > e.latestReclaimAt) mismatch(`latestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, e.latestReclaimAt);
-    if (e.earliestReclaimAt !== undefined && c.reclaimAt < e.earliestReclaimAt) mismatch(`earliestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, e.earliestReclaimAt);
+    if (earliestReclaimAt !== undefined && c.reclaimAt < earliestReclaimAt) mismatch(`earliestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, earliestReclaimAt);
     if (e.compositionRoots !== "unchecked" && !e.compositionRoots.some((root) => same(c.compositionRoot, root))) mismatch(`compositionRoots (fund.configs[${i}].compositionRoot)`, c.compositionRoot, e.compositionRoots);
-    if (e.compositionSchemaVersion !== undefined && c.compositionSchemaVersion !== e.compositionSchemaVersion) mismatch(`compositionSchemaVersion (fund.configs[${i}].compositionSchemaVersion)`, c.compositionSchemaVersion, e.compositionSchemaVersion);
+    if (compositionSchemaVersion !== undefined && c.compositionSchemaVersion !== compositionSchemaVersion) mismatch(`compositionSchemaVersion (fund.configs[${i}].compositionSchemaVersion)`, c.compositionSchemaVersion, compositionSchemaVersion);
   });
-  if (e.jobPolicyHash !== undefined && !same(structHash, e.jobPolicyHash)) mismatch("jobPolicyHash", structHash, e.jobPolicyHash);
+  const policyHash = Object.hasOwn(e, "jobPolicyHash") ? e.jobPolicyHash : undefined;
+  if (policyHash !== undefined && !same(structHash, policyHash)) mismatch("jobPolicyHash", structHash, policyHash);
 }
 
 function deepFreeze<T>(value: T): T {
@@ -426,19 +441,21 @@ export async function recoverSigner(digest: Hex, signature: Hex): Promise<Addres
 
 /**
  * The time rules at a block. The factory refuses `block.timestamp > expiry` (FAC:237) and `fund()` refuses a
- * reclaimAt outside [10 d, 365 d] after its own block (ESC:796-801). The transactions land after `timestamp`,
- * so both keep `margin` seconds of slack on the side that time erodes.
+ * reclaimAt outside the deployment's window after its own block (ESC:796-801). The SDK takes that window
+ * from reclaimWindowFor by the chain id the caller has already checked with assertChain. The transactions
+ * land after `timestamp`, so both keep `margin` seconds of slack on the side that time erodes.
  */
-export function checkTiming(p: { expiry: bigint; configs: readonly UnitConfig[] }, timestamp: bigint, margin: bigint): void {
+export function checkTiming(p: { expiry: bigint; configs: readonly UnitConfig[] }, timestamp: bigint, margin: bigint, chainId: bigint): void {
   if (p.expiry < timestamp + margin) {
     refuse("EXPIRY_TOO_SOON", `the acceptance expires at ${p.expiry}; the latest block is at ${timestamp}, and the margin is ${margin}s`);
   }
+  const w = reclaimWindowFor(chainId);
   p.configs.forEach((c, i) => {
     const delay = c.reclaimAt - timestamp;
-    if (delay < MIN_RECLAIM_DELAY + margin || delay > MAX_RECLAIM_DELAY) {
+    if (delay < w.min + margin || delay > w.max) {
       refuse(
         "RECLAIM_WINDOW",
-        `fund.configs[${i}].reclaimAt is ${delay}s after the latest block; fund() needs [${MIN_RECLAIM_DELAY}, ${MAX_RECLAIM_DELAY}]s after its own block (margin ${margin}s)`,
+        `fund.configs[${i}].reclaimAt is ${delay}s after the latest block; fund() needs [${w.min}, ${w.max}]s after its own block (margin ${margin}s)`,
       );
     }
   });
@@ -482,14 +499,15 @@ export async function prepareFunding(args: PrepareFundingArgs): Promise<Prepared
   }
   // Everything judged below comes from this parse, taken before the first await.
   const p = parsePreparePayload(args.payload);
-  if (expect.chainId !== undefined && p.chainId !== expect.chainId) {
-    refuse("INTENT_MISMATCH", `chainId is ${p.chainId}; the buyer expects ${expect.chainId}`);
+  const expectedChainId = Object.hasOwn(expect, "chainId") ? expect.chainId : undefined;
+  if (expectedChainId !== undefined && p.chainId !== expectedChainId) {
+    refuse("INTENT_MISMATCH", `chainId is ${p.chainId}; the buyer expects ${expectedChainId}`);
   }
   const maxTotalGross = args.quote?.maxTotalGross;
   if (typeof maxTotalGross !== "bigint" || maxTotalGross < 0n) throw new TypeError("quote.maxTotalGross must be a non-negative bigint");
-  const margin = args.marginSeconds ?? DEFAULT_MARGIN_SECONDS;
+  const margin = (Object.hasOwn(args, "marginSeconds") ? args.marginSeconds : undefined) ?? DEFAULT_MARGIN_SECONDS;
   if (typeof margin !== "bigint" || margin < 0n) throw new TypeError("marginSeconds must be a non-negative bigint");
-  const pins = resolvePins(p.chainId, args.pins);
+  const pins = resolvePins(p.chainId, Object.hasOwn(args, "pins") ? args.pins : undefined);
   const account = args.wallet.account;
   if (!account) refuse("PAYER_NOT_SIGNER", "the wallet has no account to sign or send with");
   const m = p.typedData.message;
@@ -620,7 +638,7 @@ export async function prepareFunding(args: PrepareFundingArgs): Promise<Prepared
   }
   const liveToken = await live("implementation.USDC()", () => reader.read<Address>(m.implementation, ESCROW_ABI, "USDC"));
   if (!same(liveToken, pins.usdc)) refuse("TOKEN_NOT_PINNED", `the implementation settles in ${liveToken}, not the pinned USDC ${pins.usdc}`);
-  checkTiming({ expiry: p.expiry, configs: p.fund.configs }, block.timestamp, margin);
+  checkTiming({ expiry: p.expiry, configs: p.fund.configs }, block.timestamp, margin, p.chainId);
 
   const reclaims = p.fund.configs.map((c) => c.reclaimAt);
   const prepared: PreparedFunding = deepFreeze({
@@ -629,6 +647,7 @@ export async function prepareFunding(args: PrepareFundingArgs): Promise<Prepared
     chainId: p.chainId,
     factory: message.factory,
     implementation: message.implementation,
+    identity,
     escrow,
     usdc: getAddress(pins.usdc),
     payer: message.payer,

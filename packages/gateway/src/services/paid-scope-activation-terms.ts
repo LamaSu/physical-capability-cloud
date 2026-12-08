@@ -11,30 +11,49 @@
  *                        Any PCC_VNEXT_RECORD_LABEL config is refused, including an empty value.
  *                        Never paid-job-flow's resolveChainId, @pcc/contracts getDeployment or
  *                        IDENTITY_REGISTRY_CHAIN_ID (ruling 4). The verifier (S1.2) reads the same record.
- *   postActivationTtlMs  How long a scope stays live once activated: S1.1's prepared funding terms
- *                        for the scope's job, bounded so the work ends before the escrow's primary
- *                        verdict is due (reclaimAt − 9 days; ruling 5 (B)).
+ *   postActivationTtlMs  How long a scope stays live once activated: the TTL of the scope's served
+ *                        funding prepare (S1.1, funding-prepare-ttl.ts), reconcileUntil less the
+ *                        scope's expiry, where reconcileUntil = reclaimAt − max(challenge + appeal +
+ *                        backup windows, finality); so the work ends before the escrow's primary
+ *                        verdict is due (ruling 5 (B); prepareBuyerFunding, buyer-funding-prepare.ts).
  *
  * The configured expectedChainId is non-null only when PCC_VNEXT_RECORD_NETWORK names a valid
  * CANONICAL.json under deployments/vnext/ (base-sepolia is the only committed record since #653,
  * chain 84532); there is no default. A testnet-only record (scheduleTestnetOnly, as base-sepolia's
  * is) resolves only with PCC_VNEXT_ALLOW_TESTNET_RECORD=1 (R-c), and its terms carry testnetOnly,
- * so reconcile admits only a buyer on the PCC_VNEXT_TESTNET_BUYERS list. postActivationTtlMs stays
- * null until S1.1 exists. reconcilePaidScope refuses funding_record_store_unavailable before
- * expected_chain_unavailable or activation_ttl_unavailable. On the accept path, both inputs are
- * read only with a funding-record store (test processes only, until S1.2), so production answers
- * exactly as before and never reads either. A test process with a store,
- * PCC_VNEXT_RECORD_NETWORK=base-sepolia, PCC_VNEXT_ALLOW_TESTNET_RECORD=1 and no installed test
- * source resolves the chain but is refused activation_ttl_unavailable.
+ * so reconcile admits only a buyer on the PCC_VNEXT_TESTNET_BUYERS list. postActivationTtlMs is
+ * null until the scope has a served prepare. reconcilePaidScope refuses
+ * funding_record_store_unavailable before expected_chain_unavailable or activation_ttl_unavailable.
+ * Both inputs are read only for a scope with a verification record: on the accept path, in the
+ * verifier and the sweep, and in the job-funding read model. Since NS-2 (Q9) the funding-record
+ * store is live outside a test process too, so production reads both inputs whenever a scope has
+ * a record. A test process with a store, PCC_VNEXT_RECORD_NETWORK=base-sepolia,
+ * PCC_VNEXT_ALLOW_TESTNET_RECORD=1 and no installed test source resolves the chain, and is refused
+ * activation_ttl_unavailable unless the scope has a served prepare.
+ *
+ * The whole validated record is exported too, for S1.1 and S1.2: configuredVNextDeploymentRecord
+ * (the configured directory) and vnextDeploymentRecord (a given one). It carries chainId; factory,
+ * implementation and usdc in lower case; the schedule tuple (scheduleId, scheduleTestnetOnly and
+ * its six windows, which must equal the schema's tuple for that id key for key, or the record is
+ * refused R-d); and recordSha256, the lowercase hex sha256 of the exact bytes read and parsed.
+ * Each call reads the file once and nothing is cached, so the chain and testnetOnly that
+ * paidScopeActivationTerms returns always come from one record (#10008 INFO-3, INFO-4).
+ *
+ * shippedVNextDeploymentRecord reads a given directory by these rules except R-c, so a shipped
+ * testnet-only record needs no window opt-in. It only confirms which deployment a frozen
+ * funding_prepares row names, for the funding-status DTO's recorded basis (N297). It never
+ * configures a chain: nothing that verifies, reconciles or activates calls it.
  *
  * A test process may install its own source (__setPaidScopeActivationTermsForTest); one installed is
  * never consulted outside a test process. The one logging exception is a fixed-code warning for a
  * refused V-next record (R-a through R-d); nothing it returns carries a request value.
  */
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { isTestProcess } from "./settlement-mode.js";
+import { servedPrepareTtlMs } from "./funding-prepare-ttl.js";
 
 /** reconcilePaidScope's two required inputs besides the record; null where no source supplies one. */
 export interface PaidScopeActivationTerms {
@@ -77,11 +96,11 @@ function realDirectory(path: string): boolean {
 }
 
 /**
- * The text of the regular file at `path`, never through a symlink, or null. Anything but a regular
+ * The bytes of the regular file at `path`, never through a symlink, or null. Anything but a regular
  * file is refused before it is opened: opening a FIFO to read blocks until a writer comes, and the
  * read is synchronous, so it would stall the gateway (r3 review NIT-1).
  */
-function readRegularFile(path: string): string | null {
+function readRegularFile(path: string): Buffer | null {
   try {
     const st = lstatSync(path);
     if (st.isSymbolicLink() || !st.isFile()) return null;
@@ -89,7 +108,7 @@ function readRegularFile(path: string): string | null {
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       if (!fstatSync(fd).isFile()) return null;
-      return readFileSync(fd, "utf8");
+      return readFileSync(fd);
     } finally {
       closeSync(fd);
     }
@@ -98,10 +117,63 @@ function readRegularFile(path: string): string | null {
   }
 }
 
-/** The fields this gateway reads from a schema-checked canonical deployment. */
-interface VNextRecordTerms {
-  chainId: number;
-  testnetOnly: boolean;
+/** The two schedule ids in CANONICAL.schema.json. */
+export type VNextScheduleId = "vnext-testnet-short-v1" | "vnext-mainnet-v1";
+
+/** One schedule tuple: a CANONICAL.schema.json oneOf branch, key for key (README.md:37). */
+export interface VNextScheduleTuple {
+  readonly scheduleId: VNextScheduleId;
+  readonly scheduleTestnetOnly: boolean;
+  readonly challengeWindowSec: number;
+  readonly appealWindowSec: number;
+  readonly backupWindowSec: number;
+  readonly emergencyReviewWindowSec: number;
+  readonly minReclaimDelaySec: number;
+  readonly maxReclaimDelaySec: number;
+}
+
+/**
+ * Addresses are lower case, the form funding_prepares stores (packages/db/src/schema/buyer-funding.ts:98-100).
+ * recordSha256 is 64 lowercase hex digits with no 0x (buyer-funding.ts:96), over the exact bytes read and parsed.
+ * The eight tuple keys equal the record's values, which equal its id's tuple.
+ */
+export interface VNextDeploymentRecord extends VNextScheduleTuple {
+  readonly chainId: number;
+  readonly factory: `0x${string}`;
+  readonly bondVault?: `0x${string}`;
+  readonly implementation: `0x${string}`;
+  readonly usdc: `0x${string}`;
+  readonly recordSha256: string;
+}
+
+/** GUARDS' agreement cell pins these tuples to the committed CANONICAL.schema.json. */
+export const VNEXT_SCHEDULE_TUPLES: readonly VNextScheduleTuple[] = Object.freeze([
+  Object.freeze({
+    scheduleId: "vnext-testnet-short-v1",
+    scheduleTestnetOnly: true,
+    challengeWindowSec: 600,
+    appealWindowSec: 1500,
+    backupWindowSec: 600,
+    emergencyReviewWindowSec: 1500,
+    minReclaimDelaySec: 4500,
+    maxReclaimDelaySec: 31536000,
+  }),
+  Object.freeze({
+    scheduleId: "vnext-mainnet-v1",
+    scheduleTestnetOnly: false,
+    challengeWindowSec: 172800,
+    appealWindowSec: 432000,
+    backupWindowSec: 172800,
+    emergencyReviewWindowSec: 432000,
+    minReclaimDelaySec: 864000,
+    maxReclaimDelaySec: 31536000,
+  }),
+]);
+
+function scheduleTupleOf(r: Record<string, unknown>): VNextScheduleTuple | null {
+  const entry = VNEXT_SCHEDULE_TUPLES.find((tuple) => tuple.scheduleId === r.scheduleId);
+  return entry && (Object.keys(entry) as Array<keyof VNextScheduleTuple>).every((key) => r[key] === entry[key])
+    ? entry : null;
 }
 
 type RecordRule = "R-a" | "R-b" | "R-c" | "R-d";
@@ -117,33 +189,27 @@ const RECORD_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 /**
  * CANONICAL.schema.json's required, const, enum, pattern and numeric bounds for the fields read
  * here. The structural agreement test pins these hand-written checks to the committed schema.
- * The schedule's oneOf also pairs its id with scheduleTestnetOnly; its windows are not read here.
+ * The schedule's oneOf tuple, its windows included, is checked by scheduleTupleOf (README.md:37).
  */
 function hasCanonicalReadFields(r: Record<string, unknown>): boolean {
   return r.canonical === true && r.doNotPin === false && r.mode === "CANONICAL"
     && r.label === "" && r.broadcast === true
     && [r.factory, r.implementation, r.usdc].every((v) => typeof v === "string" && RECORD_ADDRESS_RE.test(v))
     && typeof r.chainId === "number" && Number.isSafeInteger(r.chainId) && r.chainId >= 1
-    && typeof r.blockNumber === "number" && Number.isSafeInteger(r.blockNumber) && r.blockNumber >= 0
-    && r.scheduleId === (r.scheduleTestnetOnly ? "vnext-testnet-short-v1" : "vnext-mainnet-v1");
+    && typeof r.blockNumber === "number" && Number.isSafeInteger(r.blockNumber) && r.blockNumber >= 0;
 }
 
-/**
- * Read the canonical record from real directories and a regular file (never a link or FIFO),
- * retaining the existing path and explicit canonical-approval checks. R-a through R-d fail closed
- * before the chain can be used. Unavailable paths have no record to diagnose and remain silent.
- */
-function vnextRecordTerms(packageRoot: string, network: string): VNextRecordTerms | null {
+function readVNextDeploymentRecord(packageRoot: string, network: string, requireTestnetOptIn: boolean): VNextDeploymentRecord | null {
   if (!NETWORK_RE.test(network)) return null;
   const deployments = join(packageRoot, "deployments");
   const vnext = join(deployments, "vnext");
   const networkDir = join(vnext, network);
   if (![deployments, vnext, networkDir].every(realDirectory)) return null;
-  const text = readRegularFile(join(networkDir, "CANONICAL.json"));
-  if (text === null) return null;
+  const bytes = readRegularFile(join(networkDir, "CANONICAL.json"));
+  if (bytes === null) return null;
   let record: unknown;
   try {
-    record = JSON.parse(text);
+    record = JSON.parse(bytes.toString("utf8"));
   } catch {
     return recordRefused("R-d");
   }
@@ -152,16 +218,47 @@ function vnextRecordTerms(packageRoot: string, network: string): VNextRecordTerm
   if (r.specVersion !== 2) return recordRefused("R-a");
   if (typeof r.scheduleTestnetOnly !== "boolean"
     || (r.scheduleTestnetOnly && r.chainId !== 84532 && r.chainId !== 31337)) return recordRefused("R-b");
-  if (r.scheduleTestnetOnly && process.env.PCC_VNEXT_ALLOW_TESTNET_RECORD !== "1") return recordRefused("R-c");
+  if (requireTestnetOptIn && r.scheduleTestnetOnly && process.env.PCC_VNEXT_ALLOW_TESTNET_RECORD !== "1") return recordRefused("R-c");
   if (!hasCanonicalReadFields(r)) return recordRefused("R-d");
+  if (Object.hasOwn(r, "bondVault") && (typeof r.bondVault !== "string"
+    || !RECORD_ADDRESS_RE.test(r.bondVault) || /^0x0{40}$/i.test(r.bondVault))) return recordRefused("R-d");
+  const schedule = scheduleTupleOf(r);
+  if (schedule === null) return recordRefused("R-d");
   const chainId = r.chainId as number;
   if (vnextNetworkSlug(chainId) !== network) return recordRefused("R-d");
-  return { chainId, testnetOnly: r.scheduleTestnetOnly };
+  return {
+    chainId,
+    factory: (r.factory as string).toLowerCase() as `0x${string}`,
+    ...(Object.hasOwn(r, "bondVault") ? { bondVault: (r.bondVault as string).toLowerCase() as `0x${string}` } : {}),
+    implementation: (r.implementation as string).toLowerCase() as `0x${string}`,
+    usdc: (r.usdc as string).toLowerCase() as `0x${string}`,
+    ...schedule,
+    recordSha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+/**
+ * Read the canonical record from real directories and a regular file (never a link or FIFO),
+ * retaining the existing path and explicit canonical-approval checks. R-a through R-d fail closed
+ * before the chain can be used. Unavailable paths have no record to diagnose and remain silent.
+ * It returns the whole record; recordSha256 is the sha256 of the same bytes it parsed, from one read.
+ */
+export function vnextDeploymentRecord(packageRoot: string, network: string): VNextDeploymentRecord | null {
+  return readVNextDeploymentRecord(packageRoot, network, true);
+}
+
+/**
+ * The record this gateway ships in `network`'s directory, by vnextDeploymentRecord's rules except
+ * R-c: a testnet-only record needs no PCC_VNEXT_ALLOW_TESTNET_RECORD. For the recorded basis only
+ * (readmodels/recorded-deployment.ts).
+ */
+export function shippedVNextDeploymentRecord(packageRoot: string, network: string): VNextDeploymentRecord | null {
+  return readVNextDeploymentRecord(packageRoot, network, false);
 }
 
 /** The chain of the one approved canonical record, or null on an unavailable or refused record. */
 export function vnextRecordChainId(packageRoot: string, network: string): number | null {
-  return vnextRecordTerms(packageRoot, network)?.chainId ?? null;
+  return vnextDeploymentRecord(packageRoot, network)?.chainId ?? null;
 }
 
 /** The @pcc/contracts package root (where deployments/ lives), found as Node resolves the package, or null. */
@@ -181,22 +278,20 @@ export function contractsPackageRoot(): string | null {
  * its own, so the no-default rule is checked against a record that exists.
  */
 export function configuredVNextChainId(packageRoot?: string | null): number | null {
-  return configuredVNextRecord(packageRoot)?.chainId ?? null;
+  return configuredVNextDeploymentRecord(packageRoot)?.chainId ?? null;
 }
 
-function configuredVNextRecord(packageRoot?: string | null): VNextRecordTerms | null {
+/** The validated record in the explicitly configured PCC_VNEXT_RECORD_NETWORK directory, or null, by configuredVNextChainId's rules: one read per call, and nothing cached. */
+export function configuredVNextDeploymentRecord(packageRoot?: string | null): VNextDeploymentRecord | null {
   const network = process.env.PCC_VNEXT_RECORD_NETWORK;
   if (typeof network !== "string" || process.env.PCC_VNEXT_RECORD_LABEL !== undefined) return null;
   const root = packageRoot === undefined ? contractsPackageRoot() : packageRoot;
-  return root === null ? null : vnextRecordTerms(root, network);
+  return root === null ? null : vnextDeploymentRecord(root, network);
 }
 
-/**
- * The post-activation TTL S1.1's prepared funding terms give the scope's job, or null. S1.1 (the
- * prepare step) does not exist yet, so there are no prepared terms to read: null.
- */
-export function preparedActivationTtlMs(_scope: ActivationScope): number | null {
-  return null;
+/** The post-activation TTL of the scope's served prepare (funding-prepare-ttl.ts), or null without one. */
+export function preparedActivationTtlMs(scope: ActivationScope): number | null {
+  return servedPrepareTtlMs(scope.id);
 }
 
 let testSource: PaidScopeActivationTermsSource | null = null;
@@ -204,11 +299,11 @@ let testSource: PaidScopeActivationTermsSource | null = null;
 /** reconcilePaidScope's inputs for `scope`: a test process's installed source, else the configured ones. */
 export function paidScopeActivationTerms(scope: ActivationScope): PaidScopeActivationTerms {
   if (isTestProcess() && testSource) return testSource(scope);
-  const record = configuredVNextRecord();
+  const record = configuredVNextDeploymentRecord();
   return {
     expectedChainId: record?.chainId ?? null,
     postActivationTtlMs: preparedActivationTtlMs(scope),
-    testnetOnly: record?.testnetOnly ?? false,
+    testnetOnly: record?.scheduleTestnetOnly ?? false,
   };
 }
 
