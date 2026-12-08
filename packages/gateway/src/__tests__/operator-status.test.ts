@@ -532,6 +532,98 @@ describe("GET /api/operators/:slug/status", () => {
     expect(body.agentCardUrls.every((u: string) => u.includes("/agent-card.json"))).toBe(true);
   });
 
+  it("does not count valid evidence from another job toward a completed job", async () => {
+    seedAllSlots("kernel-q5a", "cap-q5a");
+    const key = deviceKey();
+    key.register("kernel-q5a");
+    seedRun("job-q5a-completed", "kernel-q5a", "cap-q5a", deviceKey().sign(), {
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    seedRun("job-q5a-failed", "kernel-q5a", "cap-q5a", key.sign(), {
+      status: "failed",
+      at: "2026-01-02T00:00:00.000Z",
+    });
+    const body = (await status()).json();
+    expect(body.readiness.verifiedRun).toBe(false);
+    expect(body.status).not.toBe("ready");
+  });
+
+  it("checks each kernel against its own registered key when one operator has two kernels", async () => {
+    seedAllSlots("kernel-q5b-a", "cap-q5b-a");
+    seedKernel("kernel-q5b-b", "Second Kernel");
+    seedCapability("cap-q5b-b", "kernel-q5b-b", "fdm", { availability: { mode: "always" } });
+    const keyA = deviceKey();
+    const keyB = deviceKey();
+    keyA.register("kernel-q5b-a");
+    keyB.register("kernel-q5b-b");
+    seedRun("job-q5b-a", "kernel-q5b-a", "cap-q5b-a", keyB.sign(), {
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    seedRun("job-q5b-b", "kernel-q5b-b", "cap-q5b-b", keyA.sign(), {
+      at: "2026-01-02T00:00:00.000Z",
+    });
+    const body = (await status()).json();
+    expect(body.readiness.verifiedRun).toBe(false);
+  });
+
+  it("examines the newest ten bundles of a completed job and no more", async () => {
+    seedAllSlots("kernel-q5c", "cap-q5c");
+    const key = deviceKey();
+    key.register("kernel-q5c");
+    seedRun("job-q5c", "kernel-q5c", "cap-q5c", key.sign(), {
+      bundleId: "bundle-q5c-1",
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    const { db } = getStore();
+    const invalidSignature = deviceKey().sign();
+    for (let i = 2; i <= 11; i++) {
+      db.insert(evidenceBundles).values({
+        id: `bundle-q5c-${i}`,
+        jobId: "job-q5c",
+        stepId: "job-q5c-step",
+        kernelId: "kernel-q5c",
+        assuranceTier: 0,
+        bundleHash: BUNDLE_HASH,
+        kernelSignature: invalidSignature,
+        createdAt: `2026-01-${String(i).padStart(2, "0")}T00:00:00.000Z`,
+      }).run();
+    }
+    expect((await status()).json().readiness.verifiedRun).toBe(false);
+    db.delete(evidenceBundles).where(eq(evidenceBundles.id, "bundle-q5c-11")).run();
+    expect((await status()).json().readiness.verifiedRun).toBe(true);
+  });
+
+  it("examines the newest ten completed jobs of a kernel and no more", async () => {
+    seedAllSlots("kernel-q5d", "cap-q5d");
+    const key = deviceKey();
+    key.register("kernel-q5d");
+    const invalidSignature = deviceKey().sign();
+    for (let i = 1; i <= 11; i++) {
+      seedRun(`job-q5d-${i}`, "kernel-q5d", "cap-q5d", i === 1 ? key.sign() : invalidSignature, {
+        at: `2026-01-${String(i).padStart(2, "0")}T00:00:00.000Z`,
+      });
+    }
+    expect((await status()).json().readiness.verifiedRun).toBe(false);
+    const { db } = getStore();
+    db.delete(evidenceBundles).where(eq(evidenceBundles.jobId, "job-q5d-11")).run();
+    db.delete(jobs).where(eq(jobs.id, "job-q5d-11")).run();
+    expect((await status()).json().readiness.verifiedRun).toBe(true);
+  });
+
+  it("counts open offers once per capability type when capabilities share a type", async () => {
+    seedAllSlots("kernel-q5e", "cap-q5e-fdm-a");
+    seedCapability("cap-q5e-fdm-b", "kernel-q5e", "fdm", { availability: { mode: "always" } });
+    seedCapability("cap-q5e-cnc", "kernel-q5e", "cnc", { availability: { mode: "always" } });
+    const offers = initJobOffersStore();
+    const pricing = { amount: 10, currency: "USD", model: "fixed" as const };
+    for (const capabilityType of ["fdm", "fdm", "cnc"]) {
+      const created = await offers.create({ capabilityType, requirements: {}, pricing });
+      expect(created.ok).toBe(true);
+    }
+    const body = (await status()).json();
+    expect(body.readiness.openOffers).toBe(3);
+  });
+
   it("response is cacheable (15s)", async () => {
     const res = await status();
     expect(res.headers["cache-control"]).toBe("public, max-age=15");

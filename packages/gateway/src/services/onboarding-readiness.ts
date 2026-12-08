@@ -19,10 +19,12 @@
  * Registered devices are reported for information only: their labels are
  * self-declared, and the documented registration paths do not pass the device test.
  *
- * The setup test job (POST /api/setup/test-job) cannot satisfy (2) today: a
- * kernel with no registered device gets a self-attested bundle, and a kernel
- * with devices runs on the gateway's in-process KernelService, whose emitter
- * signs with the zero-address test key.
+ * The setup test job (POST /api/setup/test-job) requires a device on the kernel
+ * and refuses a kernel the gateway does not run. Production dispatch refuses
+ * the in-process test signer. A setup test job counts like any other run: only
+ * once completed, with evidence that verifies against the kernel's registered
+ * signing key. Self-attested setup rows come from older behavior and never
+ * count.
  *
  * Only classes, flags and counts leave this module; keys, signatures and job
  * ids never do.
@@ -228,7 +230,7 @@ export function readinessGaps(readiness: OnboardingReadiness): string[] {
     const setupNote =
       readiness.setupTestEvidence === "none"
         ? ""
-        : "; a setup test job does not count, because it self-attests or runs on the gateway with a test key";
+        : "; like any other run, a setup test job does not count until it has completed, with evidence that verifies against the kernel's registered signing key";
     gaps.push(
       `verified run — no completed job on this operator's kernels has evidence that verifies against the kernel's registered signing key: ${RUN_EVIDENCE_HINT[readiness.runEvidence]}${setupNote}`,
     );

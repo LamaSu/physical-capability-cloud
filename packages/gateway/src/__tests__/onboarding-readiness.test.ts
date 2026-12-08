@@ -373,6 +373,23 @@ describe("readinessGaps", () => {
     expect(gaps[0]).toContain("a setup test job does not count");
   });
 
+  it("states the setup test criterion without inventing why the setup test failed", () => {
+    for (const setupTestEvidence of ["verified", "invalid", "unverifiable"] as const) {
+      const gaps = readinessGaps({
+        ...ready,
+        verifiedRun: false,
+        runEvidence: "none",
+        setupTestEvidence,
+      });
+      expect(gaps).toHaveLength(1);
+      expect(gaps[0]).toContain(
+        "like any other run, a setup test job does not count until it has completed, with evidence that verifies against the kernel's registered signing key",
+      );
+      expect(gaps[0]).not.toContain("self-attest");
+      expect(gaps[0]).not.toContain("test key");
+    }
+  });
+
   it("does not mention the setup test when none ran", () => {
     const [gap] = readinessGaps({ ...ready, verifiedRun: false, runEvidence: "none" });
     expect(gap).toContain("no completed job has evidence yet");
