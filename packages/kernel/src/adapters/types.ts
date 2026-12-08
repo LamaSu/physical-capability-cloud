@@ -40,7 +40,7 @@ export type MachineStatus = "idle" | "busy" | "error" | "offline" | "maintenance
 /**
  * A command to send to a machine. prepare { jobId, inputHash, inputData } only stages and
  * validates input: no motion, heat, dispense, or device-state change beyond
- * staging. Anything that actuates belongs to start, whose payload is { jobId }.
+ * staging. Anything that actuates belongs to start, whose payload is { jobId, inputHash }.
  * inputData is always a fresh Uint8Array of the exact bytes the kernel hashed
  * (a string's UTF-8 bytes). The adapter must stage exactly those bytes.
  * A hash-only prepare is refused until a verified resolve-by-hash exists.

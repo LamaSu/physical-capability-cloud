@@ -84,7 +84,7 @@
       "file": "06-verify.md",
       "goal": "The emergency stop reads correctly and the device stops on its own command. The test job waits for a queue-only submission and is reported blocked.",
       "doneWhen": [
-        "the stop read STOPPED during the drill, then CLEAR from a stored policy, and the device stopped on its own command",
+        "the stored-stop check passed after the drill's stop, and the device stopped on its own command; the stop stays set, since only the gateway's admin can clear it",
         "no test job was submitted: the phase reports it blocked until the gateway offers a queue-only submission"
       ],
       "asksHuman": ["permission for one emergency-stop drill"],

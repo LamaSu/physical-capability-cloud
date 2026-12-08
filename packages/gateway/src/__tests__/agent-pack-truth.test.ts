@@ -14,10 +14,31 @@
  *   - `pip install pcc-node` resolves to nothing while 0.1.0 is yanked, and
  *     without the crypto extra a node cannot sign evidence at all.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+
+const { registeredRoutes } = vi.hoisted(() => ({
+  registeredRoutes: new WeakMap<object, Array<{ method: string; path: string }>>(),
+}));
+
+vi.mock("fastify", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fastify")>();
+  const factory = actual.default as unknown as (...args: unknown[]) => import("fastify").FastifyInstance;
+  const wrapped = (...args: unknown[]) => {
+    const instance = factory(...args);
+    const routes: Array<{ method: string; path: string }> = [];
+    registeredRoutes.set(instance, routes);
+    instance.addHook("onRoute", (route) => {
+      for (const method of Array.isArray(route.method) ? route.method : [route.method]) {
+        routes.push({ method: method.toUpperCase(), path: route.url });
+      }
+    });
+    return instance;
+  };
+  return { ...actual, default: wrapped };
+});
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const PKG_PATH = join(REPO, "apps/dashboard/public/agent-package.json");
@@ -110,7 +131,11 @@ describe("the agent pack tells agents only true things", () => {
   // evidence or register a signing key: log_capture.py and register.py fail closed,
   // so a plain install can never reach a verified run.
   it("installs a pcc-node that exists and can sign: pcc-node[crypto] at a commit pinned in full", () => {
-    for (const [file, text] of PACK) {
+    // These entry points also tell operators how to install the node.
+    const entryPoints = ["README.md", "AGENTS.md", "pcc.json"].map((file): [string, string] => [
+      file, readFileSync(join(REPO, file), "utf8"),
+    ]);
+    for (const [file, text] of [...PACK, ...entryPoints]) {
       for (const m of text.matchAll(INSTALL)) {
         // A commit pinned in full, with the crypto (or all) extra: never a bare install or a version.
         expect(m[0], file).toMatch(/pcc-node\[(?:[^\]]*,\s*)?(?:crypto|all)(?:\s*,[^\]]*)?\] @ git\+https:\/\/github\.com\/LamaSu\/physical-capability-cloud@[0-9a-f]{40}#subdirectory=packages\/pcc-node/);
@@ -164,7 +189,7 @@ describe("rehearsal R0: the pack matches the gateway it describes", () => {
     const shape = full.dtos.JobOffer.shape;
     expect(shape.claimedByKernelId).toBeDefined();
     expect(shape.claimedBy).toBeUndefined();
-    expect(shape.posterDid).toBeDefined();
+    expect(shape.posterDid).toBeUndefined();
     expect(shape.requireHeartbeat).toBeDefined();
   });
 
@@ -644,6 +669,53 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
     expect(res.statusCode).toBe(400);
   });
 
+  describe("every agent-pack tool matches a registered gateway method and path", () => {
+    const KNOWN_ROUTE_GAPS: Array<{ tool: string; method: string; path: string; reason: string }> = [
+      { tool: "get_operator_dashboard", method: "GET", path: "/api/operator",
+        reason: "no /api/operator route; operator subroutes start at routes/operator.ts:54" },
+      { tool: "list_evidence", method: "GET", path: "/api/evidence",
+        reason: "no /api/evidence route; GET /api/evidence/:jobId is registered at routes/settlement.ts:267" },
+      { tool: "pcc_dht_query", method: "POST", path: "/api/dht/query",
+        reason: "registered as GET at routes/dht-ws.ts:84" },
+    ];
+    const normalizePath = (path: string) => path.split("?")[0].replace(/\{([^}]+)\}/g, ":$1");
+    const pathShape = (path: string) => path.split("/").map((segment) => segment.startsWith(":") ? ":" : segment).join("/");
+    const key = (tool: string, method: string, path: string) => JSON.stringify([tool, method, path]);
+
+    it("reconciles every endpoint and rejects resolved or stale gap entries", () => {
+      const routes = registeredRoutes.get(app);
+      expect(routes, "the booted gateway's onRoute capture").toBeDefined();
+      expect(routes!.length, "the booted gateway registered routes").toBeGreaterThan(0);
+      const gaps = new Map(KNOWN_ROUTE_GAPS.map((gap) => [key(gap.tool, gap.method, gap.path), gap]));
+      const seenGaps = new Set<string>();
+      const failures: string[] = [];
+
+      for (const t of tools) {
+        const method = t.endpoint.method.toUpperCase();
+        const path = normalizePath(t.endpoint.path);
+        const methods = [...new Set(routes!.filter((route) => pathShape(route.path) === pathShape(path))
+          .map((route) => route.method))].sort();
+        const resolves = methods.includes(method);
+        const line = `${t.name} ${method} ${path} -> registered: ${methods.join(",") || "none"}`;
+        if (t.endpoint.path.startsWith("/api/oracle/")) {
+          if (resolves) failures.push(`${line} (oracle must remain unavailable)`);
+          continue;
+        }
+        const gapKey = key(t.name, method, path);
+        if (gaps.has(gapKey)) {
+          seenGaps.add(gapKey);
+          if (resolves) failures.push(`${line} (known gap now resolves)`);
+        } else if (!resolves) {
+          failures.push(line);
+        }
+      }
+      for (const [gapKey, gap] of gaps) {
+        if (!seenGaps.has(gapKey)) failures.push(`${gap.tool} ${gap.method} ${gap.path} -> gap entry has no matching tool endpoint`);
+      }
+      expect(failures, failures.join("\n")).toEqual([]);
+    });
+  });
+
   it("F5: the route claims hold in the running gateway, not just in its source text", async () => {
     const auth = { authorization: `Bearer ${posterKey}` };
     // N76: onboarding starts at POST /api/onboard/start.
@@ -682,5 +754,55 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
       payload: { kernelId: "kernel_create_probe", type: "lab.absorbance", name: "probe capability" } });
     expect(created.statusCode, created.body).toBeLessThan(300);
     expect(getRepos().capabilities.findByKernel("kernel_create_probe").length).toBeGreaterThan(0);
+  });
+});
+
+describe("idempotencyKey is a random token made once per order, never the user's email, name, phone or address", () => {
+  const R = "a random token you create once per order (a UUID, for example) and reuse on every retry of that post. Never the user's email, name, phone or address.";
+  const flat = (t: string) => t.replace(/\s+/g, " ");
+  const full = pkg as unknown as {
+    system_prompt: string;
+    dtos: { RequirementsByCategory: { common_optional_fields: { idempotencyKey: string } } };
+  };
+  const keyWindows = (text: string) => text.split(/\\n|\n/)
+    .filter((line) => line.includes("idempotencyKey"))
+    .map((line) => line.slice(line.indexOf("idempotencyKey")));
+
+  it("I1: the pack's prompt and requirements text and each skill copy carry the rule sentence", () => {
+    for (const [subject, text] of [
+      ["system_prompt", full.system_prompt],
+      ["dtos.RequirementsByCategory.common_optional_fields.idempotencyKey", full.dtos.RequirementsByCategory.common_optional_fields.idempotencyKey],
+    ]) {
+      expect(flat(text), `${PACK[0][0]}: ${subject}`).toContain(flat(R));
+    }
+    for (const [file, text] of PACK.filter(([file]) => SKILLS.includes(file))) {
+      expect(flat(text), `${file}: skill text`).toContain(flat(R));
+    }
+  });
+
+  it("I2: no idempotencyKey text holds an email, name, phone, address or street placeholder, or an @", () => {
+    for (const [file, text] of PACK) {
+      for (const window of keyWindows(text)) {
+        expect(window, file).not.toMatch(/\{[^{}\s]*(?:mail|name|phone|address|addr|street|customer|user|zip|postcode|postal|tel|mobile|city)[^{}\s]*\}/i);
+        expect(window, file).not.toContain("@");
+      }
+    }
+  });
+
+  it("I3: no idempotencyKey text holds the pizza walkthrough's street words", () => {
+    for (const [file, text] of PACK) {
+      for (const window of keyWindows(text)) {
+        expect(window, file).not.toContain("728");
+        expect(window, file).not.toMatch(/geary/i);
+      }
+    }
+  });
+
+  it("I4: every example idempotencyKey value is a per-order {uuid} token", () => {
+    for (const [file, text] of PACK) {
+      const values = Array.from(text.matchAll(/idempotencyKey(?:\\?["'`])?\s*[:=]\s*\\?(["'`])([^"'`\s\\]+)\\?\1/g), (match) => match[2]);
+      expect(values.length, file).toBeGreaterThan(0);
+      for (const value of values) expect(value, file).toContain("{uuid}");
+    }
   });
 });

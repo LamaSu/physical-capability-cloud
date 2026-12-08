@@ -12,7 +12,10 @@
  *   POST /handoff          — Initiate custody handoff
  */
 
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createRunGate, CERTIFIED_COMMANDS } from "./safety/run-gate.js";
+import { initSafetyGateway } from "./safety/gateway.js";
 import cors from "@fastify/cors";
 import type { Capability, CapabilitySlot, KernelJob, CustodyEvent, EvidenceBundle } from "@pcc/spec";
 import { ids } from "@pcc/spec";
@@ -24,7 +27,19 @@ import { createAdaptersFromConfig } from "./adapter-factory.js";
 const PORT = parseInt(process.env.PORT ?? "3100", 10);
 
 // ---- Server ----
+export function kernelListenHost(env: NodeJS.ProcessEnv): string {
+  return typeof env.KERNEL_HOST === "string" && env.KERNEL_HOST.length > 0 ? env.KERNEL_HOST : "127.0.0.1";
+}
 async function buildServer() {
+  const token = process.env.KERNEL_TOKEN;
+  const authorized = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    const header = request.headers.authorization;
+    if (token && typeof header === "string" && header.startsWith("Bearer ")
+        && timingSafeEqual(createHash("sha256").update(header.slice(7)).digest(), createHash("sha256").update(token).digest())) return true;
+    reply.code(401).send({ error: "unauthorized" });
+    return false;
+  };
+  const gate = createRunGate({ safety: initSafetyGateway(), stop: () => "unavailable", certified: CERTIFIED_COMMANDS });
   // ---- Load kernel configuration (env → file → mock defaults) ----
   const kernelConfig = loadKernelConfig();
   const KERNEL_ID = kernelConfig.kernelId;
@@ -139,6 +154,7 @@ async function buildServer() {
   app.post<{ Body: { capabilityId: string; jobId: string; stepId: string; cwmId: string; gcodeHash: string; assuranceTier: number } }>(
     "/execute",
     async (request, reply) => {
+      if (!authorized(request, reply)) return;
       if (refusesTestSigner(evidenceEmitter)) return reply.code(503).send({ error: "kernel_signer_required", message: "This kernel server has no signing key, so in production it runs no job." });
       const { capabilityId, jobId, stepId, cwmId, gcodeHash, assuranceTier } = request.body;
 
@@ -161,32 +177,38 @@ async function buildServer() {
       };
       jobs.set(jobId, job);
 
-      // Run job asynchronously
+      // Wait for the run result before replying.
       const runner = new JobRunner(
         fdm,
         powerMonitor ? [powerMonitor] : [],
         camera,
         evidenceEmitter,
+        { gate },
       );
       job.status = "executing";
       job.startedAt = new Date().toISOString();
 
-      runner.run({
-        jobId,
-        stepId,
-        gcodeHash: gcodeHash as any,
-        assuranceTier: assuranceTier as any,
-      }).then((result) => {
+      try {
+        const result = await runner.run({
+          jobId,
+          stepId,
+          gcodeHash: gcodeHash as any,
+          assuranceTier: assuranceTier as any,
+        });
         if (!result.success) {
           job.status = "failed";
           console.error(`Job ${jobId} failed: ${result.error}`);
         }
-      }).catch((err) => {
+        if (result.refused) {
+          job.status = "failed";
+          return reply.code(409).send({ jobId, status: "refused", reason: result.refused.reason });
+        }
+        return { jobId, status: result.success ? "completed" : "failed" };
+      } catch (err) {
         job.status = "failed";
         console.error(`Job ${jobId} error:`, err);
-      });
-
-      return { jobId, status: "executing" };
+        return { jobId, status: "failed" };
+      }
     },
   );
 
@@ -204,7 +226,8 @@ async function buildServer() {
 
   app.post<{ Body: { jobId: string; courierService: string; externalDeliveryId: string } }>(
     "/handoff",
-    async (request) => {
+    async (request, reply) => {
+      if (!authorized(request, reply)) return;
       const { jobId, courierService, externalDeliveryId } = request.body;
       const job = jobs.get(jobId);
       if (!job) return { error: "Job not found" };
@@ -237,7 +260,7 @@ import { fileURLToPath } from "node:url";
 const isMain = process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
   buildServer().then((app) => {
-    app.listen({ port: PORT, host: "0.0.0.0" }).then(() => {
+    app.listen({ port: PORT, host: kernelListenHost(process.env) }).then(() => {
       console.log(`Shop Kernel listening on port ${PORT}`);
     });
   }).catch((err) => { console.error(err); process.exitCode = 1; });

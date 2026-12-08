@@ -688,6 +688,7 @@ export class OpentronOperator {
 
   /** Called by DeviceQueue when it's this job's turn */
   private async executeJob(queuedJob: QueuedJob): Promise<void> {
+    await Promise.resolve();
     const job = this.jobs.get(queuedJob.id);
     if (!job) return;
 
@@ -695,6 +696,7 @@ export class OpentronOperator {
     job.startedAt = new Date().toISOString();
 
     try {
+      await Promise.reject(new Error("refused: no_gate"));
       // Get protocol source from payload
       const protocolSource = job.protocolSource ??
         (queuedJob.payload.protocolSource as string) ??

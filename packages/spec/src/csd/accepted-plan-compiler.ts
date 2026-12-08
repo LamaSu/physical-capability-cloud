@@ -71,6 +71,7 @@ import {
 import type { Address } from "../types/common.js";
 import { CANONICAL_PLAN_SCHEMA, planHashOf, type CanonicalPlan, type PlanHash } from "./canonical-plan.js";
 import { EMPTY_PLAN_JSON, copyPlanJson, type PlanJsonObject } from "./plan-json.js";
+import { OPERATOR_BOND_TABLE, compileOperatorBonds, type OperatorBondTerms, type OperatorBondViolation } from "./operator-bonds.js";
 
 // ── Frozen V-next ABI limits (escrow's VNEXT_SETTLEMENT_ABI.md §2, §5) ─────────────────────────
 export const MAX_UNITS_PER_JOB = 16;
@@ -239,9 +240,11 @@ export interface CompiledAcceptedPlan {
   rightsTermsHash: `0x${string}` | null;
   jobs: CompiledJob[];
   nodeToUnit: NodeUnitBinding[];
+  bonds?: OperatorBondTerms;
 }
 
 export type CompileViolation =
+  | OperatorBondViolation
   | { code: "invalid-plan-field"; field: string }
   | { code: "empty-plan" }
   | { code: "invalid-node-id"; nodeId: string }
@@ -271,6 +274,7 @@ export type CompileViolation =
   | { code: "currency-mismatch" }
   | { code: "obligation-exceeds-reservation"; obligation: string; reservation: string }
   | { code: "too-many-units-for-operator"; operator: string; count: number }
+  | { code: "multiple-payout-addresses-for-operator"; operator: string; nodeIds: string[] }
   | { code: "payout-sum-mismatch"; nodeId: string; sum: string; net: string }
   | { code: "commitment-refused"; reason: string }
   | { code: "economics-refused"; reason: string }
@@ -766,6 +770,9 @@ export function compileAcceptedPlan(untrusted: AcceptedPlanInput, deps: CompileD
   }
   for (const [op, ids] of byOperator) {
     if (ids.length > MAX_UNITS_PER_JOB) v.push({ code: "too-many-units-for-operator", operator: op, count: ids.length });
+    if (new Set(ids.map((id) => byId.get(id)!.payoutAddress.toLowerCase())).size > 1) {
+      v.push({ code: "multiple-payout-addresses-for-operator", operator: op, nodeIds: ids });
+    }
   }
 
   if (v.length > 0 || order === null || !r || currencyDecimals === undefined) {
@@ -886,6 +893,8 @@ export function compileAcceptedPlan(untrusted: AcceptedPlanInput, deps: CompileD
     jobs.push({ jobId, operator: first.operator, payer: input.payer, units, nodeIds: [...ids] });
   }
 
+  const bondResult = compileOperatorBonds({ order, edges, jobs, nodeToUnit }, OPERATOR_BOND_TABLE);
+  if (!bondResult.ok) return { ok: false, violations: sortViolations(bondResult.violations) };
   const unsealed = {
     planId: input.planId,
     requestId: input.requestId,
@@ -900,6 +909,7 @@ export function compileAcceptedPlan(untrusted: AcceptedPlanInput, deps: CompileD
     rightsTermsHash,
     jobs,
     nodeToUnit,
+    ...(bondResult.bonds ? { bonds: bondResult.bonds } : {}),
   };
   return { ok: true, plan: { ...unsealed, acceptedDealDigest: acceptedDealDigest(unsealed) } };
 }
@@ -1173,6 +1183,17 @@ export function acceptedDealPreimage(plan: Omit<CompiledAcceptedPlan, "acceptedD
     agreementHash: lc(plan.agreementHash),
     economicTermsHash: lc(plan.economicTermsHash),
     rightsTermsHash: lc(plan.rightsTermsHash),
+    ...(plan.bonds ? { bonds: {
+      fundingOrder: plan.bonds.fundingOrder,
+      entries: plan.bonds.entries.map((b) => ({
+        nodeId: b.nodeId,
+        jobId: b.jobId,
+        operator: lc(b.operator),
+        kind: b.kind,
+        amountBaseUnits: b.amountBaseUnits.toString(),
+        covered: b.covered,
+      })),
+    } } : {}),
     jobs: plan.jobs.map((j) => ({
       jobId: j.jobId,
       operator: lc(j.operator),

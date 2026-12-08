@@ -104,6 +104,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+const HASH = `sha256:${"ab".repeat(32)}`;
+
 const DISPATCH_KERNEL = "kernel-ks-n104";
 
 function seedDispatchKernel() {
@@ -158,7 +160,7 @@ describe.each(["Sentry span", "Sentry fallback"])("N267 signer dispatch — %s",
     environment(nodeEnv);
     const svc = dispatchService();
     const run = vi.spyOn(JobRunner.prototype, "run").mockResolvedValue({ success: true, durationMs: 0 });
-    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k3", kernelId: DISPATCH_KERNEL, stepId: "s" }))
+    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k3", gcodeHash: HASH, kernelId: DISPATCH_KERNEL, stepId: "s" }))
       .resolves.toMatchObject({ status: "accepted" });
     expect(run).toHaveBeenCalledOnce();
     expect(svc.usesTestSigner).toBe(true);
@@ -178,7 +180,7 @@ describe.each(["Sentry span", "Sentry fallback"])("N267 signer dispatch — %s",
     const svc = dispatchService();
     vi.spyOn(EvidenceEmitter.prototype, "isTestSigner").mockReturnValue(false);
     const run = vi.spyOn(JobRunner.prototype, "run").mockResolvedValue({ success: true, durationMs: 0 });
-    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k6", kernelId: DISPATCH_KERNEL, stepId: "s" }))
+    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k6", gcodeHash: HASH, kernelId: DISPATCH_KERNEL, stepId: "s" }))
       .resolves.toMatchObject({ status: "accepted" });
     expect(run).toHaveBeenCalledOnce();
     expect(svc.usesTestSigner).toBe(false);
@@ -193,7 +195,7 @@ describe.each(["Sentry span", "Sentry fallback"])("N267 signer dispatch — %s",
       signer.mockReturnValue(true);
       return { allowed: true, executed: false };
     });
-    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k7", kernelId: DISPATCH_KERNEL, stepId: "s" }))
+    await expect(svc.submitJob({ localRunAuthority: "decide", jobId: "k7", gcodeHash: HASH, kernelId: DISPATCH_KERNEL, stepId: "s" }))
       .resolves.toEqual({ jobId: "k7", deviceId: null, status: "queued", reason: "no_kernel_signer" });
     expect(validate).toHaveBeenCalledOnce();
     expect(run).not.toHaveBeenCalled();
@@ -265,6 +267,7 @@ describe("N267 dispatch decision table", () => {
       "routes/setup.ts 5 svc.usesTestSigner",
       "routes/setup.ts 5 svc.usesTestSigner",
       "server.ts 5 kernelService.usesTestSigner",
+      "services/kernel-service.ts 5 this.usesTestSigner",
       "services/kernel-service.ts 5 this.usesTestSigner",
       "services/kernel-service.ts 5 this.usesTestSigner",
       "services/local-job-dispatch.ts 3 -",

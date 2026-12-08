@@ -8,6 +8,7 @@ export * from "./registry-contract-adapter.js";
 export * from "./composition-commitment.js";
 export * from "./composition-commitment-adapter.js";
 export * from "./accepted-plan-compiler.js";
+export * from "./operator-bonds.js";
 // N25: the per-node execution contract (canonicalPlan + planHash) the accepted deal seals, and the
 // bounded plain-JSON rules for a node's execution inputs and constraints.
 export * from "./canonical-plan.js";

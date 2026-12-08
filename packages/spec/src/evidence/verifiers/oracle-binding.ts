@@ -252,7 +252,7 @@ function fail(detail: string[]): PrimitiveVerifyResult {
  * evaluator's (evidence levels, contradictions, admission).
  */
 export function makeExecutionLogVerifier(deps: ExecutionLogVerifierDeps): PrimitiveVerifier {
-  const minEntries = deps.minEntries ?? 1;
+  const minEntries = (Object.hasOwn(deps, "minEntries") ? deps.minEntries : undefined) ?? 1;
   if (!Number.isInteger(minEntries) || minEntries < 1) {
     throw new TypeError(`makeExecutionLogVerifier: minEntries must be an integer >= 1 (got ${String(minEntries)})`);
   }

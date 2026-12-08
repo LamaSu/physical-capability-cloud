@@ -2,6 +2,9 @@ import React from "react";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { scopeErrorMessage } from "../lib/scope-notice.js";
 
+const CUSTODY_NOTICE = "PCC's Coinbase CDP account holds this wallet's key, not you.";
+const SCOPED_KEYS_UNAVAILABLE = "Scoped agent keys are not available.";
+
 /**
  * CdpFundedKeyOnramp — zero-friction PCC onboarding.
  *
@@ -33,17 +36,27 @@ interface Permission {
   revoked: boolean;
 }
 
+class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function api(path: string, method: string, body?: unknown): Promise<any> {
   const res = await authorizedFetch(path, {
     method,
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) throw new Error((await scopeErrorMessage(res, path, method)) ?? `${method} ${path} → ${res.status}`);
+  if (!res.ok) throw new ApiError((await scopeErrorMessage(res, path, method)) ?? `${method} ${path} → ${res.status}`, res.status);
   return res.json();
 }
 
 const BTN = "px-4 py-2 rounded-lg text-sm font-medium transition-all disabled:opacity-40";
+const MOCK_CARD_NOTICE = "Card funding is not available for a mock wallet.";
 const INPUT =
   "w-full bg-white/[0.03] border border-white/[0.08] rounded-lg px-3 py-2 text-sm text-white/90 outline-none focus:border-teal-400/40";
 
@@ -59,6 +72,7 @@ export function CdpFundedKeyOnramp() {
   const [periodHrs, setPeriodHrs] = React.useState("24");
   const [issuing, setIssuing] = React.useState(false);
   const [perm, setPerm] = React.useState<Permission | null>(null);
+  const [scopedKeysGone, setScopedKeysGone] = React.useState(false);
 
   async function createWallet() {
     setCreating(true);
@@ -89,7 +103,7 @@ export function CdpFundedKeyOnramp() {
   }
 
   async function issue() {
-    if (!wallet) return;
+    if (!wallet || scopedKeysGone) return;
     setIssuing(true);
     setErr(null);
     try {
@@ -102,7 +116,11 @@ export function CdpFundedKeyOnramp() {
         }),
       );
     } catch (e) {
-      setErr((e as Error).message);
+      if (e instanceof ApiError && e.status === 410) {
+        setScopedKeysGone(true);
+      } else {
+        setErr((e as Error).message);
+      }
     } finally {
       setIssuing(false);
     }
@@ -156,6 +174,7 @@ export function CdpFundedKeyOnramp() {
                   </span>
                 )}
               </div>
+              {!wallet.mock && <div className="text-[11px] text-white/50">{CUSTODY_NOTICE}</div>}
               <div className="text-[11px] text-emerald-400/70">
                 ✓ Usable on PCC now · {wallet.network} · gasless
               </div>
@@ -169,7 +188,9 @@ export function CdpFundedKeyOnramp() {
             <div className="text-[11px] uppercase tracking-wide text-white/30">
               Step 2 · Add funds (optional — only to spend)
             </div>
-            {!onrampUrl ? (
+            {wallet.mock ? (
+              <div>{MOCK_CARD_NOTICE}</div>
+            ) : !onrampUrl ? (
               <button
                 onClick={fund}
                 disabled={funding}
@@ -196,7 +217,9 @@ export function CdpFundedKeyOnramp() {
             <div className="text-[11px] uppercase tracking-wide text-white/30">
               Step 3 · Issue a scoped agent key (optional)
             </div>
-            {!perm ? (
+            {scopedKeysGone ? (
+              <div className="text-[11px] text-white/50">{SCOPED_KEYS_UNAVAILABLE}</div>
+            ) : !perm ? (
               <div className="space-y-2">
                 <input
                   className={INPUT}

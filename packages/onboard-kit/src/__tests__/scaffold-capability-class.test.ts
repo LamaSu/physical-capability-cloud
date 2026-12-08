@@ -490,7 +490,8 @@ describe("capability-class scaffolding", () => {
   it("M3: guide shows KernelAgent's shipped call and prepare-path follow-up", () => {
     const guide = readFileSync(new URL("../../AGENT_INSTRUCTIONS.md", import.meta.url), "utf8");
     const lifecycle = guide.match(/^### 7\.1\b[\s\S]*?(?=^### 7\.2\b)/m)?.[0];
-    expect(lifecycle).toContain('gcodeHash: `sha256_mock_${job.jobId.slice(0, 8)}` as any');
+    expect(lifecycle).toContain('gcodeHash: job.gcodeHash,');
+    expect(lifecycle).toContain('grant: job.grant,');
     expect(lifecycle).toContain('assuranceTier: 1');
     expect(lifecycle).toContain("KernelAgent does not yet pass inputHash, inputData or tierLadder, so a prepare-path adapter's jobs are refused under it; run prepare-path jobs through JobRunner directly (§3.2) until that follow-up lands.");
     const legacy = guide.match(/^### 2\.4\b[\s\S]*?(?=^## Step 3\b)/m)?.[0];

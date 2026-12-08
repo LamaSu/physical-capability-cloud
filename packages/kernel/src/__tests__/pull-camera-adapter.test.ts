@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * Tests for PullCameraAdapter (LO-SE-1): the kernel acquires every camera
  * frame itself, from the configured device, for a named job. A camera event
@@ -583,7 +584,7 @@ describe("JobRunner — camera call sites (tier >= 2)", () => {
     const emitter = new EvidenceEmitter(KERNEL_ID);
     const machine = makeMinimalMachine();
     const camera = makeArgRecordingCamera();
-    const runner = new JobRunner(machine, [], camera, emitter);
+    const runner = new JobRunner(machine, [], camera, emitter, { gate: testGate() });
     const jobId = "job-camera-args-001";
 
     await runner.run({
@@ -591,7 +592,7 @@ describe("JobRunner — camera call sites (tier >= 2)", () => {
       stepId: "step-1",
       gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
       assuranceTier: 2,
-    });
+     grant: testGrant(machine, jobId, "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
 
     expect(camera.captureCalls).toEqual([{ jobId }]);
     expect(camera.inspectCalls).toEqual([[undefined, { jobId }]]);

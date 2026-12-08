@@ -6,6 +6,7 @@
  * signed evidence bundle.
  */
 
+import { isRunGate, type RunGate, type RunGrant, type RunRefusalReason } from "./safety/run-gate.js";
 import { createHash } from "node:crypto";
 import { computeTierLadderDigest, TierLadderError, type AssuranceTier, type EvidenceEvent, type SHA256, type TierLadderV1 } from "@pcc/spec";
 import type { MachineAdapter, SensorAdapter, CameraAdapter } from "./adapters/types.js";
@@ -23,6 +24,7 @@ export type OnPhaseCallback = (
 ) => void;
 
 export interface JobConfig {
+  grant?: RunGrant;
   jobId: string;
   stepId: string;
   /** Exact input bytes' SHA-256: sha256: followed by 64 lowercase hex digits. Give exactly one hash. */
@@ -46,6 +48,7 @@ export interface JobConfig {
 }
 
 export interface JobResult {
+  refused?: { reason: RunRefusalReason };
   success: boolean;
   bundleId?: string;
   bundleHash?: string;
@@ -64,6 +67,7 @@ export interface JobResult {
 }
 
 export interface JobRunnerOptions {
+  gate: RunGate;
   /**
    * How long a run waits, once it stops accepting evidence, for the events it accepted
    * to be recorded. Past that it fails: an addEvent may never settle. Default 30 s.
@@ -90,62 +94,64 @@ export class JobRunner {
     sensors: SensorAdapter[],
     camera: CameraAdapter | null,
     evidenceEmitter: EvidenceEmitter,
-    options?: JobRunnerOptions,
+    private options: JobRunnerOptions,
   ) {
     this.machine = machine;
     this.sensors = sensors;
     this.camera = camera;
     this.evidenceEmitter = evidenceEmitter;
-    this.evidenceSettleTimeoutMs = options?.evidenceSettleTimeoutMs ?? 30_000;
-    this.evidenceQuiesceTimeoutMs = options?.evidenceQuiesceTimeoutMs ?? 15_000;
+    this.evidenceSettleTimeoutMs = this.options?.evidenceSettleTimeoutMs ?? 30_000;
+    this.evidenceQuiesceTimeoutMs = this.options?.evidenceQuiesceTimeoutMs ?? 15_000;
   }
 
   async run(config: JobConfig): Promise<JobResult> {
     const startTime = Date.now();
     const { jobId, stepId, inputHash, gcodeHash: legacyGcodeHash, inputData, gcodeData, tierLadder, assuranceTier, onPhase } = config;
-    const refuse = (error: string): JobResult => ({ success: false, error, durationMs: Date.now() - startTime });
+    const refuse = (error: string, reason?: RunRefusalReason): JobResult => ({ success: false, error, ...(reason ? { refused: { reason } } : {}), durationMs: Date.now() - startTime });
+    if (!isRunGate(this.options?.gate)) return refuse("refused: no_gate", "no_gate");
+    const gate = this.options.gate;
     // Refuse the test-only signer before any session, step, device command or phase callback.
-    if (refusesTestSigner(this.evidenceEmitter)) return refuse(KERNEL_SIGNER_REQUIRED_MESSAGE);
+    if (refusesTestSigner(this.evidenceEmitter)) return refuse(KERNEL_SIGNER_REQUIRED_MESSAGE, "kernel_signer_required");
 
     // Synchronous preflight: no session, step registration, command or phase callback.
     if ((inputHash !== undefined) === (legacyGcodeHash !== undefined)) {
-      return refuse("give exactly one of inputHash and gcodeHash");
+      return refuse("give exactly one of inputHash and gcodeHash", "hash_fields");
     }
     const gcodeHash = inputHash !== undefined ? inputHash : legacyGcodeHash!;
     if (inputData !== undefined && gcodeData !== undefined) {
-      return refuse("give at most one of inputData and gcodeData");
+      return refuse("give at most one of inputData and gcodeData", "data_fields");
     }
     const data = inputData !== undefined ? inputData : gcodeData;
     const accepts = this.machine.accepts;
     let prepare = false;
     if (accepts !== undefined) {
       if (!Array.isArray(accepts) || !accepts.every((type) => typeof type === "string")) {
-        return refuse("accepts must be a list of command types");
+        return refuse("accepts must be a list of command types", "accepts_malformed");
       }
       if (accepts.includes("prepare")) prepare = true;
-      else if (!accepts.includes("load_gcode")) return refuse("accepts neither prepare nor load_gcode");
-      if (!accepts.includes("start")) return refuse("adapter does not accept start");
+      else if (!accepts.includes("load_gcode")) return refuse("accepts neither prepare nor load_gcode", "accepts_no_input");
+      if (!accepts.includes("start")) return refuse("adapter does not accept start", "accepts_no_start");
     }
     if (prepare && (typeof gcodeHash !== "string" || !/^sha256:[0-9a-f]{64}$/.test(gcodeHash))) {
-      return refuse("inputHash must be sha256: followed by 64 lowercase hex digits");
+      return refuse("inputHash must be sha256: followed by 64 lowercase hex digits", "bad_hash");
     }
-    if (prepare && data === undefined) return refuse("the prepare path needs input data");
+    if (prepare && data === undefined) return refuse("the prepare path needs input data", "input_missing");
     let inputBytes: Uint8Array | undefined;
     if (data !== undefined) {
       if (typeof data !== "string" && !(data instanceof Uint8Array)) {
-        return refuse("input data must be a string or bytes");
+        return refuse("input data must be a string or bytes", "input_type");
       }
       if (typeof data === "string" && Buffer.from(data, "utf8").toString("utf8") !== data) {
-        return refuse("input data is not well-formed text");
+        return refuse("input data is not well-formed text", "input_text");
       }
       // Keep the hashed bytes private, including when the caller uses SharedArrayBuffer.
       try {
         inputBytes = typeof data === "string" ? new Uint8Array(Buffer.from(data, "utf8")) : new Uint8Array(data);
       } catch {
-        return refuse("input data must be a string or bytes");
+        return refuse("input data must be a string or bytes", "input_unreadable");
       }
       const computed = `sha256:${createHash("sha256").update(inputBytes).digest("hex")}`;
-      if (computed !== gcodeHash) return refuse("input data does not match its hash");
+      if (computed !== gcodeHash) return refuse("input data does not match its hash", "input_mismatch");
     }
     let requirements: TierLadderV1["tiers"] | undefined;
     if (tierLadder !== undefined) {
@@ -154,14 +160,18 @@ export class JobRunner {
         requirements = structuredClone(tierLadder.tiers);
       } catch (err) {
         const code = err instanceof TierLadderError ? err.code : "malformed-ladder";
-        return refuse(`tier ladder is malformed: ${code}`);
+        return refuse(`tier ladder is malformed: ${code}`, "ladder_malformed");
       }
       if (!requirements.some((entry) => entry.tier === assuranceTier)) {
-        return refuse(`tier ladder has no tier ${assuranceTier}`);
+        return refuse(`tier ladder has no tier ${assuranceTier}`, "ladder_no_tier");
       }
     } else if (prepare) {
-      return refuse("the prepare path needs a tier ladder");
+      return refuse("the prepare path needs a tier ladder", "ladder_missing");
     }
+
+    const planned = gate.plan(this.machine, { jobId, inputHash: gcodeHash, types: [prepare ? "prepare" : "load_gcode", "start"] }, config.grant);
+    if (!planned.ok) return refuse(`refused: ${planned.reason}`, planned.reason);
+    const run = planned.run;
 
     // addEvent hashes asynchronously before it stores an event, so each one is
     // recorded on one chain, in the order it was emitted, and the tier check and the
@@ -289,19 +299,20 @@ export class JobRunner {
           if (prepare) {
             const prepareResult = await Sentry.startSpan(
               { name: "job.prepare", op: "job.phase", attributes: { "job.id": jobId } },
-              async () => this.machine.execute({
+              async () => gate.send(this.machine, {
                 type: "prepare",
                 payload: {
                   jobId,
                   inputHash: gcodeHash,
                   inputData: new Uint8Array(inputBytes!),
                 },
-              }),
+              }, run),
             );
             // Read the ack once. Only validated local values reach the kernel proof.
-            const success = prepareResult.success;
-            const message = prepareResult.message;
-            const data = prepareResult.data;
+            if (!prepareResult.ok) return refuse(`refused: ${prepareResult.reason}`, prepareResult.reason);
+            const success = prepareResult.result.success;
+            const message = prepareResult.result.message;
+            const data = prepareResult.result.data;
             const ack = data !== null && typeof data === "object" && !Array.isArray(data) ? data : undefined;
             const ackJobId = ack?.jobId;
             const ackInputHash = ack?.inputHash;
@@ -325,15 +336,16 @@ export class JobRunner {
           const loadResult = await Sentry.startSpan(
             { name: "job.load_gcode", op: "job.phase", attributes: { "job.id": jobId } },
             async () =>
-              this.machine.execute({
+              gate.send(this.machine, {
                 type: "load_gcode",
                 // The job's own id, so the device binds its evidence to this job and no other
                 // (astra pack 194: an adapter left to invent one signed another job's id).
                 payload: { gcodeHash, jobId },
-              }),
+              }, run),
           );
-          if (!loadResult.success) {
-            return { success: false, error: `Failed to load G-code: ${loadResult.message}`, durationMs: Date.now() - startTime };
+          if (!loadResult.ok) return refuse(`refused: ${loadResult.reason}`, loadResult.reason);
+          if (!loadResult.result.success) {
+            return { success: false, error: `Failed to load G-code: ${loadResult.result.message}`, durationMs: Date.now() - startTime };
           }
           if (adapterMethodLoaded.first !== null) return refuse("an adapter emitted method_loaded");
           }
@@ -363,17 +375,24 @@ export class JobRunner {
           // 4. Start execution
           const startResult = await Sentry.startSpan(
             { name: "job.start_execution", op: "job.phase", attributes: { "job.id": jobId } },
-            async () => this.machine.execute({ type: "start", payload: { jobId } }),
+            async () => gate.send(this.machine, { type: "start", payload: { jobId, inputHash: gcodeHash } }, run),
           );
-          if (!startResult.success) {
-            return { success: false, error: `Failed to start: ${startResult.message}`, durationMs: Date.now() - startTime };
+          if (!startResult.ok) return refuse(`refused: ${startResult.reason}`, startResult.reason);
+          if (!startResult.result.success) {
+            return { success: false, error: `Failed to start: ${startResult.result.message}`, durationMs: Date.now() - startTime };
           }
 
           // 5. Wait for completion
-          await Sentry.startSpan(
-            { name: "job.wait_for_completion", op: "job.phase", attributes: { "job.id": jobId } },
-            async () => this.waitForCompletion(),
-          );
+          try {
+            await Sentry.startSpan(
+              { name: "job.wait_for_completion", op: "job.phase", attributes: { "job.id": jobId } },
+              async () => this.waitForCompletion(),
+            );
+            gate.complete(run, true);
+          } catch (error) {
+            gate.complete(run, false);
+            throw error;
+          }
 
           // 6. Stop sensors and collect summaries (Tier 1+)
           if (assuranceTier >= 1) {

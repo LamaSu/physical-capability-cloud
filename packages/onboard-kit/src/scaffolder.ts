@@ -847,6 +847,7 @@ function generateKernelEntryPoint(config: OnboardConfig): string {
  */
 
 import { EvidenceEmitter, JobRunner } from "@pcc/kernel";
+import { CERTIFIED_COMMANDS, createLocalStop, createRunGate, initSafetyGateway } from "@pcc/kernel";
 import { capabilities } from "./capabilities.js";
 ${adapterImports}
 
@@ -868,12 +869,16 @@ evidenceEmitter.onBundle((bundle) => {
 
 // ── Initialize job runner ─────────────────────────────────────────
 
+const runStop = createLocalStop();
+const runGate = createRunGate({ safety: initSafetyGateway(), stop: runStop.read, certified: CERTIFIED_COMMANDS });
+// Before each run, mint its grant with acceptRun({ jobId, machineId, inputHash, requester, ttlMs }), using the machine adapter's id and the run's program hash, and pass it to run as grant.
 ${jobGuidance}
 const jobRunner = new JobRunner(
   ${machineAdapter ? toCamelCase(machineAdapter.adapterId) : "null /* TODO: add machine adapter */"},
   [${sensorAdapters.map(a => toCamelCase(a.adapterId)).join(", ")}],
   ${cameraAdapter ? toCamelCase(cameraAdapter.adapterId) : "null"},
   evidenceEmitter,
+  { gate: runGate },
 );
 
 // ── Kernel ready ──────────────────────────────────────────────────
@@ -883,6 +888,7 @@ console.log(\`  Capabilities: \${capabilities.map(c => c.type).join(", ")}\`);
 console.log(\`  Mock mode: \${process.env.MOCK_MODE === "true"}\`);
 
 export { KERNEL_ID, capabilities, jobRunner, evidenceEmitter };
+export { runStop };
 `;
 }
 

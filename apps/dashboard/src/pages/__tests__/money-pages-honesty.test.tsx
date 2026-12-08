@@ -27,6 +27,7 @@ vi.mock("@pcc/ui", async (original) => ({
   ParticleBackground: () => null,
 }));
 
+import { parseProductHome } from "../../lib/product-home.js";
 import { DashboardPage } from "../DashboardPage.js";
 import { JobsPage } from "../JobsPage.js";
 import { EscrowPage } from "../EscrowPage.js";
@@ -57,7 +58,7 @@ const account = (changes: Record<string, unknown> = {}) => ({
   ok: true, as_of: "2026-09-24T12:00:00Z", identity, keys: { active: 3, wildcard_keys: 2 }, ...changes,
 });
 const held = (changes: Partial<ProductHomeEscrowHeld> = {}): ProductHomeEscrowHeld => ({
-  state: "read", byCurrency: [], releaseDecided: { byCurrency: [], bound: "at_most" },
+  state: "read", byCurrency: [], notMoney: [], releaseDecided: { byCurrency: [], bound: "at_most" },
   uncountedMilestones: 0, unclassifiedMilestones: 0, excludedSimulatedEscrows: 0,
   heldStatuses: HELD_MILESTONE_STATUSES, releaseDecidedStatuses: RELEASE_DECIDED_MILESTONE_STATUSES, heldEscrowStatuses: HELD_ESCROW_STATUSES,
   source: "gateway_escrow_record", confirmation: "record_only", ...changes,
@@ -636,7 +637,7 @@ describe("held escrow records", () => {
     const amounts = Array.from(heldTile().querySelectorAll('[data-amount="value"]')).map((node) => node.textContent);
     expect(amounts).toEqual(["$12.00USDC", "3.00ETH"]);
     expect(text()).not.toMatch(/Total Value Locked|Total Locked/);
-    expect(heldTile().textContent).toContain("From escrow records for every account; no chain read confirms it.");
+    expect(heldTile().textContent).toContain("From escrow records for every account, mainnet only; no chain read confirms it.");
   });
   it("shows None held only for a fully classified empty result", async () => {
     tileRoutes(held());
@@ -839,5 +840,55 @@ describe("money page details", () => {
     liveRoutes();
     expect(await renderPage(<RevenueDashboardPage />)).toContain("No jobs or escrows yet");
     expect(text()).not.toMatch(/Total Revenue|\$0\.00/);
+  });
+});
+
+describe("chain split on the home tile", () => {
+  it("D1 rejects missing notMoney, invalid classes and invalid counts", () => {
+    expect(parseProductHome(home())).not.toBeNull();
+    const missing = home();
+    delete (missing.escrowHeld as any).notMoney;
+    expect(parseProductHome(missing)).toBeNull();
+    for (const entry of [
+      { chainClass: "mainnet", escrows: 1, milestones: 1 },
+      { chainClass: "other", escrows: 1, milestones: 1 },
+      { chainClass: "testnet", escrows: -1, milestones: 1 },
+      { chainClass: "local", escrows: 1, milestones: 1.5 },
+      { chainClass: "unknown", escrows: "1", milestones: 1 },
+      { chainClass: "unknown", escrows: 1, milestones: null },
+    ]) expect(parseProductHome(home(held({ notMoney: [entry] as any })))).toBeNull();
+  });
+  it("D2 renders count-only lines in DTO order", async () => {
+    liveRoutes({ "/api/product/home": ok(home(held({ notMoney: [
+      { chainClass: "unknown", escrows: 7, milestones: 9 },
+      { chainClass: "testnet", escrows: 2, milestones: 3 },
+      { chainClass: "local", escrows: 4, milestones: 5 },
+    ] }))) });
+    await renderPage(<DashboardPage />);
+    const lines = Array.from(heldTile().querySelectorAll("p")).map((p) => p.textContent).filter((s) => s?.includes("milestone(s)):"));
+    expect(lines).toEqual([
+      "7 escrow(s) the records can't place on mainnet (9 milestone(s)): not counted.",
+      "2 escrow(s) on a test network (3 milestone(s)): not money, not counted.",
+      "4 escrow(s) on a local chain (5 milestone(s)): not money, not counted.",
+    ]);
+    for (const line of lines) expect(line).not.toMatch(/USDC|USD|\$|amount/i);
+  });
+  it("D3 shows None held for testnet and local but a dash for unknown", async () => {
+    liveRoutes({ "/api/product/home": ok(home(held({ notMoney: [
+      { chainClass: "testnet", escrows: 1, milestones: 1 },
+      { chainClass: "local", escrows: 1, milestones: 1 },
+    ] }))) });
+    const client = newClient();
+    await renderPage(<DashboardPage />, client);
+    expect(heldTile().textContent).toContain("None held");
+    liveRoutes({ "/api/product/home": ok(home(held({ notMoney: [{ chainClass: "unknown", escrows: 1, milestones: 1 }] }))) });
+    await refresh(client);
+    expect(heldTile().textContent).not.toContain("None held");
+    expect(heldTile().textContent).toContain("—");
+  });
+  it("D4 labels the mainnet scope and record-only confirmation", async () => {
+    liveRoutes();
+    await renderPage(<DashboardPage />);
+    expect(heldTile().textContent).toContain("From escrow records for every account, mainnet only; no chain read confirms it.");
   });
 });

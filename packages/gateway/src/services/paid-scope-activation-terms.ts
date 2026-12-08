@@ -140,6 +140,7 @@ export interface VNextScheduleTuple {
 export interface VNextDeploymentRecord extends VNextScheduleTuple {
   readonly chainId: number;
   readonly factory: `0x${string}`;
+  readonly bondVault?: `0x${string}`;
   readonly implementation: `0x${string}`;
   readonly usdc: `0x${string}`;
   readonly recordSha256: string;
@@ -219,6 +220,8 @@ function readVNextDeploymentRecord(packageRoot: string, network: string, require
     || (r.scheduleTestnetOnly && r.chainId !== 84532 && r.chainId !== 31337)) return recordRefused("R-b");
   if (requireTestnetOptIn && r.scheduleTestnetOnly && process.env.PCC_VNEXT_ALLOW_TESTNET_RECORD !== "1") return recordRefused("R-c");
   if (!hasCanonicalReadFields(r)) return recordRefused("R-d");
+  if (Object.hasOwn(r, "bondVault") && (typeof r.bondVault !== "string"
+    || !RECORD_ADDRESS_RE.test(r.bondVault) || /^0x0{40}$/i.test(r.bondVault))) return recordRefused("R-d");
   const schedule = scheduleTupleOf(r);
   if (schedule === null) return recordRefused("R-d");
   const chainId = r.chainId as number;
@@ -226,6 +229,7 @@ function readVNextDeploymentRecord(packageRoot: string, network: string, require
   return {
     chainId,
     factory: (r.factory as string).toLowerCase() as `0x${string}`,
+    ...(Object.hasOwn(r, "bondVault") ? { bondVault: (r.bondVault as string).toLowerCase() as `0x${string}` } : {}),
     implementation: (r.implementation as string).toLowerCase() as `0x${string}`,
     usdc: (r.usdc as string).toLowerCase() as `0x${string}`,
     ...schedule,

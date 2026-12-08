@@ -12,7 +12,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { jobSubmitRoutes } from "../routes/job-submit.js";
 import { kernelRoutes } from "../routes/kernels.js";
 import { jobRoutes } from "../routes/jobs.js";
-import { initStore, closeStore } from "../db.js";
+import { initStore, closeStore, getRepos } from "../db.js";
 import { initKernelService, resetKernelService } from "../services/kernel-service.js";
 import type { KernelConfig } from "@pcc/kernel";
 import { actAsJobParty } from "./helpers/job-read-party.js";
@@ -20,6 +20,8 @@ import { actAsJobParty } from "./helpers/job-read-party.js";
 // ---------------------------------------------------------------------------
 // Minimal mock KernelConfig — forces mock mode so no real hardware needed
 // ---------------------------------------------------------------------------
+
+const HASH = `sha256:${"ab".repeat(32)}`;
 
 const mockConfig: KernelConfig = {
   kernelId: "kernel-nyc",
@@ -97,6 +99,7 @@ describe("Job Submission API", () => {
         url: "/api/jobs/submit",
         payload: {
           stepId: "step-test-1",
+          gcodeHash: HASH,
           kernelId: "kernel-nyc",
         },
       });
@@ -115,6 +118,7 @@ describe("Job Submission API", () => {
         payload: {
           jobId: "job-explicit-id",
           stepId: "step-explicit",
+          gcodeHash: HASH,
           kernelId: "kernel-nyc",
         },
       });
@@ -124,7 +128,7 @@ describe("Job Submission API", () => {
       expect(body.status).toBe("accepted");
     });
 
-    it("accepts optional assuranceTier and gcodeHash", async () => {
+    it("accepts assuranceTier 1 with a sha256 program hash", async () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/jobs/submit",
@@ -132,12 +136,19 @@ describe("Job Submission API", () => {
           stepId: "step-tier1",
           kernelId: "kernel-nyc",
           assuranceTier: 1,
-          gcodeHash: "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+          gcodeHash: HASH,
         },
       });
       expect(res.statusCode).toBe(200);
       const body = res.json();
       expect(body.status).toBe("accepted");
+    });
+
+    it("refuses a 0x program hash and fails the job", async () => {
+      const res = await app.inject({ method: "POST", url: "/api/jobs/submit", payload: { jobId: "job-0x-hash", stepId: "step-0x", kernelId: "kernel-nyc", gcodeHash: "0x" + "ab".repeat(32) } });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({ error: "program_hash_required", message: "Nothing was sent to the device: a job runs on this gateway only with a gcodeHash of the form sha256: followed by 64 lowercase hex digits, and this job's gcodeHash is missing or in another form." });
+      expect(getRepos().jobs.findById("job-0x-hash")?.status).toBe("failed");
     });
 
     it("returns 400 when stepId is missing", async () => {
@@ -179,6 +190,7 @@ describe("Job Submission API", () => {
         payload: {
           jobId,
           stepId: "step-persist",
+          gcodeHash: HASH,
           kernelId: "kernel-nyc",
         },
       });
@@ -207,6 +219,7 @@ describe("Job Submission API", () => {
         payload: {
           jobId,
           stepId: "step-status",
+          gcodeHash: HASH,
           kernelId: "kernel-nyc",
         },
       });
@@ -371,6 +384,7 @@ describe("Job Submission API", () => {
         url: "/api/jobs/submit",
         payload: {
           stepId: "step-autoselect",
+          gcodeHash: HASH,
           kernelId: "kernel-nyc",
         },
       });

@@ -559,8 +559,14 @@ contract VNextDeployRecordTest is Test {
     function _assertWriterKeysMatchSchema(string memory record) internal view {
         string memory schema = vm.readFile("deployments/vnext/CANONICAL.schema.json");
         string[] memory recordKeys = vm.parseJsonKeys(record, "$");
-        string[] memory schemaKeys = vm.parseJsonKeys(schema, ".properties");
-        assertEq(recordKeys.length, schemaKeys.length, "written record/schema key count differs");
+        string[] memory requiredKeys = vm.parseJsonStringArray(schema, ".required");
+        assertEq(recordKeys.length, requiredKeys.length, "written record/schema key count differs");
+        for (uint256 k; k < requiredKeys.length; ++k) {
+            assertTrue(
+                vm.keyExistsJson(record, string.concat(".", requiredKeys[k])),
+                string.concat("required key is absent from record: ", requiredKeys[k])
+            );
+        }
         for (uint256 k; k < recordKeys.length; ++k) {
             assertTrue(
                 vm.keyExistsJson(schema, string.concat(".properties.", recordKeys[k])),

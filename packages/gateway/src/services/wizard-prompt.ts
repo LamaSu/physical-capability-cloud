@@ -321,7 +321,7 @@ import type { EvidenceEvent, EvidenceSource } from "@pcc/spec";
 
 export class MyDeviceAdapter implements MachineAdapter {
   readonly id: string;
-  readonly type = "my-device-type";
+  readonly type = "my-device-type"; // A new type runs no job until the kernel's certified-command table lists it.
   readonly source: EvidenceSource;
 
   constructor(id: string, config: { url: string }) {

@@ -41,3 +41,6 @@ export type {
   ConstitutionalConstraint,
   ConstitutionResult,
 } from "./constitutional.js";
+
+export { RunGate, createRunGate, isRunGate, acceptRun, createLocalStop, CERTIFIED_COMMANDS, narrowCertified, RUN_GRANT_TTL_MS, RUN_REFUSAL_REASONS } from "./run-gate.js";
+export type { RunGateConfig, StopState, StopReader, LocalStop, RunGrant, AcceptRunInput, RunPlan, CertifiedCommands, RunRefusalReason, GateSendResult } from "./run-gate.js";

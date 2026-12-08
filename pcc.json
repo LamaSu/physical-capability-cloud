@@ -18,7 +18,7 @@
     "env": { "PCC_URL": "https://capability.network" }
   },
   "onboarding": {
-    "one_command": "pip install pcc-node && pcc-node start",
+    "runbook": "starter/runbook/ (pcc-node isn't on PyPI yet: phase 0 installs a pinned build, and phase 5 registers the machine)",
     "operator_runtime": {
       "package": "@pcc/operator-agent-runtime",
       "entry": "startOperator({ capabilityTypes, budget, executeJob })",
