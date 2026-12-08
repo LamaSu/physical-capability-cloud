@@ -24,7 +24,7 @@ import {
   type PublicClient,
   type WalletClient,
 } from "viem";
-import { AcceptedPolicyDigestInputError, computeAcceptedPolicyDigest } from "../evidence/accepted-policy.js";
+import { AcceptedPolicyDigestInputError, acceptedPolicyDigestOfRoots } from "../evidence/accepted-policy.js";
 import { computeTermsHashV21, TermsHashV21Error } from "./terms-hash-v21.js";
 import { assertChain, describeRevert, pinBlock, pinnedReader } from "./chain.js";
 import { refuse } from "./errors.js";
@@ -283,30 +283,35 @@ function copyExpectations(raw: unknown): FundingExpectations {
     if (!Array.isArray(e.compositionRoots) || e.compositionRoots.length === 0) refuse("BAD_EXPECTATION", "expect.compositionRoots must be a non-empty bytes32 array or the literal unchecked");
     compositionRoots = Array.from(e.compositionRoots, (root, i) => hash(root, `compositionRoots[${i}]`));
   }
-  const compositionSchemaVersion = e.compositionSchemaVersion;
+  const compositionSchemaVersion = Object.hasOwn(e, "compositionSchemaVersion") ? e.compositionSchemaVersion : undefined;
   if (compositionSchemaVersion !== undefined &&
       (typeof compositionSchemaVersion !== "number" || !Number.isInteger(compositionSchemaVersion) ||
        compositionSchemaVersion < 0 || compositionSchemaVersion > 65_535)) {
     refuse("BAD_EXPECTATION", "expect.compositionSchemaVersion must be an integer in [0, 65535]");
   }
-  const chainId = e.chainId === undefined ? undefined : uint256(e.chainId, "chainId");
-  const payer = e.payer === undefined ? undefined : address(e.payer, "payer");
+  const rawChainId = Object.hasOwn(e, "chainId") ? e.chainId : undefined;
+  const chainId = rawChainId === undefined ? undefined : uint256(rawChainId, "chainId");
+  const rawPayer = Object.hasOwn(e, "payer") ? e.payer : undefined;
+  const payer = rawPayer === undefined ? undefined : address(rawPayer, "payer");
   if (chainId === 0n) refuse("BAD_EXPECTATION", "expect.chainId must be a positive uint256 bigint");
-  const unitCount = e.unitCount;
+  const unitCount = Object.hasOwn(e, "unitCount") ? e.unitCount : undefined;
   if (unitCount !== undefined && (typeof unitCount !== "number" || !Number.isInteger(unitCount) || unitCount < 1 || unitCount > MAX_UNITS)) {
     refuse("BAD_EXPECTATION", `expect.unitCount must be an integer in [1, ${MAX_UNITS}]`);
   }
-  const unitGross = e.unitGross === undefined ? undefined : uint256(e.unitGross, "unitGross");
-  const earliestReclaimAt = e.earliestReclaimAt === undefined ? undefined : uint256(e.earliestReclaimAt, "earliestReclaimAt");
+  const rawUnitGross = Object.hasOwn(e, "unitGross") ? e.unitGross : undefined;
+  const unitGross = rawUnitGross === undefined ? undefined : uint256(rawUnitGross, "unitGross");
+  const rawEarliestReclaimAt = Object.hasOwn(e, "earliestReclaimAt") ? e.earliestReclaimAt : undefined;
+  const earliestReclaimAt = rawEarliestReclaimAt === undefined ? undefined : uint256(rawEarliestReclaimAt, "earliestReclaimAt");
   if (earliestReclaimAt !== undefined && earliestReclaimAt > e.latestReclaimAt) {
     refuse("BAD_EXPECTATION", "expect.earliestReclaimAt must not exceed expect.latestReclaimAt");
   }
   let unitPayouts: PayoutEntry[] | undefined;
-  if (e.unitPayouts !== undefined) {
-    if (!Array.isArray(e.unitPayouts) || e.unitPayouts.length < 1 || e.unitPayouts.length > MAX_PAYOUT_LEGS) {
+  const rawUnitPayouts = Object.hasOwn(e, "unitPayouts") ? e.unitPayouts : undefined;
+  if (rawUnitPayouts !== undefined) {
+    if (!Array.isArray(rawUnitPayouts) || rawUnitPayouts.length < 1 || rawUnitPayouts.length > MAX_PAYOUT_LEGS) {
       refuse("BAD_EXPECTATION", `expect.unitPayouts must contain 1..${MAX_PAYOUT_LEGS} payout entries`);
     }
-    unitPayouts = Array.from(e.unitPayouts, (entry: unknown, i) => {
+    unitPayouts = Array.from(rawUnitPayouts, (entry: unknown, i) => {
       const field = `unitPayouts[${i}]`;
       if (typeof entry !== "object" || entry === null || Array.isArray(entry) ||
           ![Object.prototype, null].includes(Object.getPrototypeOf(entry))) {
@@ -320,6 +325,7 @@ function copyExpectations(raw: unknown): FundingExpectations {
       return { recipient: address(leg.recipient, `${field}.recipient`), amount: uint256(leg.amount, `${field}.amount`) };
     });
   }
+  const rawJobPolicyHash = Object.hasOwn(e, "jobPolicyHash") ? e.jobPolicyHash : undefined;
   return { jobId: e.jobId, operator, payees, maxFeeBps: e.maxFeeBps, feeRecipients, tiers,
     latestReclaimAt: e.latestReclaimAt, termsHash, acceptedPolicyDigest, compositionRoots,
     ...(compositionSchemaVersion === undefined ? {} : { compositionSchemaVersion }),
@@ -329,7 +335,7 @@ function copyExpectations(raw: unknown): FundingExpectations {
     ...(unitGross === undefined ? {} : { unitGross }),
     ...(unitPayouts === undefined ? {} : { unitPayouts }),
     ...(earliestReclaimAt === undefined ? {} : { earliestReclaimAt }),
-    ...(e.jobPolicyHash === undefined ? {} : { jobPolicyHash: hash(e.jobPolicyHash, "jobPolicyHash") }) };
+    ...(rawJobPolicyHash === undefined ? {} : { jobPolicyHash: hash(rawJobPolicyHash, "jobPolicyHash") }) };
 }
 
 function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex): void {
@@ -338,8 +344,10 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
   const mismatch = (field: string, got: unknown, want: unknown): never =>
     refuse("INTENT_MISMATCH", `${field} is ${display(got)}; the buyer expects ${display(want)}`);
   const expectedJob = jobIdHashOf(e.jobId);
-  if (e.chainId !== undefined && p.chainId !== e.chainId) mismatch("chainId", p.chainId, e.chainId);
-  if (e.payer !== undefined && !same(m.payer, e.payer)) mismatch("payer", m.payer, e.payer);
+  const chainId = Object.hasOwn(e, "chainId") ? e.chainId : undefined;
+  if (chainId !== undefined && p.chainId !== chainId) mismatch("chainId", p.chainId, chainId);
+  const payer = Object.hasOwn(e, "payer") ? e.payer : undefined;
+  if (payer !== undefined && !same(m.payer, payer)) mismatch("payer", m.payer, payer);
   if (!same(m.jobIdHash, expectedJob)) mismatch("jobId (message.jobIdHash)", m.jobIdHash, expectedJob);
   if (!same(m.operator, e.operator)) mismatch("operator", m.operator, e.operator);
   let checkedTermsHash: Hex | undefined;
@@ -362,22 +370,27 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
   let checkedDigest: Hex | undefined;
   if (typeof e.acceptedPolicyDigest === "object") {
     try {
-      checkedDigest = computeAcceptedPolicyDigest({ termsHash: checkedTermsHash!.toLowerCase() as Hex,
-        subjectBlockHash: e.acceptedPolicyDigest.subjectBlockHash.toLowerCase() as Hex,
-        bindingsRoot: e.acceptedPolicyDigest.bindingsRoot.toLowerCase() as Hex });
+      checkedDigest = acceptedPolicyDigestOfRoots(checkedTermsHash!.toLowerCase(),
+        e.acceptedPolicyDigest.subjectBlockHash.toLowerCase(),
+        e.acceptedPolicyDigest.bindingsRoot.toLowerCase());
     } catch (error) {
       if (error instanceof AcceptedPolicyDigestInputError) refuse("INTENT_MISMATCH", `acceptedPolicyDigest: ${error.message}`);
       throw error;
     }
   } else if (e.acceptedPolicyDigest !== "unchecked") checkedDigest = e.acceptedPolicyDigest;
   if (checkedDigest !== undefined && !same(m.acceptedPolicyDigest, checkedDigest)) mismatch("acceptedPolicyDigest", m.acceptedPolicyDigest, checkedDigest);
-  if (e.unitCount !== undefined && p.fund.configs.length !== e.unitCount) mismatch("unitCount (fund.configs.length)", p.fund.configs.length, e.unitCount);
+  const unitCount = Object.hasOwn(e, "unitCount") ? e.unitCount : undefined;
+  if (unitCount !== undefined && p.fund.configs.length !== unitCount) mismatch("unitCount (fund.configs.length)", p.fund.configs.length, unitCount);
+  const unitGross = Object.hasOwn(e, "unitGross") ? e.unitGross : undefined;
+  const unitPayouts = Object.hasOwn(e, "unitPayouts") ? e.unitPayouts : undefined;
+  const earliestReclaimAt = Object.hasOwn(e, "earliestReclaimAt") ? e.earliestReclaimAt : undefined;
+  const compositionSchemaVersion = Object.hasOwn(e, "compositionSchemaVersion") ? e.compositionSchemaVersion : undefined;
   p.fund.configs.forEach((c, i) => {
-    if (e.unitGross !== undefined && c.g !== e.unitGross) mismatch(`unitGross (fund.configs[${i}].g)`, c.g, e.unitGross);
-    if (e.unitPayouts !== undefined) {
-      if (c.payouts.length !== e.unitPayouts.length) mismatch(`unitPayouts (fund.configs[${i}].payouts.length)`, c.payouts.length, e.unitPayouts.length);
+    if (unitGross !== undefined && c.g !== unitGross) mismatch(`unitGross (fund.configs[${i}].g)`, c.g, unitGross);
+    if (unitPayouts !== undefined) {
+      if (c.payouts.length !== unitPayouts.length) mismatch(`unitPayouts (fund.configs[${i}].payouts.length)`, c.payouts.length, unitPayouts.length);
       c.payouts.forEach((leg, j) => {
-        const expected = e.unitPayouts![j]!;
+        const expected = unitPayouts![j]!;
         if (!same(leg.recipient, expected.recipient)) mismatch(`unitPayouts (fund.configs[${i}].payouts[${j}].recipient)`, leg.recipient, expected.recipient);
         if (leg.amount !== expected.amount) mismatch(`unitPayouts (fund.configs[${i}].payouts[${j}].amount)`, leg.amount, expected.amount);
       });
@@ -392,11 +405,12 @@ function checkIntent(p: PreparePayload, e: FundingExpectations, structHash: Hex)
       if (!e.tiers.includes(c[field])) mismatch(`tiers (fund.configs[${i}].${field})`, c[field], e.tiers);
     }
     if (c.reclaimAt > e.latestReclaimAt) mismatch(`latestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, e.latestReclaimAt);
-    if (e.earliestReclaimAt !== undefined && c.reclaimAt < e.earliestReclaimAt) mismatch(`earliestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, e.earliestReclaimAt);
+    if (earliestReclaimAt !== undefined && c.reclaimAt < earliestReclaimAt) mismatch(`earliestReclaimAt (fund.configs[${i}].reclaimAt)`, c.reclaimAt, earliestReclaimAt);
     if (e.compositionRoots !== "unchecked" && !e.compositionRoots.some((root) => same(c.compositionRoot, root))) mismatch(`compositionRoots (fund.configs[${i}].compositionRoot)`, c.compositionRoot, e.compositionRoots);
-    if (e.compositionSchemaVersion !== undefined && c.compositionSchemaVersion !== e.compositionSchemaVersion) mismatch(`compositionSchemaVersion (fund.configs[${i}].compositionSchemaVersion)`, c.compositionSchemaVersion, e.compositionSchemaVersion);
+    if (compositionSchemaVersion !== undefined && c.compositionSchemaVersion !== compositionSchemaVersion) mismatch(`compositionSchemaVersion (fund.configs[${i}].compositionSchemaVersion)`, c.compositionSchemaVersion, compositionSchemaVersion);
   });
-  if (e.jobPolicyHash !== undefined && !same(structHash, e.jobPolicyHash)) mismatch("jobPolicyHash", structHash, e.jobPolicyHash);
+  const policyHash = Object.hasOwn(e, "jobPolicyHash") ? e.jobPolicyHash : undefined;
+  if (policyHash !== undefined && !same(structHash, policyHash)) mismatch("jobPolicyHash", structHash, policyHash);
 }
 
 function deepFreeze<T>(value: T): T {
@@ -485,14 +499,15 @@ export async function prepareFunding(args: PrepareFundingArgs): Promise<Prepared
   }
   // Everything judged below comes from this parse, taken before the first await.
   const p = parsePreparePayload(args.payload);
-  if (expect.chainId !== undefined && p.chainId !== expect.chainId) {
-    refuse("INTENT_MISMATCH", `chainId is ${p.chainId}; the buyer expects ${expect.chainId}`);
+  const expectedChainId = Object.hasOwn(expect, "chainId") ? expect.chainId : undefined;
+  if (expectedChainId !== undefined && p.chainId !== expectedChainId) {
+    refuse("INTENT_MISMATCH", `chainId is ${p.chainId}; the buyer expects ${expectedChainId}`);
   }
   const maxTotalGross = args.quote?.maxTotalGross;
   if (typeof maxTotalGross !== "bigint" || maxTotalGross < 0n) throw new TypeError("quote.maxTotalGross must be a non-negative bigint");
-  const margin = args.marginSeconds ?? DEFAULT_MARGIN_SECONDS;
+  const margin = (Object.hasOwn(args, "marginSeconds") ? args.marginSeconds : undefined) ?? DEFAULT_MARGIN_SECONDS;
   if (typeof margin !== "bigint" || margin < 0n) throw new TypeError("marginSeconds must be a non-negative bigint");
-  const pins = resolvePins(p.chainId, args.pins);
+  const pins = resolvePins(p.chainId, Object.hasOwn(args, "pins") ? args.pins : undefined);
   const account = args.wallet.account;
   if (!account) refuse("PAYER_NOT_SIGNER", "the wallet has no account to sign or send with");
   const m = p.typedData.message;

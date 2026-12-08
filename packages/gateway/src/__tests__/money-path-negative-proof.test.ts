@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,8 @@ import {
   WRITE_METHODS, WRITE_SCOPE, compareWrites, formatFindings, isTestPath, listRepoFiles,
   readAllowlist, parseSource, resolveBinding, scanBytecode, scanForbiddenRuntime, scanPythonWrites,
   scanRuntimeSolcDependencies, scanWrites,
+  scanVNextFunding, compareVNextFunding, VNEXT_FUNDING_SCOPE, VNEXT_FUNDING_HOME, VNEXT_FUNDING_NAMES,
+  type VNextFundingAllowlist, type VNextFundingRecord,
   type Finding, type WriteAllowlist, type WriteRecord,
 } from "./helpers/negative-proof-scan.js";
 
@@ -759,6 +761,28 @@ describe("N258 scanner follow-ups", () => {
   }, 15_000);
 });
 
+describe("N289 W4 bound controls at each reporting site", () => {
+  const N = 24;
+  const lines = (v: string, n: number, rhs: (i: number) => string) => Array.from({ length: n }, (_, i) => `${v} = ${rhs(i)};`).join(" ");
+
+  for (const [name, file, rule, source] of [
+    ["C-tmpl", "apps/sample/src/Page.tsx", "E3", `export function render(md) { let html = md; ${lines("html", N, i => "`${html}<p" + i + ">`")} const re = /x/g; return re.exec(html); }`],
+    ["C-tagged", "packages/sample/src/a.ts", "E3", `import { $ } from "zx"; export async function r(md) { let cmd = md; ${lines("cmd", N, i => `cmd + " -x${i}"`)} await $\`\${cmd}\`; }`],
+    ["C-wcargs", "packages/sample/src/a.ts", "E2", `function h(w, to) { let data = "0x"; ${lines("data", N, i => `data + part${i}`)} return w.writeContract({ address: to, abi: ABI, functionName: "relay", args: [data] }); }`],
+    ["C-identarg2", "packages/sample/src/a.ts", "E2", `function h(w, base) { let tx = base; ${lines("tx", N, i => `merge(tx, part${i})`)} return w.sendTransaction(tx); }`],
+    ["C-exprpayload", "packages/sample/src/a.ts", "E2", `function h(w, to) { let data = "0x"; ${lines("data", N, i => `data + part${i}`)} return w.sendTransaction({ to, data: data + "00" }); }`],
+    ["C-deep", "packages/sample/src/a.ts", "E2", `function h(req) { const data = ${"[".repeat(70)}"0x"${"]".repeat(70)}; w.sendTransaction({ to, data }); }`],
+  ] as const) it(`N289 W4 ${name}: an exceeded bound is a finding at this site, under 1 s`, async () => {
+    const t = tree({ [file]: source });
+    const result = await followupScan(t.root, file, rule, 10_000);
+    console.info(`N289 W4 ${name}: ${result.ms.toFixed(2)} ms; ${result.hits.length} findings`);
+    expect(result.ms).toBeLessThan(1000);
+    expect(result.hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rule: rule === "E2" ? "E2-R4" : "E3-R2", detail: expect.stringContaining("cannot be inspected") }),
+    ]));
+  }, 25_000);
+});
+
 function followupScan(root: string, file: string, rule: "E2" | "E3", limit: number): Promise<{ ms: number; hits: Finding[] }> {
   const worker = new Worker(`
     const { parentPort, workerData } = require("node:worker_threads");
@@ -785,3 +809,151 @@ function followupScan(root: string, file: string, rule: "E2" | "E3", limit: numb
     });
   }).finally(async () => { clearTimeout(timer); await worker.terminate(); });
 }
+
+describe("V-next plan funding inventory", () => {
+  const listed = () => (JSON.parse(readFileSync(ALLOWLIST, "utf8")) as { vnextFunding: VNextFundingAllowlist }).vnextFunding;
+  const reviewedFunding = (records: VNextFundingRecord[]): VNextFundingAllowlist => ({
+    scope: [...VNEXT_FUNDING_SCOPE], home: VNEXT_FUNDING_HOME, names: [...VNEXT_FUNDING_NAMES],
+    entries: records.map(record => ({ ...record, why: "Synthetic fixed read or encoding." })),
+  });
+  const scan = (source: string, file = "packages/gateway/src/extra-funding.ts") => {
+    const t = tree({ [file]: source });
+    return scanVNextFunding(t.root, t.files);
+  };
+  const unlisted = (source: string, file?: string, kind: VNextFundingRecord["kind"] = "reference", name = "preflightVNextFunding") => {
+    const records = scan(source, file);
+    expect(records.some(record => record.kind === kind && record.name === name), JSON.stringify(records)).toBe(true);
+    expect(codes(compareVNextFunding(records, reviewedFunding([])))).toContain("E5-R1");
+    expect(compareVNextFunding(records, reviewedFunding(records))).toEqual([]);
+    return records;
+  };
+  it("B-7 the real tree is clean rule by rule and equals the eleven reviewed sites", () => {
+    const records = scanVNextFunding(REPO, listRepoFiles(REPO));
+    const findings = compareVNextFunding(records, listed());
+    for (const rule of ["E5-R1", "E5-R2", "E5-R3"]) clean(findings, rule);
+    const home = "packages/contracts/ts/vnext/";
+    const expected: Array<[string, string, string, string]> = [
+      ["packages/spec/src/funding/fund.ts", "approveAndFund", "encoding", "fund"],
+      [home + "abi.ts", "encodeFundCalldata", "encoding", "fund"],
+      [home + "preflight.ts", "preflightVNextFunding", "encoding", "fund"],
+      [home + "preflight.ts", "<module>", "reference", "checkVNextBond"],
+      [home + "preflight.ts", "<anonymous> in preflightVNextFunding", "reference", "checkVNextBond"],
+      [home + "plan-funding.ts", "<module>", "reference", "preflightVNextFunding"],
+      [home + "plan-funding.ts", "<module>", "reference", "resolveVNextBondExpectations"],
+      [home + "plan-funding.ts", "preflightVNextPlanJobFunding", "reference", "preflightVNextFunding"],
+      [home + "plan-funding.ts", "preflightVNextPlanJobFunding", "reference", "resolveVNextBondExpectations"],
+      ["packages/gateway/src/services/plan-job-funding.ts", "<module>", "reference", "preflightVNextPlanJobFunding"],
+      ["packages/gateway/src/services/plan-job-funding.ts", "preflightPlanJobFunding", "reference", "preflightVNextPlanJobFunding"],
+    ];
+    const identities = (rows: VNextFundingRecord[]) => rows.map(r => [r.file, r.enclosing, r.kind, r.name]).sort();
+    expect(identities(records)).toEqual(expected.sort());
+    expect(records.every(record => record.count === 1)).toBe(true);
+    expect(identities(listed().entries)).toEqual(expected.sort());
+  }, TIMEOUT);
+  it("B-7p the real scan includes the buyer's prepared unit encoding with its exact explanation; empty fails", () => {
+    const records = scanVNextFunding(REPO, listRepoFiles(REPO));
+    const buyer = { file: "packages/spec/src/funding/fund.ts", enclosing: "approveAndFund", kind: "encoding", name: "fund", count: 1 };
+    expect(records).toContainEqual(buyer);
+    expect(listed().entries).toContainEqual({ ...buyer, why: "funds only the buyer's prepared unit: no plan, no bonds" });
+    expect(codes(compareVNextFunding([], listed()))).toContain("E5-R2");
+  }, TIMEOUT);
+  it("B-7a a direct gateway preflight call fails E5-R1", () => {
+    unlisted("function extra() { preflightVNextFunding(client, terms); }");
+  });
+  it("B-7b an aliased guarded import fails E5-R1", () => {
+    unlisted('import { preflightVNextFunding as run } from "@pcc/contracts/vnext"; function extra() { run(client, terms); }');
+  });
+  it("B-7c a namespace property call inside the home fails E5-R1", () => {
+    unlisted('import * as pf from "./preflight.js"; function extra() { pf.preflightVNextFunding(client, terms); }', VNEXT_FUNDING_HOME + "extra.ts");
+  });
+  it("B-7d a string element call inside the home fails E5-R1", () => {
+    unlisted('import * as pf from "./preflight.js"; function extra() { pf["preflightVNextFunding"](client, terms); }', VNEXT_FUNDING_HOME + "extra.ts");
+  });
+  it.each(["@pcc/contracts/vnext", "@pcc/contracts/internal/vnext/preflight", "../../contracts/ts/vnext/index.js", "../../contracts/ts/vnext"])("B-7e an opaque namespace module %s outside the home fails E5-R1", (target) => {
+    unlisted(`import * as sdk from "${target}"; sdk[computed](client, terms);`, undefined, "module", target);
+  });
+  it("B-7f export star and a separate named guarded re-export each fail E5-R1", () => {
+    unlisted('export * from "@pcc/contracts/vnext";', undefined, "module", "@pcc/contracts/vnext");
+    unlisted('export { checkVNextBond as check } from "@pcc/contracts/vnext";', undefined, "reference", "checkVNextBond");
+  });
+  it("B-7f a namespace re-export fails E5-R1 with the funding module target", () => {
+    unlisted('export * as sdk from "@pcc/contracts/vnext";', undefined, "module", "@pcc/contracts/vnext");
+  });
+  it("B-7g an opaque require of the SDK fails E5-R1", () => {
+    unlisted('const sdk = require("@pcc/contracts/vnext"); sdk[computed](client, terms);', undefined, "module", "@pcc/contracts/vnext");
+  });
+  it("B-7h another fund ABI encoding in apps fails E5-R1", () => {
+    unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [a, b] });', "apps/dashboard/src/extra.ts", "encoding", "fund");
+  });
+  it("B-7h empty fund args with a spread in apps fail E5-R1", () => {
+    unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [], ...call });', "apps/dashboard/src/extra.ts", "encoding", "fund");
+  });
+  it("B-7i another fund ABI encoding in scripts fails E5-R1", () => {
+    unlisted('encodeFunctionData({ abi: OTHER_ABI, functionName: "fund", args: [a, b] });', "scripts/extra.ts", "encoding", "fund");
+  });
+  it.each([
+    'const name = "fund"; encodeFunctionData({ functionName: name, args: [a, b] });',
+    'encodeFunctionData({ functionName: choose ? "fund" : "other", args: [a, b] });',
+    'encodeFunctionData({ functionName: choose ? "other" : "fund", args: [a, b] });',
+    'encodeFunctionData({ functionName: `fund`, args: [a, b] });',
+  ])("B-7j a resolved functionName fails E5-R1: %s", (source) => {
+    unlisted(source, undefined, "encoding", "fund");
+  });
+  it.each(["encodeFunctionData", "encodeFunctionCall", "getFunction"])("B-7k a positional %s fund encoder fails E5-R1", (method) => {
+    unlisted(`encoder.${method}("fund", [a, b]);`, undefined, "encoding", "fund");
+  });
+  it.each(["write", "simulate", "estimateGas"])("B-7l escrow.%s.fund fails E5-R1", (owner) => {
+    unlisted(`escrow.${owner}.fund([a, b]);`, undefined, "encoding", "fund");
+  });
+  it.each(["escrow.fund(a, b);", 'escrow["fund"](a, b);'])("B-7r a two-argument fund call fails E5-R1: %s", (source) => {
+    unlisted(source, undefined, "encoding", "fund");
+  });
+  it.each(["packages/gateway/src/extra.ts", VNEXT_FUNDING_HOME + "extra.ts"])("B-7m an encodeFundCalldata caller at %s fails E5-R1", (file) => {
+    unlisted("function extra() { encodeFundCalldata(configs, acceptance); }", file, "reference", "encodeFundCalldata");
+  });
+  it("B-7n a second gateway gate caller fails E5-R1", () => {
+    unlisted("function second() { preflightVNextPlanJobFunding(client, terms); }", undefined, "reference", "preflightVNextPlanJobFunding");
+  });
+  it("B-7o two calls at one listed identity fail E5-R1's count check", () => {
+    const records = scan("function extra() { preflightVNextFunding(c, p); preflightVNextFunding(c, p); }");
+    expect(records).toHaveLength(1);
+    expect(records[0].count).toBe(2);
+    const list = reviewedFunding(records);
+    list.entries[0].count = 1;
+    expect(codes(compareVNextFunding(records, list))).toContain("E5-R1");
+  });
+  it("B-7s a listed identity without a scanned site fails E5-R2", () => {
+    const records = scan("preflightVNextFunding(c, p);");
+    expect(codes(compareVNextFunding([], reviewedFunding(records)))).toContain("E5-R2");
+  });
+  it.each(["empty why", "extra entry key", "missing guarded name", "extra section key", "wrong home", "wrong scope", "zero count", "fractional count"])("B-7t malformed inventory %s fails E5-R3", (which) => {
+    const records = scan("preflightVNextFunding(c, p);");
+    const list = reviewedFunding(records);
+    if (which === "empty why") list.entries[0].why = "";
+    if (which === "extra entry key") Object.assign(list.entries[0], { extra: true });
+    if (which === "missing guarded name") list.names.pop();
+    if (which === "extra section key") Object.assign(list, { extra: true });
+    if (which === "wrong home") list.home = "packages/other/";
+    if (which === "wrong scope") list.scope.pop();
+    if (which === "zero count") list.entries[0].count = 0;
+    if (which === "fractional count") list.entries[0].count = 1.5;
+    expect(codes(compareVNextFunding(records, list))).toContain("E5-R3");
+  });
+  it("B-7u an opaque dynamic SDK import fails E5-R1", () => {
+    unlisted('const sdk = await import("@pcc/contracts/vnext"); sdk[computed](client, terms);', undefined, "module", "@pcc/contracts/vnext");
+  });
+  it("B-7v a guarded binding-pattern property in the home fails E5-R1", () => {
+    unlisted('import * as pf from "./preflight.js"; const { preflightVNextFunding: run } = pf; run(c, p);', VNEXT_FUNDING_HOME + "extra.ts");
+  });
+  it("B-7q legacy empty fund args, test paths, comments and strings pass", () => {
+    const t = tree({
+      "packages/sample/src/legacy.ts": 'encodeFunctionData({ functionName: "fund", args: [] });',
+      "packages/sample/src/text.ts": '/* preflightVNextFunding(c,p) */ const text = "preflightVNextFunding";',
+      "packages/sample/src/__tests__/extra.ts": 'preflightVNextFunding(c,p); encodeFunctionData({ functionName: "fund", args: [a,b] });',
+      "packages/sample/src/extra.test.ts": 'preflightVNextFunding(c,p);',
+    });
+    const records = scanVNextFunding(t.root, t.files);
+    expect(records).toEqual([]);
+    expect(compareVNextFunding(records, reviewedFunding([]))).toEqual([]);
+  });
+});

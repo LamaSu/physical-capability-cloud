@@ -47,6 +47,17 @@
         "outcome": "blocked"
       }
     },
+    "prerequisites.provision-paused": {
+      "phase": "prerequisites",
+      "trigger": "The provision step stops and prints only a message: PCC has paused that feature (HTTP 409, error feature_paused).",
+      "do": "Tell the human the message. Don't retry it unless the human asks, and don't try another endpoint to get round the pause. An API key the operator already has still works.",
+      "file": "00-prerequisites.md",
+      "section": "4. An operator API key, captured without logging it",
+      "report": {
+        "phase": "prerequisites",
+        "outcome": "blocked"
+      }
+    },
     "identify.device-unreachable": {
       "phase": "identify",
       "trigger": "The device does not answer at the recorded address.",
@@ -77,7 +88,7 @@
     "intake.asks-about-pay": {
       "phase": "intake",
       "trigger": "The human asks how prices, payouts, fees or contributor pay work.",
-      "do": "Answer from the runbook. The price is theirs to set. PCC cannot yet pay a wallet they name, so this runbook runs test jobs only and nothing is paid out yet. Publishing a kit adds a license that the buyer pays on top (phase 8). Quote no number that isn't in the runbook or the gateway.",
+      "do": "Answer from the runbook. The price is theirs to set. PCC cannot yet pay a wallet they name, so this runbook takes no job that carries money and nothing is paid out yet. Publishing a kit adds a license that the buyer pays on top (phase 8). Quote no number that isn't in the runbook or the gateway.",
       "file": "08-publish.md",
       "section": "How contributor pay works (tell the human this before they choose)",
       "report": null
@@ -136,6 +147,17 @@
         "outcome": "failed"
       }
     },
+    "register.paused": {
+      "phase": "register",
+      "trigger": "A register call answers HTTP 409 with error feature_paused.",
+      "do": "PCC has paused that feature. Tell the human the message and keep .pcc/kernel-id. Don't retry it unless the human asks, and don't try another endpoint to get round the pause.",
+      "file": "05-register.md",
+      "section": "2. The kernel's signing key",
+      "report": {
+        "phase": "register",
+        "outcome": "blocked"
+      }
+    },
     "verify.job-missing": {
       "phase": "verify",
       "trigger": "Once a queue-only submission exists: the test job never shows up in GET /api/operator/jobs for your kernel.",
@@ -169,7 +191,7 @@
     "verify.estop-drill-failed": {
       "phase": "verify",
       "trigger": "During the drill the stop did not read STOPPED, or the device did not stop on its own command.",
-      "do": "Stop onboarding and report exactly what happened. Clear the stop only after the human confirms the device is safe.",
+      "do": "Stop onboarding and report exactly what happened. Leave the stop set: only the gateway's admin can clear it.",
       "file": "06-verify.md",
       "section": "1. Read the stop, and drill it, before anything runs",
       "report": {
@@ -191,7 +213,7 @@
     "operate.estop-active": {
       "phase": "operate",
       "trigger": "GET /api/operator/policy/<kernelId> shows emergencyStop: true, answers with the gateway's default policy (source \"default\", no updatedAt), or cannot be read.",
-      "do": "Take no job this round. On entering the state, send the device its stop once. Resume only after the human clears the stop.",
+      "do": "Take no job this round. On entering the state, send the device its stop once. Take jobs again only once the stop reads CLEAR; this runbook's key can't clear it (phase 6, section 1).",
       "file": "07-operate.md",
       "section": "The operating loop",
       "report": null
@@ -239,7 +261,7 @@
     },
     "verify.stop-not-clear": {
       "phase": "verify",
-      "trigger": "The stop does not read CLEAR after the drill's resume, or immediately before a run.",
+      "trigger": "The stop does not read CLEAR immediately before a run.",
       "do": "Don't submit and don't run. Report what the policy read showed.",
       "file": "06-verify.md",
       "section": "1. Read the stop, and drill it, before anything runs",

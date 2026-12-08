@@ -29,6 +29,9 @@ export function parseProductHome(body: unknown): ProductHomeDTO | null {
       !(body.settlementNetwork.name === null || typeof body.settlementNetwork.name === "string")) return null;
     if (!section(body.escrowHeld, ["uncountedMilestones", "unclassifiedMilestones", "excludedSimulatedEscrows"], (held) =>
       held.confirmation === "record_only" &&
+      Array.isArray(held.notMoney) && held.notMoney.every((entry) => record(entry) &&
+        (entry.chainClass === "testnet" || entry.chainClass === "local" || entry.chainClass === "unknown") &&
+        isCount(entry.escrows) && isCount(entry.milestones)) &&
       Array.isArray(held.byCurrency) && held.byCurrency.every(heldAmount) &&
       record(held.releaseDecided) && held.releaseDecided.bound === "at_most" &&
       Array.isArray(held.releaseDecided.byCurrency) && held.releaseDecided.byCurrency.every(heldAmount))) return null;

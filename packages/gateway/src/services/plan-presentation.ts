@@ -434,9 +434,32 @@ function readBinding(x: unknown): NodeUnitBinding {
   return b as NodeUnitBinding;
 }
 
+function readBondEntry(x: unknown) {
+  const o = obj(x);
+  need(!Array.isArray(x) && Reflect.ownKeys(o).every((key) =>
+    ["nodeId", "jobId", "operator", "kind", "amountBaseUnits", "covered"].includes(key as string)));
+  const kind = o.kind;
+  const amountBaseUnits = o.amountBaseUnits;
+  need(kind === "lead" || kind === "unit");
+  need(isBig(amountBaseUnits));
+  return {
+    nodeId: str(o.nodeId), jobId: str(o.jobId), operator: str(o.operator),
+    kind: kind as "lead" | "unit", amountBaseUnits: amountBaseUnits as bigint,
+    covered: listOf(o.covered, 64, str),
+  };
+}
+
+function readBonds(x: unknown) {
+  const o = obj(x);
+  need(!Array.isArray(x) && Reflect.ownKeys(o).every((key) =>
+    ["fundingOrder", "entries"].includes(key as string)));
+  return { fundingOrder: listOf(o.fundingOrder, 1024, str), entries: listOf(o.entries, 1024, readBondEntry) };
+}
+
 /** An owned copy of the WHOLE compiled plan: every field the deal digest commits to. */
 function readPlan(x: unknown): CompiledAcceptedPlan {
   const o = obj(x);
+  const bonds = o.bonds;
   const p = {
     planId: str(o.planId),
     requestId: str(o.requestId),
@@ -452,6 +475,7 @@ function readPlan(x: unknown): CompiledAcceptedPlan {
     rightsTermsHash: strOrNull(o.rightsTermsHash),
     jobs: listOf(o.jobs, 1024, readJob),
     nodeToUnit: listOf(o.nodeToUnit, 1024, readBinding),
+    ...(bonds === undefined ? {} : { bonds: readBonds(bonds) }),
   };
   need(isInt(p.currencyDecimals, 0, 18) && isBig(p.totalObligationBaseUnits) && p.jobs.length > 0);
   return p as CompiledAcceptedPlan;

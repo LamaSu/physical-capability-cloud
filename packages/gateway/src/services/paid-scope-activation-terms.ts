@@ -11,21 +11,25 @@
  *                        Any PCC_VNEXT_RECORD_LABEL config is refused, including an empty value.
  *                        Never paid-job-flow's resolveChainId, @pcc/contracts getDeployment or
  *                        IDENTITY_REGISTRY_CHAIN_ID (ruling 4). The verifier (S1.2) reads the same record.
- *   postActivationTtlMs  How long a scope stays live once activated: S1.1's prepared funding terms
- *                        for the scope's job, bounded so the work ends before the escrow's primary
- *                        verdict is due (reclaimAt − 9 days; ruling 5 (B)).
+ *   postActivationTtlMs  How long a scope stays live once activated: the TTL of the scope's served
+ *                        funding prepare (S1.1, funding-prepare-ttl.ts), reconcileUntil less the
+ *                        scope's expiry, where reconcileUntil = reclaimAt − max(challenge + appeal +
+ *                        backup windows, finality); so the work ends before the escrow's primary
+ *                        verdict is due (ruling 5 (B); prepareBuyerFunding, buyer-funding-prepare.ts).
  *
  * The configured expectedChainId is non-null only when PCC_VNEXT_RECORD_NETWORK names a valid
  * CANONICAL.json under deployments/vnext/ (base-sepolia is the only committed record since #653,
  * chain 84532); there is no default. A testnet-only record (scheduleTestnetOnly, as base-sepolia's
  * is) resolves only with PCC_VNEXT_ALLOW_TESTNET_RECORD=1 (R-c), and its terms carry testnetOnly,
- * so reconcile admits only a buyer on the PCC_VNEXT_TESTNET_BUYERS list. postActivationTtlMs stays
- * null until S1.1 exists. reconcilePaidScope refuses funding_record_store_unavailable before
- * expected_chain_unavailable or activation_ttl_unavailable. On the accept path, both inputs are
- * read only with a funding-record store (test processes only, until S1.2), so production answers
- * exactly as before and never reads either. A test process with a store,
- * PCC_VNEXT_RECORD_NETWORK=base-sepolia, PCC_VNEXT_ALLOW_TESTNET_RECORD=1 and no installed test
- * source resolves the chain but is refused activation_ttl_unavailable.
+ * so reconcile admits only a buyer on the PCC_VNEXT_TESTNET_BUYERS list. postActivationTtlMs is
+ * null until the scope has a served prepare. reconcilePaidScope refuses
+ * funding_record_store_unavailable before expected_chain_unavailable or activation_ttl_unavailable.
+ * Both inputs are read only for a scope with a verification record: on the accept path, in the
+ * verifier and the sweep, and in the job-funding read model. Since NS-2 (Q9) the funding-record
+ * store is live outside a test process too, so production reads both inputs whenever a scope has
+ * a record. A test process with a store, PCC_VNEXT_RECORD_NETWORK=base-sepolia,
+ * PCC_VNEXT_ALLOW_TESTNET_RECORD=1 and no installed test source resolves the chain, and is refused
+ * activation_ttl_unavailable unless the scope has a served prepare.
  *
  * The whole validated record is exported too, for S1.1 and S1.2: configuredVNextDeploymentRecord
  * (the configured directory) and vnextDeploymentRecord (a given one). It carries chainId; factory,
@@ -49,6 +53,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } fr
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { isTestProcess } from "./settlement-mode.js";
+import { servedPrepareTtlMs } from "./funding-prepare-ttl.js";
 
 /** reconcilePaidScope's two required inputs besides the record; null where no source supplies one. */
 export interface PaidScopeActivationTerms {
@@ -135,6 +140,7 @@ export interface VNextScheduleTuple {
 export interface VNextDeploymentRecord extends VNextScheduleTuple {
   readonly chainId: number;
   readonly factory: `0x${string}`;
+  readonly bondVault?: `0x${string}`;
   readonly implementation: `0x${string}`;
   readonly usdc: `0x${string}`;
   readonly recordSha256: string;
@@ -214,6 +220,8 @@ function readVNextDeploymentRecord(packageRoot: string, network: string, require
     || (r.scheduleTestnetOnly && r.chainId !== 84532 && r.chainId !== 31337)) return recordRefused("R-b");
   if (requireTestnetOptIn && r.scheduleTestnetOnly && process.env.PCC_VNEXT_ALLOW_TESTNET_RECORD !== "1") return recordRefused("R-c");
   if (!hasCanonicalReadFields(r)) return recordRefused("R-d");
+  if (Object.hasOwn(r, "bondVault") && (typeof r.bondVault !== "string"
+    || !RECORD_ADDRESS_RE.test(r.bondVault) || /^0x0{40}$/i.test(r.bondVault))) return recordRefused("R-d");
   const schedule = scheduleTupleOf(r);
   if (schedule === null) return recordRefused("R-d");
   const chainId = r.chainId as number;
@@ -221,6 +229,7 @@ function readVNextDeploymentRecord(packageRoot: string, network: string, require
   return {
     chainId,
     factory: (r.factory as string).toLowerCase() as `0x${string}`,
+    ...(Object.hasOwn(r, "bondVault") ? { bondVault: (r.bondVault as string).toLowerCase() as `0x${string}` } : {}),
     implementation: (r.implementation as string).toLowerCase() as `0x${string}`,
     usdc: (r.usdc as string).toLowerCase() as `0x${string}`,
     ...schedule,
@@ -280,12 +289,9 @@ export function configuredVNextDeploymentRecord(packageRoot?: string | null): VN
   return root === null ? null : vnextDeploymentRecord(root, network);
 }
 
-/**
- * The post-activation TTL S1.1's prepared funding terms give the scope's job, or null. S1.1 (the
- * prepare step) does not exist yet, so there are no prepared terms to read: null.
- */
-export function preparedActivationTtlMs(_scope: ActivationScope): number | null {
-  return null;
+/** The post-activation TTL of the scope's served prepare (funding-prepare-ttl.ts), or null without one. */
+export function preparedActivationTtlMs(scope: ActivationScope): number | null {
+  return servedPrepareTtlMs(scope.id);
 }
 
 let testSource: PaidScopeActivationTermsSource | null = null;

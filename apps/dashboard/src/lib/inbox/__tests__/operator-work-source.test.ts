@@ -7,7 +7,7 @@ function work(patch: Partial<OperatorWorkItem> = {}): OperatorWorkItem {
   return {
     id: "approval:a", source: "approval", phase: "awaiting_me", phaseSource: "server", sourceStatus: "pending",
     capabilityType: "fdm", title: "server title not used", executorKind: "kernel",
-    pay: { amount: null, amountBaseUnits: null, currency: null, decimals: null, model: "unknown", unit: null, funding: "unknown", fundingRef: null, basis: null },
+    pay: { amount: null, amountBaseUnits: null, currency: null, decimals: null, model: "unknown", unit: null, funding: "unknown", fundingRef: null, basis: null, chainClass: null },
     payout: null, deadline: null, acceptBy: "2026-10-11T12:00:00Z", postedAt: "2026-10-10T12:00:00Z",
     location: { kind: "operator_site", approximate: false, lat: null, lng: null, kernelId: "k" },
     evidence: { assuranceTier: null, requirements: null, source: "none" }, assuranceTier: null,

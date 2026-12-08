@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 /**
  * JobRunner records every evidence event an adapter emits before the tier
  * check runs, and before the bundle is finalized.
@@ -93,12 +94,12 @@ describe("JobRunner: every emitted event is recorded before the tier check and t
     emitter.onBundle((bundle) => {
       bundleEvents = bundle.events.map((e) => e.type);
     });
-    const result = await new JobRunner(machine(TIER1), [], camera, emitter).run({
+    const result = await new JobRunner(machine(TIER1), [], camera, emitter, { gate: testGate() }).run({
       jobId: "job-settled-1",
       stepId: "step-1",
       gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
       assuranceTier: 2,
-    });
+     grant: testGrant(machine(TIER1), "job-settled-1", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
     expect(camera.emitted).toHaveLength(1);
     expect(result.error).toBeUndefined();
     expect(result.success).toBe(true);
@@ -111,12 +112,12 @@ describe("JobRunner: every emitted event is recorded before the tier check and t
     emitter.onBundle((bundle) => {
       bundleEvents = bundle.events.map((e) => e.type);
     });
-    const result = await new JobRunner(machine(TIER1), [], null, emitter).run({
+    const result = await new JobRunner(machine(TIER1), [], null, emitter, { gate: testGate() }).run({
       jobId: "job-settled-2",
       stepId: "step-1",
       gcodeHash: "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256,
       assuranceTier: 1,
-    });
+     grant: testGrant(machine(TIER1), "job-settled-2", "sha256:deadbeef00000000000000000000000000000000000000000000000000000001" as SHA256) });
     expect(result.success).toBe(true);
     expect(bundleEvents).toEqual(["gcode_hash_verified", "execution_completed", "power_profile_summary"]);
   });

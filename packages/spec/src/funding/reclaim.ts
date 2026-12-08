@@ -25,7 +25,8 @@ export function classifyReclaim(send: SendResult, readState: number | "unreadabl
 
 /** After sending starts, failures are per-unit results. Resolve indeterminate outcomes by reading before retrying. */
 export async function reclaimUnits(args: ReclaimUnitsArgs): Promise<ReclaimResult> {
-  const { wallet, publicClient, chainId, escrow, pins } = args;
+  const { wallet, publicClient, chainId, escrow } = args;
+  const pins = Object.hasOwn(args, "pins") ? args.pins : undefined;
   const account = wallet.account;
   if (!account) refuse("PAYER_NOT_SIGNER", "the wallet has no account to send with");
   const unitIds = Array.isArray(args.unitIds) ? Array.from(args.unitIds) : [];
@@ -34,8 +35,10 @@ export async function reclaimUnits(args: ReclaimUnitsArgs): Promise<ReclaimResul
       new Set(unitIds.map((id) => id.toLowerCase())).size !== unitIds.length) {
     refuse("BAD_EXPECTATION", `unitIds must contain 1 to ${MAX_UNITS} distinct 32-byte hex strings`);
   }
-  const opts = { confirmations: args.confirmations === undefined ? 1 : args.confirmations,
-    timeout: args.receiptTimeoutMs === undefined ? 120_000 : args.receiptTimeoutMs };
+  const confirmations = Object.hasOwn(args, "confirmations") ? args.confirmations : undefined;
+  const receiptTimeoutMs = Object.hasOwn(args, "receiptTimeoutMs") ? args.receiptTimeoutMs : undefined;
+  const opts = { confirmations: confirmations === undefined ? 1 : confirmations,
+    timeout: receiptTimeoutMs === undefined ? 120_000 : receiptTimeoutMs };
   if (!Number.isInteger(opts.confirmations) || opts.confirmations <= 0) refuse("BAD_EXPECTATION", "confirmations must be a positive integer");
   if (!Number.isInteger(opts.timeout) || opts.timeout <= 0) refuse("BAD_EXPECTATION", "receiptTimeoutMs must be a positive integer");
   validateUnitsTarget(args);

@@ -49,6 +49,9 @@ export type {
   SafetyGatewayConfig,
 } from "./safety/index.js";
 
+export { RunGate, createRunGate, isRunGate, acceptRun, createLocalStop, CERTIFIED_COMMANDS, narrowCertified, RUN_GRANT_TTL_MS, RUN_REFUSAL_REASONS } from "./safety/run-gate.js";
+export type { RunGateConfig, StopState, StopReader, LocalStop, RunGrant, AcceptRunInput, RunPlan, CertifiedCommands, RunRefusalReason, GateSendResult } from "./safety/run-gate.js";
+
 export { EvidenceEmitter } from "./evidence-emitter.js";
 export { AnomalyDetector, type AnomalyReport, type AnomalyDetectorConfig } from "./anomaly-detector.js";
 export { loadKernelConfig } from "./kernel-config.js";

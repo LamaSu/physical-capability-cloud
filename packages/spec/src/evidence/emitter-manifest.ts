@@ -163,8 +163,8 @@ export function buildEvidenceTiersFromEmits(
   emits: readonly EmitterDecl[],
   options: BuildEvidenceOptions = {},
 ): Record<string, CsdEvidenceTier> {
-  const index = options.index ?? defaultIndex();
-  const maxTier = options.maxTier ?? 3;
+  const index = (Object.hasOwn(options, "index") ? options.index : undefined) ?? defaultIndex();
+  const maxTier = (Object.hasOwn(options, "maxTier") ? options.maxTier : undefined) ?? 3;
 
   // 1 + 2 — resolve known emits, expand transitive vocab dependencies.
   const refById = new Map<string, CsdEvidencePrimitiveRef>();

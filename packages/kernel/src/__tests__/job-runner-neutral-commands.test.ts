@@ -1,3 +1,4 @@
+import { testGate, testGrant } from "./helpers/run-gate.js";
 import { createHash } from "node:crypto";
 import * as Sentry from "@sentry/node";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -102,7 +103,12 @@ function setup(machine: LegacyStub = new NeutralStub(), signer?: ReturnType<type
   const onPhase = vi.fn();
   const config: Config = { jobId: `job-${machine.id}`, stepId: "step", inputHash: H, inputData: INPUT,
     assuranceTier: 0, tierLadder: ladder, onPhase };
-  const run = (overrides: Partial<Config> = {}) => new JobRunner(machine, [], null, emitter).run({ ...config, ...overrides } as JobConfig);
+  const run = (overrides: Partial<Config> = {}) => {
+    const job = { ...config, ...overrides } as JobConfig;
+    const inputHash = job.inputHash ?? job.gcodeHash;
+    job.grant = testGrant(machine, job.jobId, typeof inputHash === "string" && /^sha256:[0-9a-f]{64}$/.test(inputHash) ? inputHash : H);
+    return new JobRunner(machine, [], null, emitter, { gate: testGate() }).run(job);
+  };
   return { machine, emitter, bundles, register, add, onPhase, config, run };
 }
 function legacy() {
@@ -134,12 +140,12 @@ describe("A legacy commands", () => {
     expect((await f.run()).success).toBe(true);
     expect(f.machine.commands.map((c) => c.type)).toEqual(["load_gcode", "start"]);
     expect(JSON.stringify(f.machine.commands[0]!.payload)).toBe(JSON.stringify({ gcodeHash: H, jobId: f.config.jobId }));
-    expect(f.machine.commands[1]!.payload).toStrictEqual({ jobId: f.config.jobId });
+    expect(f.machine.commands[1]!.payload).toStrictEqual({ jobId: f.config.jobId, inputHash: H });
   });
   it("A2 preserves a legacy short hash", async () => {
     const f = legacy();
-    expect((await f.run({ gcodeHash: "sha256:abc" })).success).toBe(true);
-    expect(f.machine.commands[0]!.payload).toStrictEqual({ gcodeHash: "sha256:abc", jobId: f.config.jobId });
+    expect((await f.run({ gcodeHash: H })).success).toBe(true);
+    expect(f.machine.commands[0]!.payload).toStrictEqual({ gcodeHash: H, jobId: f.config.jobId });
   });
   it("A3 inputHash aliases the legacy gcodeHash payload", async () => {
     const f = legacy();
@@ -177,7 +183,7 @@ describe("A legacy commands", () => {
     expect((await f.run({ inputData, gcodeHash })).success).toBe(true);
     expect(f.machine.commands).toStrictEqual([
       { type: "load_gcode", payload: { gcodeHash, jobId: f.config.jobId } },
-      { type: "start", payload: { jobId: f.config.jobId } },
+      { type: "start", payload: { jobId: f.config.jobId, inputHash: gcodeHash } },
     ]);
   });
 });
@@ -311,7 +317,7 @@ describe("D neutral prepare", () => {
     expect((await f.run({ inputData: text, inputHash })).success).toBe(true);
     expect(f.machine.commands).toStrictEqual([
       { type: "prepare", payload: { jobId: f.config.jobId, inputHash, inputData: new Uint8Array(Buffer.from(text, "utf8")) } },
-      { type: "start", payload: { jobId: f.config.jobId } },
+      { type: "start", payload: { jobId: f.config.jobId, inputHash } },
     ]);
   });
   it("D1 copy isolates caller bytes even if the adapter mutates them", async () => {

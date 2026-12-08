@@ -60,6 +60,7 @@ let adminDeclarations: typeof import("../middleware/api-gate.js").ADMIN_KEY_ROUT
 type Matcher = (url: string, method?: string) => boolean;
 let isPublicRoute: Matcher;
 let validatesPresentedCredential: Matcher;
+let isOfferDetailRead: Matcher;
 let acceptsAdminKey: Matcher;
 const environmentKeys = ["PCC_DB_PATH", "NODE_ENV", "PCC_SEED_DATA", "SERVE_DASHBOARD", "DASHBOARD_PATH"] as const;
 const savedEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
@@ -80,6 +81,7 @@ beforeAll(async () => {
   declarations = gate.PUBLIC_ROUTES;
   adminDeclarations = gate.ADMIN_KEY_ROUTES;
   validatesPresentedCredential = gate.validatesPresentedCredential;
+  isOfferDetailRead = gate.isOfferDetailRead;
   acceptsAdminKey = gate.acceptsAdminKey;
 
   // Close before the second boot because createGateway initialises a shared database store.
@@ -253,7 +255,7 @@ const EXPECTED_DECLARATIONS = [
   [["GET"],"follow-get","prefix","/api/waitlist",null,null,"public beta waitlist count (GET /api/waitlist/count)"],
   [["GET"],"follow-get","prefix","/api/admin/feedback",null,null,"admin feedback export, authenticated by X-Admin-Token in the route"],
   [["GET"],"follow-get","prefix","/api/onboard/check/",null,null,"invite-code validation"],
-  [["GET"],"follow-get","prefix","/api/onboard/chat",null,null,"onboarding chat health and conversation reads"],
+  [["GET"],"follow-get","exact","/api/onboard/chat/health",null,null,"onboarding chat health"],
   [["GET"],"follow-get","prefix","/api/dht/",null,null,"DHT discovery (distributed capability queries)"],
   [["GET"],"follow-get","prefix","/api/marketplace/",null,null,"marketplace browsing (see what's available)"],
   [["GET"],"follow-get","prefix","/.well-known/",null,null,"discovery documents"],
@@ -441,7 +443,6 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "GET /api/marketplace/listings/:id",
   "GET /api/marketplace/orders",
   "GET /api/marketplace/orders/:id",
-  "GET /api/onboard/chat/:id",
   "GET /api/onboard/chat/health",
   "GET /api/onboard/check/:code",
   "GET /api/onboard/registrations",
@@ -489,7 +490,6 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "HEAD /api/marketplace/listings/:id",
   "HEAD /api/marketplace/orders",
   "HEAD /api/marketplace/orders/:id",
-  "HEAD /api/onboard/chat/:id",
   "HEAD /api/onboard/chat/health",
   "HEAD /api/onboard/check/:code",
   "HEAD /api/onboard/registrations",
@@ -530,6 +530,20 @@ const EXPECTED_ADMIN_KEY_SURFACE = [
 ];
 
 describe("N43: the registered /api/* surface the gate's allowlist opens", () => {
+  it("N367 G2: only the six public offer detail routes authenticate detail readers", () => {
+    expect(surfaceOf(bootRoutes, (r) => isOfferDetailRead(samplePath(r.url), r.method))).toEqual([
+      "GET /api/courier-jobs/:id",
+      "GET /api/courier-jobs/jobs/:id",
+      "GET /api/job-offers/:id",
+      "HEAD /api/courier-jobs/:id",
+      "HEAD /api/courier-jobs/jobs/:id",
+      "HEAD /api/job-offers/:id",
+    ]);
+    for (const route of bootRoutes.filter((r) => isOfferDetailRead(samplePath(r.url), r.method))) {
+      expect(isPublic(route), `${route.method} ${route.url}`).toBe(true);
+    }
+  });
+
   it("DECLARATIONS: methods, HEAD policy, match, literal path, regex source/flags and why are pinned", () => {
     expect(declarations).toBeInstanceOf(Array);
     expect(Object.isFrozen(declarations)).toBe(true);

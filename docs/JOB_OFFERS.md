@@ -114,7 +114,7 @@ Filters:
 | `minAmount=N` / `maxAmount=N` | no | Pricing range filter |
 | `currency=USD\|USDC\|ETH\|...` | no | Pricing currency filter |
 | `tier=0..3` | no | Assurance tier filter |
-| `within=lat,lng,miles` | no | Haversine distance filter (probes `requirements.pickup` / `.location` / `.origin` for coords) |
+| `within=lat,lng,miles` | no | Haversine distance filter (probes `requirements.pickup` / `.location` / `.origin` for coords). It uses the same rounded point the feeds serve (see Diagnostics) |
 | `limit=N` / `offset=N` | no | Pagination (default limit=100, max=1000) |
 
 Returns:
@@ -146,6 +146,9 @@ Authorization: Bearer pcc_live_…
 }
 ```
 
+A claim needs an API key or a wallet sign-in. That caller becomes the
+claimer, regardless of the `kernelId` label it supplies.
+
 Returns 200 with `{ ok: true, offer }`. If already claimed/in_progress/
 delivered/cancelled/expired, returns 409 with `{ error: "not_open",
 currentStatus, claimedBy }`. The store serializes claims per-offer via a
@@ -160,34 +163,83 @@ POST /api/job-offers/:id/events
 { "event": "in_progress", "by": "kernel-driver-7", "payload": {…}, "note": "…" }
 ```
 
-Event vocabulary (extensible — unknown events are recorded but don't
-change status):
+Event permissions and lifecycle:
 
-| Event | Status transition |
-|---|---|
-| `acknowledged` | (no change — operator accepts after claim) |
-| `in_progress` (alias: `pickup`) | claimed/open → in_progress |
-| `progress_update` | (no change — carries `payload` for streaming progress) |
-| `delivered` | → delivered |
-| `error` | (no change — payload describes the error) |
-| `cancelled` | → cancelled |
-| `note` | (no change — free-form annotation) |
+| Event | Who may send it | Allowed current status | Resulting status |
+|---|---|---|---|
+| `in_progress` | Claimer | `claimed`, `in_progress` | `in_progress` |
+| `pickup` | Claimer | `claimed`, `in_progress` | `in_progress` |
+| `delivered` | Claimer | `claimed`, `in_progress` | `delivered` (sets `deliveredAt`) |
+| `cancelled` | Poster | `open`, `claimed`, `in_progress` | `cancelled` (sets `cancelledAt`) |
+| `posted`, `claimed`, `patched`, `heartbeat`, `expired`, `deleted_by_poster`, `settled`, `disputed`, `open` | Server only; no caller may send them | — | — |
+| Any other kind, including `note`, `acknowledged`, `progress_update`, `error` and unknown kinds | Poster or claimer | Any | No change |
 
-The shim translates v0.2's `pickup` event to `in_progress` so courier
-callers continue to work.
+`by` records the sender's role (`"poster"` or `"claimer"`); the body's
+`by` is ignored. For a neutral kind, a caller holding both roles is
+recorded as `"claimer"`. The courier shim uses these same rules and
+projects `in_progress` as `in_transit`.
+
+Refusals leave the offer and its event log unchanged:
+
+| HTTP | Error | Meaning |
+|---|---|---|
+| 400 | `reserved_event` | The kind is reserved for the server; includes `event` |
+| 401 | `missing_identity` | An API key or wallet sign-in is required |
+| 404 | `not_found` | The offer does not exist |
+| 403 | `not_participant` | The caller lacks the required role; `need` is `claimer`, `poster`, or `poster_or_claimer` |
+| 409 | `invalid_transition` | The kind cannot move the current status; includes `event` and `currentStatus` |
 
 ### Poster controls
 
 - `PATCH /api/job-offers/:id` — update `pricing`, `deadline`, `validUntil`,
-  or shallow-merge `requirements`. Ownership check via `posterDid`.
-- `DELETE /api/job-offers/:id` — set status to `cancelled`.
-- `POST /api/job-offers/:id/heartbeat` — refresh `lastHeartbeatAt`.
-  Required if `requireHeartbeat: true` on create (5min grace).
+  or shallow-merge `requirements`. Only the offer's recorded posting identity,
+  or the proven wallet named by a wallet-shaped `posterDid`, may use it.
+- `DELETE /api/job-offers/:id` — set status to `cancelled`. Only the offer's
+  recorded posting identity, or the proven wallet named by a wallet-shaped
+  `posterDid`, may use it.
+- `POST /api/job-offers/:id/heartbeat` — refresh `lastHeartbeatAt`. Only the
+  offer's recorded posting identity, or the proven wallet named by a
+  wallet-shaped `posterDid`, may use it. `X-Posted-By` no longer counts for
+  PATCH, DELETE or heartbeat. Required if `requireHeartbeat: true` on create
+  (5min grace).
 
 ### Diagnostics
 
 - `GET /api/job-offers/healthz` — PUBLIC. Counts per status + ISO timestamp.
-- `GET /api/job-offers/:id` — PUBLIC. Full offer + event log.
+- `GET /api/job-offers/:id` — PUBLIC. The offer and its event log: whole for
+  the offer's parties, and in the public view below for any other reader.
+
+Served offers carry no `posterDid`, `driverContact` or `idempotencyKey`,
+and served courier jobs carry no `postedBy` or `driverContact`. This holds
+for every caller, on both open feeds, every `GET /:id` and the claim and
+PATCH replies. Every served event carries `by`, which is `"poster"`,
+`"claimer"` or `null`; an event recorded with any other value serves `null`.
+
+An offer's parties are its poster, its claimer and the gateway's admins.
+They read the whole offer on `GET /api/job-offers/:id`,
+`GET /api/courier-jobs/:id` and `GET /api/courier-jobs/jobs/:id`. The open
+feeds serve the public view to every reader, parties included, and those
+three reads serve it to every reader who is not a party:
+
+- `customer`, `deliveryAddress` and `raw` are removed at any depth, so a
+  courier job is served without its `raw`.
+- `pickup` and `dropoff`, at any depth, keep only their `lat` and `lng`. One
+  that is not an object is served as `{}`.
+- A `lat` or `lng` that is a finite number is rounded to 2 decimals (about
+  1 km). Any other value under those keys is removed.
+- An object or array nested more than 32 levels deep is removed.
+- An event's `before`, `after` and `payload` get the same view.
+
+The feeds' location filter uses the same rounded point the feeds serve.
+Contact under any other key, coordinates under other key names or in other
+shapes (an array of numbers, for example), the fields outside
+`requirements` (such as `serviceAreaGeofence`) and an event's other keys
+are served as posted.
+
+On those three reads, an `Authorization` header is checked as on a private
+route, and one that fails gets `401`. A session cookie that proves a
+sign-in identifies its wallet, and one that fails is ignored. A read with
+neither gets the public view.
 
 ## Per-capability-type quick-starts
 
@@ -230,6 +282,10 @@ Driver agents poll `GET /api/job-offers/open?capabilityType=courier.dispatch&wit
 Pizza-shop kernels poll `GET /api/job-offers/open?capabilityType=pizza.order&within=37.77,-122.42,2`.
 After completion they `POST /:id/events { event: "delivered" }` so the
 courier handoff is unblocked.
+
+A delivery's contact goes only under `customer` and `deliveryAddress` in
+`requirements`. Only the offer's parties read those keys (see Diagnostics).
+Contact under any other key is served to every reader as posted.
 
 ### lab.hplc (scientific protocol execution)
 

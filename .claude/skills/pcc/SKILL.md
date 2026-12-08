@@ -189,12 +189,14 @@ curl -X POST "$PCC_BASE/api/job-offers" \
     "capabilityType": "manufacturing.fdm",
     "requirements": { "stl_cid": "bafy...", "material": "PLA" },
     "pricing": { "amount": 0, "currency": "USDC", "model": "quote-required" },
-    "idempotencyKey": "stl-print-2026-07-13"
+    "idempotencyKey": "print-{uuid}"
   }'
 ```
 
 `pricing.model` is `fixed`, `quote-required`, or `per-unit`. Always set
-`idempotencyKey` — reposting the same key returns the original offer
+`idempotencyKey`: a random token you create once per order (a UUID, for
+example) and reuse on every retry of that post. Never the user's email,
+name, phone or address. Reposting the same key returns the original offer
 instead of double-posting. An operator claims it
 (`POST /api/job-offers/:id/claim`), and you poll `GET /api/job-offers/:id`,
 which answers `{offer, events}`: read `offer.status`. A `delivered` status is only a
@@ -277,7 +279,7 @@ because the gateway refuses to provision a key without an email. Install
 this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`.
 After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`.
 The node keeps the kernel online but takes no jobs itself: jobs run
-through the operating agent's typed operations.
+through the operating agent's typed operations (coming, ADK item 12).
 
 ## When NOT to use PCC
 

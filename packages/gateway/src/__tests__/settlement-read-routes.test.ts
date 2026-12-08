@@ -12,7 +12,7 @@
  * read plane is unbound.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   settlementReadRoutes,
@@ -43,7 +43,7 @@ function makeReader(over: Partial<SettlementUnitReader> = {}): SettlementUnitRea
     },
     readAnchors: async () => ({ state: UnitState.SETTLED_RELEASED, remainingClaimCount: 0n }),
     readRefundWitness: async () => ({}),
-    readZeroingDischargeBlock: async () => 999n,
+    readFinalizationWitness: async () => ({ allocation: { block: 120n, claimCount: 0n } }),
     readEconomics: async () => ({
       amount: "1000000",
       feeAmount: "23500",
@@ -206,14 +206,14 @@ describe("receipt DTO — rule 2 (asserts nothing sound) and rule 21 (marked sou
     await app.close();
   });
 
-  it("marks finalizedBlock as LOG-derived, not staticcall (reorg-exposed)", async () => {
+  it("marks finalizedBlock as LOG-derived, not staticcall (reorg-exposed) (T17)", async () => {
     setSettlementUnitReader(makeReader());
     const app = await buildApp();
     const b = (await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` })).json();
     // rule 25: the envelope is enriched (chain, contract, block, finality,
     // completeness) — assert the load-bearing fields rather than an exact shape
     // that breaks every time the envelope legitimately grows.
-    expect(b.finalizedBlock.value).toBe("999");
+    expect(b.finalizedBlock.value).toBe("120");
     expect(b.finalizedBlock.source).toBe("log");
     expect(b.finalizedBlock.blockHash).toBe(SNAP_HASH);
     await app.close();
@@ -390,6 +390,86 @@ describe("v1.5 rule 23 — ABSENCE IS NOT EVIDENCE", () => {
     expect(b.refundReason.completeness).toBe("complete");
     await app.close();
   });
+
+  it("T24 a lagging index marks a witnessed refund cause and finalized block incomplete", async () => {
+    setSettlementUnitReader(makeReader({
+      pinSnapshot: async () => ({ asOfBlock: 100n, asOfBlockHash: SNAP_HASH, finality: "finalized", logCompleteness: "incomplete" }),
+      readAnchors: async () => ({ state: UnitState.SETTLED_REFUNDED, remainingClaimCount: 0n }),
+      readRefundWitness: async () => ({ finalized: { released: false, code: 2 } }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.logCompleteness).toBe("incomplete");
+      expect(b.finalState).toBe("SETTLED_REFUNDED");
+      expect(b.refundReason).toMatchObject({ value: "BACKUP_NO_RELEASE", source: "log", completeness: "incomplete" });
+      expect(b.finalizedBlock).toMatchObject({ value: "120", source: "log", completeness: "incomplete" });
+    } finally { await app.close(); }
+  });
+
+  it("T25 a complete index marks the finalized block complete", async () => {
+    setSettlementUnitReader(makeReader());
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalizedBlock).toMatchObject({ value: "120", source: "log", completeness: "complete" });
+    } finally { await app.close(); }
+  });
+
+  it("T25b a lagging index marks a settled release's finalized block incomplete at the pinned block", async () => {
+    setSettlementUnitReader(makeReader({
+      pinSnapshot: async () => ({ asOfBlock: 100n, asOfBlockHash: SNAP_HASH, finality: "finalized", logCompleteness: "incomplete" }),
+      readAnchors: async () => ({ state: UnitState.SETTLED_RELEASED, remainingClaimCount: 0n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.logCompleteness).toBe("incomplete");
+      expect(b.finalState).toBe("SETTLED_RELEASED");
+      expect(b.refundReason).toBeNull();
+      expect(b.finalizedBlock).toEqual({
+        value: "120",
+        source: "log",
+        completeness: "incomplete",
+        chain: "eip155:84532",
+        contractOrRegistryId: "0xEsCrOw",
+        blockNumber: "100",
+        blockHash: SNAP_HASH,
+        finality: "finalized",
+      });
+    } finally { await app.close(); }
+  });
+
+  it("T24b a lagging index marks an allocated refund's witnessed cause incomplete at the pinned block", async () => {
+    setSettlementUnitReader(makeReader({
+      pinSnapshot: async () => ({ asOfBlock: 100n, asOfBlockHash: SNAP_HASH, finality: "finalized", logCompleteness: "incomplete" }),
+      readAnchors: async () => ({ state: UnitState.REFUND_ALLOCATED, remainingClaimCount: 1n }),
+      readRefundWitness: async () => ({ finalized: { released: false, code: 2 } }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.logCompleteness).toBe("incomplete");
+      expect(b.finalizedBlock).toBeNull();
+      expect(b.refundReason).toEqual({
+        value: "BACKUP_NO_RELEASE",
+        source: "log",
+        completeness: "incomplete",
+        chain: "eip155:84532",
+        contractOrRegistryId: "0xEsCrOw",
+        blockNumber: "100",
+        blockHash: SNAP_HASH,
+        finality: "finalized",
+      });
+    } finally { await app.close(); }
+  });
 });
 
 describe("v1.5 rule 26 — assetReality attests IDENTITY, not liveness", () => {
@@ -406,5 +486,372 @@ describe("v1.5 rule 26 — assetReality attests IDENTITY, not liveness", () => {
     // read identity as liveness.
     expect(b.assetReality.attests).toBe("identity-not-liveness");
     await app.close();
+  });
+});
+
+
+describe("settlement witnesses and emergency cap", () => {
+  it("T18 state 9 deferred settlement uses the zeroing block", async () => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: UnitState.SETTLED_REFUNDED, remainingClaimCount: 0n }),
+      readFinalizationWitness: async () => ({ allocation: { block: 120n, claimCount: 2n }, zeroingDischargeBlock: 150n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalizedBlock).toMatchObject({ value: "150", source: "log", blockHash: SNAP_HASH });
+    } finally { await app.close(); }
+  });
+
+  it.each([UnitState.RELEASE_ALLOCATED, UnitState.REFUND_ALLOCATED])("T19 state %i never reads finalization logs", async state => {
+    const readFinalizationWitness = vi.fn(async () => ({ allocation: { block: 120n, claimCount: 0n } }));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state, remainingClaimCount: 1n }), readFinalizationWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalizedBlock).toBeNull();
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    UnitState.FUNDED_ACTIVE,
+    UnitState.PRIMARY_ASSERTED,
+    UnitState.CHALLENGED,
+    UnitState.BACKUP_PENDING,
+    UnitState.BACKUP_ASSERTED,
+  ])("T19b state %i with zero remaining claims never reads finalization logs", async state => {
+    const readFinalizationWitness = vi.fn(async () => ({ allocation: { block: 120n, claimCount: 0n } }));
+    setSettlementUnitReader(makeReader({
+      // Before allocation the counter is zero, but the unit is not terminal.
+      readAnchors: async () => ({
+        state, remainingClaimCount: 0n, assertedAt: 1000n, challengedAt: 2000n,
+        emergencyAnchor: 5000n, assertionCutoff: 6000n,
+      }),
+      readFinalizationWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalizedBlock).toBeNull();
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it("T20 state 9 deadline reclaim is witnessed by code 4", async () => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: UnitState.SETTLED_REFUNDED, remainingClaimCount: 0n }),
+      readRefundWitness: async () => ({ finalized: { released: false, code: 4 } }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().refundReason).toMatchObject({ value: "DEADLINE_RECLAIM", source: "log", completeness: "complete" });
+    } finally { await app.close(); }
+  });
+
+  it("T21 state 3 lifecycle caps the appeal at the emergency anchor", async () => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: UnitState.CHALLENGED, challengedAt: 2000n, emergencyAnchor: 5000n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/lifecycle` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().windowEndsAt).toBe("5000");
+    } finally { await app.close(); }
+  });
+
+  it.each([UnitState.SETTLED_REFUNDED, UnitState.SETTLED_RELEASED])("T22 state %i missing required logs is UNKNOWN even on a complete index", async state => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state, remainingClaimCount: 0n }),
+      readRefundWitness: async () => ({}), readFinalizationWitness: async () => ({}),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().logCompleteness).toBe("complete");
+      if (state === UnitState.SETTLED_REFUNDED) expect(res.json().refundReason).toBe("UNKNOWN");
+      else expect(res.json().refundReason).toBeNull();
+      expect(res.json().finalizedBlock).toBe("UNKNOWN");
+    } finally { await app.close(); }
+  });
+
+  it.each([true, false])("T22b state 7 witnessed=%s refund reason on a complete index", async witnessed => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: UnitState.REFUND_ALLOCATED, remainingClaimCount: 1n }),
+      readRefundWitness: async () => witnessed ? { finalized: { released: false, code: 2 } } : {},
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.logCompleteness).toBe("complete");
+      expect(b.finalizedBlock).toBeNull();
+      if (witnessed) {
+        expect(b.refundReason).toMatchObject({ value: "BACKUP_NO_RELEASE", source: "log", completeness: "complete" });
+      } else {
+        expect(b.refundReason).toBe("UNKNOWN");
+      }
+    } finally { await app.close(); }
+  });
+
+  it("T22c state 6 never reads a refund witness or reports a refund reason", async () => {
+    const readRefundWitness = vi.fn(async () => ({ finalized: { released: false, code: 2 } }));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: UnitState.RELEASE_ALLOCATED, remainingClaimCount: 1n }),
+      readRefundWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().refundReason).toBeNull();
+      expect(readRefundWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 7n, representation: "bigint" },
+    { state: "7", representation: "string" },
+  ])("T22d state 7 as $representation without a refund witness is UNKNOWN", async ({ state }) => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 1n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().refundReason).toBe("UNKNOWN");
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 9n, representation: "bigint" },
+    { state: "9", representation: "string" },
+  ])("T22e state 9 as $representation keeps an UNKNOWN refund reason and log finalization", async ({ state }) => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 0n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.finalState).toBe("SETTLED_REFUNDED");
+      expect(b.refundReason).toBe("UNKNOWN");
+      expect(b.finalizedBlock).toMatchObject({ value: "120", source: "log" });
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 6n, representation: "bigint" },
+    { state: "6", representation: "string" },
+  ])("T22f state 6 as $representation never reads a refund witness or reports a refund reason", async ({ state }) => {
+    const readRefundWitness = vi.fn(async () => ({ finalized: { released: false, code: 2 } }));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 1n }),
+      readRefundWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().refundReason).toBeNull();
+      expect(readRefundWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 9n, representation: "bigint", finalState: "SETTLED_REFUNDED", refundReason: "UNKNOWN" },
+    { state: "9", representation: "string", finalState: "SETTLED_REFUNDED", refundReason: "UNKNOWN" },
+    { state: 8n, representation: "bigint", finalState: "SETTLED_RELEASED", refundReason: null },
+    { state: "8", representation: "string", finalState: "SETTLED_RELEASED", refundReason: null },
+  ])("T22g state $state as $representation missing both settlement witnesses is UNKNOWN on a complete index", async ({ state, finalState, refundReason }) => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 0n }),
+      readRefundWitness: async () => ({}), readFinalizationWitness: async () => ({}),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.logCompleteness).toBe("complete");
+      expect(b.finalState).toBe(finalState);
+      expect(b.refundReason).toBe(refundReason);
+      expect(b.finalizedBlock).toBe("UNKNOWN");
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 8n, representation: "bigint", finalState: "SETTLED_RELEASED", refundReason: null },
+    { state: "8", representation: "string", finalState: "SETTLED_RELEASED", refundReason: null },
+  ])("T22h state $state as $representation reads the finalized block from the logs", async ({ state, finalState, refundReason }) => {
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 0n }),
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      const b = res.json();
+      expect(b.finalState).toBe(finalState);
+      expect(b.refundReason).toBe(refundReason);
+      expect(b.finalizedBlock).toMatchObject({ value: "120", source: "log" });
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 6n, representation: "bigint", refundReason: null },
+    { state: "6", representation: "string", refundReason: null },
+    { state: 7n, representation: "bigint", refundReason: "UNKNOWN" },
+    { state: "7", representation: "string", refundReason: "UNKNOWN" },
+  ])("T19c state $state as $representation never reads finalization logs", async ({ state, refundReason }) => {
+    const readFinalizationWitness = vi.fn(async () => ({ allocation: { block: 120n, claimCount: 0n } }));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 1n }),
+      readFinalizationWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().refundReason).toBe(refundReason);
+      expect(res.json().finalizedBlock).toBeNull();
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: 1n, representation: "bigint" },
+    { state: "1", representation: "string" },
+    { state: 2n, representation: "bigint" },
+    { state: "2", representation: "string" },
+    { state: 3n, representation: "bigint" },
+    { state: "3", representation: "string" },
+    { state: 4n, representation: "bigint" },
+    { state: "4", representation: "string" },
+    { state: 5n, representation: "bigint" },
+    { state: "5", representation: "string" },
+  ])("T19d state $state as $representation with zero remaining claims never reads either settlement witness", async ({ state }) => {
+    const readFinalizationWitness = vi.fn(async () => ({ allocation: { block: 120n, claimCount: 0n } }));
+    const readRefundWitness = vi.fn(async () => ({}));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({
+        state: state as unknown as UnitState, remainingClaimCount: 0n, assertedAt: 1000n, challengedAt: 2000n,
+        emergencyAnchor: 5000n, assertionCutoff: 6000n,
+      }),
+      readFinalizationWitness, readRefundWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalState).toBeNull();
+      expect(res.json().refundReason).toBeNull();
+      expect(res.json().finalizedBlock).toBeNull();
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+      expect(readRefundWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    { state: "09", representation: "zero-padded string", from: "T22g" },
+    { state: "08", representation: "zero-padded string", from: "T22g" },
+    { state: "009", representation: "two-zero-padded string", from: "T22g" },
+    { state: "008", representation: "two-zero-padded string", from: "T22g" },
+    { state: "0".repeat(64) + "9", representation: "64-zero-padded 9", from: "T22g" },
+    { state: "0".repeat(64) + "8", representation: "64-zero-padded 8", from: "T22g" },
+    { state: "08", representation: "zero-padded string", from: "T22h" },
+    { state: "09", representation: "zero-padded string", from: "T22h" },
+    { state: "008", representation: "two-zero-padded string", from: "T22h" },
+    { state: "009", representation: "two-zero-padded string", from: "T22h" },
+    { state: "0".repeat(64) + "8", representation: "64-zero-padded 8", from: "T22h" },
+    { state: "0".repeat(64) + "9", representation: "64-zero-padded 9", from: "T22h" },
+    { state: "06", representation: "zero-padded string", from: "T19c" },
+    { state: "07", representation: "zero-padded string", from: "T19c" },
+    { state: "006", representation: "two-zero-padded string", from: "T19c" },
+    { state: "007", representation: "two-zero-padded string", from: "T19c" },
+    { state: "0".repeat(64) + "6", representation: "64-zero-padded 6", from: "T19c" },
+    { state: "0".repeat(64) + "7", representation: "64-zero-padded 7", from: "T19c" },
+    { state: "01", representation: "zero-padded string", from: "T19d" },
+    { state: "02", representation: "zero-padded string", from: "T19d" },
+    { state: "03", representation: "zero-padded string", from: "T19d" },
+    { state: "04", representation: "zero-padded string", from: "T19d" },
+    { state: "05", representation: "zero-padded string", from: "T19d" },
+    { state: "001", representation: "two-zero-padded string", from: "T19d" },
+    { state: "002", representation: "two-zero-padded string", from: "T19d" },
+    { state: "003", representation: "two-zero-padded string", from: "T19d" },
+    { state: "004", representation: "two-zero-padded string", from: "T19d" },
+    { state: "005", representation: "two-zero-padded string", from: "T19d" },
+    { state: "0".repeat(64) + "1", representation: "64-zero-padded 1", from: "T19d" },
+    { state: "0".repeat(64) + "2", representation: "64-zero-padded 2", from: "T19d" },
+    { state: "0".repeat(64) + "3", representation: "64-zero-padded 3", from: "T19d" },
+    { state: "0".repeat(64) + "4", representation: "64-zero-padded 4", from: "T19d" },
+    { state: "0".repeat(64) + "5", representation: "64-zero-padded 5", from: "T19d" },
+  ])("T26 state $state as $representation from $from is not a state and the receipt answers 500 with no money field", async ({ state, from }) => {
+    const readFinalizationWitness = vi.fn(async () => from === "T22g" ? {} : { allocation: { block: 120n, claimCount: 0n } });
+    const readRefundWitness = vi.fn(async () => ({}));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({
+        state: state as unknown as UnitState,
+        remainingClaimCount: from === "T19c" ? 1n : 0n,
+        ...(from === "T19d" ? { assertedAt: 1000n, challengedAt: 2000n, emergencyAnchor: 5000n, assertionCutoff: 6000n } : {}),
+      }),
+      readFinalizationWitness, readRefundWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(500);
+      const b = res.json();
+      expect(b).not.toHaveProperty("finalState");
+      expect(b).not.toHaveProperty("refundReason");
+      expect(b).not.toHaveProperty("finalizedBlock");
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+      expect(readRefundWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it("T26b the state string 0 is unreachable and the receipt answers INDEX_NOT_READY with no money field", async () => {
+    const state = "0";
+    const readFinalizationWitness = vi.fn(async () => ({ allocation: { block: 120n, claimCount: 0n } }));
+    const readRefundWitness = vi.fn(async () => ({}));
+    setSettlementUnitReader(makeReader({
+      readAnchors: async () => ({ state: state as unknown as UnitState, remainingClaimCount: 0n }),
+      readFinalizationWitness, readRefundWitness,
+    }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).toBe(503);
+      const b = res.json();
+      expect(b.error).toBe("INDEX_NOT_READY");
+      expect(b.message).toBe("Settlement state could not be interpreted; read may be stale or misbound");
+      expect(b).not.toHaveProperty("finalState");
+      expect(b).not.toHaveProperty("refundReason");
+      expect(b).not.toHaveProperty("finalizedBlock");
+      expect(readFinalizationWitness).not.toHaveBeenCalled();
+      expect(readRefundWitness).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it("T23 inconsistent finalization anchors give no receipt DTO", async () => {
+    setSettlementUnitReader(makeReader({ readFinalizationWitness: async () => ({ zeroingDischargeBlock: 150n }) }));
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/settlement/units/${UNIT}/receipt` });
+      expect(res.statusCode).not.toBe(200);
+      expect(res.json()).not.toHaveProperty("finalState");
+    } finally { await app.close(); }
   });
 });

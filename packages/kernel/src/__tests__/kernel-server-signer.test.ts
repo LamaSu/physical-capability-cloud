@@ -14,6 +14,7 @@ const payload = { capabilityId: "signer-capability", jobId: "signer-job", stepId
 
 beforeEach(() => {
   vi.mocked(Sentry.startSpan).mockImplementation((_opts, fn) => fn({} as never));
+  vi.stubEnv("KERNEL_TOKEN", "kernel-test-token");
   vi.stubEnv("KERNEL_CONFIG", "");
   vi.stubEnv("KERNEL_CONFIG_FILE", "");
 });
@@ -32,7 +33,7 @@ describe("N267 kernel server signer admission", () => {
     const run = vi.spyOn(JobRunner.prototype, "run").mockResolvedValue({ success: true, durationMs: 0 });
     const app = await buildServer();
     try {
-      const response = await app.inject({ method: "POST", url: "/execute", payload });
+      const response = await app.inject({ method: "POST", url: "/execute", headers: { authorization: "Bearer kernel-test-token" }, payload });
       expect(response.statusCode).toBe(503);
       expect(response.json()).toEqual({ error: "kernel_signer_required", message: "This kernel server has no signing key, so in production it runs no job." });
       const status = await app.inject({ method: "GET", url: `/jobs/${payload.jobId}` });
@@ -74,9 +75,9 @@ describe("N267 kernel server signer admission", () => {
     const run = vi.spyOn(JobRunner.prototype, "run").mockResolvedValue({ success: true, durationMs: 0 });
     const app = await buildServer();
     try {
-      const response = await app.inject({ method: "POST", url: "/execute", payload });
+      const response = await app.inject({ method: "POST", url: "/execute", headers: { authorization: "Bearer kernel-test-token" }, payload });
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({ jobId: payload.jobId, status: "executing" });
+      expect(response.json()).toEqual({ jobId: payload.jobId, status: "completed" });
       expect(run).toHaveBeenCalledTimes(1);
       expect(run).toHaveBeenCalledWith(expect.objectContaining({ jobId: payload.jobId, stepId: payload.stepId }));
     } finally {

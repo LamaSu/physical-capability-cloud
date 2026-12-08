@@ -21,6 +21,8 @@ import { createOperationIdTransform } from "./openapi/operation-id.js";
 import websocket from "@fastify/websocket";
 import { initStore, closeStore, getRepos, getStore } from "./db.js";
 import { resolveListenHost } from "./config/listen-host.js";
+import { isAdminCaller } from "./auth/admin-caller.js";
+import { isTenantEnforceOn } from "./config/tenant-enforce.js";
 import { shouldSeedDemoData, warnInvalidSeedDataOverride } from "./config/seed-policy.js";
 import { capabilityRoutes } from "./routes/capabilities.js";
 import { graphSearchRoutes } from "./routes/graph-search.js";
@@ -61,6 +63,7 @@ import { capture3dRoutes } from "./routes/capture-3d.js";
 import { captureSimRoutes } from "./routes/capture-sim.js";
 import { pizzaDemoRoutes } from "./routes/pizza-demo.js";
 import { negotiationRoutes } from "./routes/negotiation.js";
+import { buyerFundingRoutes } from "./routes/buyer-funding.js";
 import { a2aTasksRoutes } from "./routes/a2a-tasks.js";
 import { kernelAgentPackageRoutes } from "./routes/kernel-agent-package.js";
 import { sdkRoutes } from "./routes/sdk.js";
@@ -225,16 +228,22 @@ export async function createGateway(port = 3200) {
   }
 
   // Global error handler — intercepts known client errors (malformed bodies, etc.)
-  // and returns a clean 400 instead of letting them bubble as 500s to Sentry.
+  // and returns a clean 4xx reply instead of letting them bubble as 500s to Sentry.
   // Registered after Sentry so Sentry's onError hook still fires for 500s.
   app.setErrorHandler((error, request, reply) => {
     if (isWalletRequest(request.url)) {
       const status = (error.statusCode ?? 500) >= 500 ? 500 : 400;
       return reply.status(status).send({ error: status === 500 ? "internal_error" : "invalid_request" });
     }
-    // FST_ERR_CTP_BODY_TOO_LARGE or body size mismatch
+    // FST_ERR_CTP_BODY_TOO_LARGE: the body is over the route's limit
+    if (error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+      return reply.status(413).send({
+        error: "payload_too_large",
+        message: "Request body is too large",
+      });
+    }
+    // FST_ERR_CTP_INVALID_CONTENT_LENGTH or another Content-Length mismatch
     if (
-      error.code === "FST_ERR_CTP_BODY_TOO_LARGE" ||
       error.code === "FST_ERR_CTP_INVALID_CONTENT_LENGTH" ||
       error.code === "FST_ERR_CTP_BODY_SIZE_MISMATCH" ||
       (error.message && (error.message.includes("Content-Length") || error.message.includes("body size")))
@@ -684,7 +693,7 @@ export async function createGateway(port = 3200) {
   await app.register(escrowRoutes);
   // Settlement READ routes (#573) — receipt/lifecycle/provenance to gen-UI
   // contract v1.4. Answers 503 INDEX_NOT_READY until a SettlementUnitReader is
-  // registered (gated on escrow's deployed V-next address, artifact D).
+  // registered.
   await app.register(settlementReadRoutes);
   await app.register(pccProtocolRoutes);
   await app.register(agentRoutes);
@@ -741,6 +750,7 @@ export async function createGateway(port = 3200) {
   await app.register(diagnosticLogRoutes);
   await app.register(supportMessageRoutes);
   await app.register(negotiationRoutes);
+  await app.register(buyerFundingRoutes);
   // A2A v1.0 JSON-RPC adapter — POST /a2a/tasks/send
   await app.register(a2aTasksRoutes);
   await app.register(kernelAgentPackageRoutes);
@@ -901,11 +911,16 @@ export async function createGateway(port = 3200) {
   // Agent bridge status endpoint
   app.get("/api/agents/status", async () => getAgentStatus());
   app.get("/api/agents/cards", async () => ({ cards: getAgentCards() }));
-  app.get("/api/agents/live/conversations", async () => ({
-    conversations: getConversations(),
-    source: isAgentBridgeReady() ? "live" : "mock",
-  }));
-  app.get("/api/agents/live/messages", async (req) => {
+  // Admins only: 403 before any read. Under TENANT_ENFORCE every caller receives 403.
+  app.get("/api/agents/live/conversations", async (req, reply) => {
+    if (isTenantEnforceOn() || !isAdminCaller(req)) return reply.code(403).send({ error: "forbidden" });
+    return {
+      conversations: getConversations(),
+      source: isAgentBridgeReady() ? "live" : "mock",
+    };
+  });
+  app.get("/api/agents/live/messages", async (req, reply) => {
+    if (isTenantEnforceOn() || !isAdminCaller(req)) return reply.code(403).send({ error: "forbidden" });
     const limit = parseInt((req.query as Record<string, string>).limit ?? "50", 10);
     return {
       messages: getRecentMessages(limit),
