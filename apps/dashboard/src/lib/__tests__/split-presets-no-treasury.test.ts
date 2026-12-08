@@ -32,7 +32,6 @@ const DASHBOARD_FILES = [
 ];
 const WHITEPAPERS = [
   "apps/dashboard/public/whitepaper.md",
-  "docs/whitepaper.md",
 ];
 
 function strings(value: unknown): string[] {

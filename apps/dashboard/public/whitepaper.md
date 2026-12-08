@@ -482,8 +482,6 @@ The vision is radical accessibility: a person with any networked device — a 3D
 
 ### 8.1 The "Dad in Florida" Test
 
-The test for the onboarding experience is not "can a DevOps engineer configure this" — it is "can my 70-year-old dad in Florida get his Canon inkjet printer earning money on the PCC network." This standard forces radical simplification.
-
 The target flow (not yet end to end in the beta):
 
 1. Dad installs the PCC agent (npm package or standalone binary)
@@ -575,7 +573,7 @@ Adapters are instantiated dynamically from detected device metadata. When a job 
 
 For complex operations (especially those requiring LLM reasoning), PCC implements a brain/executor architecture:
 
-- **Brain** (runs on powerful hardware like DGX Spark): The LLM agent that reasons about what operations to perform, handles error recovery, and makes decisions about retries and escalation.
+- **Brain** (runs on powerful hardware): The LLM agent that reasons about what operations to perform, handles error recovery, and makes decisions about retries and escalation.
 - **Executor** (runs on the device's local machine via `pcc-node`): Receives tool calls from the brain via the PCC relay, executes them against local hardware, and returns results.
 
 This split is critical for lab instruments on private networks. An OT-2 robot on a lab's internal network cannot be directly reached by a cloud LLM. Instead:
@@ -741,7 +739,7 @@ The Opentrons OT-2 is the ideal first real-hardware integration for PCC because 
 The OT-2 integration demonstrates the complete PCC stack:
 
 ```
-Claude (Brain, on DGX Spark)
+Claude (Brain)
     |
     | POST /api/relay/:kernelId/tool-call
     v
@@ -813,7 +811,7 @@ SiLA 2 (Standardization in Lab Automation) is the closest analog to PCC's CSD fo
 
 ### 14.5 The FHIR Inspiration
 
-PCC's CSD format was directly inspired by BabelFHIR-TS, a FHIR StructureDefinition compiler that generates TypeScript interfaces and runtime validators from FHIR profiles. The planned `BabelPCC` compiler will compile CSDs to TypeScript interfaces, runtime validators, pricing calculators, adapter scaffolds, and test data generators — the same toolchain that FHIR developers use for healthcare interoperability, applied to physical manufacturing.
+The planned `BabelPCC` compiler will compile CSDs to TypeScript interfaces, runtime validators, pricing calculators, adapter scaffolds, and test data generators — the same toolchain that FHIR developers use for healthcare interoperability, applied to physical manufacturing.
 
 ---
 
@@ -950,7 +948,7 @@ Templates can be free (the default — pure substrate primitive) or monetized th
 
 ### What the substrate's existence implies
 
-In March 2026, PCC's distributed pieces ran end to end in testing. Operators can join the network with `pip install pcc-node && pcc-node start`. Hardware is auto-detected. Capabilities are announced with Ed25519 signatures and discoverable via a gossip DHT. Agent-to-agent messages are encrypted end-to-end with NaCl box. Execution scopes enforce a four-class security model that allows AI agents to control physical equipment while bounding the blast radius of errors. A real Opentrons OT-2 liquid handler has run jobs through the complete pipeline: brain reasoning on DGX Spark, tool calls relayed through PCC, execution on the device, camera frames streaming back to the dashboard.
+In March 2026, PCC's distributed pieces ran end to end in testing. Operators can join the network with `pip install pcc-node && pcc-node start`. Hardware is auto-detected. Capabilities are announced with Ed25519 signatures and discoverable via a gossip DHT. Agent-to-agent messages are encrypted end-to-end with NaCl box. Execution scopes enforce a four-class security model that allows AI agents to control physical equipment while bounding the blast radius of errors. A real Opentrons OT-2 liquid handler has run jobs through the complete pipeline: brain reasoning, tool calls relayed through PCC, execution on the device, camera frames streaming back to the dashboard.
 
 The result is a network where a machinist in Detroit and a biologist in Boston can form a trustless workflow without a broker, a marketplace, or a negotiated contract. Where the intellectual property embedded in a manufacturing process earns royalties for its designer forever. Where verified physical work builds permanent on-chain credentials. Where any AI agent can discover, book, and settle a physical capability through a typed API, the same way it calls any other microservice.
 
@@ -1020,6 +1018,6 @@ Both Story mainnet (chain 1514) and Aeneid testnet (chain 1513) share the same a
 
 **Operator Node**: `pip install pcc-node && pcc-node start`
 
-**Repository**: [github.com/global-mysterysnailrevolution/physical-capability-cloud](https://github.com/global-mysterysnailrevolution/physical-capability-cloud)
+**Repository**: [github.com/LamaSu/physical-capability-cloud](https://github.com/LamaSu/physical-capability-cloud)
 
 **Hackathon**: PL Genesis: Frontiers of Collaboration — Fresh Code Track — Deadline March 31, 2026
