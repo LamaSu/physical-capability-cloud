@@ -18,13 +18,27 @@ function sourceFiles(directory: string): string[] {
     if (entry.isDirectory()) {
       return entry.name === "__tests__" ? [] : sourceFiles(path);
     }
-    return entry.isFile() && /\.tsx?$/.test(entry.name) && !/\.(?:test|spec)\./.test(entry.name)
+    return entry.isFile() && /\.[jt]sx?$/.test(entry.name) && !/\.(?:test|spec)\./.test(entry.name)
       ? [path]
       : [];
   });
 }
 
-const routerStart = /\b(?:to\s*=\s*(?:\{\s*)?|navigate\s*\(\s*|path\s*=\s*(?:\{\s*)?)(["'`])\/start(?:\1|[?#/])/;
+const startLiteral = /(["'`])\/start(?:\1|[?#/]|\$\{)/;
+
+function routerStart(source: string): number[] {
+  const offsets = [...source.matchAll(new RegExp(startLiteral.source, "g"))]
+    .filter((match) => {
+      const before = source.slice(0, match.index);
+      return !/(?:\bhref\s*=\s*|(?:^|[^\w$.])(?:window\.)?location\.(?:(?:assign|replace)\s*\(\s*|href\s*=\s*))$/.test(before);
+    })
+    .map((match) => match.index);
+
+  for (const match of source.matchAll(/\b(?:path|to)\s*[=:]\s*\{?\s*(["'`])start(?:\1|[?#/]|\$\{)/g)) {
+    offsets.push(match.index + match[0].search(/["'`]/));
+  }
+  return offsets.sort((a, b) => a - b);
+}
 
 describe("gateway-only /start route", () => {
   it("S1: App.tsx has no StartPage or /start page branch or public path", () => {
@@ -35,6 +49,8 @@ describe("gateway-only /start route", () => {
     const publicPaths = app.match(/\bconst\s+publicPaths\s*=\s*(\[[\s\S]*?\])/);
     expect(publicPaths, "publicPaths array literal").not.toBeNull();
     expect(/(["'`])\/start\1/.test(publicPaths?.[1] ?? ""), "/start public path").toBe(false);
+
+    expect(startLiteral.test(app), "/start literal").toBe(false);
   });
 
   it("S2: StartPage.tsx does not exist", () => {
@@ -48,14 +64,30 @@ describe("gateway-only /start route", () => {
       "<Link to={'/start?mode=chat'}>",
       "<Route path='/start/details'>",
       "navigate(`/start#intro`)",
+      'if (location.pathname.startsWith("/start")) {',
+      'navigate({ pathname: "/start" })',
+      '<Link to={{ pathname: "/start" }}>',
+      'go("/start")',
+      'navigate(`/start${window.location.search}`)',
+      'const START_PATH = "/start";',
+      '{ label: "Dashboard", path: "/start", icon: <DashboardIcon /> },',
+      '<Route path="start" element={<SettingsPage />} />',
+      '<a href="/start" onClick={() => navigate("/start")}>',
+      'history.pushState({}, "", "/start")',
     ]) {
-      expect(routerStart.test(fixture), fixture).toBe(true);
+      expect(routerStart(fixture).length > 0, fixture).toBe(true);
     }
-    for (const fixture of ['<a href="/start">', '<Link to="/starter">']) {
-      expect(routerStart.test(fixture), fixture).toBe(false);
+    for (const fixture of [
+      '<a href="/start">',
+      '<Link to="/starter">',
+      'window.location.assign("/start")',
+      'window.location.href = "/start"',
+      'location.replace("/start")',
+    ]) {
+      expect(routerStart(fixture).length > 0, fixture).toBe(false);
     }
 
-    for (const { path, call } of [
+    const apiLines = [
       {
         path: "routes/onboard/chat/index.tsx",
         call: 'callOnboard<Started>("/start",',
@@ -64,15 +96,21 @@ describe("gateway-only /start route", () => {
         path: "routes/orchestrator/[slug]/chat/index.tsx",
         call: 'post("/start",',
       },
-    ]) {
-      const apiCall = readSource(path).split("\n").find((line) => line.includes(call));
-      expect(apiCall, `${path} API call`).toBeDefined();
-      expect(routerStart.test(apiCall ?? ""), `${path} API call`).toBe(false);
-    }
+    ].map(({ path, call }) => {
+      const lines = readSource(path).split("\n");
+      const index = lines.findIndex((line) => line.includes(call));
+      expect(index, `${path} API call`).toBeGreaterThanOrEqual(0);
+      return { path, line: index + 1, text: lines[index] };
+    });
 
     const links = sourceFiles(sourceRoot)
-      .filter((path) => routerStart.test(readFileSync(path, "utf8")))
-      .map((path) => relative(sourceRoot, path));
-    expect(links).toEqual([]);
+      .sort()
+      .flatMap((path) => {
+        const source = readFileSync(path, "utf8");
+        const lines = source.split("\n");
+        const hitLines = new Set(routerStart(source).map((offset) => source.slice(0, offset).split("\n").length));
+        return [...hitLines].map((line) => ({ path: relative(sourceRoot, path), line, text: lines[line - 1] }));
+      });
+    expect(links).toEqual(apiLines);
   });
 });
