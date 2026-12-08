@@ -6,22 +6,31 @@ The gateway records the devices registered within a kernel, such as machines, se
 
 Adopted 2026-12-05:
 
-- An asset is one physical machine.
 - A serial number alone must not be treated as universally unique or sufficient proof of physical identity.
+
+Adopted 2026-12-08:
+
+- An asset is one physical machine.
 
 ## Owner
 
 Adopted 2026-12-05:
 
-- An asset's owner is the party that holds title to it.
 - An owner may receive compensation where a valid accepted agreement establishes that entitlement.
+
+Adopted 2026-12-08:
+
+- An asset's owner is the party that holds title to it.
 
 ## Host
 
 Adopted 2026-12-05:
 
-- A host is the party that provides the place where an asset runs: space, power and network.
 - A host may receive compensation where a valid accepted agreement establishes that entitlement.
+
+Adopted 2026-12-08:
+
+- A host is the party that provides the place where an asset runs: space, power and network.
 
 ## Operator
 
@@ -29,9 +38,12 @@ The operator's principal id is written eip155:<chainId>:0x<address>, with the ad
 
 Adopted 2026-12-05:
 
-- The operator is the person or organization that runs an asset and answers for it.
 - The responsible operator's signature is the source of authorization for the machine's operating envelope. PCC may independently validate or attest to its eligibility for participation, but PCC must not replace the operator's physical operating authority.
 - The operator's wallet key should move off the computer that runs the node before mainnet.
+
+Adopted 2026-12-08:
+
+- The operator is the person or organization that runs an asset and answers for it.
 
 ## Node
 
@@ -47,8 +59,11 @@ Adopted 2026-11-25:
 
 Adopted 2026-12-05:
 
-- A node is the edge software on the operator's side that connects the operator's assets to a gateway.
 - Keeping the central gateway is an initial implementation decision, not a permanent protocol constraint. Preserve independently controlled nodes, portable records and the possibility of alternative compatible gateways.
+
+Adopted 2026-12-08:
+
+- A node is the edge software on the operator's side that connects the operator's assets to a gateway.
 
 ## Device key
 
@@ -78,10 +93,13 @@ The contributes_to_capabilities column of the kernel_devices table, which lists 
 
 Adopted 2026-12-05:
 
-- A contribution is an input to a job, such as a design, a model, a method, software or equipment, that has a rights holder.
 - Hardware designers, manufacturers, equipment owners, hosts, software developers and other contributors may receive compensation where a valid accepted agreement establishes that entitlement.
 - Technical provenance or manufacturing identity alone creates no automatic royalty.
 - Pre-existing IP, general know-how, third-party rights, operator technology and separately licensed contributions remain with their applicable rights holders unless expressly transferred.
+
+Adopted 2026-12-08:
+
+- A contribution is an input to a job, such as a design, a model, a method, software or equipment, that has a rights holder.
 
 ## Signed messages
 
