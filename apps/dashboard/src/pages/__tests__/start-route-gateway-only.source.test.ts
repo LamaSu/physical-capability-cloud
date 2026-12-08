@@ -62,12 +62,26 @@ describe("gateway-only /start route", () => {
   });
 
   it("S3: dashboard source has no router link to /start", () => {
-    for (const name of ["a.ts", "a.tsx", "a.js", "a.jsx"]) {
+    for (const name of ["a.ts", "a.tsx", "a.js", "a.jsx", "latest.ts", "a.testing.ts"]) {
       expect(isScanned(name), name).toBe(true);
     }
     for (const name of ["a.test.tsx", "a.spec.js", "a.css", "a.json"]) {
       expect(isScanned(name), name).toBe(false);
     }
+
+    const listed: string[] = [];
+    function visit(directory: string): void {
+      for (const item of readdirSync(directory, { withFileTypes: true })) {
+        const path = resolve(directory, item.name);
+        if (item.isDirectory()) {
+          if (item.name !== "__tests__") visit(path);
+        } else if (item.isFile() && isScanned(item.name)) {
+          listed.push(path);
+        }
+      }
+    }
+    visit(sourceRoot);
+    expect(sourceFiles(sourceRoot).sort()).toEqual(listed.sort());
 
     for (const fixture of [
       '<Link to="/start">',
