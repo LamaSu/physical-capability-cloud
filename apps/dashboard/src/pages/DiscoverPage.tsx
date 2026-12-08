@@ -3,7 +3,7 @@ import { GlassPanel, GlowBadge, EmptyState, LoadingShell } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
 import { useAllCapabilities, useKernels } from "../api/hooks/use-pcc-data.js";
 import type { CapabilityDTO } from "../types/dto.js";
-import { formatCount, isKernelOnline } from "../lib/live-list.js";
+import { PCC_BETA_STATUS } from "../lib/positioning.js";
 import { useNavigate } from "react-router-dom";
 import { UnavailableState, StaleNotice, CAPABILITY_PAGES_NOTICE } from "../components/ReadState.js";
 import {
@@ -11,13 +11,11 @@ import {
   scoreToColor,
 } from "../components/assurance/index.js";
 
-const SUBTITLE = "Search the capabilities operators list on the network";
+const SUBTITLE = "Search published capability descriptions.";
 const SEARCH_PLACEHOLDER = "Search by name, type or description";
 const SITE_NAMES_UNAVAILABLE = "Site names couldn't be loaded, so the cards don't say where each capability runs.";
 const PARTIAL_NOTICE = (n: number, total: number) =>
   `Showing the first ${n} of the ${total} capabilities the gateway lists; search and filters cover only these.`;
-const ONLINE = " · online";
-const NOT_ONLINE = " · not online";
 const EMPTY_TITLE = "No capabilities listed yet";
 const SKIPPED_ONE = "1 listed capability couldn't be read and isn't shown.";
 const SKIPPED_MANY = (n: number) => `${n} listed capabilities couldn't be read and aren't shown.`;
@@ -100,6 +98,7 @@ export function DiscoverPage() {
 
   return (
     <div className="space-y-6">
+      <p className="text-xs text-white/30">{PCC_BETA_STATUS}</p>
       {capabilitiesQ.isError && (
         <StaleNotice what="capabilities" updatedAt={capabilitiesQ.dataUpdatedAt} onRetry={() => void capabilitiesQ.refetch()} />
       )}
@@ -205,19 +204,12 @@ export function DiscoverPage() {
         <GlassPanel padding="lg">
           <EmptyState
             title={EMPTY_TITLE}
-            description="Capabilities will appear here as operators onboard equipment and register kernels on the network."
-            action={{ label: "Register a Kernel", onClick: () => navigate("/onboard") }}
+            description="Nothing is published here yet. A capability can be a machine, a lab method, a software service or human work."
+            action={{ label: "How to publish", onClick: () => window.location.assign("/start") }}
           />
         </GlassPanel>
       ) : (
         <>
-          <div className="text-xs text-white/30">
-            {formatCount(sorted.length, !complete)} capabilit{sorted.length === 1 ? "y" : "ies"} found
-            {typeFilter !== "all" && <> in <GlowBadge color="teal">{typeFilter}</GlowBadge></>}
-            {minScore != null && (
-              <> with assurance ≥ <span className="font-mono text-teal-400">{minScore.toFixed(2)}</span></>
-            )}
-          </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {sorted.map((cap: CapabilityDTO) => {
               const kernel = kernels?.find((k) => k.id === cap.kernelId);
@@ -241,7 +233,7 @@ export function DiscoverPage() {
                     </div>
                   </div>
                   {cap.description && <p className="text-xs text-white/40 mb-2">{cap.description}</p>}
-                  {kernel && <div className="text-[10px] text-white/20 font-mono">at {kernel.name}{isKernelOnline(kernel) ? ONLINE : NOT_ONLINE}</div>}
+                  {kernel && <div className="text-[10px] text-white/20 font-mono">at {kernel.name}</div>}
                 </GlassPanel>
               );
             })}

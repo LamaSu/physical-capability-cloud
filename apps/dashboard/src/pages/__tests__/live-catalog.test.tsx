@@ -480,7 +480,7 @@ describe("every listed row left out", () => {
     stubFetch({ ...EMPTY, "/api/capabilities": { status: 200, body: page([{ name: "Template Only", capabilityType: "hplc" }]) } });
     const text = await renderPage(<DiscoverPage />);
     expect(text).toContain("1 listed capability couldn't be read and isn't shown.");
-    expect(text).toContain("0 capabilities found");
+    expect(text).not.toMatch(/capabilit(y|ies) found/);
     expect(text).not.toContain("No capabilities listed yet");
     expect(text).not.toContain("Register a Kernel");
   });
@@ -530,11 +530,11 @@ describe("the capability pager", () => {
     expect(text).not.toContain("Ranked over the first");
   });
 
-  it("Discover counts a capped read as a lower bound and says only part was read", async () => {
+  it("Discover omits the result count and says only part was read", async () => {
     stubCapabilityPages((offset) => page(offset === 0 ? caps(0, 1) : [], 3, offset));
     const text = await renderPage(<DiscoverPage />);
     expect(text).toContain("Showing the first 1 of the 3 capabilities the gateway lists; search and filters cover only these.");
-    expect(text).toContain("1+ capability found");
+    expect(text).not.toMatch(/capabilit(y|ies) found/);
     expect(text).toContain("Read in 2 pages; the gateway gives no snapshot across pages.");
   });
 
@@ -627,7 +627,7 @@ describe("catalog cards and filters", () => {
     expect(container.textContent).toContain("FDM One");
     expect(container.textContent).toContain("FDM Two");
     expect(container.textContent).not.toContain("CNC One");
-    expect(container.textContent).toContain("2 capabilities found in fdm");
+    expect(container.textContent).not.toMatch(/capabilit(y|ies) found/);
   });
 
   it("T2: a card opens its kernel route", async () => {
@@ -640,14 +640,17 @@ describe("catalog cards and filters", () => {
   });
 
   it.each([
-    ["online", false, " · online"],
-    ["online", true, " · not online"],
-    ["offline", false, " · not online"],
-    ["expired", false, " · not online"],
-  ])("T3: a %s kernel with isStale=%s has the right site suffix", async (status, isStale, suffix) => {
+    ["online", false],
+    ["online", true],
+    ["offline", false],
+    ["expired", false],
+  ])("T3: a %s kernel with isStale=%s gets a site line naming only the site", async (status, isStale) => {
     stubFetch({ ...EMPTY, "/api/capabilities": { status: 200, body: page([capability()]) }, "/api/kernels": { status: 200, body: { kernels: [{ id: "k1", name: "Site One", status, isStale }] } } });
     const text = await renderPage(<DiscoverPage />);
-    expect(text).toContain(`at Site One${suffix}`);
+    expect(text).toContain("at Site One");
+    const siteLines = Array.from(container.querySelectorAll("div")).filter((node) => node.children.length === 0 && node.textContent?.startsWith("at "));
+    expect(siteLines.map((node) => node.textContent)).toEqual(["at Site One"]);
+    for (const word of [...KNOWN_KERNEL_STATUSES, "stale"]) expect(text.toLowerCase()).not.toContain(word);
   });
 
   it("T4: Discover requests at most 200 rows and reaches offset 200 for 250 rows", async () => {
@@ -655,7 +658,9 @@ describe("catalog cards and filters", () => {
     const text = await renderPage(<DiscoverPage />);
     expect(calls.map(({ offset }) => offset)).toEqual([0, 200, 0]);
     expect(calls.every(({ limit }) => limit <= 200)).toBe(true);
-    expect(text).toContain("250 capabilities found");
+    expect(text).toContain("Capability c249");
+    expect(Array.from(container.querySelectorAll("div")).filter((node) => node.children.length === 0 && /^Capability c\d+$/.test(node.textContent ?? "")).length).toBe(250);
+    expect(text).not.toMatch(/capabilit(y|ies) found/);
     expect(text).toContain("Read in 2 pages; the gateway gives no snapshot across pages.");
   });
 
@@ -688,7 +693,7 @@ describe("catalog cards and filters", () => {
     await inputValue(container.querySelector<HTMLInputElement>('input[type="number"]')!, "70");
     expect(container.textContent).toContain("Bravo");
     expect(container.textContent).not.toMatch(/Alpha|Charlie/);
-    expect(container.textContent).toContain("with assurance ≥ 0.70");
+    expect(container.textContent).not.toContain("with assurance");
     await inputValue(search, "no matching capability");
     expect(container.textContent).toContain("No capabilities match your filters");
   });
@@ -701,7 +706,7 @@ describe("left-out capability rows", () => {
     expect(text).toContain("Capability c1");
     expect(text).not.toContain("Unreadable capability");
     expect(text).toContain("1 listed capability couldn't be read and isn't shown.");
-    expect(text).toContain("1 capability found");
+    expect(text).not.toMatch(/capabilit(y|ies) found/);
     expect(text).not.toMatch(/Couldn't load capabilities|Showing the first|1\+ capability/);
   });
 
@@ -866,7 +871,7 @@ describe("approved copy and wire vocabulary", () => {
   it("T6: Discover's subtitle uses the approved literal", async () => {
     stubFetch(EMPTY);
     await renderPage(<DiscoverPage />);
-    expect(useUIStore.getState().currentPageSubtitle).toBe("Search the capabilities operators list on the network");
+    expect(useUIStore.getState().currentPageSubtitle).toBe("Search published capability descriptions.");
   });
 
   it("T7: wire-vocabulary.ts keeps the reference git blob bytes", () => {
