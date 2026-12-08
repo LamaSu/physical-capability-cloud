@@ -31,12 +31,14 @@ vi.mock("fastify", async (importOriginal) => {
     const routes: Array<{ method: string; path: string }> = [];
     registeredRoutes.set(instance, routes);
     instance.addHook("onRoute", (route) => {
+      if ((route as { websocket?: boolean }).websocket) return;
       for (const method of Array.isArray(route.method) ? route.method : [route.method]) {
         routes.push({ method: method.toUpperCase(), path: route.url });
       }
     });
     return instance;
   };
+  Object.assign(wrapped, actual.default);
   return { ...actual, default: wrapped };
 });
 
@@ -669,10 +671,27 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
     expect(res.statusCode).toBe(400);
   });
 
+  it("F-5: every path parameter is a required input_schema property", () => {
+    const failures: string[] = [];
+    for (const t of tools) {
+      const parameters = new Set<string>();
+      for (const match of t.endpoint.path.matchAll(/\{([^}]+)\}/gu)) parameters.add(match[1]);
+      for (const match of t.endpoint.path.matchAll(/\/:([A-Za-z0-9_]+)/gu)) parameters.add(match[1]);
+      const required = (t.input_schema.required ?? []) as string[];
+      const properties = (t.input_schema.properties ?? {}) as Record<string, unknown>;
+      for (const name of parameters) {
+        if (!required.includes(name) || !Object.hasOwn(properties, name)) {
+          failures.push(`${t.name}: path parameter ${name} is not a required input_schema property`);
+        }
+      }
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
+  });
+
   describe("every agent-pack tool matches a registered gateway method and path", () => {
     const KNOWN_ROUTE_GAPS: Array<{ tool: string; method: string; path: string; reason: string }> = [
       { tool: "get_operator_dashboard", method: "GET", path: "/api/operator",
-        reason: "no /api/operator route; operator subroutes start at routes/operator.ts:54" },
+        reason: "no route for GET /api/operator in packages/gateway/src" },
       { tool: "list_evidence", method: "GET", path: "/api/evidence",
         reason: "no /api/evidence route; GET /api/evidence/:jobId is registered at routes/settlement.ts:267" },
       { tool: "pcc_dht_query", method: "POST", path: "/api/dht/query",
@@ -682,15 +701,15 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
     const pathShape = (path: string) => path.split("/").map((segment) => segment.startsWith(":") ? ":" : segment).join("/");
     const key = (tool: string, method: string, path: string) => JSON.stringify([tool, method, path]);
 
-    it("reconciles every endpoint and rejects resolved or stale gap entries", () => {
+    function checkEndpoints(packTools: Array<Pick<Tool, "name" | "endpoint">>, knownGaps: typeof KNOWN_ROUTE_GAPS): string[] {
       const routes = registeredRoutes.get(app);
       expect(routes, "the booted gateway's onRoute capture").toBeDefined();
       expect(routes!.length, "the booted gateway registered routes").toBeGreaterThan(0);
-      const gaps = new Map(KNOWN_ROUTE_GAPS.map((gap) => [key(gap.tool, gap.method, gap.path), gap]));
+      const gaps = new Map(knownGaps.map((gap) => [key(gap.tool, gap.method, gap.path), gap]));
       const seenGaps = new Set<string>();
       const failures: string[] = [];
 
-      for (const t of tools) {
+      for (const t of packTools) {
         const method = t.endpoint.method.toUpperCase();
         const path = normalizePath(t.endpoint.path);
         const methods = [...new Set(routes!.filter((route) => pathShape(route.path) === pathShape(path))
@@ -712,7 +731,18 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
       for (const [gapKey, gap] of gaps) {
         if (!seenGaps.has(gapKey)) failures.push(`${gap.tool} ${gap.method} ${gap.path} -> gap entry has no matching tool endpoint`);
       }
+      return failures;
+    }
+
+    it("reconciles every endpoint and rejects resolved or stale gap entries", () => {
+      const failures = checkEndpoints(tools, KNOWN_ROUTE_GAPS);
       expect(failures, failures.join("\n")).toEqual([]);
+    });
+
+    it("F-1: excludes websocket routes while the gateway still registers them", () => {
+      expect(app.hasRoute({ method: "GET", url: "/ws/dht" })).toBe(true);
+      expect(checkEndpoints([{ name: "ws_route_probe", endpoint: { method: "GET", path: "/ws/dht" } }], []))
+        .toEqual(["ws_route_probe GET /ws/dht -> registered: none"]);
     });
   });
 
