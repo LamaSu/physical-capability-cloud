@@ -118,6 +118,8 @@ describe("N241 P1", () => {
     expect(result).toMatchObject({ ok: true, entryId: f.programEntry.id, head: f.log.head });
     if (!result.ok || result.entry === null) throw new Error("expected a program");
     expect(Object.isFrozen(result.entry.program)).toBe(true);
+    expect(Object.isFrozen(result.entry.program.stages)).toBe(true);
+    expect(Object.isFrozen(result.entry.program.stages[0])).toBe(true);
     const input = { csd: "new-print-leg", tierKey: "tier1", evidence: f.csd.evidence!, committedProgramHash: result.entry.programHash };
     expect(assertAcceptedProgramForTierWith(input, [result.entry])).toEqual({ ok: true, registryPins: [] });
     expect(assertAcceptedProgramForTier(input)).toMatchObject({ ok: false, code: "no-committed-program" });
@@ -362,6 +364,25 @@ describe("N241 P1", () => {
     });
     expect(verifyRegistryLogWith(proxy, { signers: SIGNERS })).toMatchObject({ ok: true, registry: { length: 3, head: f.log.head } });
     expect(getTrapCalls).toBe(0);
+    let recordsDescriptorReads = 0;
+    const descriptorProxy = new Proxy(f.log.input, {
+      getOwnPropertyDescriptor(target, property) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(target, property);
+        if (property === "records" && ++recordsDescriptorReads > 1) return { ...descriptor, value: [] };
+        return descriptor;
+      },
+    });
+    expect(verifyRegistryLogWith(descriptorProxy, { signers: SIGNERS })).toMatchObject({ ok: true, registry: { length: 3, head: f.log.head } });
+    expect(recordsDescriptorReads).toBe(1);
+    let productionGetTrapCalls = 0;
+    const productionProxy = new Proxy(new Log().input, {
+      get(target, property, receiver) {
+        productionGetTrapCalls++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    expect(verifyRegistryLog(productionProxy)).toMatchObject({ ok: true, registry: { length: 0, head: registryGenesis("production").hash } });
+    expect(productionGetTrapCalls).toBe(0);
   });
 
   it("U5: a second active program needs an explicit supersede", async () => {
@@ -405,6 +426,15 @@ describe("N241 P1", () => {
     expect(computeRegistryEntryId(reversed)).toMatchObject({ ok: false, code: "registry-shape" });
     const suffixedUrl = { ...f.csdEntry.entry, body: { ...f.csd, url: `${f.csd.url}/x` } };
     expect(computeRegistryEntryId(suffixedUrl)).toMatchObject({ ok: false, code: "registry-shape" });
+    expect(computeRegistryEntryId({ ...f.csdEntry.entry, body: { ...f.csd, url: `${f.csd.url}x` } })).toMatchObject({ ok: false, code: "registry-shape" });
+    const b = await fixture("dependency-print-b");
+    const crossCsdProgram = item({ kind: "program", body: { csd: f.csdEntry.id, ladder: b.ladderEntry.id,
+      tierKey: "tier1", program: f.program } }, [f.csdEntry.id, b.ladderEntry.id]);
+    const missingFirstDependency = new Log([f.csdEntry, b.csdEntry, b.ladderEntry, crossCsdProgram]);
+    missingFirstDependency.admit(b.csdEntry);
+    missingFirstDependency.admit(b.ladderEntry);
+    missingFirstDependency.admit(crossCsdProgram, f.scope);
+    expect(verifyRegistryLogWith(missingFirstDependency.input, { signers: SIGNERS })).toMatchObject({ ok: false, code: "dependency-not-admitted", index: 2 });
   });
 
   it("U7: a record that doesn't extend the head is refused", async () => {
