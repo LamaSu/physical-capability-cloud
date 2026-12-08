@@ -67,28 +67,36 @@ export function detectDrifts(ctx: DriftDetectionContext): TelemetryDriftAlert[] 
 
   const eventsByType = groupByType(ctx.evidenceEvents);
 
-  // 1. duration_mismatch
+  // The step checks (1-3) share one own-property read of cwmStep. If it throws, all
+  // three are skipped, and the sensor check still runs.
   try {
-    const durationAlerts = checkDurationMismatch(eventsByType, ctx.cwmStep, now);
-    alerts.push(...durationAlerts);
-  } catch {
-    // Non-fatal — drift detection is best-effort
-  }
+    const cwmStep = Object.hasOwn(ctx, "cwmStep") ? ctx.cwmStep : undefined;
 
-  // 2. power_anomaly
-  try {
-    const powerAlerts = checkPowerAnomaly(eventsByType, ctx.cwmStep, now);
-    alerts.push(...powerAlerts);
-  } catch {
-    // Non-fatal
-  }
+    // 1. duration_mismatch
+    try {
+      const durationAlerts = checkDurationMismatch(eventsByType, cwmStep, now);
+      alerts.push(...durationAlerts);
+    } catch {
+      // Non-fatal — drift detection is best-effort
+    }
 
-  // 3. temperature_excursion
-  try {
-    const tempAlerts = checkTemperatureExcursion(eventsByType, ctx.cwmStep, now);
-    alerts.push(...tempAlerts);
+    // 2. power_anomaly
+    try {
+      const powerAlerts = checkPowerAnomaly(eventsByType, cwmStep, now);
+      alerts.push(...powerAlerts);
+    } catch {
+      // Non-fatal
+    }
+
+    // 3. temperature_excursion
+    try {
+      const tempAlerts = checkTemperatureExcursion(eventsByType, cwmStep, now);
+      alerts.push(...tempAlerts);
+    } catch {
+      // Non-fatal
+    }
   } catch {
-    // Non-fatal
+    // Non-fatal: reading cwmStep threw
   }
 
   // 4. sensor_gap
