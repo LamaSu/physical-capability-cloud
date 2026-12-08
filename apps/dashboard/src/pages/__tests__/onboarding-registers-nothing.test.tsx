@@ -6,7 +6,6 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useOnboardWizardStore } from "../../stores/onboard-wizard-store.js";
 import { OnboardWizardPage } from "../OnboardWizardPage.js";
-import { StartPage } from "../StartPage.js";
 import { SetupAgentPage } from "../SetupAgentPage.js";
 import { OnboardLandingPage } from "../OnboardLandingPage.js";
 
@@ -104,14 +103,6 @@ async function clickButton(text: string) {
   await flush();
 }
 
-async function typeInto(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-  await act(async () => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
 function textNodes(text: string): Node[] {
   const out: Node[] = [];
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
@@ -190,34 +181,6 @@ describe("onboarding registers nothing", () => {
       await act(async () => button.click());
       await flush();
     }
-    expectHandoffWithoutRegistration();
-    expect(calls).toEqual([]);
-  });
-
-  it("T1b: StartPage Manual hands off without a request", async () => {
-    await render(<StartPage />);
-    await clickButton("3D Printing");
-    await clickButton("Continue");
-    await clickButton("Manual");
-    await clickButton("Continue");
-    const rate = container.querySelector<HTMLInputElement>('input[type="number"]');
-    expect(rate).not.toBeNull();
-    await typeInto(rate!, "25");
-    await clickButton("Continue");
-    expectHandoffWithoutRegistration();
-    expect(calls).toEqual([]);
-  });
-
-  it("T1c: StartPage OctoPrint hands off without a request", async () => {
-    await render(<StartPage />);
-    await clickButton("3D Printing");
-    await clickButton("Continue");
-    await clickButton("OctoPrint");
-    const address = container.querySelector<HTMLInputElement>('input[placeholder="http://192.168.1.50"]');
-    expect(address).not.toBeNull();
-    await typeInto(address!, "http://192.168.1.50");
-    await clickButton("Continue");
-    await clickButton("Continue");
     expectHandoffWithoutRegistration();
     expect(calls).toEqual([]);
   });

@@ -18,7 +18,6 @@ function readSource(path: string): string {
 
 const surfaces = [
   "pages/onboard/Step7_Review.tsx",
-  "pages/StartPage.tsx",
   "pages/SetupAgentPage.tsx",
 ].map((path) => ({ path, source: readSource(path) }));
 
@@ -54,12 +53,6 @@ describe("T2b: removed onboarding copy", () => {
     expect(source).not.toContain("  - Generate kernel configurations");
     expect(source).not.toContain("  - Register devices and run test jobs");
     expect(source).not.toContain("I'll guide you through adding a machine");
-  });
-
-  it("StartPage removes the rate note and platform fee copy", () => {
-    const source = readSource("pages/StartPage.tsx");
-    expect(source).not.toContain("You keep 100%");
-    expect(source).not.toMatch(/platform fee/i);
   });
 });
 

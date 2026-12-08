@@ -1,5 +1,6 @@
 @import "tw-animate-css";
 @import "tailwindcss";
+@source inline("duration-500");
 
 /* ── Space-Age Control Room Design Tokens ───────────────────────── */
 
