@@ -297,6 +297,8 @@ export const PUBLISHED_SURFACES: readonly string[] = [
   "apps/dashboard/public/pizza-onboard-user.html",
   "apps/dashboard/public/pizza-llm-agent-prompt.html",
   "apps/dashboard/public/demo-gate.js",
+  "docs/spec-catalog/sources.json",
+  "docs/spec-catalog/catalog.json",
 ];
 
 /**
