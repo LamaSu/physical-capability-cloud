@@ -1,5 +1,6 @@
 @import "tw-animate-css";
 @import "tailwindcss";
+@import "@pcc/ui/tokens.css";
 
 /* ── Space-Age Control Room Design Tokens ───────────────────────── */
 

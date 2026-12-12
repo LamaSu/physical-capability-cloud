@@ -55,7 +55,8 @@
     "./capture": {
       "types": "./dist/capture/index.d.ts",
       "import": "./dist/capture/index.js"
-    }
+    },
+    "./tokens.css": "./src/styles/tokens.css"
   },
   "scripts": {
     "build": "tsc",
