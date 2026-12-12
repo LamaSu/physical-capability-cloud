@@ -192,6 +192,6 @@ DePIN = Soulbound cNFTs per capability + epoch reward engine
 
 ---
 
-[Unreleased]: https://github.com/global-mysterysnailrevolution/physical-capability-cloud/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/global-mysterysnailrevolution/physical-capability-cloud/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/global-mysterysnailrevolution/physical-capability-cloud/commits/v0.1.0
+[Unreleased]: https://github.com/LamaSu/physical-capability-cloud/commits/master
+[0.2.0]: https://github.com/LamaSu/physical-capability-cloud
+[0.1.0]: https://github.com/LamaSu/physical-capability-cloud

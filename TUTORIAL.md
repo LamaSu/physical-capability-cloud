@@ -38,7 +38,7 @@ Optional for smart contract development:
 ## 3. Quick Start
 
 ```bash
-git clone https://github.com/global-mysterysnailrevolution/physical-capability-cloud.git
+git clone https://github.com/LamaSu/physical-capability-cloud.git
 cd physical-capability-cloud
 pnpm install
 pnpm build
