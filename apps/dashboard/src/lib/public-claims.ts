@@ -240,6 +240,8 @@ export const PUBLISHED_SURFACES: readonly string[] = [
   "apps/dashboard/public/llms.txt",
   "apps/dashboard/public/pricing.md",
   "apps/dashboard/public/whitepaper.md",
+  "apps/dashboard/src/pages/VisionPage.tsx",
+  "apps/dashboard/src/pages/vision/vision.md",
   "apps/dashboard/public/visualizer.js",
   "apps/dashboard/public/install.html",
   "apps/dashboard/public/install.sh",
