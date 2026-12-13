@@ -1,4 +1,5 @@
 import React, { Suspense, lazy } from "react";
+import { MotionConfig } from "framer-motion";
 import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppShell, Sidebar, TopBar, ParticleBackground } from "@pcc/ui";
@@ -442,16 +443,18 @@ export function App() {
     // Sentry.ErrorBoundary captures errors to Sentry before falling through
     // to the local ErrorBoundary for display. When VITE_SENTRY_DSN is not set,
     // Sentry.init() was never called so this boundary is a transparent passthrough.
-    <Sentry.ErrorBoundary showDialog={false}>
-      <ErrorBoundary>
-        <WalletProvider>
-          <QueryClientProvider client={queryClient}>
-            <BrowserRouter>
-              <Shell />
-            </BrowserRouter>
-          </QueryClientProvider>
-        </WalletProvider>
-      </ErrorBoundary>
-    </Sentry.ErrorBoundary>
+    <MotionConfig reducedMotion="user">
+      <Sentry.ErrorBoundary showDialog={false}>
+        <ErrorBoundary>
+          <WalletProvider>
+            <QueryClientProvider client={queryClient}>
+              <BrowserRouter>
+                <Shell />
+              </BrowserRouter>
+            </QueryClientProvider>
+          </WalletProvider>
+        </ErrorBoundary>
+      </Sentry.ErrorBoundary>
+    </MotionConfig>
   );
 }
