@@ -1,5 +1,6 @@
 @import "tw-animate-css";
 @import "tailwindcss";
+@import "@pcc/ui/tokens.css";
 
 /* ── Space-Age Control Room Design Tokens ───────────────────────── */
 
@@ -58,8 +59,8 @@
 /* ── Base Styles ────────────────────────────────────────────────── */
 
 html {
-  background-color: var(--color-forest-900);
-  color: #f0f4f0;
+  background-color: var(--pcc-canvas);
+  color: var(--pcc-ink);
   font-family: var(--font-sans);
 }
 
@@ -74,6 +75,19 @@ body {
   min-height: 100vh;
 }
 
+/* Base layer, so a utility such as outline-none still wins where a component sets one */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--pcc-focus);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: var(--pcc-highlight);
+    color: var(--pcc-highlight-ink);
+  }
+}
+
 /* Scrollbar styling */
 ::-webkit-scrollbar {
   width: 6px;
@@ -85,12 +99,12 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(59, 130, 246, 0.2);
+  background: var(--pcc-line-strong);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(59, 130, 246, 0.4);
+  background: var(--pcc-ink-3);
 }
 
 /* ── Utility Classes ────────────────────────────────────────────── */
@@ -204,6 +218,13 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
   .holo-card { transform: none !important; }
   @keyframes holo-drift { 0%, 100% { background-position: 50% 50%; } }
   @keyframes cursor-blink { 0%, 100% { opacity: 1; } }

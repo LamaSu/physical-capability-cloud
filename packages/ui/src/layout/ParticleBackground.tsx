@@ -1,5 +1,7 @@
 import React from "react";
 
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
 /**
  * Ambient firefly-like particle background using canvas.
  * Lightweight alternative to tsParticles for the initial build.
@@ -7,14 +9,37 @@ import React from "react";
  */
 export function ParticleBackground() {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  const [reduced, setReduced] = React.useState(() => {
+    try {
+      return typeof window.matchMedia === "function" && window.matchMedia(REDUCED_MOTION_QUERY).matches;
+    } catch {
+      return false;
+    }
+  });
 
   React.useEffect(() => {
+    let query: MediaQueryList;
+    try {
+      if (typeof window.matchMedia !== "function") return;
+      query = window.matchMedia(REDUCED_MOTION_QUERY);
+    } catch {
+      return;
+    }
+    const onChange = () => setReduced(query.matches);
+    onChange();
+    if (typeof query.addEventListener !== "function") return;
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+
+  React.useEffect(() => {
+    if (reduced) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    let animationId: number;
+    let animationId: number | null = null;
     let particles: Array<{
       x: number;
       y: number;
@@ -46,6 +71,8 @@ export function ParticleBackground() {
     }
 
     function animate() {
+      animationId = null;
+      if (document.visibilityState === "hidden") return;
       if (!ctx || !canvas) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -76,15 +103,27 @@ export function ParticleBackground() {
     }
 
     init();
-    animate();
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") {
+        if (animationId !== null) cancelAnimationFrame(animationId);
+        animationId = null;
+      } else if (animationId === null) {
+        animationId = requestAnimationFrame(animate);
+      }
+    }
+
+    onVisibilityChange();
     window.addEventListener("resize", resize);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      cancelAnimationFrame(animationId);
+      if (animationId !== null) cancelAnimationFrame(animationId);
       window.removeEventListener("resize", resize);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+  }, [reduced]);
 
+  if (reduced) return null;
   return (
     <canvas
       ref={canvasRef}
