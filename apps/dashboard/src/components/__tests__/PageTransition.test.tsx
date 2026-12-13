@@ -30,7 +30,28 @@ function mount() {
   const root = createRoot(host);
   mounted.push({ root, host });
   act(() => root.render(<MemoryRouter initialEntries={["/first"]}><Harness /></MemoryRouter>));
-  return { host, go: () => act(() => navigate("/second")) };
+  return {
+    host,
+    go: () => act(() => navigate("/second")),
+    changeSearch: () => act(() => navigate("/first?tab=2")),
+  };
+}
+
+async function waitForOpacity(
+  element: HTMLElement,
+  startedAt: number,
+  timeoutMs: number,
+  accepts: (value: string) => boolean,
+) {
+  let lastOpacity = element.style.opacity;
+  while (performance.now() - startedAt <= timeoutMs) {
+    if (accepts(lastOpacity)) return;
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    lastOpacity = element.style.opacity;
+  }
+  throw new Error(`Motion opacity timed out after ${timeoutMs} ms; last value: ${JSON.stringify(lastOpacity)}`);
 }
 
 describe("page motion", () => {
@@ -58,5 +79,40 @@ describe("page motion", () => {
     expect(current).not.toBe(previous);
     expect(current?.style.opacity).not.toBe("");
     expect(Number(current?.style.opacity)).toBeLessThan(1);
+  });
+
+  it("reaches full opacity after entry", async () => {
+    const { host, go } = mount();
+    go();
+    const startedAt = performance.now();
+    const current = host.querySelector("p")!.parentElement!;
+    expect(current).not.toBeNull();
+
+    await waitForOpacity(current, startedAt, 2000, (value) => value === "1");
+  });
+
+  it("keeps the entry fade short", async () => {
+    const { host, go } = mount();
+    go();
+    const startedAt = performance.now();
+    const current = host.querySelector("p")!.parentElement!;
+    expect(current).not.toBeNull();
+    expect(current.style.opacity).not.toBe("");
+    expect(Number(current.style.opacity)).toBeLessThan(1);
+
+    await waitForOpacity(current, startedAt, 1000, (value) => Number(value) > 0.9);
+  });
+
+  it("keeps page motion on a search change", () => {
+    const { host, changeSearch } = mount();
+    const previous = host.querySelector("p")?.parentElement;
+    expect(previous).not.toBeNull();
+
+    changeSearch();
+
+    const paragraphs = Array.from(host.querySelectorAll("p"));
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0].textContent).toBe("First page");
+    expect(paragraphs[0].parentElement).toBe(previous);
   });
 });

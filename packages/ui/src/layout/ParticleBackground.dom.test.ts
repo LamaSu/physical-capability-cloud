@@ -144,8 +144,9 @@ describe("Particle motion", () => {
   });
 
   it("keeps one frame chain for motion", () => {
-    expect(window.matchMedia("(prefers-color-scheme: dark)").matches).toBe(false);
     mount();
+    expect(window.matchMedia).toHaveBeenCalled();
+    expect(vi.mocked(window.matchMedia).mock.calls.every(([query]) => query === QUERY)).toBe(true);
     expectActiveCanvas();
   });
 
@@ -224,5 +225,77 @@ describe("Particle motion", () => {
     for (const [type, listener] of mediaAdds) {
       expect(removeMedia).toHaveBeenCalledWith(type, listener);
     }
+  });
+
+  it("pauses motion when a running frame finds the page hidden", () => {
+    mount();
+    expect(frames.size).toBe(1);
+    const requests = requestFrame.mock.calls.length;
+    visibility = "hidden";
+    runFrames();
+    expect(requestFrame).toHaveBeenCalledTimes(requests);
+    expect(frames.size).toBe(0);
+    setVisibility("visible");
+    expect(frames.size).toBe(1);
+    expect(requestFrame).toHaveBeenCalledTimes(requests + 1);
+  });
+
+  it("keeps one motion chain through strict effects", () => {
+    function activeListeners(adds: unknown[][], removes: unknown[][], type: string) {
+      const balances = new Map<unknown, number>();
+      for (const [event, listener] of adds) {
+        if (event === type) balances.set(listener, (balances.get(listener) ?? 0) + 1);
+      }
+      for (const [event, listener] of removes) {
+        if (event === type) balances.set(listener, (balances.get(listener) ?? 0) - 1);
+      }
+      return [...balances.values()].filter(balance => balance !== 0);
+    }
+
+    function expectListeners(active: number[]) {
+      expect(activeListeners(
+        vi.mocked(window.addEventListener).mock.calls,
+        vi.mocked(window.removeEventListener).mock.calls,
+        "resize",
+      )).toEqual(active);
+      expect(activeListeners(
+        vi.mocked(document.addEventListener).mock.calls,
+        vi.mocked(document.removeEventListener).mock.calls,
+        "visibilitychange",
+      )).toEqual(active);
+      expect(activeListeners(addMedia.mock.calls, removeMedia.mock.calls, "change")).toEqual(active);
+    }
+
+    root = createRoot(host);
+    act(() => root?.render(React.createElement(React.StrictMode, null, React.createElement(ParticleBackground))));
+    expect(frames.size).toBe(1);
+    expectListeners([1]);
+    expect(mediaListeners.size).toBe(1);
+    act(() => root?.unmount());
+    root = undefined;
+    expect(frames.size).toBe(0);
+    expectListeners([]);
+    expect(mediaListeners.size).toBe(0);
+  });
+
+  it("adds the motion preference listener once", () => {
+    mount();
+    setMatching(true);
+    setMatching(false);
+    expect(addMedia.mock.calls.filter(([type]) => type === "change")).toHaveLength(1);
+    expect(mediaListeners.size).toBe(1);
+  });
+
+  it("runs motion with an older media query", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn(() => ({ matches: false })),
+    });
+    expect(() => mount()).not.toThrow();
+    expect(host.querySelectorAll("canvas")).toHaveLength(1);
+    expect(frames.size).toBe(1);
+    expect(() => act(() => root?.unmount())).not.toThrow();
+    root = undefined;
+    expect(frames.size).toBe(0);
   });
 });

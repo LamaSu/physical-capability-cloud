@@ -153,6 +153,18 @@ describe("base colours and motion", () => {
     oneRule(media.children, "@keyframes cursor-blink");
   });
 
+  it("holds reduced motion frames constant", () => {
+    const media = oneRule(allRules, "@media (prefers-reduced-motion: reduce)");
+    const drift = oneRule(media.children, "@keyframes holo-drift");
+    expect(drift.children).toHaveLength(1);
+    expect(drift.children[0].selector).toBe("0%, 100%");
+    expect(declarations(drift.children[0])).toEqual({ "background-position": "50% 50%" });
+    const blink = oneRule(media.children, "@keyframes cursor-blink");
+    expect(blink.children).toHaveLength(1);
+    expect(blink.children[0].selector).toBe("0%, 100%");
+    expect(declarations(blink.children[0])).toEqual({ opacity: "1" });
+  });
+
   it("defines every base colour variable", () => {
     const rootNames = new Set(Object.keys(declarations(oneRule(parseRules(tokens), ":root"))));
     const used = [...css.matchAll(/var\((--pcc-[a-z0-9-]+)\)/g)].map((match) => match[1]);
