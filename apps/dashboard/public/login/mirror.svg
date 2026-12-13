@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 32 512 452" width="512" height="452" role="img">
+<title>A person looks into a mirror. The mirror shows a cave man.</title>
+<defs>
+<clipPath id="glass"><ellipse cx="440" cy="245" rx="125" ry="195"/></clipPath>
+<linearGradient id="pane" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a2358"/><stop offset="1" stop-color="#22133a"/></linearGradient>
+</defs>
+<path d="M112 470H600" stroke="#F6EEDF" stroke-opacity=".28" stroke-width="2" stroke-linecap="round"/>
+<path d="M392 432L374 470H506L488 432Z" fill="#B97D08"/>
+<ellipse cx="440" cy="245" rx="125" ry="195" fill="url(#pane)"/>
+<g clip-path="url(#glass)">
+<path d="M420 340L418 452M458 340L460 452" stroke="#F6EEDF" stroke-width="22" stroke-linecap="round"/>
+<path d="M482 238L500 304" stroke="#E4D9C6" stroke-width="20" stroke-linecap="round"/>
+<circle cx="501" cy="312" r="11" fill="#E4D9C6"/>
+<path d="M396 222Q436 204 478 222L488 352L476 338L466 354L454 338L444 354L432 338L422 354L410 338L400 354L390 340Z" fill="#7C3AC4"/>
+<ellipse cx="420" cy="262" rx="7" ry="5" fill="#5B2A86"/><ellipse cx="452" cy="286" rx="8" ry="5" fill="#5B2A86"/><ellipse cx="426" cy="312" rx="6" ry="4" fill="#5B2A86"/><ellipse cx="462" cy="246" rx="6" ry="4" fill="#5B2A86"/>
+<path d="M404 238L368 268L362 224" fill="none" stroke="#F6EEDF" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M352 232L344 138C340 104 386 100 384 136L372 232Z" fill="#C3B2D4"/>
+<circle cx="362" cy="132" r="5" fill="#9A86B4"/><circle cx="368" cy="160" r="4" fill="#9A86B4"/><circle cx="356" cy="184" r="4" fill="#9A86B4"/>
+<circle cx="362" cy="222" r="12" fill="#F6EEDF"/>
+<path d="M396 152L402 122L413 133L419 106L432 126L442 102L453 126L467 110L469 136L484 131L476 154L490 166L474 177L482 198L466 193L464 212L452 192Z" fill="#F2A90E"/>
+<circle cx="432" cy="164" r="38" fill="#F6EEDF"/>
+<path d="M396 152L402 122L413 133L419 106L432 126L442 102L453 126L467 110L469 136L484 131L476 154L490 166L474 177L470 160C464 142 448 132 430 134C416 136 404 142 396 152Z" fill="#F2A90E"/>
+<path d="M392 158Q380 166 394 172Z" fill="#F6EEDF"/>
+<path d="M398 148L420 153" stroke="#130a1d" stroke-width="6" stroke-linecap="round"/>
+<circle cx="411" cy="162" r="3.5" fill="#130a1d"/>
+<path d="M398 176L392 196L404 191L402 212L415 203L419 222L430 207L440 220L447 202L458 207L455 186C440 196 414 194 398 176Z" fill="#F2A90E"/>
+<path d="M508 96L536 152M528 92L546 130" stroke="#F6EEDF" stroke-opacity=".2" stroke-width="7" stroke-linecap="round"/>
+</g>
+<ellipse cx="440" cy="245" rx="125" ry="195" fill="none" stroke="#F2A90E" stroke-width="10"/>
+<path d="M160 344L156 448M196 344L200 448" stroke="#5B2A86" stroke-width="26" stroke-linecap="round"/>
+<ellipse cx="166" cy="462" rx="22" ry="9" fill="#F6EEDF"/><ellipse cx="210" cy="462" rx="22" ry="9" fill="#F6EEDF"/>
+<path d="M146 226L136 300" stroke="#A996BC" stroke-width="22" stroke-linecap="round"/>
+<circle cx="135" cy="309" r="11" fill="#F6EEDF"/>
+<path d="M136 214Q178 196 220 214L226 352H132Z" fill="#C3B2D4"/>
+<path d="M150 208Q178 226 206 208" fill="none" stroke="#A996BC" stroke-width="8" stroke-linecap="round"/>
+<path d="M208 228L246 260L256 212" fill="none" stroke="#C3B2D4" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="246" y="160" width="26" height="46" rx="5" fill="#130a1d" stroke="#F6EEDF" stroke-width="2.5"/>
+<circle cx="259" cy="170" r="3.5" fill="#F2A90E"/>
+<circle cx="257" cy="210" r="12" fill="#F6EEDF"/>
+<rect x="170" y="184" width="18" height="20" fill="#E4D9C6"/>
+<circle cx="180" cy="156" r="36" fill="#F6EEDF"/>
+<path d="M146 160C138 124 160 110 186 112C204 114 216 124 216 138C202 130 188 128 174 134C168 142 164 152 162 164Z" fill="#7C3AC4"/>
+<path d="M215 152Q226 160 214 166Z" fill="#F6EEDF"/>
+<circle cx="198" cy="154" r="3.5" fill="#130a1d"/>
+<path d="M196 172Q203 177 210 171" fill="none" stroke="#130a1d" stroke-width="2.5" stroke-linecap="round"/>
+</svg>
