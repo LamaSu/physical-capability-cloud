@@ -233,6 +233,33 @@ it("B-6 operator, payer and factory comparisons accept hex case differences", as
   expect(preflightVNextFunding).toHaveBeenCalledTimes(1);
 });
 
+it("B-6 checksummed plan parties and policy factory accept lowercase counterparts", async () => {
+  const p = resolverFixture(31337n, "checksummed-plan", { payer: addr(0xab), operator: addr(0xcd) });
+  const compiled = p.policies[p.jobId]!;
+  const job = p.plan.jobs.find((j) => j.jobId === p.jobId)!;
+  job.operator = getAddress(job.operator as Address);
+  job.payer = getAddress(job.payer as Address);
+  compiled.factory = getAddress(compiled.factory);
+  const input: VNextPlanJobFundingInput = {
+    ...p, record: { chainId: 31337, factory: FACTORY, bondVault: VAULT },
+  };
+  expect(job.operator).not.toBe(compiled.identity.operator);
+  expect(job.operator.toLowerCase()).toBe(compiled.identity.operator.toLowerCase());
+  expect(job.payer).not.toBe(compiled.identity.payer);
+  expect(job.payer.toLowerCase()).toBe(compiled.identity.payer.toLowerCase());
+  expect(input.record.factory).not.toBe(compiled.factory);
+  expect(input.record.factory.toLowerCase()).toBe(compiled.factory.toLowerCase());
+  const client = chain(compiled, expectedFor(p));
+  const result = await preflightVNextPlanJobFunding(client, input);
+  expect(result.ok).toBe(true);
+  expect(result.preflight?.ok).toBe(true);
+  expect(result.preflight?.checks.filter((c) => c.name.startsWith("operator bond"))).toEqual([
+    { name: "operator bond units[0]", ok: true, detail: "operator bond matches" },
+    { name: "operator bond units[1]", ok: true, detail: "operator bond matches" },
+  ]);
+  expect(preflightVNextFunding).toHaveBeenCalledTimes(1);
+});
+
 describe("B-8 policy and record refusals", () => {
   const cases: Array<[string, (p: VNextPlanJobFundingInput) => string]> = [
     ["missing policy", (p) => { delete (p.policies as Record<string, CompiledVNextPolicy>)[p.jobId]; return `missing policy: ${p.jobId}`; }],
