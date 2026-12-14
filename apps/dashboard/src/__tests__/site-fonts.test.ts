@@ -138,7 +138,7 @@ describe("site fonts", () => {
     }
     for (const line of [
       '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt=""><link rel="icon" href="/favicon.ico">',
-      '<style>body { background: url(/landing/robot.jpg); }</style>',
+      '<style>body { background: url(/login/mirror.svg); }</style>',
     ]) expect(references(html.replace("</head>", `${line}</head>`)).filter((reference) => !local(reference)), line).toEqual([]);
     expect(html).not.toContain("\\");
     expect(addresses(html)).toEqual([

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -195,9 +195,9 @@ function scopeProblems(text: string): string[] {
   return problems;
 }
 
-const transforms = ["none", "translatey(-3px)", "translatex(5px)", "rotate(90deg)", "rotate(45deg)", "scale(1.06)"];
-const frameTransforms = ["none", "scale(1.06)", "scale(1.16) translatey(-1.5%)", "rotate(360deg)", "translatey(18px)"];
-const overlays = [[root + "::after"], [prefix + ".login-side::after"]];
+const transforms = ["none", "translatey(-3px)", "translatex(5px)", "rotate(90deg)", "rotate(45deg)"];
+const frameTransforms = ["none", "rotate(360deg)", "translatey(18px)"];
+const overlays = [[root + "::after"], [prefix + ".login-side::after"], [prefix + ".login-stage::after"]];
 const noPlacement = ["position", "z-index", "width", "height", "top", "right", "bottom", "left"];
 const forbidden = ["clip", "clip-path", "mask", "mask-image", "content-visibility", "text-indent", "zoom", "scale", "translate", "rotate",
   "contain", "font-size-adjust", "text-size-adjust", "-webkit-text-size-adjust"];
@@ -230,6 +230,14 @@ function controlProblems(text: string): string[] {
       }
       if (overlays.some((overlay) => same(overlay, list)) && key === "pointer-events" && val !== "none") add("Overlay pointer");
     }
+    if (list.includes(overlays[2][0])) for (const [key, val] of props) {
+      if (key === "height") {
+        const height = number(val);
+        if (!height || height.unit !== "%" || height.amount <= 0 || height.amount > 10) add("Stage veil height");
+      }
+      if (key === "inset" && val !== "auto 0 0") add("Stage veil inset");
+      if (["top", "right", "bottom", "left", "width"].includes(key)) add("Stage veil placement");
+    }
     if (list.every((selector) => parts(selector).at(-1)!.includes("::"))) {
       if (!overlays.some((overlay) => same(overlay, list)) && props.some(([key]) => noPlacement.includes(key) || key.startsWith("inset"))) add("Placed pseudo-element");
       if (same(list, overlays[0])) {
@@ -244,7 +252,7 @@ function controlProblems(text: string): string[] {
       if (key === "display" && val === "none") add("Removed display");
       else if (key === "visibility" && ["hidden", "collapse"].includes(val)) add("Removed visibility");
       else if (key === "opacity" && (!n || !["", "%"].includes(n.unit) || n.amount / (n.unit === "%" ? 100 : 1) < .5)) add("Low opacity");
-      else if (key === "pointer-events" && val === "none" && ![[prefix + ".login-shot-tint"], [prefix + ".login-shot-veil"]].some((allowed) => same(list, allowed))) add("Lost pointer");
+      else if (key === "pointer-events" && val === "none") add("Lost pointer");
       else if (["top", "right", "bottom", "left"].includes(key) || key.startsWith("inset")) {
         if (val.includes("(")) add("Computed offset");
         for (const part of parts(val)) {
@@ -267,7 +275,7 @@ function controlProblems(text: string): string[] {
             || (["rem", "em"].includes(margin.unit) && margin.amount <= 2))))) add("Large margin");
         }
       } else if (key.startsWith("overflow") && key !== "overflow-wrap" && /\b(hidden|clip)\b/.test(val)
-        && ![[prefix + ".login-side"], [prefix + ".login-shot"]].some((allowed) => same(list, allowed))) add("Cut content");
+        && ![[prefix + ".login-side"], [prefix + ".login-stage"]].some((allowed) => same(list, allowed))) add("Cut content");
     }
   }
   for (const overlay of overlays) {
@@ -315,12 +323,12 @@ const classNames = `login-agent login-arr login-box login-brand login-btn login-
 login-copy-btn login-copy-for login-door login-door-alt login-door-btn login-door-do login-door-name login-door-note
 login-door-text login-doors login-error login-field login-field-label login-form login-help login-input login-label login-lead
 login-lost-back login-lost-code login-lost-title login-main login-mirror login-mirror-img login-notice login-page login-paused
-login-quiet login-quiet-line login-shot login-shot-bg login-shot-tint login-shot-veil login-side login-signin login-spin
+login-quiet login-quiet-line login-side login-signin login-spin login-stage
 login-step login-tag login-title login-top login-wallet login-y`.split(/\s+/).sort();
 const colourRules = [root, root + "::after", prefix + "::selection", prefix + ".login-brand", prefix + ".login-brand i",
   ...["label", "door-do", "door-alt", "door-alt:hover", "arr", "agent", "paused", "tag", "step", "copy", "copy-for", "code", "copy-btn", "copy-btn:hover", "help", "quiet-line", "quiet-line:hover", "lead", "field-label", "input", "input::placeholder", "input:disabled", "input:-webkit-autofill", "error", "btn-do", "btn-do[disabled]", "notice"].map((name) => prefix + ".login-" + name),
   wallet, wallet + ":hover", wallet + "[disabled]",
-  ...["side", "shot-bg", "shot-tint", "shot-veil", "title", "title .login-y", "lost-code", "lost-code i", "lost-title"].map((name) => prefix + ".login-" + name)];
+  ...["side", "stage::after", "title", "title .login-y", "lost-code", "lost-code i", "lost-title"].map((name) => prefix + ".login-" + name)];
 const qualified = (names: string) => names.split(";").map((name) => prefix + name.trim());
 const colourOwners: Record<string, string[]> = {
   color: [root, prefix + "::selection", ...qualified(`.login-brand; .login-brand i; .login-label; .login-door-do;
@@ -330,13 +338,13 @@ const colourOwners: Record<string, string[]> = {
   ...qualified(".login-title; .login-title .login-y; .login-lost-code; .login-lost-code i; .login-lost-title")],
   background: [root, prefix + "::selection", ...qualified(`.login-door-do; .login-door-alt; .login-door-alt:hover; .login-arr; .login-agent;
 .login-copy; .login-copy-btn; .login-copy-btn:hover; .login-input; .login-btn-do; .login-btn-do[disabled]`), wallet, wallet + ":hover",
-  ...qualified(".login-side; .login-shot-tint; .login-shot-veil; .login-title")],
+  ...qualified(".login-side; .login-stage::after; .login-title")],
   "background-color": [],
   "background-image": [root + "::after"],
   "-webkit-text-fill-color": [prefix + ".login-input:-webkit-autofill"],
   opacity: [root + "::after", prefix + ".login-input::placeholder", prefix + ".login-input:disabled", wallet + "[disabled]"],
-  filter: [prefix + ".login-shot-bg"],
-  "mix-blend-mode": [root + "::after", prefix + ".login-shot-tint"],
+  filter: [],
+  "mix-blend-mode": [root + "::after"],
 };
 type TextRow = [string, string, string[]];
 const textRows: TextRow[] = [
@@ -412,7 +420,7 @@ const animationOf = (text: string) => {
   return { name: tokens[0], times: tokens.map(time).filter((entry): entry is number => entry !== undefined), others: tokens.slice(1) };
 };
 const animations: [string, string[]][] = [
-  ["login-ground", [root]], ["login-spin", [prefix + ".login-spin"]], ["login-kb", [prefix + ".login-shot-bg"]],
+  ["login-ground", [root]], ["login-spin", [prefix + ".login-spin"]],
   ["login-rise", qualified(".login-label; .login-doors; .login-quiet; .login-title; .login-lost-code; .login-lost-title; .login-lost-back; .login-mirror-img")],
 ];
 function entranceProblems(text: string): string[] {
@@ -441,7 +449,7 @@ function entranceProblems(text: string): string[] {
       const { name, times, others } = animationOf(val);
       if (times.length < 1 || times.length > 2) problems.push("Animation times: " + entry.head);
       if (others.some((token) => ["reverse", "alternate-reverse", "paused"].includes(token))) problems.push("Animation direction: " + entry.head);
-      if (!["login-kb", "login-spin"].includes(name) && others.some((token) => ["infinite", "alternate"].includes(token) || number(token)?.unit === "")) problems.push("Animation repetition: " + entry.head);
+      if (name !== "login-spin" && others.some((token) => ["infinite", "alternate"].includes(token) || number(token)?.unit === "")) problems.push("Animation repetition: " + entry.head);
       const props = declared.get(name);
       if ((props?.has("opacity") || props?.has("background-color")) && (times[0] > 2 || (times[1] ?? 0) > 1)) problems.push("Long entrance: " + entry.head);
     } else if (key === "animation-delay") {
@@ -547,11 +555,13 @@ describe("login appearance", () => {
     expect(page.split('import "./LoginPage.css";')).toHaveLength(2);
   });
 
-  it("g keeps the photograph", () => {
-    const file = statSync(join(dashboard, "public/landing/robot.jpg"));
-    expect(file.isFile()).toBe(true);
-    expect(file.size).toBeGreaterThan(0);
-    expect(page.split("/landing/robot.jpg")).toHaveLength(2);
+  it("g shows no photograph and no arm", () => {
+    expect(page).not.toContain("/landing/");
+    expect(css).not.toContain("/landing/");
+    expect(page.match(/<img\b/g)).toHaveLength(1);
+    expect(page).toMatch(/<img\b[^>]*src="\/login\/mirror\.svg"/);
+    expect(page.match(/<HoloSkills\b/g)).toHaveLength(1);
+    expect(page).toContain('<HoloSkills without="ROBOTIC_ASSEMBLY" />');
   });
 
   it("h retains the shared utility", () => {
@@ -592,12 +602,21 @@ describe("login appearance", () => {
       '.login-page .login-doors { width: 0px; }', '.login-page .login-doors { z-index: -1; }',
       '.login-page .login-doors { margin-left: -1px; }', '.login-page::after { opacity: .2; pointer-events: none; }',
       '.login-page .login-side::after { background: #000; pointer-events: none; }',
+      '.login-page .login-stage::after { pointer-events: auto; }',
+      '.login-page .login-stage::after { height: 100%; pointer-events: none; }',
+      '.login-page .login-stage::after { height: 2rem; pointer-events: none; }',
+      '.login-page .login-stage::after { inset: 0; pointer-events: none; }',
+      '.login-page .login-stage::after { top: 0; pointer-events: none; }',
+      '.login-page .login-stage > div { display: none; }',
+      '.login-page .login-stage { pointer-events: none; }',
+      '.login-page .login-doors { transform: scale(1.06); }',
     ];
     for (const extra of rejected) expect(controlProblems(css + "\n" + extra), extra).not.toEqual([]);
     for (const extra of [
       '.login-page .login-doors { left: -2px; position: relative; }', '.login-page .login-doors { opacity: .55; }',
       '.login-page .login-lead { font-size: .7rem; margin: 1rem auto 0; }',
       '.login-page .login-lead { font-size: max(.7rem, 2vw); }',
+      '.login-page .login-stage::after { height: 10%; pointer-events: none; }',
     ]) expect(controlProblems(css + "\n" + extra), extra).toEqual([]);
   });
 
@@ -628,13 +647,24 @@ describe("login appearance", () => {
     expect(inside(prefix + ".login-side", "grid-column")).toBe("1");
     expect(inside(prefix + ".login-col", "grid-row")).toBe("2");
     expect(inside(prefix + ".login-col", "grid-column")).toBe("1");
-    for (const selector of [prefix + ".login-shot", prefix + ".login-mirror"]) {
+    for (const selector of [prefix + ".login-stage", prefix + ".login-mirror"]) {
       const height = inside(selector, "height");
       expect(height).toBeTruthy();
       expect(height).not.toBe("auto");
       expect(height).not.toMatch(/%$/);
       expect(number(height!)?.amount).not.toBe(0);
     }
+    const stageRules = s.styled.filter((entry) => selectors(entry).some((selector) => selector.includes(".login-stage")));
+    expect(stageRules.map(selectors)).toEqual([
+      [prefix + ".login-stage"], [prefix + ".login-stage > div"], [prefix + ".login-stage::after"], [prefix + ".login-stage"],
+    ]);
+    for (const entry of stageRules.slice(0, 3)) expect(s.top).toContain(entry);
+    expect(media[0].children).toContain(stageRules[3]);
+    expect(value(stageRules[0], "position")).toBe("relative");
+    expect(value(stageRules[0], "overflow")).toBe("hidden");
+    expect(declarations(stageRules[1]).map(([key, val]) => [key, norm(val)]).sort()).toEqual([
+      ["display", "block"], ["height", "auto"], ["inset", "0"], ["width", "auto"],
+    ]);
     const owners = s.styled.filter((entry) => value(entry, "grid-template-columns") !== undefined);
     expect(owners).toHaveLength(2);
     expect(s.top).toContain(owners[0]);

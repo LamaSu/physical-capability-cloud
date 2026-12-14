@@ -1,6 +1,7 @@
 import React from "react";
 import { useAuthStore } from "../stores/auth-store.js";
 import { ConnectWallet } from "../components/ConnectWallet.js";
+import { HoloSkills } from "../components/HoloSkills.js";
 import "./LoginPage.css";
 
 const KEY_MINTING_PAUSED = true;
@@ -102,10 +103,8 @@ export function LoginPage() {
         ) : (
           <>
             <div className="login-side">
-              <div className="login-shot" aria-hidden="true">
-                <img className="login-shot-bg" src="/landing/robot.jpg" alt="" />
-                <div className="login-shot-tint" />
-                <div className="login-shot-veil" />
+              <div className="login-stage" aria-hidden="true">
+                <HoloSkills without="ROBOTIC_ASSEMBLY" />
               </div>
               <h1 className="login-title">Physical <span className="login-y">Capability</span> Cloud</h1>
             </div>
@@ -141,7 +140,7 @@ export function LoginPage() {
                     </div>
                   </details>
                   <a className="login-door-btn login-door-alt" href="/signup">
-                    <span className="login-door-text"><span className="login-door-name">withheld</span></span>
+                    <span className="login-door-text"><span className="login-door-name">no agent</span></span>
                     {arrow}
                   </a>
                 </div>

@@ -79,7 +79,7 @@
   font-style: normal;
 }
 
-/* Two halves: the doors at the left, the photograph at the right. */
+/* Two halves: the doors at the left, the animation's panel at the right. */
 .login-page .login-main {
   display: grid;
   grid-template-columns: minmax(0, 46fr) minmax(0, 54fr);
@@ -530,8 +530,8 @@
   transform: none;
 }
 
-/* The photograph: the homepage's duotone image and tint in a rounded panel with a thin line
-   frame inside its edge. The name stands under it on a solid band, so its ground is one colour. */
+/* The panel: rounded, with a thin line frame inside its edge. The old animation plays on a stage
+   in it. The name stands under the stage on a solid band, so its ground is one colour. */
 .login-page .login-side {
   grid-column: 2;
   grid-row: 1;
@@ -554,42 +554,30 @@
   border-radius: 10px;
 }
 
-.login-page .login-shot {
+.login-page .login-stage {
   position: relative;
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
 
-.login-page .login-shot-bg {
-  position: absolute;
+/* The animation brings its own sheet, which places it for the old landing hero and hides it
+   on a narrower screen. On this page it fills the stage at every width. */
+.login-page .login-stage > div {
+  display: block;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  max-width: none;
-  object-fit: cover;
-  object-position: 50% 30%;
-  filter: grayscale(1) contrast(1.14) brightness(1.12);
-  transform: scale(1.06);
-  animation: login-kb 26s ease-in-out infinite alternate;
+  width: auto;
+  height: auto;
 }
 
-.login-page .login-shot-tint {
+/* A short veil at the stage's foot: the cloud fades into the name's band and does not end in a line. */
+.login-page .login-stage::after {
+  content: "";
   position: absolute;
-  inset: 0;
+  inset: auto 0 0;
+  height: 4%;
   pointer-events: none;
-  mix-blend-mode: overlay;
-  background: linear-gradient(120deg, rgba(124,58,196,.55), rgba(242,169,14,.30) 90%);
-}
-
-.login-page .login-shot-veil {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    linear-gradient(0deg, #1b1029 0%, rgba(27,16,41,.7) 22%, rgba(27,16,41,0) 58%),
-    linear-gradient(100deg, rgba(19,10,29,.4) 0%, rgba(19,10,29,0) 55%),
-    radial-gradient(90% 70% at 100% 0%, rgba(124,58,196,.3), rgba(91,42,134,.2) 70%);
+  background: linear-gradient(0deg, #1b1029, rgba(27,16,41,0));
 }
 
 .login-page .login-title {
@@ -640,7 +628,7 @@
   margin-top: var(--sp-l);
 }
 
-/* The picture's slot: the photograph's panel, with one picture centred in it. */
+/* The picture's slot: the same panel, with one picture centred in it. */
 .login-page .login-mirror {
   align-items: center;
   justify-content: center;
@@ -692,11 +680,6 @@
   from { background-color: #050a0e; }
 }
 
-@keyframes login-kb {
-  from { transform: scale(1.06); }
-  to { transform: scale(1.16) translateY(-1.5%); }
-}
-
 @keyframes login-spin {
   to { transform: rotate(360deg); }
 }
@@ -706,7 +689,7 @@
   to { opacity: 1; transform: none; }
 }
 
-/* One column on a narrow screen: the photograph first, with the brand mark on it. */
+/* One column on a narrow screen: the panel first, with the brand mark on it. */
 @media (max-width: 900px) {
   .login-page .login-main {
     grid-template-columns: minmax(0, 1fr);
@@ -719,9 +702,9 @@
     margin: .75rem .75rem 0;
   }
 
-  .login-page .login-shot {
+  .login-page .login-stage {
     flex: none;
-    height: clamp(11rem, 30vh, 16rem);
+    height: clamp(15rem, 42vh, 22rem);
   }
 
   .login-page .login-title {
@@ -751,7 +734,7 @@
   }
 
   .login-page .login-top {
-    padding: 2.2rem 2.5rem 0;
+    padding: 2.9rem 2.5rem 0;
   }
 
   .login-page .login-brand {

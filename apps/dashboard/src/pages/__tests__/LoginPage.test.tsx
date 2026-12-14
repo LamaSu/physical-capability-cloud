@@ -32,6 +32,7 @@ let container: HTMLDivElement;
 let login: Mock<[string], Promise<boolean>>;
 
 beforeEach(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   window.history.replaceState(null, "", "/");
   wallet.isConnected = false;
   localStorage.clear();
@@ -129,7 +130,7 @@ async function remount(path: string) {
 
 function missingFrame() {
   frame(true);
-  expect(container.querySelectorAll(".login-shot, .login-title, .login-doors, details, form, #api-key, .login-wallet")).toHaveLength(0);
+  expect(container.querySelectorAll(".login-stage, canvas, .login-title, .login-doors, details, form, #api-key, .login-wallet")).toHaveLength(0);
 }
 
 function mirrorPicture() {
@@ -180,16 +181,21 @@ describe("login page", () => {
     expect(title.querySelector("span.login-y")!.textContent).toBe("Capability");
   });
 
-  it("3 has the photograph", async () => {
+  it("3 has the animation's stage", async () => {
     await mount();
-    const shot = get("div.login-shot");
-    expect(shot.getAttribute("aria-hidden")).toBe("true");
-    expect(children(shot)).toEqual(["img.login-shot-bg", "div.login-shot-tint", "div.login-shot-veil"]);
-    const image = get("img.login-shot-bg");
-    expect(image.getAttribute("src")).toBe("/landing/robot.jpg");
-    expect(image.getAttribute("alt")).toBe("");
-    expect(get(".login-side").querySelectorAll("a, button, input, select, textarea, [tabindex]")).toHaveLength(0);
-    expect(container.querySelectorAll("canvas, svg, style, [style]")).toHaveLength(0);
+    const side = get("div.login-side");
+    expect(children(side)).toEqual(["div.login-stage", "h1.login-title"]);
+    const stage = get("div.login-stage");
+    expect(stage.getAttribute("aria-hidden")).toBe("true");
+    expect(children(stage)).toEqual(["style.", "div.hsk-wrap"]);
+    const wrap = stage.querySelector<HTMLDivElement>("div.hsk-wrap")!;
+    expect(wrap.querySelectorAll("canvas")).toHaveLength(1);
+    expect(stage.querySelector("span.hsk-idx")!.textContent).toBe("01 / 09");
+    expect(wrap.style.display).toBe("none");
+    expect(get("h1.login-title").textContent).toBe("Physical Capability Cloud");
+    expect(get("div.login-doors").children).toHaveLength(2);
+    expect(side.querySelectorAll("img, a, button, input, select, textarea, [tabindex]")).toHaveLength(0);
+    for (const element of container.querySelectorAll("canvas, svg, style, [style]")) expect(stage.contains(element)).toBe(true);
   });
 
   it("4 has the column", async () => {
@@ -226,7 +232,7 @@ describe("login page", () => {
     expect(door.hasAttribute("target")).toBe(false);
     expect(children(door)).toEqual(["span.login-door-text", "span.login-arr"]);
     expect(children(door.firstElementChild!)).toEqual(["span.login-door-name"]);
-    expect(door.querySelector("span.login-door-name")!.textContent).toBe("withheld");
+    expect(door.querySelector("span.login-door-name")!.textContent).toBe("no agent");
     expect(door.querySelectorAll(".login-door-note")).toHaveLength(0);
     arrow(door);
   });
@@ -398,7 +404,11 @@ describe("login page", () => {
   it("20 leaves document sheets alone", async () => {
     const counts = [document.head.querySelectorAll("link").length, document.head.querySelectorAll("style").length];
     await mount();
-    expect(container.querySelectorAll("link, style")).toHaveLength(0);
+    expect(container.querySelectorAll("link")).toHaveLength(0);
+    const sheets = container.querySelectorAll("style");
+    expect(sheets).toHaveLength(1);
+    expect(sheets[0].parentElement).toBe(get("div.login-stage"));
+    expect(sheets[0].textContent?.toLowerCase()).not.toMatch(/@import|url\(|http/);
     expect([document.head.querySelectorAll("link").length, document.head.querySelectorAll("style").length]).toEqual(counts);
     await act(async () => { root!.unmount(); });
     root = null;
