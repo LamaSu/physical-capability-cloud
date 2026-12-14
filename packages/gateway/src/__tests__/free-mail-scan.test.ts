@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -53,6 +54,15 @@ function freeMailLines(name: string, text: string): string[] {
   );
 }
 
+function scanFiles(root: string, files: string[]): string[] {
+  const hits: string[] = [];
+  for (const file of files) {
+    const buf = readFileSync(join(root, file));
+    if (!isBinary(buf)) hits.push(...freeMailLines(file, buf.toString("utf8")));
+  }
+  return hits;
+}
+
 describe("free-mail addresses", () => {
   it("FM1: no tracked file holds an address at a free-mail domain", () => {
     const files = trackedFiles();
@@ -60,18 +70,29 @@ describe("free-mail addresses", () => {
     expect(files.includes("NOTIFICATION-NOTES.md")).toBe(true);
     expect(files.includes("packages/gateway/src/__tests__/email-delivery.test.ts")).toBe(true);
 
-    const hits: string[] = [];
-    for (const file of files) {
-      const buf = readFileSync(join(ROOT, file));
-      if (!isBinary(buf)) hits.push(...freeMailLines(file, buf.toString("utf8")));
-    }
-    expect(hits).toEqual([]);
+    expect(scanFiles(ROOT, files)).toEqual([]);
   }, 120000);
 
   it("FM2: the scan names a free-mail line by file and line only, in any letter case", () => {
-    const address = ["someone", FREE_MAIL_DOMAINS[0]].join("@");
-    const hits = freeMailLines("x.md", `first line\nwrite to ${address} today\n${address.toUpperCase()}\n`);
-    expect(hits).toEqual(["x.md:2", "x.md:3"]);
+    expect(FREE_MAIL_DOMAINS.join(" ")).toBe(
+      "gmail.com googlemail.com yahoo.com outlook.com hotmail.com live.com icloud.com me.com aol.com proton.me protonmail.com " +
+      "ymail.com msn.com mac.com pm.me gmx.com gmx.net mail.com zoho.com yandex.com fastmail.com",
+    );
+    const addresses = FREE_MAIL_DOMAINS.map((domain) => ["someone", domain].join("@"));
+    const text = [
+      "first line",
+      ...addresses.map((address) => `write to ${address} today`),
+      ...addresses.map((address) => address.toUpperCase()),
+    ].join("\n") + "\n";
+    const folder = mkdtempSync(join(tmpdir(), "free-mail-scan-"));
+    let hits: string[];
+    try {
+      writeFileSync(join(folder, "x.md"), text);
+      hits = scanFiles(folder, ["x.md"]);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+    expect(hits).toEqual(Array.from({ length: 42 }, (_, index) => `x.md:${index + 2}`));
     expect(JSON.stringify(hits).includes("@")).toBe(false);
   });
 
