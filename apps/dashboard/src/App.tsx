@@ -81,6 +81,7 @@ const WalletLinkPage = lazy(() => import("./pages/WalletLinkPage.js").then(m => 
 const WalletsPage = lazy(() => import("./pages/WalletsPage.js").then(m => ({ default: m.WalletsPage })));
 const FundPage = lazy(() => import("./pages/FundPage.js").then(m => ({ default: m.FundPage })));
 const WhitepaperPage = lazy(() => import("./pages/WhitepaperPage.js").then(m => ({ default: m.WhitepaperPage })));
+const SpecIndexPage = lazy(() => import("./pages/SpecIndexPage.js").then(m => ({ default: m.SpecIndexPage })));
 const BatchBoardPage = lazy(() => import("./pages/BatchBoardPage.js").then(m => ({ default: m.BatchBoardPage })));
 const NegotiationSessionPage = lazy(() => import("./pages/NegotiationSessionPage.js").then(m => ({ default: m.NegotiationSessionPage })));
 const AgentPackagePage = lazy(() => import("./pages/AgentPackagePage.js").then(m => ({ default: m.AgentPackagePage })));
@@ -303,7 +304,7 @@ function Shell() {
   const isDiscover = location.pathname.replace(/\/+$/, "") === "/discover";
 
   // Public pages that don't require auth
-  const publicPaths = ["/", "/start", "/whitepaper", "/go", "/earn", "/onboard/chat"];
+  const publicPaths = ["/", "/start", "/whitepaper", "/go", "/earn", "/onboard/chat", "/protocols/specs"];
   const isPublicPage = isDiscover || publicPaths.includes(location.pathname);
 
   // Login page at /login
@@ -378,6 +379,7 @@ function Shell() {
     );
   }
 
+  if (location.pathname === "/protocols/specs") return <Suspense fallback={<PageLoader />}><SpecIndexPage /></Suspense>;
   if (location.pathname === "/go") {
     return (
       <Suspense fallback={<PageLoader />}>

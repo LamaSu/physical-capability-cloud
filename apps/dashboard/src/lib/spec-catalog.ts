@@ -300,3 +300,21 @@ export function specCatalogMode(env: Readonly<Record<string, string | undefined>
   }
   return "check";
 }
+
+export const SPEC_REPO_BLOB = "https://github.com/LamaSu/physical-capability-cloud/blob/";
+
+export function pinnedSpecLink(
+  record: Pick<SpecCatalogRecord, "review" | "path" | "mediaType" | "sha256">,
+  commit: string | null,
+): string | null {
+  if (record.review !== "reviewed") return null;
+  if (commit === null || !/^[0-9a-f]{40}$/.test(commit)) return null;
+  if (!isPublicSpecPath(record.path)) return null;
+  const last = record.path.split("/").at(-1)!;
+  const dot = last.lastIndexOf(".");
+  const extension = last.slice(dot);
+  if (dot < 0 || dot === last.length - 1 || !Object.hasOwn(MEDIA_TYPES, extension)
+    || MEDIA_TYPES[extension as keyof typeof MEDIA_TYPES] !== record.mediaType) return null;
+  if (!/^sha256:[0-9a-f]{64}$/.test(record.sha256)) return null;
+  return SPEC_REPO_BLOB + commit + "/" + record.path.split("/").map(encodeURIComponent).join("/");
+}

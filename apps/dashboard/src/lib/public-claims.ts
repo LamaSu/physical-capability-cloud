@@ -262,6 +262,7 @@ export const PUBLISHED_SURFACES: readonly string[] = [
   "apps/dashboard/src/pages/JobDetailPage.tsx",
   "apps/dashboard/src/pages/JobFlowPage.tsx",
   "apps/dashboard/src/pages/EarnFromYourWorkPage.tsx",
+  "apps/dashboard/src/pages/SpecIndexPage.tsx",
   "packages/gateway/src/routes/start.ts",
   "packages/gateway/src/routes/docs.ts",
   "packages/gateway/src/routes/context-pack.ts",
