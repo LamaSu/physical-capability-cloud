@@ -17,13 +17,15 @@ const copyRows = [
     step: "Hand this line to your agent",
     label: null,
     line: "Read https://capability.network/llms.txt and follow its self-onboarding steps.",
+    phrase: "the line for your agent",
   },
   {
     step: "Or set up its tools yourself",
     label: "Claude Code",
     line: "claude mcp add --transport http pcc " + mcpAddress,
+    phrase: "the Claude Code command",
   },
-  { step: null, label: "Any MCP client", line: mcpAddress },
+  { step: null, label: "Any MCP client", line: mcpAddress, phrase: "the MCP address" },
 ];
 
 export function LoginPage() {
@@ -129,7 +131,7 @@ export function LoginPage() {
                           <div className="login-copy">
                             {row.label && <span className="login-copy-for">{row.label}</span>}
                             <code className="login-code">{row.line}</code>
-                            <button className="login-copy-btn" type="button" aria-live="polite" onClick={() => copyLine(index)}>
+                            <button className="login-copy-btn" type="button" aria-live="polite" aria-label={(copied === index ? "Copied " : "Copy ") + row.phrase} onClick={() => copyLine(index)}>
                               {copied === index ? "Copied" : "Copy"}
                             </button>
                           </div>

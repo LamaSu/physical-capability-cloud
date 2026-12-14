@@ -320,7 +320,7 @@ describe("login page", () => {
     Reflect.deleteProperty(navigator, "clipboard");
     await mount();
     const unhandled = vi.fn();
-    window.addEventListener("unhandledrejection", unhandled);
+    process.on("unhandledRejection", unhandled);
     try {
       expect(navigator.clipboard).toBeUndefined();
       await expect(click(copyButtons()[0])).resolves.toBeUndefined();
@@ -333,7 +333,7 @@ describe("login page", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).not.toHaveBeenCalled();
     } finally {
-      window.removeEventListener("unhandledrejection", unhandled);
+      process.off("unhandledRejection", unhandled);
     }
   });
 
@@ -565,6 +565,28 @@ describe("login page", () => {
       expect(get("h1.login-title").textContent).toBe("Physical Capability Cloud");
       expect(get(".login-doors").children).toHaveLength(2);
       expect(container.querySelectorAll(".login-lost-code, .login-mirror-img")).toHaveLength(0);
+    }
+  });
+
+  it("36 names each copy action", async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    setClipboard({ writeText });
+    window.history.replaceState(null, "", "/login#agent");
+    await mount();
+    expect(get<HTMLDetailsElement>("details#agent").open).toBe(true);
+    const buttons = copyButtons();
+    const name = (control: HTMLButtonElement) => control.getAttribute("aria-label") ?? control.textContent ?? "";
+    const initial = buttons.map(name);
+    const phrases = ["the line for your agent", "the Claude Code command", "the MCP address"];
+    expect(initial).toEqual(["Copy the line for your agent", "Copy the Claude Code command", "Copy the MCP address"]);
+    expect(new Set(initial).size).toBe(buttons.length);
+    for (const control of buttons) expect(name(control).startsWith(control.textContent + " ")).toBe(true);
+    for (const [index, control] of buttons.entries()) {
+      await click(control);
+      for (const [otherIndex, other] of buttons.entries()) {
+        expect(other.textContent).toBe(otherIndex === index ? "Copied" : "Copy");
+        expect(name(other)).toBe(otherIndex === index ? "Copied " + phrases[index] : initial[otherIndex]);
+      }
     }
   });
 });

@@ -199,12 +199,37 @@ const transforms = ["none", "translatey(-3px)", "translatex(5px)", "rotate(90deg
 const frameTransforms = ["none", "scale(1.06)", "scale(1.16) translatey(-1.5%)", "rotate(360deg)", "translatey(18px)"];
 const overlays = [[root + "::after"], [prefix + ".login-side::after"]];
 const noPlacement = ["position", "z-index", "width", "height", "top", "right", "bottom", "left"];
-const forbidden = ["clip", "clip-path", "mask", "mask-image", "content-visibility", "text-indent", "zoom", "scale", "translate", "rotate"];
+const forbidden = ["clip", "clip-path", "mask", "mask-image", "content-visibility", "text-indent", "zoom", "scale", "translate", "rotate",
+  "contain", "font-size-adjust", "text-size-adjust", "-webkit-text-size-adjust"];
+function leastSize(text: string, vars: Record<string, string>, depth = 0): number | undefined {
+  const n = number(text);
+  if (n?.unit === "rem") return n.amount;
+  if (n?.unit === "px") return n.amount / 16;
+  const variable = /^var\(\s*(--[\w-]+)\s*\)$/.exec(text);
+  if (variable) return depth < 8 && variable[1] in vars ? leastSize(norm(vars[variable[1]]), vars, depth + 1) : undefined;
+  const call = /^(clamp|max)\(([\s\S]*)\)$/.exec(text);
+  if (!call) return undefined;
+  const args = split(call[2], ",");
+  if (call[1] === "clamp") return args.length === 3 ? leastSize(args[0], vars, depth) : undefined;
+  const known = args.map((arg) => leastSize(arg, vars, depth)).filter((size): size is number => size !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+}
 function controlProblems(text: string): string[] {
   const s = sheet(text), problems: string[] = [];
   for (const entry of s.styled) {
-    const list = selectors(entry), props = effective(entry);
+    const list = selectors(entry), props = declarations(entry).map(([key, val]) => [key, norm(val)] as const);
     const add = (reason: string) => problems.push(entry.head + ": " + reason);
+    for (const [key, val] of props) {
+      if (key === "font-size") {
+        const least = leastSize(val, s.vars);
+        if (least === undefined || least < .66) add("Small text size");
+      }
+      if (same(list, overlays[0]) && key === "opacity") {
+        const opacity = number(val);
+        if (!opacity || opacity.unit !== "" || opacity.amount > .1) add("Grain opacity");
+      }
+      if (overlays.some((overlay) => same(overlay, list)) && key === "pointer-events" && val !== "none") add("Overlay pointer");
+    }
     if (list.every((selector) => parts(selector).at(-1)!.includes("::"))) {
       if (!overlays.some((overlay) => same(overlay, list)) && props.some(([key]) => noPlacement.includes(key) || key.startsWith("inset"))) add("Placed pseudo-element");
       if (same(list, overlays[0])) {
@@ -220,24 +245,68 @@ function controlProblems(text: string): string[] {
       else if (key === "visibility" && ["hidden", "collapse"].includes(val)) add("Removed visibility");
       else if (key === "opacity" && (!n || !["", "%"].includes(n.unit) || n.amount / (n.unit === "%" ? 100 : 1) < .5)) add("Low opacity");
       else if (key === "pointer-events" && val === "none" && ![[prefix + ".login-shot-tint"], [prefix + ".login-shot-veil"]].some((allowed) => same(list, allowed))) add("Lost pointer");
-      else if (key === "font-size" && n?.amount === 0) add("Zero text size");
       else if (["top", "right", "bottom", "left"].includes(key) || key.startsWith("inset")) {
         if (val.includes("(")) add("Computed offset");
         for (const part of parts(val)) {
           const offset = number(part);
-          if (offset && offset.amount < 0 && (offset.unit !== "px" || offset.amount <= -100)) add("Remote offset");
+          if (!(part === "auto" || (offset && ((offset.unit === "" && offset.amount === 0)
+            || (offset.unit === "px" && offset.amount >= -4 && offset.amount <= 4))))) add("Remote offset");
         }
       } else if (key === "transform" && !transforms.includes(val)) add("Unlisted transform");
       else if (key === "position" && !["relative", "absolute"].includes(val)) add("Unlisted position");
       else if (forbidden.includes(key)) add("Forbidden property: " + key);
       else if (["width", "height", "max-width", "max-height"].includes(key) && n?.amount === 0) add("Zero dimension");
       else if (key === "z-index" && n && n.amount < 0) add("Negative layer");
-      else if (key.startsWith("margin") && val.replace(/var\(\s*--[\w-]+\s*\)/g, "").includes("-")) add("Negative margin");
+      else if (key.startsWith("margin")) {
+        const rest = val.replace(/var\(\s*--[\w-]+\s*\)/g, "");
+        if (/[-(]/.test(rest)) add("Computed or negative margin");
+        for (const part of parts(rest)) {
+          const margin = number(part);
+          if (!(part === "auto" || (margin && ((margin.unit === "" && margin.amount === 0)
+            || (margin.unit === "px" && margin.amount <= 32)
+            || (["rem", "em"].includes(margin.unit) && margin.amount <= 2))))) add("Large margin");
+        }
+      } else if (key.startsWith("overflow") && key !== "overflow-wrap" && /\b(hidden|clip)\b/.test(val)
+        && ![[prefix + ".login-side"], [prefix + ".login-shot"]].some((allowed) => same(list, allowed))) add("Cut content");
     }
   }
   for (const overlay of overlays) {
     const entry = s.top.filter((rule) => same(selectors(rule), overlay)).at(-1);
     if (!entry || value(entry, "pointer-events") !== "none") problems.push("Overlay pointer: " + overlay[0]);
+  }
+  return problems;
+}
+
+function fontProblems(text: string): string[] {
+  const s = sheet(text), problems: string[] = [];
+  const arrow = prefix + ".login-arr";
+  const own = s.styled.filter((entry) => same(selectors(entry), [arrow]));
+  if (own.length !== 1 || !s.top.includes(own[0])) problems.push("Arrow rule count or level");
+  for (const entry of s.styled) {
+    const props = declarations(entry);
+    const add = (reason: string) => problems.push(entry.head + ": " + reason);
+    for (const [key, val] of props) {
+      if (key === "font") add("Font shorthand");
+      if (key === "font-family" && !["var(--display)", "var(--sans)", "var(--mono)"].includes(val)) add("Unlisted family");
+      if (key === "content" && !['""', '"+"'].includes(val)) add("Generated text");
+    }
+    if (!selectors(entry).some((selector) => selector.includes(".login-arr"))) continue;
+    if (!same(selectors(entry), [arrow])) {
+      if (!props.length || props.some(([key]) => key !== "transform")) add("Arrow properties");
+      continue;
+    }
+    for (const key of ["width", "height", "background"]) {
+      const values = props.filter(([name]) => name === key).map(([, val]) => val);
+      if (values.length !== 1) { add("Arrow declaration count: " + key); continue; }
+      if (key === "background") {
+        const background = values[0].toLowerCase();
+        if (!background.includes("currentcolor") || background.includes("url(")) add("Arrow drawing");
+      } else {
+        const size = number(values[0]);
+        if (!size || size.amount <= 0) add("Arrow dimension");
+      }
+    }
+    if (props.some(([key]) => key.startsWith("background") && key !== "background")) add("Arrow background property");
   }
   return problems;
 }
@@ -249,7 +318,7 @@ login-lost-back login-lost-code login-lost-title login-main login-mirror login-m
 login-quiet login-quiet-line login-shot login-shot-bg login-shot-tint login-shot-veil login-side login-signin login-spin
 login-step login-tag login-title login-top login-wallet login-y`.split(/\s+/).sort();
 const colourRules = [root, root + "::after", prefix + "::selection", prefix + ".login-brand", prefix + ".login-brand i",
-  ...["label", "door-do", "door-alt", "door-alt:hover", "agent", "paused", "tag", "step", "copy", "copy-for", "code", "copy-btn", "copy-btn:hover", "help", "quiet-line", "quiet-line:hover", "lead", "field-label", "input", "input::placeholder", "input:disabled", "input:-webkit-autofill", "error", "btn-do", "btn-do[disabled]", "notice"].map((name) => prefix + ".login-" + name),
+  ...["label", "door-do", "door-alt", "door-alt:hover", "arr", "agent", "paused", "tag", "step", "copy", "copy-for", "code", "copy-btn", "copy-btn:hover", "help", "quiet-line", "quiet-line:hover", "lead", "field-label", "input", "input::placeholder", "input:disabled", "input:-webkit-autofill", "error", "btn-do", "btn-do[disabled]", "notice"].map((name) => prefix + ".login-" + name),
   wallet, wallet + ":hover", wallet + "[disabled]",
   ...["side", "shot-bg", "shot-tint", "shot-veil", "title", "title .login-y", "lost-code", "lost-code i", "lost-title"].map((name) => prefix + ".login-" + name)];
 const qualified = (names: string) => names.split(";").map((name) => prefix + name.trim());
@@ -259,7 +328,7 @@ const colourOwners: Record<string, string[]> = {
 .login-quiet-line; .login-quiet-line:hover; .login-lead; .login-field-label; .login-input; .login-input::placeholder;
 .login-error; .login-btn-do; .login-btn-do[disabled]; .login-notice`), wallet, wallet + ":hover",
   ...qualified(".login-title; .login-title .login-y; .login-lost-code; .login-lost-code i; .login-lost-title")],
-  background: [root, prefix + "::selection", ...qualified(`.login-door-do; .login-door-alt; .login-door-alt:hover; .login-agent;
+  background: [root, prefix + "::selection", ...qualified(`.login-door-do; .login-door-alt; .login-door-alt:hover; .login-arr; .login-agent;
 .login-copy; .login-copy-btn; .login-copy-btn:hover; .login-input; .login-btn-do; .login-btn-do[disabled]`), wallet, wallet + ":hover",
   ...qualified(".login-side; .login-shot-tint; .login-shot-veil; .login-title")],
   "background-color": [],
@@ -497,6 +566,26 @@ describe("login appearance", () => {
       '.login-page::after { pointer-events: auto; }', '.login-page .login-doors { left: -99vw; }',
       '.login-page .login-doors { top: -5rem; position: relative; }', '.login-page .login-doors { inset: calc(-1 * 100vh) 0 0 0; }',
       '.login-page::before { content: ""; position: absolute; inset: 0; }',
+      '.login-page .login-doors { position: absolute; left: 100vw; }',
+      '.login-page .login-doors { left: 40px; position: relative; }',
+      '.login-page .login-doors { top: 10%; position: relative; }',
+      '.login-page .login-lead { margin-left: 200vw; }',
+      '.login-page .login-lead { margin-top: 3rem; }',
+      '.login-page .login-lead { margin: 0 50%; }',
+      '.login-page .login-lead { font-size: 1px; }',
+      '.login-page .login-lead { font-size: .01rem; }',
+      '.login-page .login-lead { font-size: 60%; }',
+      '.login-page .login-lead { font-size: clamp(.2rem, 1vw, 1rem); }',
+      '.login-page .login-lead { font-size: max(.2rem, 3vw); }',
+      '.login-page .login-lead { font-size: var(--nope); }',
+      '.login-page .login-lead { font-size-adjust: .01; }',
+      '.login-page .login-lead { -webkit-text-size-adjust: 1%; }',
+      '.login-page .login-input::placeholder { font-size: 1px; }',
+      '.login-page .login-code { white-space: nowrap; overflow: hidden; }',
+      '.login-page .login-code { overflow-x: clip; }',
+      '.login-page .login-code { contain: paint; }',
+      '.login-page .login-lead { font-size: 1px !important; font-size: 1rem; }',
+      '.login-page .login-doors { display: none !important; display: grid; }',
       '.login-page .login-doors { opacity: .2; }', '.login-page .login-doors { pointer-events: none; }',
       '.login-page .login-doors { font-size: 0rem; }', '.login-page .login-doors { transform: scale(.2); }',
       '.login-page .login-doors { position: fixed; }', '.login-page .login-doors { clip-path: circle(0); }',
@@ -505,7 +594,11 @@ describe("login appearance", () => {
       '.login-page .login-side::after { background: #000; pointer-events: none; }',
     ];
     for (const extra of rejected) expect(controlProblems(css + "\n" + extra), extra).not.toEqual([]);
-    for (const extra of ['.login-page .login-doors { left: -2px; position: relative; }', '.login-page .login-doors { opacity: .55; }']) expect(controlProblems(css + "\n" + extra), extra).toEqual([]);
+    for (const extra of [
+      '.login-page .login-doors { left: -2px; position: relative; }', '.login-page .login-doors { opacity: .55; }',
+      '.login-page .login-lead { font-size: .7rem; margin: 1rem auto 0; }',
+      '.login-page .login-lead { font-size: max(.7rem, 2vw); }',
+    ]) expect(controlProblems(css + "\n" + extra), extra).toEqual([]);
   });
 
   it("j checks text contrast", () => {
@@ -581,7 +674,7 @@ describe("login appearance", () => {
     expect(picture.startsWith("<svg ")).toBe(true);
     expect(picture).toMatch(/^[\x00-\x7f]*$/);
     const lower = picture.toLowerCase();
-    for (const word of ["<script", "<foreignobject", "<image", "<use", "href", "@import", "<style", "<!doctype", "<!entity", "javascript:"]) expect(lower).not.toContain(word);
+    for (const word of ["<script", "<foreignobject", "<image", "<use", "href", "@import", "<style", "<!doctype", "<!entity", "javascript:", "<animate", "<set", "<animatetransform", "<animatemotion"]) expect(lower).not.toContain(word);
     expect(lower).not.toMatch(/\son[a-z]+\s*=/);
     const ids = new Set([...picture.matchAll(/\bid\s*=\s*["']([^"']+)["']/g)].map((match) => match[1]));
     for (const match of picture.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
@@ -596,5 +689,30 @@ describe("login appearance", () => {
     expect(opening).toContain('viewBox="100 32 512 452"');
     expect(page.split("/login/mirror.svg")).toHaveLength(2);
     expect(page.split(title)).toHaveLength(2);
+  });
+
+  it("o checks fonts and drawing", () => {
+    expect(fontProblems(css)).toEqual([]);
+    for (const extra of [
+      '.login-page .login-label { font-family: serif !important; }',
+      '.login-page .login-label { font-family: serif; }',
+      '.login-page .login-code { font-family: monospace; }',
+      '.login-page .login-lead { font-family: Arial; }',
+      '.login-page .login-lead { font-family: var(--sans), serif; }',
+      '.login-page .login-lead { font-family: var(--mono) !important; }',
+      '.login-page .login-lead { font-family: serif !important; font-family: var(--sans); }',
+      '.login-page .login-lead { font: 700 1rem serif; }',
+      '.login-page .login-arr::before { content: "\\2192"; }',
+      '.login-page .login-lead::after { content: "x"; }',
+      '.login-page .login-lead::before { content: attr(title); }',
+      '.login-page .login-arr { background: none; }',
+      '.login-page .login-arr { background-size: 0 0; }',
+      '.login-page .login-door-btn .login-arr { background-size: 0 0; }',
+      '@media (max-width: 900px) { .login-page .login-arr { height: .5rem; } }',
+    ]) expect(fontProblems(css + "\n" + extra), extra).not.toEqual([]);
+    for (const extra of [
+      '.login-page .login-lead { font-family: var(--sans); }',
+      '.login-page .login-door-alt:hover .login-arr { transform: translateX(5px); }',
+    ]) expect(fontProblems(css + "\n" + extra), extra).toEqual([]);
   });
 });

@@ -183,14 +183,15 @@
 }
 
 .login-page .login-arr {
-  font-family: var(--mono);
-  font-weight: 700;
-  font-size: 1.1rem;
+  flex: none;
+  width: .66rem;
+  height: .4375rem;
+  margin: .66125rem 0;
+  background:
+    linear-gradient(currentColor, currentColor) left center / 100% 1px no-repeat,
+    linear-gradient(to top right, transparent calc(50% - .8px), currentColor calc(50% - .3px), currentColor calc(50% + .3px), transparent calc(50% + .8px)) right top / .21875rem 50% no-repeat,
+    linear-gradient(to bottom right, transparent calc(50% - .8px), currentColor calc(50% - .3px), currentColor calc(50% + .3px), transparent calc(50% + .8px)) right bottom / .21875rem 50% no-repeat;
   transition: transform .35s var(--ease);
-}
-
-.login-page .login-arr::before {
-  content: "\2192";
 }
 
 .login-page .login-door-btn:hover .login-arr {
