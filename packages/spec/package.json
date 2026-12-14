@@ -31,6 +31,11 @@
       "import": "./dist/economics/index.js",
       "default": "./dist/economics/index.js"
     },
+    "./economics/illustrative": {
+      "types": "./dist/economics/illustrative.d.ts",
+      "import": "./dist/economics/illustrative.js",
+      "default": "./dist/economics/illustrative.js"
+    },
     "./tool-manifests": {
       "types": "./dist/tool-manifests/index.d.ts",
       "import": "./dist/tool-manifests/index.js",

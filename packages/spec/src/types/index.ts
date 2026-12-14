@@ -82,3 +82,5 @@ export * from "./operator-binding.js";
 // Public opportunities: funded offers, kit-build requests, demand aggregates (PX-13)
 export * from "./opportunity.js";
 export * from "./render-provenance.js";
+// Synthetic conformance challenge descriptor (v0)
+export * from "./challenge-descriptor.js";
