@@ -391,8 +391,6 @@ Additionally: 5% of each step's revenue flows to parent CSD IP Assets
 (when a device CSD is a fork of a base CSD, the base earns from all derivatives)
 ```
 
-When a CSD is derived from another CSD, the revenue flows up the IP chain automatically through Story Protocol's derivative royalty mechanism. A step-2 anodizing CSD that derives from a base anodizing CSD pays 5% to the base's Royalty Vault, which flows to the base's Royalty Token holders.
-
 ### 6.6 CSD Forking: Remix a Capability, Parent Earns Forever
 
 The CSD registry supports inheritance. When an operator takes the base `pcc://capabilities/fdm/v2` and creates `pcc://capabilities/bambulab-x1c/v1` with X1C-specific parameters, the fork is registered as a derivative IP Asset of the parent.
@@ -437,7 +435,6 @@ Every CSD encodes a pricing model. The base price sets the floor; parameter sele
 Base price: $0.50/gram
 Material modifier: PLA=1.0×, PETG=1.4×, ABS=1.6×, Nylon=2.2×
 Resolution modifier: 0.3mm=0.8×, 0.2mm=1.0×, 0.1mm=1.8×
-Infill modifier: 20%=1.0×, 50%=1.3×, 100%=2.0×
 Supports: none=$0.00, generated=$0.15/gram (estimated weight)
 Minimum charge: $5.00
 ```
