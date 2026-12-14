@@ -207,6 +207,20 @@ export interface ParamOverride {
   overrideDefault?: string | number | boolean;
 }
 
+/** A permitted parameter change before a run */
+export type InterventionPointChoice =
+  | { paramKey: string; form: "list"; values: string[] }
+  | { paramKey: string; form: "range"; min: number; max: number; step: number }
+  | { paramKey: string; form: "boolean" };
+
+/** A declared opportunity to change job parameters */
+export interface InterventionPoint {
+  id: string;
+  at: "before_run";
+  label: string;
+  choices: InterventionPointChoice[];
+}
+
 /** Machine-specific profile that constrains a CapabilityTemplate */
 export interface MachineProfile {
   id: Id;
@@ -220,6 +234,8 @@ export interface MachineProfile {
   paramOverrides: ParamOverride[];
   /** Additional machine-specific parameters not in the base template */
   additionalParams?: ParamDef[];
+  /** Declared parameter changes before a run */
+  interventionPoints?: InterventionPoint[];
   /** Machine-specific pricing overrides */
   pricingOverrides?: {
     basePrice?: Amount;
