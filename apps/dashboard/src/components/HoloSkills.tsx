@@ -515,7 +515,14 @@ void main() {
 
 /* ---------------------------------------------------------- component ---- */
 
-export function HoloSkills() {
+const selectSkills = (without?: string) => SKILLS.filter((skill) => skill.name !== without);
+
+export function holoSkillNames(without?: string): string[] {
+  return selectSkills(without).map((skill) => skill.name);
+}
+
+export function HoloSkills({ without }: { without?: string } = {}) {
+  const [skills] = React.useState(() => selectSkills(without));
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const readoutRef = useRef<HTMLDivElement | null>(null);
@@ -579,8 +586,8 @@ export function HoloSkills() {
       uFade: gl.getUniformLocation(prog, "uFade"),
     };
 
-    const K = SKILLS.length;
-    const shapes = SKILLS.map((skill, i) => buildShape(skill, 1000 + i * 97));
+    const K = skills.length;
+    const shapes = skills.map((skill) => buildShape(skill, 1000 + SKILLS.indexOf(skill) * 97));
 
     const randArr = new Float32Array(N);
     {
@@ -651,8 +658,8 @@ export function HoloSkills() {
 
     /* readout DOM */
     const setLabel = (i: number) => {
-      const def = SKILLS[i];
-      if (idxRef.current) idxRef.current.textContent = `${String(i + 1).padStart(2, "0")} / ${K}`;
+      const def = skills[i];
+      if (idxRef.current) idxRef.current.textContent = `${String(i + 1).padStart(2, "0")} / ${String(K).padStart(2, "0")}`;
       if (nameRef.current) nameRef.current.textContent = def.name;
       if (laneRef.current) {
         laneRef.current.textContent = `${LANE_GLYPH[def.lane]} ${def.lane}`;
@@ -687,7 +694,7 @@ export function HoloSkills() {
     });
     io.observe(wrap);
 
-    const tintOf = (i: number) => LANE_TINT[SKILLS[i].lane];
+    const tintOf = (i: number) => LANE_TINT[skills[i].lane];
 
     const frame = (now: number) => {
       if (disposed) return;
@@ -772,7 +779,7 @@ export function HoloSkills() {
         <div className="hsk-status hsk-status-r">LIVE_FEED</div>
         <div className="hsk-readout" ref={readoutRef}>
           <div className="hsk-r1">
-            <span className="hsk-idx" ref={idxRef}>01 / 10</span>
+            <span className="hsk-idx" ref={idxRef}>01 / {String(skills.length).padStart(2, "0")}</span>
             <span className="hsk-name" ref={nameRef}>CNC_MILLING</span>
             <span className="hsk-lane" data-lane="MACHINE" ref={laneRef}>▣ MACHINE</span>
           </div>

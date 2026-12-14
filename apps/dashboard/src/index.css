@@ -1,5 +1,7 @@
 @import "tw-animate-css";
 @import "tailwindcss";
+/* The class scan does not read packages/ui: keep the one utility its document spinners need. */
+@source inline("border-t-green-400");
 
 /* ── Space-Age Control Room Design Tokens ───────────────────────── */
 
