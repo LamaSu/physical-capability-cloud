@@ -76,7 +76,7 @@ something that's already been killed.
 Senso was used to publish operator profiles to cited.md. Already replaced
 by `static-mirror.ts` writing to `packages/agent-onboarder/public/operators/`.
 
-- [ ] Log in to Senso dashboard (account: globalmysterysnailrevolution@gmail.com)
+- [ ] Log in to Senso dashboard (account: `<operator account>`)
 - [ ] Confirm zero remaining draft articles authored by us
 - [ ] Delete or downgrade account
 - [ ] Remove `SENSO_API_KEY` from Railway env vars

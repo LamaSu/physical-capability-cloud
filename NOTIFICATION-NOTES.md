@@ -39,7 +39,7 @@ email ever sent.
 3. Then `POST /api/operators/:slug/channels/test` for an operator with an
    `email` channel (`endpoint.address`) performs a real send and returns the
    provider id as `ref`.
-   - Intended live test channel: `thespacekyd@gmail.com`. **Not attempted in
+   - Intended live test channel: `<operator test inbox>`. **Not attempted in
      this build env** (no provider key here, per task constraints).
 
 ## Remaining gaps / follow-ups
