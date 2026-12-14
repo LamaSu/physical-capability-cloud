@@ -3,11 +3,13 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
+import { specCatalogAsset } from "./src/lib/spec-catalog-asset.js";
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    specCatalogAsset(),
     // Sentry source map upload — only active when SENTRY_AUTH_TOKEN is set.
     // This uploads source maps to Sentry after each production build so stack
     // traces in the Sentry UI resolve to original TypeScript line numbers.
