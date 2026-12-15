@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { Result } from "@pcc/spec";
 import { getJobFacade } from "../facades/index.js";
 import { getRepos, getStore } from "../db.js";
-import { gateJobRead, jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
+import { gateJobBuyerRead, gateJobRead, jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { tenantOpts } from "../config/tenant-enforce.js";
 import { JOB_STATUSES, normalizeJobStatus } from "../config/job-status.js";
 import {
@@ -10,6 +10,8 @@ import {
   loadJobExecutionSources,
   type JobExecutionRepos,
 } from "../readmodels/job-execution.js";
+
+import { buildJobParametersDTO, buildJobResultsDTO } from "../readmodels/job-buyer-reads.js";
 
 // ── Result→HTTP helper ────────────────────────────────────────────────────────
 
@@ -130,6 +132,38 @@ export async function jobRoutes(app: FastifyInstance) {
     });
     reply.header("cache-control", "no-store");
     return buildJobExecutionDTO(sources, asOf);
+  });
+
+  /** N82: stored parameters are readable by the recorded buyer and admins. */
+  app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/parameters", async (req, reply) => {
+    const asOf = new Date().toISOString();
+    const { jobId } = req.params;
+    const gate = gateJobBuyerRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "not_found", message: `job '${jobId}' not found` });
+    try {
+      const dto = buildJobParametersDTO(gate.job, gate.as, getStore(), asOf);
+      reply.header("cache-control", "no-store");
+      return dto;
+    } catch (error) {
+      req.log.error({ jobId, err: error }, "job parameters read model: source read failed");
+      return refuseJobRead(reply, { ok: false, kind: "unavailable" });
+    }
+  });
+
+  /** N82: readings are readable by the job's parties through the shared gate. */
+  app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/results", async (req, reply) => {
+    const asOf = new Date().toISOString();
+    const { jobId } = req.params;
+    const gate = gateJobRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "not_found", message: `job '${jobId}' not found` });
+    try {
+      const dto = buildJobResultsDTO(gate.job, gate.as, getStore(), asOf);
+      reply.header("cache-control", "no-store");
+      return dto;
+    } catch (error) {
+      req.log.error({ jobId, err: error }, "job results read model: source read failed");
+      return refuseJobRead(reply, { ok: false, kind: "unavailable" });
+    }
   });
 
   /**

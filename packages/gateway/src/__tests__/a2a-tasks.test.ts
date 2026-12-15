@@ -337,7 +337,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
     expect(body.error.message).toMatch(/jobId required/);
   });
 
-  it("tasks/send pcc-verify → COMPLETED with empty bundles for unknown job", async () => {
+  it("tasks/send pcc-verify → not_found artifact for an unknown job (N82)", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -345,7 +345,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
         skill: "pcc-verify",
         params: { jobId: "job-doesnt-exist" },
       }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
@@ -354,8 +354,8 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
     const artifact = body.result.artifacts[0];
     expect(artifact.type).toBe("pcc.evidence");
     expect(artifact.data.jobId).toBe("job-doesnt-exist");
-    expect(artifact.data.bundleCount).toBe(0);
-    expect(Array.isArray(artifact.data.bundles)).toBe(true);
+    expect(artifact.data.error).toBe("not_found");
+    expect(artifact.data).not.toHaveProperty("bundles");
   });
 
   // ── pcc-settle ─────────────────────────────────────────────────────────
