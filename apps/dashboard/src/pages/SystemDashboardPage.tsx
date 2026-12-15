@@ -3,6 +3,7 @@ import { GlassPanel } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
 import { useQuery } from "@tanstack/react-query";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { UnavailableState, StaleNotice } from "../components/ReadState.js";
 
 // ---------------------------------------------------------------------------
 // Types — mirrors /api/telemetry/system response shape
@@ -101,15 +102,52 @@ interface SystemPayload {
 // API fetch
 // ---------------------------------------------------------------------------
 
-async function fetchSystemTelemetry(): Promise<SystemPayload> {
+type SystemReply = Record<string, unknown>;
+
+async function fetchSystemTelemetry(): Promise<SystemReply> {
   const res = await authorizedFetch("/api/telemetry/system");
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json() as Promise<SystemPayload>;
+  const body: unknown = await res.json();
+  const data = readObject(body);
+  if (!data) throw new Error("Couldn't read the system overview reply.");
+  return data;
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const NOT_REPORTED = "Not reported";
+
+function readObject(value: unknown): SystemReply | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as SystemReply
+    : undefined;
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function reportedNumber(value: unknown): number | string {
+  return isNumber(value) ? value : NOT_REPORTED;
+}
+
+function formattedNumber(value: unknown): string {
+  return isNumber(value) ? value.toLocaleString() : NOT_REPORTED;
+}
+
+function reportedString(value: unknown): string {
+  return typeof value === "string" ? value : NOT_REPORTED;
+}
+
+function counted(value: unknown, label: string): string {
+  return isNumber(value) ? `${value} ${label}` : NOT_REPORTED;
+}
+
+function choice<T extends string>(value: unknown, values: readonly T[]): T | undefined {
+  return typeof value === "string" && values.includes(value as T) ? value as T : undefined;
+}
 
 function truncateAddr(addr: string | null, chars = 6): string {
   if (!addr) return "—";
@@ -200,13 +238,13 @@ function JobBadge({
   label,
   color,
 }: {
-  count: number;
+  count: unknown;
   label: string;
   color: BadgeColor;
 }) {
   return (
     <div className="flex flex-col items-center gap-0.5 min-w-[48px]">
-      <Badge color={color}>{count}</Badge>
+      <Badge color={color}>{reportedNumber(count)}</Badge>
       <span className="text-[9px] text-white/30 uppercase tracking-wide">{label}</span>
     </div>
   );
@@ -260,7 +298,8 @@ function CardSkeleton() {
 // Row 1: Protocol Economics
 // ---------------------------------------------------------------------------
 
-function EscrowActivityCard({ data }: { data: SystemPayload }) {
+function EscrowActivityCard({ data }: { data: SystemReply }) {
+  const escrow = readObject(data.escrow) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -269,21 +308,21 @@ function EscrowActivityCard({ data }: { data: SystemPayload }) {
             <h3 className="text-sm font-bold text-white/85 tracking-wide">Escrow Activity</h3>
             <p className="text-[11px] text-white/35 mt-0.5">Milestone settlement contracts</p>
           </div>
-          <Badge color="green">Base Sepolia</Badge>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={data.escrow.totalEscrows.toLocaleString()} label="Escrows" />
-          <BigNumber value={`$${data.escrow.totalVolume}`} label="Volume" />
+          <BigNumber value={formattedNumber(escrow.totalEscrows)} label="Escrows" />
+          <BigNumber value={typeof escrow.totalVolume === "string" ? `$${escrow.totalVolume}` : NOT_REPORTED} label="Volume" />
         </div>
         <div className="pt-1 border-t border-white/[0.06]">
-          <MetricRow label="Contract Type" value="MilestoneEscrow" />
+          <MetricRow label="Contract Type" value={NOT_REPORTED} />
         </div>
       </div>
     </GlassPanel>
   );
 }
 
-function MarketplaceCard({ data }: { data: SystemPayload }) {
+function MarketplaceCard({ data }: { data: SystemReply }) {
+  const marketplace = readObject(data.marketplace) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -294,10 +333,10 @@ function MarketplaceCard({ data }: { data: SystemPayload }) {
           </div>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={data.marketplace.listingsCount.toLocaleString()} label="Listings" />
-          <BigNumber value={data.marketplace.orderCount.toLocaleString()} label="Orders" />
+          <BigNumber value={formattedNumber(marketplace.listingsCount)} label="Listings" />
+          <BigNumber value={formattedNumber(marketplace.orderCount)} label="Orders" />
           <BigNumber
-            value={data.marketplace.categoryCount.toLocaleString()}
+            value={formattedNumber(marketplace.categoryCount)}
             label="Categories"
           />
         </div>
@@ -316,7 +355,11 @@ const CHAIN_EXPLORER: Record<string, string> = {
   Starknet: "https://sepolia.starkscan.co",
 };
 
-function MultiChainCard({ data }: { data: SystemPayload }) {
+function MultiChainCard({ data }: { data: SystemReply }) {
+  const chains = Array.isArray(data.chains) ? data.chains.map((chain) => readObject(chain) ?? {}) : undefined;
+  const activeCount = chains?.every((chain) => choice(chain.status, ["active", "pending", "unavailable"]))
+    ? chains.filter((chain) => chain.status === "active").length
+    : undefined;
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -325,63 +368,66 @@ function MultiChainCard({ data }: { data: SystemPayload }) {
             <h3 className="text-sm font-bold text-white/85 tracking-wide">Multi-Chain</h3>
             <p className="text-[11px] text-white/35 mt-0.5">Deployed contract infrastructure</p>
           </div>
-          <Badge color="green">{data.chains.filter((c) => c.status === "active").length} Active</Badge>
+          <Badge color="green">{counted(activeCount, "Active")}</Badge>
         </div>
         <div className="space-y-2.5">
-          {data.chains.map((chain) => {
-            const explorer = chain.explorerUrl ?? CHAIN_EXPLORER[chain.name] ?? "#";
-            const addrUrl = chain.contractAddress
-              ? `${explorer}/address/${chain.contractAddress}`
-              : explorer;
+          {chains ? chains.map((chain, index) => {
+            const name = reportedString(chain.name);
+            const status = choice(chain.status, ["active", "pending", "unavailable"]);
+            const address = typeof chain.contractAddress === "string" ? chain.contractAddress : undefined;
+            const explorer = typeof chain.explorerUrl === "string" ? chain.explorerUrl : CHAIN_EXPLORER[name] ?? "#";
+            const addrUrl = address ? `${explorer}/address/${address}` : explorer;
             return (
               <div
-                key={chain.name}
+                key={index}
                 className="flex items-center justify-between gap-3 py-1.5 px-2 rounded-lg bg-white/[0.02] border border-white/[0.04]"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                      chain.status === "active"
+                      status === "active"
                         ? "bg-emerald-400"
-                        : chain.status === "pending"
+                        : status === "pending"
                           ? "bg-sky-400 animate-pulse"
                           : "bg-white/20"
                     }`}
                   />
-                  <span className="text-xs text-white/70 font-medium">{chain.name}</span>
-                  {chain.contractAddress && (
+                  <span className="text-xs text-white/70 font-medium">{name}</span>
+                  {address ? (
                     <a
                       href={addrUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="font-mono text-[10px] text-teal-400/70 hover:text-teal-300 truncate transition-colors"
                     >
-                      {truncateAddr(chain.contractAddress)}
+                      {truncateAddr(address)}
                     </a>
+                  ) : chain.contractAddress === null || chain.contractAddress === "" ? null : (
+                    <span className="text-xs text-white/40">{NOT_REPORTED}</span>
                   )}
                 </div>
                 <Badge
                   color={
-                    chain.status === "active"
+                    status === "active"
                       ? "green"
-                      : chain.status === "pending"
+                      : status === "pending"
                         ? "blue"
                         : "white"
                   }
                 >
-                  {chain.status}
+                  {status ?? NOT_REPORTED}
                 </Badge>
               </div>
             );
-          })}
+          }) : <p className="text-xs text-white/40">{NOT_REPORTED}</p>}
         </div>
       </div>
     </GlassPanel>
   );
 }
 
-function OperatorNetworkCard({ data }: { data: SystemPayload }) {
-  const { operators } = data;
+function OperatorNetworkCard({ data }: { data: SystemReply }) {
+  const operators = readObject(data.operators) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -390,19 +436,19 @@ function OperatorNetworkCard({ data }: { data: SystemPayload }) {
             <h3 className="text-sm font-bold text-white/85 tracking-wide">Operator Network</h3>
             <p className="text-[11px] text-white/35 mt-0.5">DePIN infrastructure nodes</p>
           </div>
-          <Badge color={operators.registered > 0 ? "green" : "white"}>
-            {operators.registered} Ops
+          <Badge color={isNumber(operators.registered) && operators.registered > 0 ? "green" : "white"}>
+            {counted(operators.registered, "Ops")}
           </Badge>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={operators.registered} label="Operators" />
-          <BigNumber value={operators.activeKernels} label="Kernels" />
-          <BigNumber value={operators.dhtPeers} label="DHT Peers" />
+          <BigNumber value={reportedNumber(operators.registered)} label="Operators" />
+          <BigNumber value={reportedNumber(operators.activeKernels)} label="Kernels" />
+          <BigNumber value={reportedNumber(operators.dhtPeers)} label="DHT Peers" />
         </div>
         <div className="space-y-2 pt-1 border-t border-white/[0.06]">
           <MetricRow
             label="Capability Announcements"
-            value={operators.capabilityAnnouncements.toLocaleString()}
+            value={formattedNumber(operators.capabilityAnnouncements)}
             mono
           />
         </div>
@@ -411,8 +457,8 @@ function OperatorNetworkCard({ data }: { data: SystemPayload }) {
   );
 }
 
-function GatewayCard({ data }: { data: SystemPayload }) {
-  const { gateway } = data;
+function GatewayCard({ data }: { data: SystemReply }) {
+  const gateway = readObject(data.gateway) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -424,12 +470,12 @@ function GatewayCard({ data }: { data: SystemPayload }) {
           <Badge color="green">Online</Badge>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={gateway.routeCount} label="Routes" />
-          <BigNumber value={gateway.testCount} label="Tests" />
+          <BigNumber value={reportedNumber(gateway.routeCount)} label="Routes" />
+          <BigNumber value={reportedNumber(gateway.testCount)} label="Tests" />
         </div>
         <div className="space-y-2 pt-1 border-t border-white/[0.06]">
-          <MetricRow label="Version" value={gateway.version} mono />
-          <MetricRow label="Uptime" value={formatUptime(gateway.uptimeSeconds)} />
+          <MetricRow label="Version" value={reportedString(gateway.version)} mono />
+          <MetricRow label="Uptime" value={isNumber(gateway.uptimeSeconds) ? formatUptime(gateway.uptimeSeconds) : NOT_REPORTED} />
         </div>
       </div>
     </GlassPanel>
@@ -440,8 +486,8 @@ function GatewayCard({ data }: { data: SystemPayload }) {
 // Row 3: Sovereign Data Stack
 // ---------------------------------------------------------------------------
 
-function EvidencePipelineCard({ data }: { data: SystemPayload }) {
-  const { evidence } = data;
+function EvidencePipelineCard({ data }: { data: SystemReply }) {
+  const evidence = readObject(data.evidence) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -452,18 +498,18 @@ function EvidencePipelineCard({ data }: { data: SystemPayload }) {
           </div>
         </div>
         <div className="grid grid-cols-2 gap-3">
-          <BigNumber value={evidence.bundlesStored.toLocaleString()} label="Stored" />
-          <BigNumber value={evidence.bundlesEncrypted.toLocaleString()} label="Encrypted" />
-          <BigNumber value={evidence.ipfsUploads.toLocaleString()} label="IPFS" />
-          <BigNumber value={evidence.zkProofsAnchored.toLocaleString()} label="ZK Proofs" />
+          <BigNumber value={formattedNumber(evidence.bundlesStored)} label="Stored" />
+          <BigNumber value={formattedNumber(evidence.bundlesEncrypted)} label="Encrypted" />
+          <BigNumber value={formattedNumber(evidence.ipfsUploads)} label="IPFS" />
+          <BigNumber value={formattedNumber(evidence.zkProofsAnchored)} label="ZK Proofs" />
         </div>
       </div>
     </GlassPanel>
   );
 }
 
-function StorageCard({ data }: { data: SystemPayload }) {
-  const { storage } = data;
+function StorageCard({ data }: { data: SystemReply }) {
+  const storage = readObject(data.storage) ?? {};
   const storageModeColor =
     storage.storageMode === "storacha"
       ? "green"
@@ -486,7 +532,7 @@ function StorageCard({ data }: { data: SystemPayload }) {
               Storage Backend
             </div>
             <Badge color={storageModeColor}>
-              {storage.storageMode === "storacha"
+              {!choice(storage.storageMode, ["storacha", "helia", "mock"]) ? NOT_REPORTED : storage.storageMode === "storacha"
                 ? "Storacha w3up"
                 : storage.storageMode === "helia"
                   ? "Helia IPFS"
@@ -498,7 +544,7 @@ function StorageCard({ data }: { data: SystemPayload }) {
               Encryption
             </div>
             <Badge color={encryptModeColor}>
-              {storage.encryptionMode === "real"
+              {!choice(storage.encryptionMode, ["real", "mock"]) ? NOT_REPORTED : storage.encryptionMode === "real"
                 ? "Lit Protocol (real)"
                 : "AES-256-GCM (mock)"}
             </Badge>
@@ -509,8 +555,8 @@ function StorageCard({ data }: { data: SystemPayload }) {
   );
 }
 
-function NearIntentsCard({ data }: { data: SystemPayload }) {
-  const { near } = data;
+function NearIntentsCard({ data }: { data: SystemReply }) {
+  const near = readObject(data.near) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -520,15 +566,15 @@ function NearIntentsCard({ data }: { data: SystemPayload }) {
             <p className="text-[11px] text-white/35 mt-0.5">Cross-chain payment routing</p>
           </div>
           <Badge color={near.status === "active" ? "green" : "yellow"}>
-            {near.status}
+            {choice(near.status, ["active", "mock"]) ?? NOT_REPORTED}
           </Badge>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={near.quotes.toLocaleString()} label="Quotes" />
-          <BigNumber value={near.intentsSubmitted.toLocaleString()} label="Intents" />
+          <BigNumber value={formattedNumber(near.quotes)} label="Quotes" />
+          <BigNumber value={formattedNumber(near.intentsSubmitted)} label="Intents" />
         </div>
         <div className="pt-1 border-t border-white/[0.06]">
-          <MetricRow label="Solver" value="1Click (chaindefuser)" />
+          <MetricRow label="Solver" value={NOT_REPORTED} />
         </div>
       </div>
     </GlassPanel>
@@ -539,8 +585,8 @@ function NearIntentsCard({ data }: { data: SystemPayload }) {
 // Row 4: Agent Layer
 // ---------------------------------------------------------------------------
 
-function AgentPackageCard({ data }: { data: SystemPayload }) {
-  const { agentPackage } = data;
+function AgentPackageCard({ data }: { data: SystemReply }) {
+  const agentPackage = readObject(data.agentPackage) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -549,15 +595,14 @@ function AgentPackageCard({ data }: { data: SystemPayload }) {
             <h3 className="text-sm font-bold text-white/85 tracking-wide">Agent Package</h3>
             <p className="text-[11px] text-white/35 mt-0.5">LLM-ready tool catalog</p>
           </div>
-          <Badge color="green">Published</Badge>
         </div>
-        <BigNumber value={agentPackage.toolCount} label="Tools" />
+        <BigNumber value={reportedNumber(agentPackage.toolCount)} label="Tools" />
         <div className="space-y-2 pt-1 border-t border-white/[0.06]">
-          <MetricRow label="Version" value={agentPackage.version} mono />
-          {agentPackage.lastUpdated && (
+          <MetricRow label="Version" value={reportedString(agentPackage.version)} mono />
+          {agentPackage.lastUpdated !== null && agentPackage.lastUpdated !== "" && (
             <MetricRow
               label="Updated"
-              value={new Date(agentPackage.lastUpdated).toLocaleDateString()}
+              value={typeof agentPackage.lastUpdated === "string" ? new Date(agentPackage.lastUpdated).toLocaleDateString() : NOT_REPORTED}
             />
           )}
         </div>
@@ -566,8 +611,8 @@ function AgentPackageCard({ data }: { data: SystemPayload }) {
   );
 }
 
-function A2AActivityCard({ data }: { data: SystemPayload }) {
-  const { a2a } = data;
+function A2AActivityCard({ data }: { data: SystemReply }) {
+  const a2a = readObject(data.a2a) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -578,17 +623,17 @@ function A2AActivityCard({ data }: { data: SystemPayload }) {
           </div>
         </div>
         <div className="flex gap-4">
-          <BigNumber value={a2a.conversations.toLocaleString()} label="Convos" />
-          <BigNumber value={a2a.intentsProcessed.toLocaleString()} label="Intents" />
-          <BigNumber value={a2a.toolCalls.toLocaleString()} label="Tool Calls" />
+          <BigNumber value={formattedNumber(a2a.conversations)} label="Convos" />
+          <BigNumber value={formattedNumber(a2a.intentsProcessed)} label="Intents" />
+          <BigNumber value={formattedNumber(a2a.toolCalls)} label="Tool Calls" />
         </div>
       </div>
     </GlassPanel>
   );
 }
 
-function JobsCard({ data }: { data: SystemPayload }) {
-  const { jobs } = data;
+function JobsCard({ data }: { data: SystemReply }) {
+  const jobs = readObject(data.jobs) ?? {};
   return (
     <GlassPanel padding="lg">
       <div className="space-y-4">
@@ -597,7 +642,7 @@ function JobsCard({ data }: { data: SystemPayload }) {
             <h3 className="text-sm font-bold text-white/85 tracking-wide">Jobs</h3>
             <p className="text-[11px] text-white/35 mt-0.5">Pipeline execution state</p>
           </div>
-          <Badge color={jobs.active > 0 ? "blue" : "white"}>{jobs.total} Total</Badge>
+          <Badge color={isNumber(jobs.active) && jobs.active > 0 ? "blue" : "white"}>{counted(jobs.total, "Total")}</Badge>
         </div>
         <div className="flex flex-wrap gap-2 justify-start">
           <JobBadge count={jobs.pending} label="Pending" color="yellow" />
@@ -630,7 +675,8 @@ const SPONSOR_LINKS: Record<keyof SystemPayload["sponsors"], string> = {
   near: "/sponsors",
 };
 
-function SponsorStatusStrip({ sponsors }: { data: SystemPayload; sponsors: SystemPayload["sponsors"] }) {
+function SponsorStatusStrip({ sponsors: value }: { sponsors: unknown }) {
+  const sponsors = readObject(value);
   const statusToColor = (s: SponsorStatus): BadgeColor => {
     if (s === "active") return "green";
     if (s === "mock") return "yellow";
@@ -644,15 +690,17 @@ function SponsorStatusStrip({ sponsors }: { data: SystemPayload; sponsors: Syste
         <span className="text-[10px] text-white/30 uppercase tracking-widest flex-shrink-0">
           Sponsor Integrations
         </span>
-        {(Object.keys(sponsors) as Array<keyof SystemPayload["sponsors"]>).map((key) => (
+        {sponsors ? (Object.keys(SPONSOR_LABELS) as Array<keyof SystemPayload["sponsors"]>).map((key) => {
+          const status = choice(sponsors[key], ["active", "mock", "disabled", "pending", "not-deployed"]);
+          return (
           <a
             key={key}
             href={SPONSOR_LINKS[key]}
             className="flex items-center gap-1.5 hover:opacity-80 transition-opacity"
           >
-            <Badge color={statusToColor(sponsors[key])}>{SPONSOR_LABELS[key]}</Badge>
+            <Badge color={status ? statusToColor(status) : "white"}>{status ? SPONSOR_LABELS[key] : NOT_REPORTED}</Badge>
           </a>
-        ))}
+        ); }) : <span className="text-xs text-white/40">{NOT_REPORTED}</span>}
         <a
           href="/sponsors"
           className="ml-auto text-[10px] text-teal-400/60 hover:text-teal-300 transition-colors flex-shrink-0"
@@ -663,39 +711,6 @@ function SponsorStatusStrip({ sponsors }: { data: SystemPayload; sponsors: Syste
       </div>
     </GlassPanel>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Fallback placeholder data (shown when endpoint not available yet)
-// ---------------------------------------------------------------------------
-
-function makeFallbackData(): SystemPayload {
-  return {
-    timestamp: new Date().toISOString(),
-    protocol: { feeBps: 150, feeRecipient: "0x0000000000000000000000000000000000000000", totalFeesCollected: "0.00" },
-    escrow: { totalEscrows: 0, totalVolume: "0.00" },
-    marketplace: { listingsCount: 0, orderCount: 0, categoryCount: 0 },
-    chains: [
-      { name: "Base Sepolia", contractAddress: "0x9e81f5fd7cfa08e2a6a2a0a0128498bf8fd66454", status: "active" },
-      { name: "Flow EVM", contractAddress: null, status: "pending" },
-      { name: "Starknet", contractAddress: null, status: "pending" },
-    ],
-    operators: { registered: 0, activeKernels: 0, dhtPeers: 0, capabilityAnnouncements: 0 },
-    gateway: { routeCount: 347, testCount: 3300, version: "2.0.0", uptimeSeconds: 0 },
-    evidence: { bundlesStored: 0, bundlesEncrypted: 0, ipfsUploads: 0, zkProofsAnchored: 0 },
-    storage: { storageMode: "mock", encryptionMode: "mock" },
-    near: { quotes: 0, intentsSubmitted: 0, status: "mock" },
-    agentPackage: { version: "2.0.0", toolCount: 154, lastUpdated: null },
-    a2a: { conversations: 0, intentsProcessed: 0, toolCalls: 0 },
-    jobs: { total: 0, pending: 0, active: 0, completed: 0, failed: 0 },
-    sponsors: {
-      storacha: "mock",
-      starknet: "not-deployed",
-      lit: "disabled",
-      flow: "pending",
-      near: "mock",
-    },
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -717,11 +732,8 @@ export function SystemDashboardPage() {
     retry: 2,
   });
 
-  // Use actual data when available, fall back to placeholder data on error
-  const data: SystemPayload = query.data ?? makeFallbackData();
+  const data = query.data;
   const isLoading = query.isLoading;
-  const isError = query.isError;
-  const usingFallback = !query.data;
 
   return (
     <div className="space-y-5">
@@ -753,14 +765,13 @@ export function SystemDashboardPage() {
         </button>
       </div>
 
-      {/* Error / fallback banner */}
-      {isError && (
-        <div className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500/[0.06] border border-amber-500/20 text-xs text-amber-400/80">
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400/60" />
-          {`/api/telemetry/system not available — showing static defaults. The endpoint is still being deployed.`}
-        </div>
+      {data && query.isError && (
+        <StaleNotice what="the system overview" updatedAt={query.dataUpdatedAt} onRetry={() => void query.refetch()} />
       )}
 
+      {!data && query.isError ? (
+        <UnavailableState what="the system overview" error={query.error} onRetry={() => void query.refetch()} />
+      ) : <>
       {/* ── Row 1: Protocol Economics ── */}
       <div>
         <SectionLabel>Protocol Economics</SectionLabel>
@@ -768,12 +779,12 @@ export function SystemDashboardPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {[...Array(2)].map((_, i) => <CardSkeleton key={i} />)}
           </div>
-        ) : (
+        ) : data ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <EscrowActivityCard data={data} />
             <MarketplaceCard data={data} />
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* ── Row 2: Infrastructure ── */}
@@ -783,13 +794,13 @@ export function SystemDashboardPage() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {[...Array(3)].map((_, i) => <CardSkeleton key={i} />)}
           </div>
-        ) : (
+        ) : data ? (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <MultiChainCard data={data} />
             <OperatorNetworkCard data={data} />
             <GatewayCard data={data} />
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* ── Row 3: Sovereign Data Stack ── */}
@@ -799,13 +810,13 @@ export function SystemDashboardPage() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {[...Array(3)].map((_, i) => <CardSkeleton key={i} />)}
           </div>
-        ) : (
+        ) : data ? (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <EvidencePipelineCard data={data} />
             <StorageCard data={data} />
             <NearIntentsCard data={data} />
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* ── Row 4: Agent Layer ── */}
@@ -815,27 +826,26 @@ export function SystemDashboardPage() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {[...Array(3)].map((_, i) => <CardSkeleton key={i} />)}
           </div>
-        ) : (
+        ) : data ? (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <AgentPackageCard data={data} />
             <A2AActivityCard data={data} />
             <JobsCard data={data} />
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* ── Sponsor Status Strip ── */}
-      {!isLoading && (
-        <SponsorStatusStrip data={data} sponsors={data.sponsors} />
+      {!isLoading && data && (
+        <SponsorStatusStrip sponsors={data.sponsors} />
       )}
+      </>}
 
       {/* Footer */}
       <p className="text-[11px] text-white/20 text-center pb-2">
         Sourced from{" "}
         <span className="font-mono text-white/30">/api/telemetry/system</span>
-        {usingFallback
-          ? " — endpoint pending deployment, showing defaults"
-          : ` — last updated ${new Date(data.timestamp).toLocaleTimeString()}`}
+        {data && typeof data.timestamp === "string" && ` — last updated ${new Date(data.timestamp).toLocaleTimeString()}`}
         {" "}· auto-refreshes every 15s
       </p>
     </div>
