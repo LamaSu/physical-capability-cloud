@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { applyTheme, readStoredTheme } from "@pcc/ui";
 import { App } from "./App.js";
 import { initTelemetry, telemetryBeaconOrigins, Sentry } from "./lib/telemetry.js";
 import { installGatewayKeyGuard } from "./lib/authorized-fetch.js";
@@ -14,6 +15,8 @@ installGatewayKeyGuard({ unreadableBeaconOrigins: telemetryBeaconOrigins() });
 
 // Initialize PostHog, GA4, and Sentry before the React tree mounts.
 initTelemetry();
+
+applyTheme(readStoredTheme());
 
 ReactDOM.createRoot(document.getElementById("root")!, {
   // Wire Sentry into React 19's new error handler hooks so all render errors
