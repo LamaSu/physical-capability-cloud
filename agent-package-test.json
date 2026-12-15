@@ -3,7 +3,7 @@
   "name": "Physical Capability Cloud",
   "description": "Verifiable on-chain skill wrapper for any physical capability. Machines register what they can do as soulbound NFTs. Agents discover, price, and orchestrate those capabilities through smart contracts with milestone escrow.",
   "version": "2.1.0",
-  "homepage": "https://github.com/global-mysterysnailrevolution/physical-capability-cloud",
+  "homepage": "https://github.com/LamaSu/physical-capability-cloud",
 
   "api_base": "https://capability.network",
 

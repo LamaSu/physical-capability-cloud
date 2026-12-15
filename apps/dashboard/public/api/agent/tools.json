@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Tool definitions for the Physical Capability Cloud. Feed these to your AI agent so it can discover capabilities, build contracts, monitor jobs, and manage escrow on the PCC network.",
   "base_url": "/api",
-  "docs": "https://github.com/global-mysterysnailrevolution/physical-capability-cloud",
+  "docs": "https://github.com/LamaSu/physical-capability-cloud",
   "tools": [
     { "name": "list_capability_types", "description": "List all capability types available on the PCC network (e.g. FDM, SLA, CNC, HPLC).", "input_schema": { "type": "object", "properties": {}, "required": [] } },
     { "name": "search_capabilities", "description": "Search for capability templates by type or keyword. Returns matching capability templates with pricing info.", "input_schema": { "type": "object", "properties": { "query": { "type": "string", "description": "Search query (capability type or keyword)" } }, "required": ["query"] } },
