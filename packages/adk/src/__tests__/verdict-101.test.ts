@@ -116,6 +116,7 @@ describe("verdict 101 F2/F3: the kit exports no key-sending client and no kernel
 
   it("exports exactly the reviewed surface, so a new export is a reviewed change", () => {
     expect(Object.keys(adk).sort()).toEqual([
+      "ADK_CONTEXT",
       "AGENT_PACKAGE_PIN",
       "AGENT_TOOLS",
       "AdkToolError",
@@ -123,6 +124,7 @@ describe("verdict 101 F2/F3: the kit exports no key-sending client and no kernel
       "buildManifest",
       "buildOperatorSignInMessage",
       "checkAgentPackage",
+      "contextFile",
       "createOperatorSessionKeeper",
       "mintOperatorSessionKey",
       "resolveToolRequest",

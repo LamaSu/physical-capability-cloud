@@ -22,8 +22,8 @@
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist",
-    "generate": "node scripts/generate-agent-pin.mjs",
-    "check:generated": "node scripts/generate-agent-pin.mjs --check",
+    "generate": "node scripts/generate-agent-pin.mjs && node scripts/generate-context.mjs",
+    "check:generated": "node scripts/generate-agent-pin.mjs --check && node scripts/generate-context.mjs --check",
     "check:clean-install": "node scripts/clean-install-check.mjs"
   },
   "dependencies": {

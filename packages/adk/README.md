@@ -13,6 +13,7 @@ Only the public `@pcc/spec` and `@pcc/kernel-sdk`, and their third-party depende
 The surface is an explicit list. A test pins it, so any new export is a reviewed change.
 
 - `buildManifest` from `@pcc/kernel-sdk`: a pure builder for a digital kernel's manifest.
+- **Pinned onboarding context:** `ADK_CONTEXT` contains a deeply frozen `{ sha256, files }` snapshot of every `starter/runbook/*.md` and `*.json` file, plus `starter/AGENTS.md` and `starter/CLAUDE.md`. Each file has its path relative to `starter/`, the SHA-256 of its exact bytes, and its text. The snapshot's SHA-256 covers the UTF-8 bytes of `JSON.stringify(files)`, sorted by path. `contextFile(path)` returns a fresh `{ path, sha256, text }` copy and throws for an unknown path. These exports read no files, network or environment at runtime; they ship inside `dist/`.
 - **The pinned agent package.** The ADK carries no hand-written tool JSON (#2392):
   - `AGENT_PACKAGE_PIN`: `{ schema, version, toolCount, sha256 }` of the exact `agent-package.json` bytes the dashboard serves.
   - `AGENT_TOOLS`: each tool's `{ method, path, required }`, generated.
@@ -35,6 +36,18 @@ Next, per the reconciliation note (`returns/pcc-adk.md`):
 - the provenance planner (D2, `planProvenance` in `@pcc/spec`, PR #406);
 - the CapabilityProject driver (D4);
 - economics helpers (D6).
+
+An agent with only the installed ADK can read the runbook and its failure index:
+
+```ts
+import { ADK_CONTEXT, contextFile } from "@pcc/adk";
+
+const paths = ADK_CONTEXT.files.map(file => file.path);
+const rules = contextFile("AGENTS.md").text;
+const runbook = JSON.parse(contextFile("runbook/runbook.json").text);
+const failures = JSON.parse(contextFile("runbook/index.json").text);
+const prerequisites = contextFile("runbook/00-prerequisites.md").text;
+```
 
 ## Operator session keys
 
@@ -91,11 +104,13 @@ Run **one keeper per host**, with a separate sign-in session per keeper; never s
 
 | Script | What it does |
 |---|---|
-| `pnpm --filter @pcc/adk generate` | Regenerates `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json`. |
-| `pnpm --filter @pcc/adk check:generated` | Exits 1 if the pin is stale. The unit tests check the same thing, and CI's build-and-test job runs the unit tests. |
+| `pnpm --filter @pcc/adk generate` | Regenerates `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json` and `src/generated/context.ts` from the onboarding context in `starter/`. |
+| `pnpm --filter @pcc/adk check:generated` | Regenerates both modules in memory and exits 1 on any difference. The unit tests check the same thing, and CI's build-and-test job runs the unit tests. |
 | `pnpm --filter @pcc/adk check:clean-install` | The clean external install (below). |
 
 **When the agent package changes, regenerate the pin in the same PR.** The test `is generated from the package the dashboard serves, byte for byte` fails until you do.
+
+**When `starter/` changes, regenerate the context in the same PR.** The context test compares the generated module with the current source bytes and file list, including added or removed runbook files.
 
 ## Clean external install (`scripts/clean-install-check.mjs`)
 

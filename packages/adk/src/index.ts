@@ -25,6 +25,8 @@
 export { buildManifest } from "@pcc/kernel-sdk";
 export type { ManifestBuilderInput } from "@pcc/kernel-sdk";
 
+export { ADK_CONTEXT, contextFile } from "./context.js";
+
 export {
   AGENT_PACKAGE_PIN,
   AGENT_TOOLS,
