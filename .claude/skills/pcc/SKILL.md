@@ -276,7 +276,7 @@ hardware auto-detection and kernel registration in one command for operators
 who'd rather run a CLI than call the API directly. It needs an API key: provision
 one first and pass it as `PCC_API_KEY` or `--api-key`. Without one it stops,
 because the gateway refuses to provision a key without an email. Install
-this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`.
+this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@4212785f20ce8cebb564d257bc8a2ae34e848eff#subdirectory=packages/pcc-node"`.
 After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`.
 The node keeps the kernel online but takes no jobs itself: jobs run
 through the operating agent's typed operations (coming, ADK item 12).

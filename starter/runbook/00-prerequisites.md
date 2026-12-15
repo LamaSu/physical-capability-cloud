@@ -28,12 +28,12 @@ Operator identity proof for operate is completed by WP-A (DECISIONS items 136 an
 pcc-node runs next to the device. It registers the kernel and signs its evidence; its daemon takes no jobs. The `crypto` extra (pynacl) is **not optional**: without it the node cannot register a signing key or sign evidence, so its work can never verify.
 
 ```bash
-python3 -m pip install 'pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node'
+python3 -m pip install 'pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@4212785f20ce8cebb564d257bc8a2ae34e848eff#subdirectory=packages/pcc-node'
 ```
 Install this pinned commit, not a release from PyPI: phase 5 calls `register_kernel_signed`, which no PyPI release has yet.
 **Check:**
 ```bash
-python3 -c "from pcc_node.register import register_kernel_signed" && echo "pcc-node OK"
+python3 -c "from pcc_node.register import register_kernel_signed, is_feature_paused" && echo "pcc-node OK"
 python3 -c "import nacl.signing" && echo "signing OK"
 ```
 If the check fails after an earlier pcc-node install, pip kept that copy, because both report the same version: run the install line again with `--force-reinstall --no-deps` after `install`, then the check.
