@@ -12,7 +12,7 @@ Adding a key to a GitHub account requires a browser session with a 2FA challenge
 
 ### 1. Generate a dedicated key for the `global-mysterysnailrevolution` account
 ```bash
-ssh-keygen -t ed25519 -C "globalmysterysnailrevolution+pcc@gmail.com" -f ~/.ssh/id_ed25519_gms -N ""
+ssh-keygen -t ed25519 -C "<account email>" -f ~/.ssh/id_ed25519_gms -N ""
 ```
 
 ### 2. Add it to ssh-agent and print the public half

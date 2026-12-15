@@ -152,7 +152,7 @@ describe("dispatchToChannels — email path (B5)", () => {
       label: "Owner inbox",
       transport: "email",
       describe: "Email the owner on every new order with the job summary",
-      endpoint: { address: "thespacekyd@gmail.com" },
+      endpoint: { address: "owner@example.com" },
     });
 
     const res = await dispatchToChannels("shop-email", {
@@ -170,7 +170,7 @@ describe("dispatchToChannels — email path (B5)", () => {
     expect(res[0]!.ref).not.toBe("stub:transport-not-wired");
     // It actually composed and handed a message to the transport.
     expect(fake.sent).toHaveLength(1);
-    expect(fake.sent[0]!.to).toBe("thespacekyd@gmail.com");
+    expect(fake.sent[0]!.to).toBe("owner@example.com");
     expect(fake.sent[0]!.subject).toContain("j_email_1");
     expect(fake.sent[0]!.text).toContain("New order: large pepperoni");
   });
@@ -181,7 +181,7 @@ describe("dispatchToChannels — email path (B5)", () => {
       label: "Owner inbox",
       transport: "email",
       describe: "Email the owner on every new order",
-      endpoint: { address: "thespacekyd@gmail.com" },
+      endpoint: { address: "owner@example.com" },
     });
 
     const res = await dispatchToChannels("shop-email-2", {
@@ -204,7 +204,7 @@ describe("dispatchToChannels — email path (B5)", () => {
       label: "Inbox",
       transport: "email",
       describe: "Email the owner on every order arrival",
-      endpoint: { address: "thespacekyd@gmail.com" },
+      endpoint: { address: "owner@example.com" },
     });
     const res = await dispatchToChannels("shop-email-3", {
       jobId: "j3",
@@ -301,7 +301,7 @@ describe("POST /api/operators/:slug/channels/test — email through the route", 
       label: "Inbox",
       transport: "email",
       describe: "Email the owner when a new order lands",
-      endpoint: { address: "thespacekyd@gmail.com" },
+      endpoint: { address: "owner@example.com" },
     });
     const res = await app.inject({
       method: "POST",
@@ -321,7 +321,7 @@ describe("POST /api/operators/:slug/channels/test — email through the route", 
       label: "Inbox",
       transport: "email",
       describe: "Email the owner when a new order lands",
-      endpoint: { address: "thespacekyd@gmail.com" },
+      endpoint: { address: "owner@example.com" },
     });
     const res = await app.inject({
       method: "POST",
