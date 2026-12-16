@@ -58,7 +58,7 @@ export interface GenericHttpAdapterConfig {
     loadProgram?: HttpEndpointConfig;
     /** Starts only the staged job named by the JSON { deviceJobId } body. */
     start: HttpEndpointConfig;
-    /** Returns only once cancellation is terminal; adapt to your device's confirmation API. */
+    /** Accepts cancellation; polling must still observe the device's terminal state. */
     stop: HttpEndpointConfig;
     pause?: HttpEndpointConfig;
     resume?: HttpEndpointConfig;
@@ -67,6 +67,11 @@ export interface GenericHttpAdapterConfig {
   progressMapping: ProgressMapping;
   /** Default: 2000 ms, or 500 ms in mock mode. */
   pollIntervalMs?: number;
+  /** Bound each request, including its response body (default: 15000 ms). */
+  requestTimeoutMs?: number;
+  /** After an accepted stop, bound terminal confirmation (default: 20000 ms).
+   * Keep cancelConfirmMs + pollIntervalMs within the kernel's cancelWindowMs. */
+  cancelConfirmMs?: number;
   /** No HTTP requests; all emitted evidence is marked simulated and mock. */
   mockMode?: boolean;
 }
@@ -82,7 +87,7 @@ interface ActiveJob {
   staged: StagedJob;
   lastProgress: number;
   pollInFlight: boolean;
-  stopping: boolean;
+  cancelAccepted: boolean;
 }
 
 export class GenericHttpAdapter {
@@ -96,7 +101,17 @@ export class GenericHttpAdapter {
   private active: ActiveJob | null = null;
   private preparing = false;
   private starting: StagedJob | null = null;
+  /** Retain the device binding even after an unconfirmed cancellation deadline. */
+  private deviceJob: StagedJob | null = null;
+  private cancelUnconfirmed = false;
+  private prepareSettled: Promise<void> = Promise.resolve();
+  private startSettled: Promise<void> = Promise.resolve();
+  private stopRequests = 0;
   private disposed = false;
+  private cancelTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly abortRequests = new Set<() => void>();
+  /** Commands/reads drain separately from an unresolved physical run during disposal. */
+  private readonly operations = new OutstandingWork();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private endPolling: (() => void) | null = null;
   private mockJobSequence = 0;
@@ -125,33 +140,41 @@ export class GenericHttpAdapter {
 
   async getStatus(): Promise<MachineStatus> {
     if (this.config.mockMode) return this.mockStatus;
-    try {
-      const data = await this.callEndpoint(this.config.endpoints.status);
-      const raw = this.extractField(data, this.config.statusMapping.statusField);
-      return this.config.statusMapping.map[String(raw)] ?? this.config.statusMapping.default;
-    } catch {
-      return "offline";
-    }
+    try { return (await this.readStatus()).status; }
+    catch { return "offline"; }
   }
 
   async getProgress(): Promise<number> {
     if (this.config.mockMode) return this.mockProgress;
-    try {
-      const data = await this.callEndpoint(this.config.endpoints.progress);
-      const raw = Number(this.extractField(data, this.config.progressMapping.progressField));
-      if (!Number.isFinite(raw)) return 0;
-      const scale = this.config.progressMapping.scale;
-      const progress = scale ? ((raw - scale.min) / (scale.max - scale.min)) * 100 : raw;
-      return Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : 0;
-    } catch {
-      return 0;
-    }
+    try { return (await this.readProgress()) ?? 0; }
+    catch { return 0; }
+  }
+
+  /** Public reads keep the runner's fallback contract; polling needs the uncertainty too. */
+  private async readStatus(): Promise<{ status: MachineStatus; mapped: boolean }> {
+    const data = await this.callEndpoint(this.config.endpoints.status);
+    const raw = this.extractField(data, this.config.statusMapping.statusField);
+    const map = this.config.statusMapping.map;
+    const mapped = Object.hasOwn(map, String(raw)) ? map[String(raw)] : undefined;
+    return { status: mapped ?? this.config.statusMapping.default, mapped: mapped !== undefined };
+  }
+
+  private async readProgress(): Promise<number | null> {
+    const data = await this.callEndpoint(this.config.endpoints.progress);
+    const value = this.extractField(data, this.config.progressMapping.progressField);
+    if ((typeof value !== "number" && typeof value !== "string") ||
+        (typeof value === "string" && value.trim() === "")) return null;
+    const raw = Number(value);
+    if (!Number.isFinite(raw)) return null;
+    const scale = this.config.progressMapping.scale;
+    const progress = scale ? ((raw - scale.min) / (scale.max - scale.min)) * 100 : raw;
+    return Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : null;
   }
 
   execute(command: MachineCommand): Promise<MachineCommandResult> {
     // Begin before invoking the body: even a synchronous mock event can call quiesceEvidence.
     const end = this.work.begin();
-    return this.runCommand(command).finally(end);
+    return this.operations.track(this.runCommand(command).finally(end));
   }
 
   private async runCommand(command: MachineCommand): Promise<MachineCommandResult> {
@@ -169,18 +192,13 @@ export class GenericHttpAdapter {
         case "pause":
         case "resume": {
           const run = this.active;
-          if (!run || run.stopping) return { success: false, message: "No running job" };
+          if (!run || this.starting || run.cancelAccepted) return { success: false, message: "No running job" };
           const endpoint = this.config.endpoints[command.type]!;
-          try {
-            if (!this.config.mockMode) {
-              await this.callJobEndpoint(endpoint, run.staged.deviceJobId);
-            }
-            this.mockPaused = command.type === "pause";
-            return { success: true, message: command.type === "pause" ? "Paused" : "Resumed" };
-          } catch (error) {
-            this.finishRun(run, "execution_failed", { error: this.errorMessage(error) });
-            throw error;
+          if (!this.config.mockMode) {
+            await this.callJobEndpoint(endpoint, run.staged.deviceJobId);
           }
+          this.mockPaused = command.type === "pause";
+          return { success: true, message: command.type === "pause" ? "Paused" : "Resumed" };
         }
         case "stop":
           return await this.stop();
@@ -200,7 +218,7 @@ export class GenericHttpAdapter {
   }
 
   private async prepare(payload: Record<string, unknown> | undefined): Promise<MachineCommandResult> {
-    if (this.active || this.preparing || this.starting) {
+    if (this.active || this.preparing || this.starting || this.stopRequests || this.cancelUnconfirmed) {
       return { success: false, busy: true, message: "Device already has work in flight" };
     }
     // A failed replacement must never leave an earlier acknowledged job available to start.
@@ -216,6 +234,8 @@ export class GenericHttpAdapter {
     }
 
     this.preparing = true;
+    let settled!: () => void;
+    this.prepareSettled = new Promise(resolve => { settled = resolve; });
     try {
       // Snapshot before the first await; preserve every byte, including BOMs and newlines.
       const bytes = new Uint8Array(inputData);
@@ -243,71 +263,96 @@ export class GenericHttpAdapter {
       }
       if (this.disposed) return { success: false, message: "Adapter disposed" };
       this.staged = { jobId, inputHash, deviceJobId, inputData: bytes };
+      this.deviceJob = this.staged;
       // The kernel records its input-proof event from this ack; the adapter emits none.
       return { success: true, data: { jobId, inputHash, deviceJobId } };
     } finally {
       this.preparing = false;
+      settled();
     }
   }
 
   private async start(payload: Record<string, unknown> | undefined): Promise<MachineCommandResult> {
     const staged = this.staged;
-    if (!staged || this.active || this.starting ||
+    if (!staged || this.active || this.starting || this.stopRequests ||
         payload?.jobId !== staged.jobId || payload.inputHash !== staged.inputHash) {
       return { success: false, message: "No matching acknowledged staged job" };
     }
-    // Consume the ack once, including when the device's start response fails.
     this.staged = null;
     this.starting = staged;
+    let settled!: () => void;
+    this.startSettled = new Promise(resolve => { settled = resolve; });
+    // A lost start reply cannot prove the device did not start. Own its evidence work now.
+    const run: ActiveJob = { staged, lastProgress: 0, pollInFlight: false, cancelAccepted: false };
+    this.active = run;
+    this.endPolling = this.work.begin();
     try {
       if (!this.config.mockMode) {
         await this.callJobEndpoint(this.config.endpoints.start, staged.deviceJobId);
       }
       if (this.disposed) return { success: false, message: "Adapter disposed" };
-      const run: ActiveJob = { staged, lastProgress: 0, pollInFlight: false, stopping: false };
-      this.active = run;
       this.mockStatus = "busy";
       this.mockProgress = 0;
       this.mockPaused = false;
-      this.startPolling(run);
       this.emitExecution("execution_started", staged.deviceJobId, {});
       return { success: true, message: "Started" };
     } catch (error) {
-      if (!this.disposed) {
-        const run = this.active;
-        if (run?.staged === staged) {
-          // A listener can throw after start has installed the loop; failure still ends it.
-          this.finishRun(run, "execution_failed", { error: this.errorMessage(error) });
-        } else {
-          this.emitExecution("execution_failed", staged.deviceJobId, { error: this.errorMessage(error) });
-        }
+      // Only mock execution can be ended by a local listener/command failure.
+      if (this.config.mockMode && !this.disposed) {
+        this.finishRun(run, "execution_failed", { error: this.errorMessage(error) });
       }
       throw error;
     } finally {
       this.starting = null;
+      if (!this.disposed && this.active === run) this.startPolling(run);
+      settled();
     }
   }
 
   private async stop(): Promise<MachineCommandResult> {
-    if (this.starting || this.preparing) {
+    if (this.config.mockMode && (this.starting || this.preparing)) {
       return { success: false, busy: true, message: "Wait for the in-flight command before stopping" };
     }
-    this.staged = null;
-    const run = this.active;
-    if (!run) return { success: true, message: "Already stopped" };
-    if (run.stopping) return { success: false, busy: true, message: "Cancellation already in flight" };
-    run.stopping = true;
-    this.stopPolling();
+    this.stopRequests++;
     try {
-      if (!this.config.mockMode) {
-        await this.callJobEndpoint(this.config.endpoints.stop, run.staged.deviceJobId);
+      // Deliver after staging/start settles, so an idle device cannot consume stop then start.
+      await this.prepareSettled;
+      await this.startSettled;
+      if (this.disposed) return { success: false, message: "Adapter disposed" };
+      this.staged = null;
+      const run = this.active;
+      if (this.config.mockMode) {
+        if (!run) {
+          this.deviceJob = null;
+          return { success: true, message: "Already stopped" };
+        }
+        this.finishRun(run, "execution_failed", { error: "Job cancelled", cancelled: true, origin: "device" });
+      } else {
+        const job = this.deviceJob;
+        if (job) await this.callJobEndpoint(this.config.endpoints.stop, job.deviceJobId);
+        else await this.callEndpoint(this.config.endpoints.stop);
+        // Acknowledgement means accepted, not terminal. Failed attempts never arm a timer.
+        if (run && this.active === run) {
+          run.cancelAccepted = true;
+          this.armCancelDeadline(run);
+        }
       }
-      this.finishRun(run, "execution_failed", { error: "Job cancelled", cancelled: true, origin: "device" });
       return { success: true, message: "Stopped" };
-    } catch (error) {
-      this.finishRun(run, "execution_failed", { error: this.errorMessage(error) });
-      throw error;
+    } finally {
+      this.stopRequests--;
     }
+  }
+
+  private armCancelDeadline(run: ActiveJob): void {
+    if (this.cancelTimer !== null) return;
+    this.cancelTimer = setTimeout(() => {
+      this.cancelTimer = null;
+      if (this.active !== run) return;
+      this.finishRun(run, "execution_failed", {
+        error: "Cancellation was not confirmed by the device", cancelled: true,
+        reason: "cancel-unconfirmed", origin: "device",
+      }, false);
+    }, this.config.cancelConfirmMs ?? 20000);
   }
 
   onEvidence(callback: (event: Omit<EvidenceEvent, "id" | "hash">) => void): void {
@@ -321,11 +366,15 @@ export class GenericHttpAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.active = null;
     this.staged = null;
-    this.stopPolling();
-    await this.work.idle();
+    if (this.pollTimer !== null) clearInterval(this.pollTimer);
+    this.pollTimer = null;
+    for (const abort of this.abortRequests) abort();
+    await this.operations.idle();
+    // An already accepted stop still owes its terminal confirmation before listeners drain.
+    if (this.cancelTimer !== null) await this.work.idle();
     this.listeners = [];
+    // Disposal cannot assert a physical end. An unresolved run keeps quiescence pending.
   }
 
   private async callEndpoint(
@@ -346,10 +395,35 @@ export class GenericHttpAdapter {
     else if (endpoint.bodyTemplate && (endpoint.method === "POST" || endpoint.method === "PUT")) {
       options.body = JSON.stringify(endpoint.bodyTemplate);
     }
-    const response = await fetch(url.toString(), options);
-    if (!response.ok) throw new Error(`${endpoint.method} ${endpoint.path}: ${response.status}`);
-    const text = await response.text();
-    return text ? JSON.parse(text) as Record<string, unknown> : {};
+    if (this.disposed) throw new Error("Adapter disposed");
+    const abort = new AbortController();
+    options.signal = abort.signal;
+    let cancel!: () => void;
+    let timer!: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<never>((_, reject) => {
+      cancel = () => { reject(new Error("Device request interrupted")); abort.abort(); };
+      timer = setTimeout(() => {
+        reject(new Error("Device request timed out"));
+        abort.abort();
+      }, this.requestTimeoutMs());
+    });
+    this.abortRequests.add(cancel);
+    const end = this.work.begin();
+    const endOperation = this.operations.begin();
+    try {
+      // Race the entire response, even if a copied transport ignores AbortSignal.
+      return await Promise.race([deadline, (async () => {
+        const response = await fetch(url.toString(), options);
+        if (!response.ok) throw new Error(`${endpoint.method} ${endpoint.path}: ${response.status}`);
+        const text = await response.text();
+        return text ? JSON.parse(text) as Record<string, unknown> : {};
+      })()]);
+    } finally {
+      clearTimeout(timer);
+      this.abortRequests.delete(cancel);
+      end();
+      endOperation();
+    }
   }
 
   private callJobEndpoint(endpoint: HttpEndpointConfig, deviceJobId: string): Promise<Record<string, unknown>> {
@@ -369,13 +443,11 @@ export class GenericHttpAdapter {
   }
 
   private startPolling(run: ActiveJob): void {
-    this.stopPolling();
-    this.endPolling = this.work.begin();
     this.pollTimer = setInterval(() => {
-      if (this.active !== run || run.stopping || run.pollInFlight) return;
+      if (this.disposed || this.active !== run || run.pollInFlight) return;
       run.pollInFlight = true;
       const end = this.work.begin();
-      void this.poll(run).finally(() => {
+      void this.operations.track(this.poll(run)).finally(() => {
         run.pollInFlight = false;
         end();
       });
@@ -384,25 +456,39 @@ export class GenericHttpAdapter {
 
   private async poll(run: ActiveJob): Promise<void> {
     try {
-      if (this.config.mockMode && !this.mockPaused) {
-        this.mockProgress = Math.min(100, this.mockProgress + 10);
+      let progress: number | null;
+      let status: MachineStatus;
+      let mapped = true;
+      if (this.config.mockMode) {
+        if (!this.mockPaused) this.mockProgress = Math.min(100, this.mockProgress + 10);
+        progress = this.mockProgress;
+        status = progress >= 100 ? "idle" : this.mockStatus;
+      } else {
+        progress = await this.readProgress();
+        if (progress === null || this.disposed || this.active !== run) return;
+        const observation = await this.readStatus();
+        status = observation.status;
+        mapped = observation.mapped;
       }
-      const progress = await this.getProgress();
-      // Cancellation or disposal can finish while the progress request is in flight.
-      if (this.active !== run || run.stopping) return;
-      const status = await this.getStatus();
-      if (this.active !== run || run.stopping) return;
-
-      if (status === "error" || status === "offline") {
-        this.finishRun(run, "execution_failed", { error: `Device reported ${status} status`, progress });
-      } else if (progress >= 100) {
-        this.finishRun(run, "execution_completed", { progress: 100 });
+      if (this.disposed || this.active !== run) return;
+      // The configured default still applies, but an unknown vocabulary is no terminal proof.
+      if (mapped && status === "error") {
+        this.finishRun(run, "execution_failed", { error: "Device reported error status", progress, origin: "device" });
+      } else if (mapped && status === "idle") {
+        if (run.cancelAccepted) {
+          this.finishRun(run, "execution_failed", { error: "Job cancelled", cancelled: true, progress, origin: "device" });
+        } else if (progress >= 100) {
+          this.finishRun(run, "execution_completed", { progress: 100 });
+        } else {
+          this.finishRun(run, "execution_failed", { error: "Device went idle before completion", progress, origin: "device" });
+        }
       } else if (Math.floor(progress / 25) > Math.floor(run.lastProgress / 25)) {
         this.emitExecution("execution_progress", run.staged.deviceJobId, { progress });
       }
       run.lastProgress = progress;
-    } catch (error) {
-      this.finishRun(run, "execution_failed", { error: this.errorMessage(error) });
+    } catch {
+      // Failed/timed-out/unreadable observations and listener errors are not device ends.
+      // Keep polling; a later good observation resumes progress without a recovery deadline.
     }
   }
 
@@ -410,9 +496,12 @@ export class GenericHttpAdapter {
     run: ActiveJob,
     type: "execution_completed" | "execution_failed",
     payload: Record<string, unknown>,
+    deviceEnded = true,
   ): void {
     if (this.active !== run) return;
     this.active = null;
+    this.cancelUnconfirmed = !deviceEnded;
+    if (deviceEnded && this.deviceJob === run.staged) this.deviceJob = null;
     this.mockStatus = "idle";
     try {
       this.emitExecution(type, run.staged.deviceJobId, payload);
@@ -424,6 +513,8 @@ export class GenericHttpAdapter {
   private stopPolling(): void {
     if (this.pollTimer !== null) clearInterval(this.pollTimer);
     this.pollTimer = null;
+    if (this.cancelTimer !== null) clearTimeout(this.cancelTimer);
+    this.cancelTimer = null;
     this.endPolling?.();
     this.endPolling = null;
   }
@@ -440,6 +531,11 @@ export class GenericHttpAdapter {
       payload: { ...payload, deviceJobId, ...(this.config.mockMode ? { mock: true } : {}) },
     };
     for (const listener of this.listeners) listener(event);
+  }
+
+  private requestTimeoutMs(): number {
+    const value = this.config.requestTimeoutMs ?? 15000;
+    return Number.isFinite(value) && value > 0 ? value : 15000;
   }
 
   private errorMessage(error: unknown): string {
