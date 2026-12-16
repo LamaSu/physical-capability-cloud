@@ -246,6 +246,14 @@ describe("INTAKE_FIELDS — registry integrity", () => {
     expect(field.question.toLowerCase()).toContain("public");
   });
 
+  it.each(["operator.displayName", "operator.contactEmail"])("%s stays optional and human-only: the agent never fills or guesses it", (id) => {
+    const field = INTAKE_FIELDS.find((f) => f.id === id)!;
+    expect(field.class).toBe("C");
+    expect(field.requiredFor).toEqual(["optional"]);
+    expect(field.question.toLowerCase()).toContain("optional");
+    expect(field.why.toLowerCase()).toContain("optional");
+  });
+
   it("safety.supervision and safety.estop are required at both publish and accept-jobs (review fix), and stay neverDefault", () => {
     const supervision = INTAKE_FIELDS.find((f) => f.id === "safety.supervision")!;
     const estop = INTAKE_FIELDS.find((f) => f.id === "safety.estop")!;
@@ -580,11 +588,25 @@ describe("validateIntake — cumulative milestone readiness (review fix)", () =>
   it("register-device readiness also requires identify and register fields", () => {
     const record = cloneRecord(buildFullValidRecord());
     delete record.answers["device.description"]; // required for "identify"
-    delete record.answers["operator.displayName"]; // required for "register"
+    delete record.answers["operator.authority"]; // required for "register"
 
     const report = validateIntake(record, "register-device");
     expect(report.ok).toBe(false);
-    expect(report.missing).toEqual(expect.arrayContaining(["device.description", "operator.displayName"]));
+    expect(report.missing).toEqual(expect.arrayContaining(["device.description", "operator.authority"]));
+  });
+
+  it("omitting both operator name and email leaves every readiness milestone unchanged", () => {
+    const full = buildFullValidRecord();
+    const record = cloneRecord(full);
+    delete record.answers["operator.displayName"];
+    delete record.answers["operator.contactEmail"];
+
+    for (const milestone of INTAKE_MILESTONES) {
+      if (milestone === "optional") continue;
+      const baseline = ready(full, milestone);
+      expect(baseline.ok, milestone).toBe(true);
+      expect(ready(record, milestone), milestone).toEqual(baseline);
+    }
   });
 
   it("get-paid readiness also requires publish fields", () => {

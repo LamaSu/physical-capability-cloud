@@ -97,19 +97,19 @@
             ]
           },
           "additionalProperties": false,
-          "question": "What name should buyers see as the operator of this device?",
+          "question": "What name, if any, should buyers see as the operator of this device? (Optional.)",
           "x-pcc-class": "C",
           "x-pcc-fills": [
             "kernel:name",
             "operatorProfile:displayName"
           ],
           "x-pcc-requiredFor": [
-            "register"
+            "optional"
           ],
           "x-pcc-neverDefault": false,
           "x-pcc-confirmationRequired": false,
           "x-pcc-sensitive": false,
-          "x-pcc-why": "This is the name that appears on every listing and job you accept."
+          "x-pcc-why": "This optional name is shown to buyers on your listings and jobs."
         },
         "operator.contactEmail": {
           "type": "object",
@@ -194,19 +194,19 @@
             ]
           },
           "additionalProperties": false,
-          "question": "What email should account and job notices go to?",
+          "question": "What email, if any, should account and job notices go to? (Optional.)",
           "x-pcc-class": "C",
           "x-pcc-fills": [
             "operatorProfile:contactEmail",
             "notificationChannel:email"
           ],
           "x-pcc-requiredFor": [
-            "register"
+            "optional"
           ],
           "x-pcc-neverDefault": false,
           "x-pcc-confirmationRequired": false,
           "x-pcc-sensitive": false,
-          "x-pcc-why": "We need a channel to reach you about jobs, approvals, and account security."
+          "x-pcc-why": "This optional email address is used for job, approval, and account security notices."
         },
         "operator.authority": {
           "type": "object",
