@@ -24,6 +24,8 @@ export interface GenericCameraConfig {
   inspectionConfidenceField?: string;
   /** JSON path to findings array in inspection response */
   inspectionFindingsField?: string;
+  /** Maximum time for a request, including its response body (default 5000 ms) */
+  requestTimeoutMs?: number;
   /** Auth config */
   auth?: {
     type: "header" | "bearer";
@@ -45,10 +47,16 @@ export class GenericCameraAdapter {
   private mockImageCounter = 0;
   /** Captures and inspections in flight: the only things that emit. */
   private readonly work = new OutstandingWork();
+  private readonly requestTimeoutMs: number;
+  private disposed = false;
 
   constructor(id: string, config: GenericCameraConfig) {
     this.id = id;
     this.config = config;
+    this.requestTimeoutMs = config.requestTimeoutMs ?? 5_000;
+    if (!Number.isInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 0x7fffffff) {
+      throw new Error("requestTimeoutMs must be a positive integer within the timer range");
+    }
     this.source = {
       deviceId: id,
       deviceType: "camera",
@@ -59,6 +67,7 @@ export class GenericCameraAdapter {
   }
 
   captureSnapshot(): Promise<{ imageHash: string; storageRef: string }> {
+    if (this.disposed) return Promise.reject(new Error("Camera adapter is disposed"));
     // Count before capture() can emit, including synchronous mock emissions.
     const end = this.work.begin();
     return this.capture().finally(end);
@@ -67,11 +76,9 @@ export class GenericCameraAdapter {
   private async capture(): Promise<{ imageHash: string; storageRef: string }> {
     if (this.config.mockMode) return this.captureMock();
 
-    const headers = this.buildHeaders();
-    const res = await fetch(this.config.captureUrl, { method: "POST", headers });
-    if (!res.ok) throw new Error(`Camera capture failed: ${res.status}`);
-
-    const data = await res.json();
+    const data = await this.requestJson(this.config.captureUrl, {
+      method: "POST", headers: this.buildHeaders(),
+    }, "Camera capture failed");
     const imageHash = String(this.extractField(data, this.config.imageHashField));
     const storageRef = String(this.extractField(data, this.config.storageRefField));
 
@@ -91,6 +98,7 @@ export class GenericCameraAdapter {
     findings: string[];
     imageHash: string;
   }> {
+    if (this.disposed) return Promise.reject(new Error("Camera adapter is disposed"));
     const end = this.work.begin();
     return this.inspect(referenceHash).finally(end);
   }
@@ -111,14 +119,11 @@ export class GenericCameraAdapter {
     }
 
     const headers = this.buildHeaders();
-    const res = await fetch(this.config.inspectUrl, {
+    const data = await this.requestJson(this.config.inspectUrl, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ imageHash: snapshot.imageHash, referenceHash }),
-    });
-    if (!res.ok) throw new Error(`Camera inspect failed: ${res.status}`);
-
-    const data = await res.json();
+    }, "Camera inspect failed");
     const passed = Boolean(this.extractField(data, this.config.inspectionPassedField ?? "passed"));
     const confidence = Number(this.extractField(data, this.config.inspectionConfidenceField ?? "confidence"));
     const findings = (this.extractField(data, this.config.inspectionFindingsField ?? "findings") as string[]) ?? [];
@@ -147,11 +152,38 @@ export class GenericCameraAdapter {
   }
 
   async dispose(): Promise<void> {
+    // No operation can add more work while existing requests finish or time out.
+    this.disposed = true;
     await this.work.idle();
     this.listeners = [];
   }
 
   // ── Internal ──────────────────────────────────────────────────────
+
+  private async requestJson(url: string, init: RequestInit, failure: string): Promise<unknown> {
+    if (this.disposed) throw new Error("Camera adapter is disposed");
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`${failure}: request timed out`));
+      }, this.requestTimeoutMs);
+    });
+    try {
+      // The race also bounds fetch implementations and body readers that ignore abort.
+      return await Promise.race([
+        (async () => {
+          const res = await fetch(url, { ...init, signal: controller.signal });
+          if (!res.ok) throw new Error(`${failure}: ${res.status}`);
+          return await res.json();
+        })(),
+        deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   private buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {};

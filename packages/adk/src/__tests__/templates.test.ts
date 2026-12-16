@@ -107,12 +107,15 @@ afterEach(() => {
 
 describe("HTTP prepare/start contract", () => {
   it("stages verified binary bytes without execution and starts only the acknowledged tuple", async () => {
+    let stopped = false;
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith("/load")) return respond({ deviceJobId: "device-staged-1" });
       if (url.endsWith("/start")) {
         expect(JSON.parse(init!.body as string)).toEqual({ deviceJobId: "device-staged-1" });
       }
-      return respond({});
+      if (url.endsWith("/stop")) stopped = true;
+      if (url.endsWith("/status")) return respond({ state: stopped ? "ready" : "running" });
+      return respond({ percent: 30 });
     });
     vi.stubGlobal("fetch", fetchMock);
     const http = new GenericHttpAdapter("http-stage", httpConfig(false));
@@ -135,6 +138,7 @@ describe("HTTP prepare/start contract", () => {
     expect((await http.execute({ type: "start", payload: { jobId: "job-q", inputHash } })).success).toBe(true);
     expect(events[0]).toMatchObject({ type: "execution_started", payload: { deviceJobId: "device-staged-1" } });
     await http.execute({ type: "stop" });
+    await vi.advanceTimersByTimeAsync(1_000);
     await expectIdle(http);
     expect(events.every(event => event.payload.deviceJobId === "device-staged-1")).toBe(true);
     expect(events.some(event => event.type === "method_loaded")).toBe(false);
@@ -239,7 +243,7 @@ describe("HTTP evidence quiescence", () => {
     await expectSilenceAfter(events);
   });
 
-  it("stops polling if an execution-start subscriber throws and start reports failure", async () => {
+  it("keeps a run when an execution-start subscriber throws until cancellation ends it", async () => {
     const http = new GenericHttpAdapter("http-listener-failure", httpConfig(true));
     const events = record(http);
     http.onEvidence(event => {
@@ -247,6 +251,11 @@ describe("HTTP evidence quiescence", () => {
     });
     const deviceJobId = await prepare(http);
     expect((await http.execute({ type: "start", payload: { jobId: "job-q", inputHash } })).success).toBe(false);
+    expect(events.map(event => event.type)).toEqual(["execution_started"]);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    await http.execute({ type: "stop" });
     expect(events.map(event => event.type)).toEqual(["execution_started", "execution_failed"]);
     expect(events.every(event => event.payload.mock === true && event.payload.deviceJobId === deviceJobId)).toBe(true);
     await expectIdle(http);
@@ -254,15 +263,17 @@ describe("HTTP evidence quiescence", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("waits for a poll in flight after cancel and suppresses its stale result", async () => {
+  it("waits for a poll in flight after cancel and emits its confirmed device state once", async () => {
     const held = deferred<Response>();
+    let stopped = false;
     const fetchMock = vi.fn(async (url: string) => {
       if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
       if (url.endsWith("/progress")) return held.promise;
-      return respond({ state: "running" });
+      if (url.endsWith("/stop")) stopped = true;
+      return respond({ state: stopped ? "ready" : "running" });
     });
     vi.stubGlobal("fetch", fetchMock);
-    const http = new GenericHttpAdapter("http-held-poll", httpConfig(false));
+    const http = new GenericHttpAdapter("http-held-poll", { ...httpConfig(false), requestTimeoutMs: 30_000 });
     const events = record(http);
     await start(http);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -271,12 +282,12 @@ describe("HTTP evidence quiescence", () => {
     const hook = ask(http, events);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(hook.resolved).toBe(false);
-    const beforeRelease = [...events];
-    held.resolve(respond({ percent: 100, state: "running" }));
-    await vi.advanceTimersByTimeAsync(0);
+    expect(events.map(event => event.type)).toEqual(["execution_started"]);
+    held.resolve(respond({ percent: 30 }));
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(hook.resolved).toBe(true);
-    expect(events).toEqual(beforeRelease);
-    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { deviceJobId: "device-1" } });
+    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { deviceJobId: "device-1", cancelled: true, origin: "device" } });
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
     const requests = fetchMock.mock.calls.length;
     await expectIdle(http);
     await expectSilenceAfter(events);
@@ -285,9 +296,13 @@ describe("HTTP evidence quiescence", () => {
 
   it("waits for a start command in flight and the execution it starts", async () => {
     const held = deferred<Response>();
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/start")
-      ? held.promise : respond({ deviceJobId: "device-1" })));
-    const http = new GenericHttpAdapter("http-held-command", httpConfig(false));
+    let stopped = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/start")) return held.promise;
+      if (url.endsWith("/stop")) stopped = true;
+      return respond({ deviceJobId: "device-1", state: stopped ? "ready" : "running" });
+    }));
+    const http = new GenericHttpAdapter("http-held-command", { ...httpConfig(false), requestTimeoutMs: 30_000 });
     const events = record(http);
     await prepare(http);
     const starting = http.execute({ type: "start", payload: { jobId: "job-q", inputHash } });
@@ -300,10 +315,234 @@ describe("HTTP evidence quiescence", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(hook.resolved).toBe(false);
     await http.execute({ type: "stop" });
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(hook.resolved).toBe(true);
     expect(hook.seen).toEqual(["execution_started", "execution_failed"]);
     await expectIdle(http);
+    await expectSilenceAfter(events);
+  });
+
+  it("keeps polling after a failed status read and completes when the device recovers", async () => {
+    let statusReads = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/status") && ++statusReads === 1) throw new Error("Status unavailable");
+      return respond({ state: "running", percent: Date.now() >= 3_000 ? 100 : 30 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-real", httpConfig(false));
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    expect(await http.execute({ type: "prepare", payload: payload() })).toMatchObject({ success: false, busy: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(hook).toMatchObject({ resolved: true, at: 3_000 });
+    expect(hook.seen?.at(-1)).toBe("execution_completed");
+    expect(events.filter(event => event.type === "execution_completed" || event.type === "execution_failed")).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it("does not end the run when pause or resume fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/pause") || url.endsWith("/resume")) throw new Error("Command unavailable");
+      return respond({ state: "running", percent: Date.now() >= 2_000 ? 100 : 30 });
+    }));
+    const config = httpConfig(false);
+    config.endpoints.pause = { method: "POST", path: "/pause" };
+    config.endpoints.resume = { method: "POST", path: "/resume" };
+    const http = new GenericHttpAdapter("http-real", config);
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    expect((await http.execute({ type: "pause" })).success).toBe(false);
+    expect((await http.execute({ type: "resume" })).success).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook).toMatchObject({ resolved: true, at: 2_000 });
+    expect(hook.seen?.at(-1)).toBe("execution_completed");
+    await expectSilenceAfter(events);
+  });
+
+  it("retains a failed start until polling reports the device's completion", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/start")) throw new Error("Start response lost");
+      return respond({ state: "running", percent: Date.now() >= 2_000 ? 100 : 30 });
+    }));
+    const http = new GenericHttpAdapter("http-real", httpConfig(false));
+    const events = record(http);
+    await prepare(http);
+    expect((await http.execute({ type: "start", payload: { jobId: "job-q", inputHash } })).success).toBe(false);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(true);
+    expect(events.filter(event => event.type === "execution_completed" || event.type === "execution_failed"))
+      .toEqual([expect.objectContaining({ type: "execution_completed", payload: expect.objectContaining({ deviceJobId: "device-1" }) })]);
+    await expectSilenceAfter(events);
+  });
+
+  it("forwards a retry after a failed stop and waits for device confirmation", async () => {
+    let stopCalls = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/stop")) {
+        expect(JSON.parse(init!.body as string)).toEqual({ deviceJobId: "device-1" });
+        if (++stopCalls === 1) throw new Error("Stop response lost");
+      }
+      return respond({ state: stopCalls >= 2 ? "ready" : "running", percent: 30 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-real", httpConfig(false));
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    expect((await http.execute({ type: "stop" })).success).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    expect(await http.execute({ type: "stop" })).toEqual({ success: true, message: "Stop requested" });
+    expect(stopCalls).toBe(2);
+    expect(hook.resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.seen?.at(-1)).toBe("execution_failed");
+    expect(hook.resolved).toBe(true);
+    expect(events.filter(event => event.type === "execution_failed")).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ deviceJobId: "device-1", cancelled: true, origin: "device" }) }),
+    ]);
+    await expectSilenceAfter(events);
+  });
+
+  it("forwards stop during a slow start and waits for that command before quiescing", async () => {
+    const held = deferred<Response>();
+    let stopped = false;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/start")) return held.promise;
+      if (url.endsWith("/stop")) {
+        stopped = true;
+        expect(JSON.parse(init!.body as string)).toEqual({ deviceJobId: "device-1" });
+      }
+      return respond({ state: stopped ? "ready" : "running", percent: 30 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-held-command", httpConfig(false));
+    const events = record(http);
+    await prepare(http);
+    const starting = http.execute({ type: "start", payload: { jobId: "job-q", inputHash } });
+    const hook = ask(http, events);
+    expect(await http.execute({ type: "stop" })).toEqual({ success: true, message: "Stop requested" });
+    expect(stopped).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(false);
+    held.resolve(respond({}));
+    await starting;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(true);
+    expect(hook.seen?.at(-1)).toBe("execution_failed");
+    expect(events.filter(event => event.type === "execution_completed" || event.type === "execution_failed")).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it("queues stop during preparation and forwards it as soon as the device job is known", async () => {
+    const held = deferred<Response>();
+    let stopped = false;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/load")) return held.promise;
+      if (url.endsWith("/stop")) {
+        stopped = true;
+        expect(JSON.parse(init!.body as string)).toEqual({ deviceJobId: "device-1" });
+      }
+      return respond({ state: stopped ? "ready" : "running", percent: 0 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-real", httpConfig(false));
+    const events = record(http);
+    const preparing = http.execute({ type: "prepare", payload: payload() });
+    const stopping = await http.execute({ type: "stop" });
+    expect(stopping.busy).toBeUndefined();
+    expect(stopping.message).not.toBe("Already stopped");
+    expect(stopped).toBe(false);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hook.resolved).toBe(false);
+    held.resolve(respond({ deviceJobId: "device-1" }));
+    expect((await preparing).success).toBe(false);
+    expect(stopped).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hook.resolved).toBe(true);
+    expect(hook.seen?.at(-1)).toBe("execution_failed");
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it("ends unconfirmed cancellation at its fixed deadline even after a failed retry", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/stop")) throw new Error("Stop unavailable");
+      return respond({ state: "running", percent: 30 });
+    }));
+    const http = new GenericHttpAdapter("http-real", { ...httpConfig(false), cancelConfirmMs: 2_500 });
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    await http.execute({ type: "stop" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await http.execute({ type: "stop" });
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hook).toMatchObject({ resolved: true, at: 2_500 });
+    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { origin: "device", reason: "cancel-unconfirmed", deviceJobId: "device-1" } });
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it("bounds an unobservable job from the first failed read without extending on later failures", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/status")) throw new Error("Status unavailable");
+      return respond({ percent: 30 });
+    }));
+    const http = new GenericHttpAdapter("http-real", { ...httpConfig(false), cancelConfirmMs: 2_500 });
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(3_499);
+    expect(hook.resolved).toBe(false);
+    expect(events.some(event => event.type === "execution_failed")).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hook).toMatchObject({ resolved: true, at: 3_500 });
+    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { origin: "device", reason: "job-unobservable" } });
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it.each([undefined, "unknown"])("does not use a fallback idle mapping to confirm stop (%s)", async state => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      return respond({ state, percent: 30 });
+    }));
+    const http = new GenericHttpAdapter("http-real", { ...httpConfig(false), cancelConfirmMs: 2_500 });
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    await http.execute({ type: "stop" });
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(hook.resolved).toBe(false);
+    expect(events.map(event => event.type)).toEqual(["execution_started"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hook).toMatchObject({ resolved: true, at: 2_500 });
+    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { origin: "device", reason: "cancel-unconfirmed" } });
     await expectSilenceAfter(events);
   });
 });
@@ -312,7 +551,7 @@ describe("sensor evidence quiescence", () => {
   it("waits for recording to stop and the last read in flight to emit", async () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", vi.fn(async () => Date.now() >= 2_000 ? held.promise : respond({ watts: 120 })));
-    const sensor = new GenericSensorAdapter("sensor-q", sensorConfig);
+    const sensor = new GenericSensorAdapter("sensor-q", { ...sensorConfig, requestTimeoutMs: 30_000 });
     const events = record(sensor);
     await expectIdle(sensor);
     await sensor.startRecording("job-q");
@@ -366,7 +605,7 @@ describe("camera evidence quiescence", () => {
   it("waits for a capture in flight to emit", async () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", vi.fn(() => held.promise));
-    const camera = new GenericCameraAdapter("camera-q", cameraConfig);
+    const camera = new GenericCameraAdapter("camera-q", { ...cameraConfig, requestTimeoutMs: 30_000 });
     const events = record(camera);
     await expectIdle(camera);
     const capturing = camera.captureSnapshot();
@@ -385,7 +624,7 @@ describe("camera evidence quiescence", () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/inspect")
       ? held.promise : Promise.resolve(respond({ hash: "sha256:abc", url: "https://images.test/abc.png" }))));
-    const camera = new GenericCameraAdapter("camera-inspect", { ...cameraConfig, inspectUrl: "http://device.test/inspect" });
+    const camera = new GenericCameraAdapter("camera-inspect", { ...cameraConfig, inspectUrl: "http://device.test/inspect", requestTimeoutMs: 30_000 });
     const events = record(camera);
     const inspecting = camera.runInspection("sha256:reference");
     const hook = ask(camera, events);
@@ -411,5 +650,142 @@ describe("camera evidence quiescence", () => {
     await expectIdle(camera);
     await expectIdle(camera);
     await expectSilenceAfter(events);
+  });
+});
+
+describe("bounded device requests and disposal", () => {
+  it("waits for dispose's stop command after polling has emitted a terminal state", async () => {
+    const held = deferred<Response>();
+    let stopping = false;
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/stop")) {
+        stopping = true;
+        signal = init!.signal as AbortSignal;
+        return held.promise;
+      }
+      return respond({ state: stopping ? "ready" : "running", percent: 30 });
+    }));
+    const http = new GenericHttpAdapter("http-real", {
+      ...httpConfig(false), requestTimeoutMs: 1_000, cancelConfirmMs: 2_000, pollIntervalMs: 10,
+    });
+    const events = record(http);
+    await start(http);
+    let disposed = false;
+    const disposing = http.dispose().then(() => { disposed = true; });
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(events.at(-1)).toMatchObject({ type: "execution_failed", payload: { cancelled: true, origin: "device" } });
+    expect(hook.resolved).toBe(false);
+    expect(disposed).toBe(false);
+    await vi.advanceTimersByTimeAsync(989);
+    expect(hook.resolved).toBe(false);
+    expect(disposed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await disposing;
+    expect(hook).toMatchObject({ resolved: true, at: 1_000 });
+    expect(signal?.aborted).toBe(true);
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
+    held.resolve(respond({}));
+    await expectSilenceAfter(events);
+  });
+
+  it.each(["fetch", "body"] as const)("bounds HTTP dispose while a poll's %s ignores abort", async phase => {
+    const response = deferred<Response>();
+    const body = deferred<string>();
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/progress")) {
+        signals.push(init!.signal as AbortSignal);
+        return phase === "fetch" ? response.promise : { ...respond({}), text: () => body.promise };
+      }
+      return respond({ state: "running" });
+    }));
+    const http = new GenericHttpAdapter("http-held-poll", {
+      ...httpConfig(false), requestTimeoutMs: 100, cancelConfirmMs: 250, pollIntervalMs: 10,
+    });
+    const events = record(http);
+    await start(http);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(signals).toHaveLength(1);
+    const hook = ask(http, events);
+    let disposed = false;
+    const disposing = http.dispose().then(() => { disposed = true; });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(disposed).toBe(false);
+    expect(hook.resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(261);
+    await disposing;
+    expect(disposed).toBe(true);
+    expect(hook.resolved).toBe(true);
+    expect(hook.seen?.at(-1)).toBe("execution_failed");
+    expect(events.filter(event => event.type === "execution_failed")).toHaveLength(1);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    response.resolve(respond({ percent: 100 }));
+    body.resolve(JSON.stringify({ percent: 100 }));
+    await expectSilenceAfter(events);
+    expect((await http.execute({ type: "start", payload: { jobId: "job-q", inputHash } })).success).toBe(false);
+  });
+
+  it.each(["fetch", "body"] as const)("bounds camera dispose when a capture's %s ignores abort", async phase => {
+    const response = deferred<Response>();
+    const body = deferred<unknown>();
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      signal = init!.signal as AbortSignal;
+      return phase === "fetch" ? response.promise : { ...respond({}), json: () => body.promise };
+    }));
+    const camera = new GenericCameraAdapter("camera-q", { ...cameraConfig, requestTimeoutMs: 100 });
+    const events = record(camera);
+    const capturing = camera.captureSnapshot().then(() => "captured", error => String(error));
+    const hook = ask(camera, events);
+    let disposed = false;
+    const disposing = camera.dispose().then(() => { disposed = true; });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(disposed).toBe(false);
+    expect(hook.resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await capturing).toContain("timed out");
+    await disposing;
+    expect(hook).toMatchObject({ resolved: true, at: 100 });
+    expect(signal?.aborted).toBe(true);
+    expect(events).toEqual([]);
+    response.resolve(respond({ hash: "sha256:abc", url: "https://images.test/abc.png" }));
+    body.resolve({ hash: "sha256:abc", url: "https://images.test/abc.png" });
+    await expectSilenceAfter(events);
+    await expect(camera.captureSnapshot()).rejects.toThrow("disposed");
+    await expect(camera.runInspection()).rejects.toThrow("disposed");
+  });
+
+  it.each(["fetch", "body"] as const)("bounds sensor dispose when a reading's %s ignores abort", async phase => {
+    const response = deferred<Response>();
+    const body = deferred<unknown>();
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      signal = init!.signal as AbortSignal;
+      return phase === "fetch" ? response.promise : { ...respond({}), json: () => body.promise };
+    }));
+    const sensor = new GenericSensorAdapter("sensor-q", { ...sensorConfig, requestTimeoutMs: 100 });
+    const events = record(sensor);
+    const reading = sensor.getCurrentReading().then(() => "read", error => String(error));
+    const hook = ask(sensor, events);
+    let disposed = false;
+    const disposing = sensor.dispose().then(() => { disposed = true; });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(disposed).toBe(false);
+    expect(hook.resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await reading).toContain("timed out");
+    await disposing;
+    expect(hook).toMatchObject({ resolved: true, at: 100 });
+    expect(signal?.aborted).toBe(true);
+    expect(events).toEqual([]);
+    response.resolve(respond({ watts: 121 }));
+    body.resolve({ watts: 121 });
+    await expectSilenceAfter(events);
+    await expect(sensor.getCurrentReading()).rejects.toThrow("disposed");
+    await expect(sensor.startRecording("job-q")).rejects.toThrow("disposed");
   });
 });
