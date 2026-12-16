@@ -53,29 +53,29 @@ Agents can compose an interactive dashboard for a physical task by calling the M
 
 There are three "lanes" — three economic-agent shapes:
 
-- Machine — a robot, printer, instrument, or lab. Bound by a real adapter (`octoprint`, `modbus`, `opcua`, `sila`, `generic-http`, `opentrons`). `pcc-node` keeps the kernel online and takes no jobs: devices run only through the operating agent's typed operations.
+- Machine — a robot, printer, instrument, or lab. Bound by a real adapter (`octoprint`, `modbus`, `opcua`, `sila`, `generic-http`). `pcc-node` keeps the kernel online and takes no jobs: devices run only through the operating agent's typed operations.
 - Human skill — a person offering a skill. Gets pinged, accepts within a window, finishes by a deadline.
 - Asset — a thing that posts outbound demand on its own behalf, bidding for capabilities within an owner-set budget.
 
 Flow: `POST /api/auth/provision` → identify the machine with your own model → the person confirms the findings → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).
 
-For machine identification, the user's agent uses its own model to read the photo or
-nameplate; the user pays that model's cost. PCC pays for no identification model call
-during the beta. Do not send the photo to `/api/onboard/identify-device` or substitute
-another PCC route that uses a model, including `/api/onboard/analyze`.
+In this flow, the user's agent uses its own model to identify the machine from a
+photo or nameplate; the user pays that model's cost. PCC calls no model in this flow.
+If the local setup tool `identify_machine_from_photo` is available, use it to
+validate the finding before asking the person to confirm.
 
-Hand PCC a typed finding with `vendor` (make), `model`, `firmware`, `mappedAdapterType`
-and `confidence` (a finite number from 0 to 1). If the local setup tool
-`identify_machine_from_photo` is available, pass those five fields to it; it validates
-the finding locally and makes no model or network call. The adapter must be one of
-`octoprint`, `modbus`, `opcua`, `sila`, `generic-http`, or `opentrons`; unknown adapter
-kinds and the test adapter `mock` are refused. Use `generic-http` only when the device
-has a documented HTTP API. If firmware is unreadable, check the device's status page
-or use a read-only firmware probe, then clarify anything still unknown; never invent
-a firmware version or adapter. Present the make, exact model, firmware, adapter and
-confidence to the person for confirmation before applying any configuration or
-registering the device. Identification applies nothing automatically. People without
-an agent can use manual entry on PCC's pages.
+Give the local tool a typed finding with `vendor` (make), `model`, `firmware`,
+`mappedAdapterType` and `confidence` (a finite number from 0 to 1). It makes no
+model or network call. The adapter must be one of
+`octoprint`, `modbus`, `opcua`, `sila`, or `generic-http`; unknown kinds and `mock`
+are refused. Use `generic-http` only when the device has a documented HTTP API.
+If firmware is unreadable, check the status page or a read-only probe, then leave
+it null or absent if still unknown; never invent firmware or an adapter. Present
+the make, exact model, firmware, adapter and confidence for confirmation before applying
+configuration. After confirmation, send `model`, `firmware` and `adapterType` (from
+`mappedAdapterType`) to `POST /api/setup/register-device`. Firmware is at most 64
+characters; omit it when unknown. This route takes no `vendor` or `confidence` field.
+Identification applies nothing automatically. People without an agent can use manual entry on PCC's pages.
 
 CLI alternative: install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. `pcc-node start` needs an API key: provision one first (`POST /api/auth/provision`) and pass it as `PCC_API_KEY` or `--api-key`. It auto-detects hardware, creates the node's signing key if there is none, registers the kernel and keeps it online. It takes no jobs.
 

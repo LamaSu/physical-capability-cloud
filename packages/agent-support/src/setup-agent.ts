@@ -25,11 +25,17 @@ import type { MessageBus, A2AMessage } from "@pcc/a2a";
 import { DEVICE_ADAPTER_TYPE_VALUES } from "@pcc/spec";
 import type { AdapterType } from "@pcc/spec";
 
+// Live intake adapters accepted by /api/setup/register-device. The gateway also
+// accepts ipp and mock, which are outside the intake adapter vocabulary.
+const IDENTIFY_ADAPTER_TYPES = [
+  "octoprint", "modbus", "opcua", "sila", "generic-http",
+] as const satisfies readonly (typeof DEVICE_ADAPTER_TYPE_VALUES)[number][];
+
 const IDENTIFY_FAILED =
-  "Use your own model to read the photo or nameplate and supply vendor, model, firmware, mappedAdapterType, and confidence (0 to 1). " +
+  "Use your own model to read the photo or nameplate and supply vendor, model, mappedAdapterType, and confidence (0 to 1), plus firmware when known (null or omitted otherwise). " +
   "PCC does not identify photos for this setup step.";
 const UNSUPPORTED_ADAPTER =
-  `Unsupported adapter kind. Choose a known PCC adapter: ${DEVICE_ADAPTER_TYPE_VALUES.join(", ")}. ` +
+  `Unsupported adapter kind. Choose an adapter accepted by registration: ${IDENTIFY_ADAPTER_TYPES.join(", ")}. ` +
   "The mock test adapter cannot identify a live machine.";
 
 function cleanMachineName(name: string, maxUnits: number): string {
@@ -51,7 +57,7 @@ export interface SetupAgentConfig {
 export interface SetupAgentTool {
   name: string;
   description: string;
-  parameters: Record<string, { type: string; description: string; required?: boolean }>;
+  parameters: Record<string, { type: string | string[]; description: string; required?: boolean }>;
   execute: (params: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -73,7 +79,7 @@ export type MachineIdentificationResult =
       identified: true;
       make: string;
       model: string;
-      firmware: string;
+      firmware: string | null;
       confidence: number;
       suggestedAdapterType: AdapterType;
       requiresConfirmation: true;
@@ -308,8 +314,9 @@ export class SetupAgent {
    * uses the paid route's vendor/model/mappedAdapterType/confidence names,
    * plus intake's firmware. No photo upload, model call, or state change is
    * made here; the returned suggestion still requires the person's approval.
-   * Vendor/model keep the route's 80/120 UTF-16-unit caps. Firmware uses the
-   * intake field's 200-unit cap. All three are cleaned for display.
+   * Vendor/model keep the route's 80/120 UTF-16-unit caps. Firmware uses
+   * registration's 64-unit cap and stays null when unknown. Text is cleaned
+   * for display.
    */
   async identifyMachineFromPhoto(identification: unknown): Promise<MachineIdentificationResult> {
     if (identification === null || typeof identification !== "object" || Array.isArray(identification)) {
@@ -319,19 +326,22 @@ export class SetupAgent {
     if (
       typeof c.vendor !== "string" ||
       typeof c.model !== "string" ||
-      typeof c.firmware !== "string" ||
+      (c.firmware != null && typeof c.firmware !== "string") ||
       typeof c.confidence !== "number" || !Number.isFinite(c.confidence) ||
       c.confidence < 0 || c.confidence > 1
     ) {
       return { identified: false, reason: IDENTIFY_FAILED };
     }
-    if (!DEVICE_ADAPTER_TYPE_VALUES.includes(c.mappedAdapterType as AdapterType)) {
-      return { identified: false, reason: UNSUPPORTED_ADAPTER };
+    if (!IDENTIFY_ADAPTER_TYPES.includes(c.mappedAdapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number])) {
+      const registrationReason = DEVICE_ADAPTER_TYPE_VALUES.includes(c.mappedAdapterType as (typeof DEVICE_ADAPTER_TYPE_VALUES)[number])
+        ? "PCC registration does not accept this adapter yet. "
+        : "";
+      return { identified: false, reason: registrationReason + UNSUPPORTED_ADAPTER };
     }
 
     const make = cleanMachineName(c.vendor, 80);
     const model = cleanMachineName(c.model, 120);
-    const firmware = cleanMachineName(c.firmware, 200);
+    const firmware = typeof c.firmware === "string" ? cleanMachineName(c.firmware, 64) : null;
     if (make === "" || model === "" || firmware === "") {
       return { identified: false, reason: IDENTIFY_FAILED };
     }
@@ -456,7 +466,7 @@ export class SetupAgent {
           "This tool only validates those facts locally; it makes no model or HTTP calls. " +
           "Returns make, model, firmware, confidence and suggestedAdapterType with requiresConfirmation: true. " +
           "Show the findings and uncertainty to the person and get explicit confirmation before applying configuration or registering the device. " +
-          "Unknown adapter kinds and the mock test adapter are refused. If firmware is unreadable, check the device's status screen or use a read-only probe; never invent it. " +
+          "Only adapter kinds accepted by registration are offered; unknown kinds and the mock test adapter are refused. If firmware is unreadable, check the device's status screen or use a read-only probe; leave it null or omit it when unknown, and never invent it. " +
           "People without an agent can use manual entry on PCC's pages.",
         parameters: {
           vendor: {
@@ -464,10 +474,10 @@ export class SetupAgent {
             description: "Machine make/manufacturer read by your own model (vendor in the identification candidate).",
           },
           model: { type: "string", description: "Exact machine model read from the photo or nameplate." },
-          firmware: { type: "string", description: "Observed firmware version from the label, status screen, or a read-only probe; never guess." },
+          firmware: { type: ["string", "null"], description: "Observed firmware version, at most 64 characters, from the label, status screen, or a read-only probe; null or omitted when unknown, never guessed.", required: false },
           mappedAdapterType: {
             type: "string",
-            description: `Known PCC adapter kind: ${DEVICE_ADAPTER_TYPE_VALUES.join(" | ")}. Choose from the actual remote interface; never use mock or default an unknown kind.`,
+            description: `Adapter kind accepted by registration: ${IDENTIFY_ADAPTER_TYPES.join(" | ")}. Choose from the actual remote interface; never use mock or default an unknown kind.`,
           },
           confidence: {
             type: "number",
