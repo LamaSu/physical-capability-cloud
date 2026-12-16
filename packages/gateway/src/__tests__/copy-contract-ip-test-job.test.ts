@@ -175,7 +175,7 @@ describe("copy contract: build, settlement, IP routes and test job", () => {
     );
     expect(llms).toContain("the user's agent uses its own model");
     expect(llms).toContain("the user pays that model's cost");
-    expect(llms).toContain("People without\nan agent can use manual entry on PCC's pages.");
+    expect(llms.replace(/\s+/g, " ")).toContain("People without an agent can use manual entry on PCC's pages.");
     expect(llms).not.toContain("auto-activate");
 
     const mcpReadme = readRepoFile("packages/mcp-server/README.md");

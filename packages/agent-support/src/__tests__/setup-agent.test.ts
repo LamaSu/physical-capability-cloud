@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
 import { SetupAgent } from "../setup-agent.js";
 import type { MessageBus, A2AMessage } from "@pcc/a2a";
+import { DEVICE_ADAPTER_TYPE_VALUES } from "@pcc/spec";
 
 // ── Mock MessageBus ────────────────────────────────────────────────────────
 
@@ -464,16 +466,18 @@ describe("SetupAgent", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it("requires the agent's five typed facts and describes confirmation", () => {
+    it("requires the agent's identification facts, allows unknown firmware and describes confirmation", () => {
       const tool = agent.getTools().find((t) => t.name === "identify_machine_from_photo")!;
       expect(Object.keys(tool.parameters).sort()).toEqual([
         "confidence", "firmware", "mappedAdapterType", "model", "vendor",
       ]);
-      for (const parameter of Object.values(tool.parameters)) {
-        expect(parameter.required).not.toBe(false);
+      for (const name of ["vendor", "model", "mappedAdapterType", "confidence"]) {
+        expect(tool.parameters[name].required).not.toBe(false);
       }
+      expect(tool.parameters.firmware.required).toBe(false);
+      expect(tool.parameters.firmware.type).toEqual(["string", "null"]);
       expect(tool.parameters.confidence.type).toBe("number");
-      for (const name of ["vendor", "model", "firmware", "mappedAdapterType"]) {
+      for (const name of ["vendor", "model", "mappedAdapterType"]) {
         expect(tool.parameters[name].type).toBe("string");
       }
       expect(tool.description).toMatch(/own model/i);
@@ -481,8 +485,29 @@ describe("SetupAgent", () => {
       expect(tool.description).toMatch(/manual/i);
       const definition = agent.getToolDefinitions().find((d) => d.function.name === tool.name)!;
       expect((definition.function.parameters as any).required.sort()).toEqual([
-        "confidence", "firmware", "mappedAdapterType", "model", "vendor",
+        "confidence", "mappedAdapterType", "model", "vendor",
       ]);
+    });
+
+    it("offers exactly the live intake adapters accepted by setup registration", () => {
+      const setupSource = readFileSync(new URL("../../../gateway/src/routes/setup.ts", import.meta.url), "utf8");
+      const registrationList = setupSource.match(/const VALID_ADAPTER_TYPES: AdapterType\[\] = \[([\s\S]*?)\];/)![1];
+      const registrationTypes = new Set([...registrationList.matchAll(/"([^"]+)"/g)].map((match) => match[1]));
+      const expected = new Set([...registrationTypes].filter((kind) => kind !== "mock" && DEVICE_ADAPTER_TYPE_VALUES.some((value) => value === kind)));
+      const tool = agent.getTools().find((t) => t.name === "identify_machine_from_photo")!;
+      const offered = tool.parameters.mappedAdapterType.description.match(/registration: ([^.]+)\./)![1].split(" | ");
+
+      expect(new Set(offered)).toEqual(expected);
+      const instructions = readFileSync(new URL("../../../../apps/dashboard/public/llms.txt", import.meta.url), "utf8");
+      for (const list of [
+        instructions.match(/Bound by a real adapter \(([^)]+)\)/)![1],
+        instructions.match(/The adapter must be one of\s+([\s\S]*?);/)![1],
+      ]) {
+        expect(new Set([...list.matchAll(/`([^`]+)`/g)].map((match) => match[1]))).toEqual(expected);
+      }
+      for (const parameter of ["d.adapterType", "device.adapterType", "adapterType as AdapterType"]) {
+        expect(setupSource).toContain(`VALID_ADAPTER_TYPES.includes(${parameter})`);
+      }
     });
 
     it('still throws the gateway\'s error for "run_test_job"', async () => {
@@ -639,7 +664,7 @@ describe("SetupAgent", () => {
       expect(bus.send).not.toHaveBeenCalled();
     });
 
-    it.each(["octoprint", "modbus", "opcua", "sila", "generic-http", "opentrons"])(
+    it.each(["octoprint", "modbus", "opcua", "sila", "generic-http"])(
       "accepts the known live adapter %s", async (mappedAdapterType) => {
         const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
         expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, suggestedAdapterType: mappedAdapterType });
@@ -651,12 +676,28 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, confidence });
     });
 
-    it.each(["unknown", "hamilton", "mock"])("rejects adapter %s without a fallback", async (mappedAdapterType) => {
+    it.each(["unknown", "made-up-adapter", "mock"])("rejects adapter %s without a fallback", async (mappedAdapterType) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringMatching(/Unsupported adapter kind.*octoprint.*generic-http.*mock test adapter/i),
       });
+    });
+
+    it("explains that registration does not accept opentrons yet", async () => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType: "opentrons" });
+      expect(result).toStrictEqual({
+        identified: false,
+        reason: expect.stringContaining("registration does not accept this adapter yet"),
+      });
+    });
+
+    it.each([null, undefined])("reports firmware %s as null without inventing a version", async (firmware) => {
+      const input: Record<string, unknown> = { ...MACHINE_IDENTIFICATION };
+      if (firmware === undefined) delete input.firmware;
+      else input.firmware = firmware;
+      const result = await agent.executeTool("identify_machine_from_photo", input);
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, firmware: null });
     });
 
     it.each([
@@ -670,7 +711,6 @@ describe("SetupAgent", () => {
       { label: "an empty object", input: {} },
       { label: "a missing vendor", input: { ...MACHINE_IDENTIFICATION, vendor: undefined } },
       { label: "a missing model", input: { ...MACHINE_IDENTIFICATION, model: undefined } },
-      { label: "missing firmware", input: { ...MACHINE_IDENTIFICATION, firmware: undefined } },
       { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined } },
       { label: "missing confidence", input: { ...MACHINE_IDENTIFICATION, confidence: undefined } },
       { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 } },
@@ -755,16 +795,16 @@ describe("SetupAgent", () => {
     it.each([
       { label: "a vendor of 81 units to 80", vendor: "A".repeat(81), make: "A".repeat(80) },
       { label: "a model of 121 units to 120", model: "B".repeat(121), expectedModel: "B".repeat(120) },
-      { label: "firmware of 201 units to 200", firmware: "C".repeat(201), expectedFirmware: "C".repeat(200) },
+      { label: "firmware of 65 units to 64", firmware: "C".repeat(65), expectedFirmware: "C".repeat(64) },
       { label: "a vendor of exactly 80 units, keeping it whole", vendor: "A".repeat(80), make: "A".repeat(80) },
       { label: "a model of exactly 120 units, keeping it whole", model: "B".repeat(120), expectedModel: "B".repeat(120) },
-      { label: "firmware of exactly 200 units, keeping it whole", firmware: "C".repeat(200), expectedFirmware: "C".repeat(200) },
+      { label: "firmware of exactly 64 units, keeping it whole", firmware: "C".repeat(64), expectedFirmware: "C".repeat(64) },
       { label: "a vendor whose cut falls inside a surrogate pair", vendor: "A".repeat(79) + "\u{20BB7}", make: "A".repeat(79) },
       { label: "a model whose cut falls inside a surrogate pair", model: "B".repeat(119) + "\u{20BB7}", expectedModel: "B".repeat(119) },
-      { label: "firmware whose cut falls inside a surrogate pair", firmware: "C".repeat(199) + "\u{20BB7}", expectedFirmware: "C".repeat(199) },
+      { label: "firmware whose cut falls inside a surrogate pair", firmware: "C".repeat(63) + "\u{20BB7}", expectedFirmware: "C".repeat(63) },
       { label: "a vendor before its format characters are removed", vendor: "\u200B".repeat(10) + "A".repeat(80), make: "A".repeat(70) },
       { label: "a model before its format characters are removed", model: "\u200B".repeat(10) + "B".repeat(120), expectedModel: "B".repeat(110) },
-      { label: "firmware before its format characters are removed", firmware: "\u200B".repeat(10) + "C".repeat(200), expectedFirmware: "C".repeat(190) },
+      { label: "firmware before its format characters are removed", firmware: "\u200B".repeat(10) + "C".repeat(64), expectedFirmware: "C".repeat(54) },
     ])("caps $label", async ({
       vendor = "Prusa", model = "MK4", firmware = "6.1.0",
       make = "Prusa", expectedModel = "MK4", expectedFirmware = "6.1.0",
