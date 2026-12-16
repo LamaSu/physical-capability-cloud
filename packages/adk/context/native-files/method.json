@@ -1,0 +1,11 @@
+{
+  "mode": "offline-rehearsal",
+  "steps": [
+    {
+      "operation": "inspect-layout",
+      "deck": "deck-layout.json",
+      "labware": "labware.json",
+      "part": "prism.stl"
+    }
+  ]
+}

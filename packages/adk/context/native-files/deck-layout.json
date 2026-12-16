@@ -1,0 +1,10 @@
+{
+  "placements": [
+    {
+      "slot": "west",
+      "labware": "labware.json",
+      "support": "prism.stl"
+    }
+  ],
+  "purpose": "Illustrative deck layout for an offline rehearsal"
+}

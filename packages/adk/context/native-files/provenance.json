@@ -1,0 +1,7 @@
+{
+  "purpose": "Local rehearsal evidence plan",
+  "emits": ["layout-inspection"],
+  "requires": {
+    "0": ["layout-inspection"]
+  }
+}

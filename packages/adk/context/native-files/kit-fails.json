@@ -1,0 +1,42 @@
+{
+  "schema": "pcc.capability-kit/v1",
+  "name": "Vornel rehearsal kit",
+  "version": "0.0.1",
+  "description": "Illustrative offline rehearsal kit. The capability digest is a stand-in; obtain the bound CSD digest with computeContractDigest before publishing.",
+  "parentKitDigest": null,
+  "capabilities": [
+    {
+      "csdUrl": "pcc://capabilities/liquid-handling/v1",
+      "capabilityContractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "artifacts": [
+    {
+      "role": "labware-definition",
+      "name": "labware.json",
+      "mediaType": "application/json",
+      "digest": "sha256:2452e263e5bb0b7027ccbca42bddcf026b23c171cf54625af9595ba17ae5898a"
+    },
+    {
+      "role": "deck-layout",
+      "name": "deck-layout.json",
+      "mediaType": "application/json",
+      "digest": "sha256:c65dc518c90c633f8312cf0a4941cfa7c904dc3ffcdc7bb02543ef36fd6b5dd3"
+    },
+    {
+      "role": "cad",
+      "name": "prism.stl",
+      "mediaType": "model/stl",
+      "digest": "sha256:a1782a5c444e1c5e610a73eefc97614933b737c932e824a2399500d5c882bec0"
+    },
+    {
+      "role": "method",
+      "name": "method.json",
+      "mediaType": "application/json",
+      "digest": "sha256:4d9f826ab3875467746c2b1306843bc69a5e0d7eace855717da92062a6282b6e"
+    }
+  ],
+  "economics": {
+    "spdxLicense": "Apache-2.0"
+  }
+}
