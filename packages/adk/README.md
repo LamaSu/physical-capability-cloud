@@ -49,6 +49,24 @@ const failures = JSON.parse(contextFile("runbook/index.json").text);
 const prerequisites = contextFile("runbook/00-prerequisites.md").text;
 ```
 
+## Worked adapter examples
+
+`@pcc/adk/templates` contains examples to read and adapt: `GenericHttpAdapter`, `GenericSensorAdapter`, `GenericCameraAdapter`, and their `OutstandingWork` evidence helper. The operator's agent reads these worked adapters and writes its own device integration. Nothing in the ADK generates code; these are not a generator. The operator's kernel, not PCC, runs the machine.
+
+```ts
+import {
+  GenericHttpAdapter,
+  GenericSensorAdapter,
+  GenericCameraAdapter,
+  OutstandingWork,
+  type GenericHttpAdapterConfig,
+} from "@pcc/adk/templates";
+```
+
+The HTTP example declares its accepted commands. `prepare` stages the exact input bytes after checking their SHA-256 and returns `{ jobId, inputHash, deviceJobId }`; it never moves, heats or otherwise runs the machine. Adapt `endpoints.loadProgram` to a device API that only stages input, returns its own `deviceJobId`, and accepts the example's raw bytes and job/hash headers. `start` requires that staged job's acknowledgement and sends its `deviceJobId`. The kernel records `method_loaded` from the acknowledgement; the example emits execution events bound to that device job and stops polling when it completes, fails or is cancelled.
+
+Each example uses `OutstandingWork` for `quiesceEvidence()`: it waits until loops and requests that can emit evidence have finished, so the kernel can safely move to the next job. A second call with no new work resolves immediately. Mock mode sends no requests and marks every emitted event's payload with `mock: true`; it does not prove physical execution. Tests stub `fetch` and never contact equipment. The examples depend only on `@pcc/spec` types and their relative helper; local adapter interfaces mirror the kernel contract without importing the kernel runtime. The root export list is unchanged.
+
 ## Operator session keys
 
 `createOperatorSessionKeeper` obtains a public nonce, builds a fixed EIP-4361 message for the gateway's **public origin** (including its Host port), asks your operator wallet to sign the message with EIP-191 `personal_sign`, verifies that signature, and requests a session-scoped API key. Each renewal signs in on a **fresh session** before the current key becomes unusable. The gateway, not the kit, establishes authority and grants scopes. Session keys prove the signer wallet only on a gateway version that actually proves session-key SIWE addresses; their scopes alone do not confer decision authority.
