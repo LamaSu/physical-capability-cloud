@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import { BudgetMeter } from "../budget.js";
 import type { PinnedPack } from "../pack.js";
@@ -153,14 +156,17 @@ describe("the attempt sink only claims delivery when the receiver echoes the rep
     // the same aliasing packages/gateway/vitest.config.ts uses, so feedback.ts's own
     // `@pcc/store` import resolves without a prior build) — if this ever stops resolving,
     // this test fails loudly with a module-not-found error, which IS "stop and report".
-    process.env.PCC_DB_PATH = ":memory:"; // portable: no host path (a CI runner has no /mnt/sparkbulk)
-    const { feedbackRoutes } = await import("../../../gateway/src/routes/feedback.js");
-    const { attemptSink } = await import("../main.js");
     const Fastify = (await import("fastify")).default;
     const app = Fastify({ logger: false });
-    await app.register(feedbackRoutes);
-    await app.listen({ host: "127.0.0.1", port: 0 });
+    const tmpDir = mkdtempSync(join(tmpdir(), "pcc-hosted-feedback-test-"));
+    const previousDbPath = process.env.PCC_DB_PATH;
     try {
+      // feedbackRoutes captures dirname(PCC_DB_PATH) at import time; :memory: would write in cwd.
+      process.env.PCC_DB_PATH = join(tmpDir, "pcc.sqlite");
+      const { feedbackRoutes } = await import("../../../gateway/src/routes/feedback.js");
+      const { attemptSink } = await import("../main.js");
+      await app.register(feedbackRoutes);
+      await app.listen({ host: "127.0.0.1", port: 0 });
       const port = (app.server.address() as { port: number }).port;
       // The receiver's own answer is what the sink trusts: prove the echo directly first.
       const direct = await fetch(`http://127.0.0.1:${port}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(REPORT) });
@@ -170,7 +176,13 @@ describe("the attempt sink only claims delivery when the receiver echoes the rep
       await attemptSink(`http://127.0.0.1:${port}`, (l) => lines.push(l))(REPORT);
       expect(lines.some((l) => l.includes("attempt-report-not-accepted"))).toBe(false);
     } finally {
-      await app.close();
+      try {
+        await app.close();
+      } finally {
+        if (previousDbPath === undefined) delete process.env.PCC_DB_PATH;
+        else process.env.PCC_DB_PATH = previousDbPath;
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 
