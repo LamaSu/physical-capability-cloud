@@ -4,16 +4,29 @@
  * Uses Fastify's inject() instead of spinning a real port.
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import Fastify from "fastify";
-import {
-  toolCatalogRoutes,
-  _clearCatalogForTests,
-} from "../routes/tool-catalog.js";
+import { toolCatalogRoutes } from "../routes/tool-catalog.js";
+
+let rootDir: string;
+const apps: ReturnType<typeof Fastify>[] = [];
+
+beforeEach(async () => {
+  rootDir = await mkdtemp(path.join(tmpdir(), "tool-catalog-"));
+});
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+  await rm(rootDir, { recursive: true, force: true });
+});
 
 function makeApp() {
   const app = Fastify({ logger: false });
-  void app.register(toolCatalogRoutes);
+  apps.push(app);
+  void app.register(toolCatalogRoutes, { rootDir });
   return app;
 }
 
@@ -30,8 +43,6 @@ const SAMPLE = {
 };
 
 describe("POST /api/tool-catalog/register", () => {
-  beforeEach(() => _clearCatalogForTests());
-
   it("creates a new tool entry on first registration (201)", async () => {
     const app = makeApp();
     const res = await app.inject({
@@ -81,8 +92,6 @@ describe("POST /api/tool-catalog/register", () => {
 });
 
 describe("GET /api/tool-catalog", () => {
-  beforeEach(() => _clearCatalogForTests());
-
   it("returns empty listing when nothing registered", async () => {
     const app = makeApp();
     const res = await app.inject({ method: "GET", url: "/api/tool-catalog" });
@@ -152,8 +161,6 @@ describe("GET /api/tool-catalog", () => {
 });
 
 describe("GET /api/tool-catalog/by-type/:type", () => {
-  beforeEach(() => _clearCatalogForTests());
-
   it("returns tools implementing a capability type", async () => {
     const app = makeApp();
     await app.inject({
@@ -184,8 +191,6 @@ describe("GET /api/tool-catalog/by-type/:type", () => {
 });
 
 describe("GET /api/tool-catalog/:id", () => {
-  beforeEach(() => _clearCatalogForTests());
-
   it("returns entry by id", async () => {
     const app = makeApp();
     const reg = await app.inject({
@@ -228,8 +233,6 @@ describe("GET /api/tool-catalog/:id", () => {
 });
 
 describe("POST /api/tool-catalog/bounty (type-level demand)", () => {
-  beforeEach(() => _clearCatalogForTests());
-
   it("returns the matching tools but claims no notification, persistence or funding", async () => {
     const app = makeApp();
     await app.inject({
