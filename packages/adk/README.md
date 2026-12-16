@@ -10,6 +10,7 @@ Read [where to start](context/index.md) for the intent-to-phase map and current
 blocks. It takes an operator's agent toward a machine in service and routes a
 user's agent to [requesting work](context/users.md). For device integration,
 read [adapters, evidence, testing and protocols](context/adapters.md).
+Read [binding machine-native files to a kit](context/native-files.md) for CAD, labware definitions, deck layouts and shipped passing and failing examples, available through `contextFile("context/native-files.md")`.
 
 The agent identifies a machine with its own model; PCC calls no model for it.
 Key creation is paused for now, and these guides require no human name or email

@@ -1,0 +1,9 @@
+{
+  "definition": "vornel-cup",
+  "geometry": {
+    "shape": "circular",
+    "diameterMm": 8,
+    "depthMm": 4
+  },
+  "purpose": "Illustrative labware definition for an offline rehearsal"
+}

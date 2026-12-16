@@ -5,6 +5,7 @@ agent follows the onboarding phases below; a user's agent starts with the
 [user guide](users.md). Read the [adapter guide](adapters.md) when the device needs
 an integration. These guides describe the interfaces that exist today and mark
 where progress must wait.
+For CAD, labware definitions and deck layouts, read [binding machine-native files to a kit](native-files.md); this additional guide and its examples also ship through `@pcc/adk#contextFile`.
 
 The agent identifies a machine with its own model, using the device's API,
 manual, nameplate or photo as evidence. PCC calls no model for it. Cross-check

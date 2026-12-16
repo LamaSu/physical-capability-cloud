@@ -1,0 +1,60 @@
+{
+  "schema": "pcc.capability-kit/v1",
+  "name": "Vornel rehearsal kit",
+  "version": "0.0.1",
+  "description": "Illustrative offline rehearsal kit. The capability digest is a stand-in; obtain the bound CSD digest with computeContractDigest before publishing.",
+  "parentKitDigest": null,
+  "capabilities": [
+    {
+      "csdUrl": "pcc://capabilities/liquid-handling/v1",
+      "capabilityContractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "artifacts": [
+    {
+      "role": "labware-definition",
+      "name": "labware.json",
+      "mediaType": "application/json",
+      "digest": "sha256:2452e263e5bb0b7027ccbca42bddcf026b23c171cf54625af9595ba17ae5898a"
+    },
+    {
+      "role": "deck-layout",
+      "name": "deck-layout.json",
+      "mediaType": "application/json",
+      "digest": "sha256:b29b64d96f97b8542d6635aa4ef3b2b6c95f7220efd5814d384967afd7d62ab3"
+    },
+    {
+      "role": "cad",
+      "name": "prism.stl",
+      "mediaType": "model/stl",
+      "digest": "sha256:a1782a5c444e1c5e610a73eefc97614933b737c932e824a2399500d5c882bec0"
+    },
+    {
+      "role": "method",
+      "name": "method.json",
+      "mediaType": "application/json",
+      "digest": "sha256:4d9f826ab3875467746c2b1306843bc69a5e0d7eace855717da92062a6282b6e"
+    },
+    {
+      "role": "tests",
+      "name": "tests.json",
+      "mediaType": "application/json",
+      "digest": "sha256:ee4847b551d73b5d7682e9cc935f91d84e340eed9a2be9cb997eb58185d693a5"
+    },
+    {
+      "role": "install-recipe",
+      "name": "install.md",
+      "mediaType": "text/markdown",
+      "digest": "sha256:fe92b89008debb52f6a0bb873d5dd638a7dcaeb4c77570550b19c0b128505ceb"
+    },
+    {
+      "role": "provenance-recipe",
+      "name": "provenance.json",
+      "mediaType": "application/vnd.pcc.provenance-recipe+json;v=1",
+      "digest": "sha256:d049768afad9e813b33d793a5d602e65934199124196768021664e4ed3ee0f5b"
+    }
+  ],
+  "economics": {
+    "spdxLicense": "Apache-2.0"
+  }
+}

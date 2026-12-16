@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -10,6 +10,7 @@ import { GUIDE_SOURCE, pinContext, readContextFiles, renderContext, SOURCE, TARG
 const starter = fileURLToPath(new URL("../../../../starter/", import.meta.url));
 const repository = fileURLToPath(new URL("../../../../", import.meta.url));
 const guides = fileURLToPath(new URL("../../context/", import.meta.url));
+const guideNames = ["adapters.md", "index.md", "native-files.md", "users.md"];
 const digest = (bytes: string | Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
 // Discover the source set independently of the generator, including new files.
@@ -23,8 +24,8 @@ function sourceFiles() {
   ].sort();
   return [
     ...paths.map((path) => ({ path, bytes: readFileSync(join(starter, path)) })),
-    ...readdirSync(guides)
-      .filter((path) => path.endsWith(".md"))
+    ...readdirSync(guides, { recursive: true })
+      .filter((path) => statSync(join(guides, path)).isFile())
       .map((path) => ({ path: `context/${path}`, bytes: readFileSync(join(guides, path)) })),
   ].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
@@ -241,22 +242,22 @@ describe("the pinned onboarding context", () => {
       expect(contextFile(`runbook/${entry.file}`).text.length, entry.file).toBeGreaterThan(0);
     }
     for (const path of ["AGENTS.md", "CLAUDE.md"]) expect(contextFile(path).text.length).toBeGreaterThan(0);
-    for (const path of ["context/index.md", "context/adapters.md", "context/users.md"]) {
+    for (const path of guideNames.map(name => `context/${name}`)) {
       expect(contextFile(path).text.length, path).toBeGreaterThan(0);
     }
   });
 });
 
 describe("ADK guide references", () => {
-  it("carries exactly the three guides and resolves their tools, public exports and repository paths", () => {
-    expect(readdirSync(guides).filter(path => path.endsWith(".md")).sort()).toEqual(["adapters.md", "index.md", "users.md"]);
-    for (const name of ["index.md", "adapters.md", "users.md"]) {
+  it("carries all four guides and resolves their tools, public exports and repository paths", () => {
+    expect(readdirSync(guides).filter(path => path.endsWith(".md")).sort()).toEqual(guideNames);
+    for (const name of guideNames) {
       expect(guideReferenceProblems(readFileSync(join(guides, name), "utf8"), join(guides, name)), name).toEqual([]);
     }
   });
 
   it("keeps identification, key creation and physical execution boundaries visible in every guide", () => {
-    for (const name of ["index.md", "adapters.md", "users.md"]) {
+    for (const name of guideNames) {
       const text = readFileSync(join(guides, name), "utf8");
       expect(text, name).toMatch(/\bown\s+model\b/i);
       expect(text, name).toMatch(/\bPCC\s+calls\s+no\s+model\b/i);

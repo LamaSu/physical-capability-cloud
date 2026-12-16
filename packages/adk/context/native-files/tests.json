@@ -1,0 +1,8 @@
+{
+  "mode": "offline-rehearsal",
+  "checks": [
+    "Each method reference resolves to a staged artifact",
+    "The deck placement refers to the staged labware and support",
+    "The ASCII mesh has four facets forming a closed tetrahedron"
+  ]
+}
