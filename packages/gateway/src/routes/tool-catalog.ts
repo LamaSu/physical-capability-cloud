@@ -8,34 +8,34 @@
  * an ephemeral, unresolvable reference and notified/persisted/funded = false.
  * Durable, funded demand is the kit-build job offer path (kits K2).
  *
- * Storage: in-memory Map for the initial scaffold. Production wiring will
- * replace with the same persistence layer used by /api/marketplace + /api/bounty
- * (see settlement-facade.ts + bounty-service.ts) — kept minimal here so the
- * route surface is reviewable independently.
+ * Entries live in $RAILWAY_VOLUME_MOUNT_PATH/tool-catalog, or ./data/tool-catalog
+ * locally. The folder is read once when these routes register. Each JSON file
+ * is capped at 256 KiB; package/URL/maintainer/capability-type fields at 512
+ * characters. Callers may create 20 entries per rolling 24 hours, with at most
+ * 1,000 entries total. Owner updates preserve the original id and registration
+ * time and do not consume quota. Production writes require the durable volume.
  */
 
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   ToolCatalogQuerySchema,
-  ToolCatalogRegistrationSchema,
   TypeLevelBountyRequestSchema,
   type ToolCatalogEntry,
   type ToolCatalogListing,
   type TypeLevelBountyResponse,
 } from "@pcc/spec";
+import {
+  CatalogRegistrationSchema,
+  ToolCatalogStore,
+  ToolCatalogStoreError,
+} from "../services/tool-catalog-store.js";
 
-const catalog = new Map<string, ToolCatalogEntry>();
-
-function nowISO(): string {
-  return new Date().toISOString();
-}
-
-function findByPackageName(packageName: string): ToolCatalogEntry | undefined {
-  for (const entry of catalog.values()) {
-    if (entry.packageName === packageName) return entry;
-  }
-  return undefined;
+/** Match kits.ts principalOf: use the authenticated operator, otherwise the user. */
+function principalOf(req: FastifyRequest): string | null {
+  const r = req as unknown as { operatorId?: unknown; userId?: unknown };
+  const id = r.operatorId ?? r.userId;
+  return typeof id === "string" && id.trim() !== "" ? id : null;
 }
 
 function filterEntries(
@@ -69,10 +69,23 @@ function filterEntries(
   return out;
 }
 
-export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
+export async function toolCatalogRoutes(
+  app: FastifyInstance,
+  opts: { rootDir?: string } = {},
+): Promise<void> {
+  const catalog = new ToolCatalogStore({ rootDir: opts.rootDir, log: app.log });
+  await catalog.load();
+
   // POST /api/tool-catalog/register — register a new tool or update an existing one
   app.post("/api/tool-catalog/register", async (req, reply) => {
-    const parsed = ToolCatalogRegistrationSchema.safeParse(req.body);
+    const principal = principalOf(req);
+    if (principal === null) {
+      return reply.code(401).send({
+        error: "missing_identity",
+        message: "registering a tool needs an authenticated principal",
+      });
+    }
+    const parsed = CatalogRegistrationSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({
         error: "validation_failed",
@@ -81,32 +94,15 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const reg = parsed.data;
-
-    // Idempotent upsert by packageName (preferred) or repoUrl
-    const existing = reg.packageName
-      ? findByPackageName(reg.packageName)
-      : Array.from(catalog.values()).find((e) => e.repoUrl === reg.repoUrl);
-
-    if (existing) {
-      const updated: ToolCatalogEntry = {
-        ...existing,
-        ...reg,
-        updatedAt: nowISO(),
-      };
-      catalog.set(updated.id, updated);
-      return reply.code(200).send(updated);
+    try {
+      const { entry, created } = await catalog.register(parsed.data, principal);
+      return reply.code(created ? 201 : 200).send(entry);
+    } catch (error) {
+      if (error instanceof ToolCatalogStoreError) {
+        return reply.code(error.status).send({ error: error.code, message: error.message });
+      }
+      throw error;
     }
-
-    const id = `tool_${randomUUID()}`;
-    const entry: ToolCatalogEntry = {
-      id,
-      ...reg,
-      registeredAt: nowISO(),
-      updatedAt: nowISO(),
-    };
-    catalog.set(id, entry);
-    return reply.code(201).send(entry);
   });
 
   // GET /api/tool-catalog — paginated list with filters
@@ -121,7 +117,7 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const q = parsed.data;
-    const all = Array.from(catalog.values());
+    const all = catalog.entries();
     const filtered = filterEntries(all, q);
     const slice = filtered.slice(q.offset, q.offset + q.limit);
 
@@ -138,7 +134,7 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { type: string } }>(
     "/api/tool-catalog/by-type/:type",
     async (req, reply) => {
-      const all = Array.from(catalog.values());
+      const all = catalog.entries();
       const matches = all.filter((e) =>
         e.capabilityTypes.includes(req.params.type),
       );
@@ -156,7 +152,7 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
     async (req, reply) => {
       const direct = catalog.get(req.params.id);
       if (direct) return reply.send(direct);
-      const byPkg = findByPackageName(req.params.id);
+      const byPkg = catalog.findByPackageName(req.params.id);
       if (byPkg) return reply.send(byPkg);
       return reply.code(404).send({
         error: "not_found",
@@ -182,7 +178,7 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
     }
     const b = parsed.data;
 
-    const all = Array.from(catalog.values());
+    const all = catalog.entries();
     let matches = all.filter((e) =>
       e.capabilityTypes.includes(b.capabilityType),
     );
@@ -213,9 +209,4 @@ export async function toolCatalogRoutes(app: FastifyInstance): Promise<void> {
 
     return reply.code(200).send(response);
   });
-}
-
-/** Test helper: clear the in-memory store between test cases */
-export function _clearCatalogForTests(): void {
-  catalog.clear();
 }
