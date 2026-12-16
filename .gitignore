@@ -7,6 +7,7 @@ out/
 .env.local
 *.db
 *.sqlite
+**/feedback.jsonl
 cache/
 packages/contracts/lib/
 .DS_Store
