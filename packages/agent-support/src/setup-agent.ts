@@ -22,10 +22,15 @@
  */
 
 import type { MessageBus, A2AMessage } from "@pcc/a2a";
+import { DEVICE_ADAPTER_TYPE_VALUES } from "@pcc/spec";
 import type { AdapterType } from "@pcc/spec";
 
-const SUGGESTED_ADAPTERS: readonly AdapterType[] = ["octoprint", "modbus", "opcua", "sila", "opentrons"];
-const IDENTIFY_FAILED = "Couldn't get an identification from the photo.";
+const IDENTIFY_FAILED =
+  "Use your own model to read the photo or nameplate and supply vendor, model, firmware, mappedAdapterType, and confidence (0 to 1). " +
+  "PCC does not identify photos for this setup step.";
+const UNSUPPORTED_ADAPTER =
+  `Unsupported adapter kind. Choose a known PCC adapter: ${DEVICE_ADAPTER_TYPE_VALUES.join(", ")}. ` +
+  "The mock test adapter cannot identify a live machine.";
 
 function cleanMachineName(name: string, maxUnits: number): string {
   return name.slice(0, maxUnits)
@@ -68,13 +73,14 @@ export type MachineIdentificationResult =
       identified: true;
       make: string;
       model: string;
+      firmware: string;
       confidence: number;
-      suggestedAdapterType?: AdapterType;
+      suggestedAdapterType: AdapterType;
+      requiresConfirmation: true;
     }
   | {
       identified: false;
       reason: string;
-      status?: number;
     };
 
 // ── Discovered device ───────────────────────────────────────────
@@ -126,7 +132,7 @@ export class SetupAgent {
       id: this.id,
       name: "PCC Setup Agent",
       description:
-        "Orchestrates PCC setup flows: detect config, configure adapters, register devices, validate, run test jobs. Supports conversational multi-turn setup with photo machine identification.",
+        "Orchestrates PCC setup flows: detect config, configure adapters, register devices, validate, run test jobs. Validates machine identification supplied by the user's own model for the person to confirm.",
       role: "broker" as any,
       walletAddress: "0x0000000000000000000000000000000000000000",
       capabilities: ["setup", "configuration", "device-registration", "validation", "machine-identification"],
@@ -298,83 +304,47 @@ export class SetupAgent {
   // ── Machine identification ─────────────────────────────────────
 
   /**
-   * Posts the unchanged photo once to the gateway's identification route.
-   * Copies only a usable first candidate's vendor, model and finite confidence
-   * in [0, 1], plus an allowed adapter suggestion. The vendor is cut to 80
-   * UTF-16 units and the model to 120, as the route cuts them. Each name then
-   * loses its format characters and lone surrogates, gets one space for each
-   * run of control characters or line and paragraph separators, and is
-   * trimmed; the result must be nonblank. Failures return a fixed reason and
-   * the HTTP status when a reply arrived; a 413 has its own reason.
-   * Unsuccessful replies are never read, and errors are never included.
+   * Validates facts the user's agent read using its own model. The candidate
+   * uses the paid route's vendor/model/mappedAdapterType/confidence names,
+   * plus intake's firmware. No photo upload, model call, or state change is
+   * made here; the returned suggestion still requires the person's approval.
+   * Vendor/model keep the route's 80/120 UTF-16-unit caps. Firmware uses the
+   * intake field's 200-unit cap. All three are cleaned for display.
    */
-  async identifyMachineFromPhoto(imageBase64: string): Promise<MachineIdentificationResult> {
-    let res: Response;
-    try {
-      res = await fetch(`${this.config.gatewayUrl}/api/onboard/identify-device`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ photoBase64: imageBase64 }),
-      });
-    } catch {
+  async identifyMachineFromPhoto(identification: unknown): Promise<MachineIdentificationResult> {
+    if (identification === null || typeof identification !== "object" || Array.isArray(identification)) {
       return { identified: false, reason: IDENTIFY_FAILED };
     }
-
-    if (!res.ok) {
-      if (res.status === 413) {
-        return {
-          identified: false,
-          reason: "The gateway refused the photo as too large. Try a smaller photo.",
-          status: 413,
-        };
-      }
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
-    }
-
-    let body: unknown;
-    try {
-      body = await res.json();
-    } catch {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
-    }
-
-    if (body === null || typeof body !== "object" || Array.isArray(body)) {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
-    }
-    const candidates = (body as Record<string, unknown>).candidates;
-    if (!Array.isArray(candidates) || candidates.length === 0) {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
-    }
-    const first: unknown = candidates[0];
-    if (first === null || typeof first !== "object" || Array.isArray(first)) {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
-    }
-    const c = first as Record<string, unknown>;
+    const c = identification as Record<string, unknown>;
     if (
       typeof c.vendor !== "string" ||
       typeof c.model !== "string" ||
+      typeof c.firmware !== "string" ||
       typeof c.confidence !== "number" || !Number.isFinite(c.confidence) ||
       c.confidence < 0 || c.confidence > 1
     ) {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
+      return { identified: false, reason: IDENTIFY_FAILED };
+    }
+    if (!DEVICE_ADAPTER_TYPE_VALUES.includes(c.mappedAdapterType as AdapterType)) {
+      return { identified: false, reason: UNSUPPORTED_ADAPTER };
     }
 
     const make = cleanMachineName(c.vendor, 80);
     const model = cleanMachineName(c.model, 120);
-    if (make === "" || model === "") {
-      return { identified: false, reason: IDENTIFY_FAILED, status: res.status };
+    const firmware = cleanMachineName(c.firmware, 200);
+    if (make === "" || model === "" || firmware === "") {
+      return { identified: false, reason: IDENTIFY_FAILED };
     }
 
-    const result: MachineIdentificationResult = {
+    return {
       identified: true,
       make,
       model,
+      firmware,
       confidence: c.confidence,
+      suggestedAdapterType: c.mappedAdapterType as AdapterType,
+      requiresConfirmation: true,
     };
-    if (SUGGESTED_ADAPTERS.includes(c.mappedAdapterType as AdapterType)) {
-      result.suggestedAdapterType = c.mappedAdapterType as AdapterType;
-    }
-    return result;
   }
 
   // ── Network scanning ───────────────────────────────────────────
@@ -482,18 +452,29 @@ export class SetupAgent {
       {
         name: "identify_machine_from_photo",
         description:
-          "Sends a photo of a machine to the gateway's identification route. " +
-          "If the gateway identifies it, returns identified: true with make, model and confidence, " +
-          "plus suggestedAdapterType (octoprint, modbus, opcua, sila or opentrons) when the machine maps to one of those. " +
-          "The suggestion is for the operator to confirm. " +
-          "Otherwise returns identified: false with a reason, plus the HTTP status when the gateway replied.",
+          "Use your own model, at the user's cost, to read the machine photo or nameplate, then submit the typed facts here. " +
+          "This tool only validates those facts locally; it makes no model or HTTP calls. " +
+          "Returns make, model, firmware, confidence and suggestedAdapterType with requiresConfirmation: true. " +
+          "Show the findings and uncertainty to the person and get explicit confirmation before applying configuration or registering the device. " +
+          "Unknown adapter kinds and the mock test adapter are refused. If firmware is unreadable, check the device's status screen or use a read-only probe; never invent it. " +
+          "People without an agent can use manual entry on PCC's pages.",
         parameters: {
-          imageBase64: {
+          vendor: {
             type: "string",
-            description: "The photo, base64-encoded. Send it as a data URI (data:image/png;base64,...) so the gateway can tell its image type; without the prefix the gateway treats it as JPEG.",
+            description: "Machine make/manufacturer read by your own model (vendor in the identification candidate).",
+          },
+          model: { type: "string", description: "Exact machine model read from the photo or nameplate." },
+          firmware: { type: "string", description: "Observed firmware version from the label, status screen, or a read-only probe; never guess." },
+          mappedAdapterType: {
+            type: "string",
+            description: `Known PCC adapter kind: ${DEVICE_ADAPTER_TYPE_VALUES.join(" | ")}. Choose from the actual remote interface; never use mock or default an unknown kind.`,
+          },
+          confidence: {
+            type: "number",
+            description: "Your own model's confidence in the identification, a finite number from 0 to 1 inclusive.",
           },
         },
-        execute: async (params) => this.identifyMachineFromPhoto(String(params.imageBase64 ?? "")),
+        execute: async (params) => this.identifyMachineFromPhoto(params),
       },
 
       {

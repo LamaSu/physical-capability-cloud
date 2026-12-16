@@ -58,6 +58,24 @@ const GENERATE_CONFIG_PAYLOAD = {
   configJson: "{}",
 };
 
+const MACHINE_IDENTIFICATION = {
+  vendor: "Prusa",
+  model: "MK4",
+  firmware: "6.1.0",
+  mappedAdapterType: "octoprint",
+  confidence: 0.92,
+};
+
+const IDENTIFIED_MACHINE = {
+  identified: true,
+  make: "Prusa",
+  model: "MK4",
+  firmware: "6.1.0",
+  confidence: 0.92,
+  suggestedAdapterType: "octoprint",
+  requiresConfirmation: true,
+};
+
 function makeFetchMock(overrides?: Record<string, unknown>) {
   return vi.fn((url: string | URL) => {
     const urlStr = String(url);
@@ -115,23 +133,6 @@ function makeFetchMock(overrides?: Record<string, unknown>) {
         ok: true,
         status: 200,
         json: () => Promise.resolve({ registered: true, device: { id: "dev_001" } }),
-      });
-    }
-    if (urlStr.includes("/api/onboard/identify-device")) {
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve(overrides && "identifyDevice" in overrides ? overrides.identifyDevice : {
-          candidates: [{
-            vendor: "Prusa",
-            model: "MK4",
-            confidence: 0.92,
-            mappedAdapterType: "octoprint",
-            reasoning: "The label identifies a Prusa MK4 printer.",
-            apiDocsUrl: "https://example.com/docs",
-          }],
-          clarifyingQuestions: [],
-        }),
       });
     }
     if (urlStr.includes("/api/setup/scan-network")) {
@@ -449,34 +450,39 @@ describe("SetupAgent", () => {
       expect(String(fetchMock.mock.calls[0][0])).toContain("/api/setup/register-device");
     });
 
-    it('executes "identify_machine_from_photo" with the photo unchanged', async () => {
+    it("executes identify_machine_from_photo locally with the agent's structured answer", async () => {
+      const result = await agent.executeTool("identify_machine_from_photo", MACHINE_IDENTIFICATION);
+      expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects the old "identify_machine_from_photo" photo parameter locally', async () => {
       const result = await agent.executeTool("identify_machine_from_photo", {
         imageBase64: "data:image/png;base64,iVBORw0KGgo=",
       });
-      expect(fetchMock).toHaveBeenCalledOnce();
-      const [url, options] = vi.mocked(fetch).mock.calls[0];
-      expect(url).toBe("http://localhost:3200/api/onboard/identify-device");
-      expect(options?.method).toBe("POST");
-      expect(JSON.parse(options!.body as string)).toStrictEqual({
-        photoBase64: "data:image/png;base64,iVBORw0KGgo=",
-      });
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+      expect(result).toStrictEqual({ identified: false, reason: expect.stringContaining("own model") });
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it('describes "identify_machine_from_photo" and its photo parameter exactly', () => {
+    it("requires the agent's five typed facts and describes confirmation", () => {
       const tool = agent.getTools().find((t) => t.name === "identify_machine_from_photo")!;
-      expect(tool.description).toStrictEqual(
-        "Sends a photo of a machine to the gateway's identification route. If the gateway identifies it, returns identified: true with make, model and confidence, plus suggestedAdapterType (octoprint, modbus, opcua, sila or opentrons) when the machine maps to one of those. The suggestion is for the operator to confirm. Otherwise returns identified: false with a reason, plus the HTTP status when the gateway replied.",
-      );
-      expect(tool.parameters.imageBase64.description).toStrictEqual(
-        "The photo, base64-encoded. Send it as a data URI (data:image/png;base64,...) so the gateway can tell its image type; without the prefix the gateway treats it as JPEG.",
-      );
+      expect(Object.keys(tool.parameters).sort()).toEqual([
+        "confidence", "firmware", "mappedAdapterType", "model", "vendor",
+      ]);
+      for (const parameter of Object.values(tool.parameters)) {
+        expect(parameter.required).not.toBe(false);
+      }
+      expect(tool.parameters.confidence.type).toBe("number");
+      for (const name of ["vendor", "model", "firmware", "mappedAdapterType"]) {
+        expect(tool.parameters[name].type).toBe("string");
+      }
+      expect(tool.description).toMatch(/own model/i);
+      expect(tool.description).toMatch(/confirm/i);
+      expect(tool.description).toMatch(/manual/i);
+      const definition = agent.getToolDefinitions().find((d) => d.function.name === tool.name)!;
+      expect((definition.function.parameters as any).required.sort()).toEqual([
+        "confidence", "firmware", "mappedAdapterType", "model", "vendor",
+      ]);
     });
 
     it('still throws the gateway\'s error for "run_test_job"', async () => {
@@ -607,210 +613,89 @@ describe("SetupAgent", () => {
   // ── identifyMachineFromPhoto ────────────────────────────────────
 
   describe("identifyMachineFromPhoto()", () => {
-    it("posts the photo to the identification route and passes make, model and confidence", async () => {
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(fetchMock).toHaveBeenCalledOnce();
-      const [url, options] = vi.mocked(fetch).mock.calls[0];
-      expect(url).toBe("http://localhost:3200/api/onboard/identify-device");
-      expect(options?.method).toBe("POST");
-      expect(options?.headers).toStrictEqual({ "Content-Type": "application/json" });
-      expect(JSON.parse(options!.body as string)).toStrictEqual({ photoBase64: "/9j/4AAQ==" });
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+    afterEach(() => {
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it.each(["octoprint", "modbus", "opcua", "sila", "opentrons"])("suggests %s", async (mappedAdapterType) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor: "Prusa", model: "MK4", confidence: 0.92, mappedAdapterType }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: mappedAdapterType,
+    it("accepts only the agent's typed facts and requires the person to confirm", async () => {
+      const state = {
+        phase: "identify" as const,
+        detectedMachine: { make: "Existing", model: "Machine", type: "machine" },
+        connectionConfig: { adapterType: "modbus", url: "http://existing" },
+        kernelConfig: { kernelId: "existing", devices: [] },
+        registered: false,
+        tested: false,
+      };
+      agent.updateConversationState("conv_identify", state);
+      const result = await agent.identifyMachineFromPhoto({
+        ...MACHINE_IDENTIFICATION,
+        reasoning: "The nameplate identifies a Prusa MK4.",
+        apiDocsUrl: "https://example.com/docs",
+        raw: "MODEL TEXT",
       });
+      expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+      expect(agent.getConversationState("conv_identify")).toStrictEqual(state);
+      expect(agent.getConversationState("conv_new_identify")).toStrictEqual({ phase: "greeting" });
+      expect(bus.send).not.toHaveBeenCalled();
     });
 
-    it.each([0, 1])("passes a confidence of %s at the end of the range", async (confidence) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor: "Prusa", model: "MK4", confidence, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence,
-        suggestedAdapterType: "octoprint",
-      });
+    it.each(["octoprint", "modbus", "opcua", "sila", "generic-http", "opentrons"])(
+      "accepts the known live adapter %s", async (mappedAdapterType) => {
+        const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
+        expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, suggestedAdapterType: mappedAdapterType });
+      },
+    );
+
+    it.each([0, 1])("accepts confidence %s at the end of the range", async (confidence) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, confidence });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, confidence });
     });
 
-    it.each(["generic-http", "hamilton", "mock"])("suggests nothing for %s", async (mappedAdapterType) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor: "Prusa", model: "MK4", confidence: 0.92, mappedAdapterType }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-      });
-    });
-
-    it("passes none of the reply's other fields", async () => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{
-            vendor: "Prusa",
-            model: "MK4",
-            confidence: 0.92,
-            mappedAdapterType: "octoprint",
-            type: "FDM 3D Printer",
-            reasoning: "The orange extruder cover and frame label identify this as a Prusa MK4.",
-            apiDocsUrl: "https://example.com/docs",
-          }],
-          clarifyingQuestions: ["Which model?"],
-          askForPhoto: true,
-          raw: "MODEL TEXT",
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
-    });
-
-    it("returns the failure result without a status when fetch rejects", async () => {
-      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED 127.0.0.1:3200")));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(fetch).toHaveBeenCalledOnce();
+    it.each(["unknown", "hamilton", "mock"])("rejects adapter %s without a fallback", async (mappedAdapterType) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
       expect(result).toStrictEqual({
         identified: false,
-        reason: "Couldn't get an identification from the photo.",
-      });
-    });
-
-    it.each([400, 429, 502, 503])("returns the failure result with status %i and reads no body", async (status) => {
-      const body = { error: "Model returned unparseable output", raw: "MODEL TEXT" };
-      const json = vi.fn().mockResolvedValue(body);
-      const text = vi.fn().mockResolvedValue(JSON.stringify(body));
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status, json, text }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(fetch).toHaveBeenCalledOnce();
-      expect(result).toStrictEqual({
-        identified: false,
-        reason: "Couldn't get an identification from the photo.",
-        status,
-      });
-      expect(json).not.toHaveBeenCalled();
-      expect(text).not.toHaveBeenCalled();
-    });
-
-    it("returns the failure result with status 200 when the reply has no candidates", async () => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: { candidates: [], clarifyingQuestions: ["Which model?"] },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: false,
-        reason: "Couldn't get an identification from the photo.",
-        status: 200,
+        reason: expect.stringMatching(/Unsupported adapter kind.*octoprint.*generic-http.*mock test adapter/i),
       });
     });
 
     it.each([
-      { label: "a body that is null", body: null },
-      { label: "a body without candidates", body: { clarifyingQuestions: ["Which model?"] } },
-      { label: "a first candidate that is not an object", body: { candidates: ["Prusa MK4"] } },
-      {
-        label: "a first candidate without a vendor",
-        body: { candidates: [{ model: "MK4", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a blank vendor",
-        body: { candidates: [{ vendor: "  ", model: "MK4", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a first candidate without a model",
-        body: { candidates: [{ vendor: "Prusa", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "an empty model",
-        body: { candidates: [{ vendor: "Prusa", model: "", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a blank model",
-        body: { candidates: [{ vendor: "Prusa", model: "  ", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a first candidate without a confidence",
-        body: { candidates: [{ vendor: "Prusa", model: "MK4", mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a confidence above 1",
-        body: { candidates: [{ vendor: "Prusa", model: "MK4", confidence: 1.5, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "an unusable first candidate before a usable one",
-        body: {
-          candidates: [
-            { model: "MK4", confidence: 0.9, mappedAdapterType: "octoprint" },
-            { vendor: "Prusa", model: "MK4", confidence: 0.9, mappedAdapterType: "octoprint" },
-          ],
-        },
-      },
-      {
-        label: "a vendor of only a line feed, a zero-width space and a tab",
-        body: { candidates: [{ vendor: "\n\u200B\t", model: "MK4", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a model of only a line separator, a soft hyphen and a carriage return",
-        body: { candidates: [{ vendor: "Prusa", model: "\u2028\u00AD\r", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-      {
-        label: "a model of only a lone surrogate",
-        body: { candidates: [{ vendor: "Prusa", model: "\uD800", confidence: 0.9, mappedAdapterType: "octoprint" }] },
-      },
-    ])("returns the failure result for $label", async ({ body }) => {
-      vi.stubGlobal("fetch", makeFetchMock({ identifyDevice: body }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
+      { label: "null", input: null },
+      { label: "undefined", input: undefined },
+      { label: "an array", input: [MACHINE_IDENTIFICATION] },
+      { label: "a raw base64 photo", input: "/9j/4AAQ==" },
+      { label: "a photo data URI", input: "data:image/png;base64,iVBORw0KGgo=" },
+      { label: "the old photo object", input: { imageBase64: "/9j/4AAQ==" } },
+      { label: "the old route response", input: { candidates: [MACHINE_IDENTIFICATION] } },
+      { label: "an empty object", input: {} },
+      { label: "a missing vendor", input: { ...MACHINE_IDENTIFICATION, vendor: undefined } },
+      { label: "a missing model", input: { ...MACHINE_IDENTIFICATION, model: undefined } },
+      { label: "missing firmware", input: { ...MACHINE_IDENTIFICATION, firmware: undefined } },
+      { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined } },
+      { label: "missing confidence", input: { ...MACHINE_IDENTIFICATION, confidence: undefined } },
+      { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 } },
+      { label: "an object model", input: { ...MACHINE_IDENTIFICATION, model: {} } },
+      { label: "numeric firmware", input: { ...MACHINE_IDENTIFICATION, firmware: 6.1 } },
+      { label: "an array adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: ["octoprint"] } },
+      { label: "a string confidence", input: { ...MACHINE_IDENTIFICATION, confidence: "0.92" } },
+      { label: "an empty vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "" } },
+      { label: "a blank vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "  " } },
+      { label: "a blank model", input: { ...MACHINE_IDENTIFICATION, model: "  " } },
+      { label: "blank firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "  " } },
+      { label: "a control-only vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "\n\u200B\t" } },
+      { label: "a control-only model", input: { ...MACHINE_IDENTIFICATION, model: "\u2028\u00AD\r" } },
+      { label: "a lone-surrogate model", input: { ...MACHINE_IDENTIFICATION, model: "\uD800" } },
+      { label: "control-only firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "\n\u200B\t" } },
+      { label: "negative confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -0.1 } },
+      { label: "confidence above 1", input: { ...MACHINE_IDENTIFICATION, confidence: 1.5 } },
+      { label: "NaN confidence", input: { ...MACHINE_IDENTIFICATION, confidence: NaN } },
+      { label: "infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: Infinity } },
+      { label: "negative infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -Infinity } },
+    ])("rejects $label locally with guidance and no HTTP status", async ({ input }) => {
+      const result = await agent.identifyMachineFromPhoto(input);
       expect(result).toStrictEqual({
         identified: false,
-        reason: "Couldn't get an identification from the photo.",
-        status: 200,
-      });
-    });
-
-    it("returns the failure result with status 200 when the body is not JSON", async () => {
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: vi.fn().mockRejectedValue(new SyntaxError("Unexpected token in JSON")),
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(fetch).toHaveBeenCalledOnce();
-      expect(result).toStrictEqual({
-        identified: false,
-        reason: "Couldn't get an identification from the photo.",
-        status: 200,
+        reason: expect.stringMatching(/own model|Unsupported adapter kind/),
       });
     });
 
@@ -819,49 +704,27 @@ describe("SetupAgent", () => {
       { label: "a trailing carriage return and line feed", vendor: "Prusa\r\n", make: "Prusa" },
       { label: "a format character, a line feed and an escape at the ends", vendor: "\u200B\nPrusa\u001B", make: "Prusa" },
     ])("cleans a vendor with $label", async ({ vendor, make }) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor, model: "MK4", confidence: 0.92, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make,
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make });
     });
 
     it.each([
-      { label: "a carriage return and line feed", model: "MK\r\n4", expectedModel: "MK 4" },
-      { label: "a tab", model: "MK\t4", expectedModel: "MK 4" },
-      { label: "a NUL", model: "MK\u00004", expectedModel: "MK 4" },
-      { label: "an escape", model: "MK\u001B4", expectedModel: "MK 4" },
-      { label: "a delete", model: "MK\u007F4", expectedModel: "MK 4" },
-      { label: "a next line", model: "MK\u00854", expectedModel: "MK 4" },
-      { label: "a C1 control", model: "MK\u009B4", expectedModel: "MK 4" },
-      { label: "a line separator", model: "MK\u20284", expectedModel: "MK 4" },
-      { label: "a paragraph separator", model: "MK\u20294", expectedModel: "MK 4" },
-      { label: "a mixed run", model: "MK\r\n\u2028\t\u001B4", expectedModel: "MK 4" },
-      { label: "a run with a format character inside", model: "MK\n\u200B\n4", expectedModel: "MK 4" },
-      { label: "a leading tab and a trailing line feed", model: "\tMK4\n", expectedModel: "MK4" },
-      { label: "two runs", model: "MK\n4\tS", expectedModel: "MK 4 S" },
-    ])("cleans a model with $label", async ({ model, expectedModel }) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor: "Prusa", model, confidence: 0.92, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: expectedModel,
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+      { label: "a carriage return and line feed", value: "MK\r\n4", expected: "MK 4" },
+      { label: "a tab", value: "MK\t4", expected: "MK 4" },
+      { label: "a NUL", value: "MK\u00004", expected: "MK 4" },
+      { label: "an escape", value: "MK\u001B4", expected: "MK 4" },
+      { label: "a delete", value: "MK\u007F4", expected: "MK 4" },
+      { label: "a next line", value: "MK\u00854", expected: "MK 4" },
+      { label: "a C1 control", value: "MK\u009B4", expected: "MK 4" },
+      { label: "a line separator", value: "MK\u20284", expected: "MK 4" },
+      { label: "a paragraph separator", value: "MK\u20294", expected: "MK 4" },
+      { label: "a mixed run", value: "MK\r\n\u2028\t\u001B4", expected: "MK 4" },
+      { label: "a run with a format character inside", value: "MK\n\u200B\n4", expected: "MK 4" },
+      { label: "a leading tab and a trailing line feed", value: "\tMK4\n", expected: "MK4" },
+      { label: "two runs", value: "MK\n4\tS", expected: "MK 4 S" },
+    ])("cleans model and firmware with $label", async ({ value, expected }) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, model: value, firmware: value });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, model: expected, firmware: expected });
     });
 
     it.each([
@@ -872,20 +735,9 @@ describe("SetupAgent", () => {
       { label: "a soft hyphen", vendor: "Pru\u00ADsa" },
       { label: "a lone high surrogate", vendor: "Prusa\uD83D" },
       { label: "a lone low surrogate", vendor: "Pru\uDE00sa" },
-    ])("removes $label from the vendor", async ({ vendor }) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor, model: "MK4", confidence: 0.92, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: "Prusa",
-        model: "MK4",
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+    ])("removes $label from all text facts", async ({ vendor }) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model: vendor, firmware: vendor });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make: "Prusa", model: "Prusa", firmware: "Prusa" });
     });
 
     it.each([
@@ -896,80 +748,29 @@ describe("SetupAgent", () => {
       { label: "a run of ordinary spaces", vendor: "Prusa  Research", model: "MK4" },
       { label: "a private-use character", vendor: "Prusa\uE000", model: "MK4" },
     ])("keeps $label unchanged", async ({ vendor, model }) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor, model, confidence: 0.92, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make: vendor,
-        model,
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model, firmware: model });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make: vendor, model, firmware: model });
     });
 
     it.each([
       { label: "a vendor of 81 units to 80", vendor: "A".repeat(81), make: "A".repeat(80) },
       { label: "a model of 121 units to 120", model: "B".repeat(121), expectedModel: "B".repeat(120) },
+      { label: "firmware of 201 units to 200", firmware: "C".repeat(201), expectedFirmware: "C".repeat(200) },
       { label: "a vendor of exactly 80 units, keeping it whole", vendor: "A".repeat(80), make: "A".repeat(80) },
       { label: "a model of exactly 120 units, keeping it whole", model: "B".repeat(120), expectedModel: "B".repeat(120) },
+      { label: "firmware of exactly 200 units, keeping it whole", firmware: "C".repeat(200), expectedFirmware: "C".repeat(200) },
       { label: "a vendor whose cut falls inside a surrogate pair", vendor: "A".repeat(79) + "\u{20BB7}", make: "A".repeat(79) },
       { label: "a model whose cut falls inside a surrogate pair", model: "B".repeat(119) + "\u{20BB7}", expectedModel: "B".repeat(119) },
+      { label: "firmware whose cut falls inside a surrogate pair", firmware: "C".repeat(199) + "\u{20BB7}", expectedFirmware: "C".repeat(199) },
       { label: "a vendor before its format characters are removed", vendor: "\u200B".repeat(10) + "A".repeat(80), make: "A".repeat(70) },
       { label: "a model before its format characters are removed", model: "\u200B".repeat(10) + "B".repeat(120), expectedModel: "B".repeat(110) },
-    ])("caps $label", async ({ vendor = "Prusa", model = "MK4", make = "Prusa", expectedModel = "MK4" }) => {
-      vi.stubGlobal("fetch", makeFetchMock({
-        identifyDevice: {
-          candidates: [{ vendor, model, confidence: 0.92, mappedAdapterType: "octoprint" }],
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(result).toStrictEqual({
-        identified: true,
-        make,
-        model: expectedModel,
-        confidence: 0.92,
-        suggestedAdapterType: "octoprint",
-      });
-    });
-
-    it("returns the photo-size reason with status 413 and reads no body", async () => {
-      const body = { error: "Model returned unparseable output", raw: "MODEL TEXT" };
-      const json = vi.fn().mockResolvedValue(body);
-      const text = vi.fn().mockResolvedValue(JSON.stringify(body));
-      const arrayBuffer = vi.fn().mockResolvedValue(new ArrayBuffer(0));
-      const blob = vi.fn().mockResolvedValue(new Blob());
-      const formData = vi.fn().mockResolvedValue(new FormData());
-      const bodyRead = vi.fn();
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-        ok: false,
-        status: 413,
-        json,
-        text,
-        arrayBuffer,
-        blob,
-        formData,
-        get body() {
-          bodyRead();
-          return null;
-        },
-      }));
-      const result = await agent.identifyMachineFromPhoto("/9j/4AAQ==");
-      expect(fetch).toHaveBeenCalledOnce();
-      expect(result).toStrictEqual({
-        identified: false,
-        reason: "The gateway refused the photo as too large. Try a smaller photo.",
-        status: 413,
-      });
-      expect(json).not.toHaveBeenCalled();
-      expect(text).not.toHaveBeenCalled();
-      expect(arrayBuffer).not.toHaveBeenCalled();
-      expect(blob).not.toHaveBeenCalled();
-      expect(formData).not.toHaveBeenCalled();
-      expect(bodyRead).not.toHaveBeenCalled();
+      { label: "firmware before its format characters are removed", firmware: "\u200B".repeat(10) + "C".repeat(200), expectedFirmware: "C".repeat(190) },
+    ])("caps $label", async ({
+      vendor = "Prusa", model = "MK4", firmware = "6.1.0",
+      make = "Prusa", expectedModel = "MK4", expectedFirmware = "6.1.0",
+    }) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model, firmware });
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make, model: expectedModel, firmware: expectedFirmware });
     });
   });
 
