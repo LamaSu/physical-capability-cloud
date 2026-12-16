@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import * as adk from "../index.js";
-import { AGENT_PACKAGE_PIN, AGENT_TOOLS, checkAgentPackage, resolveToolRequest } from "../agent-package.js";
+import { AGENT_PACKAGE_DOCS, AGENT_PACKAGE_PIN, AGENT_TOOLS, checkAgentPackage, resolveToolRequest } from "../agent-package.js";
 // The generator is plain ESM; vitest imports it directly.
 import { renderPin } from "../../scripts/generate-agent-pin.mjs";
 
@@ -18,10 +18,11 @@ function errorCode(fn: () => unknown): string | undefined {
 
 /** Bytes of a minimal agent package with these tools. */
 function pkgBytes(tools: unknown[]): Buffer {
-  return Buffer.from(JSON.stringify({ schema: "pcc-agent-package/2.0", version: "9.9.9", tools }));
+  return Buffer.from(JSON.stringify({ schema: "pcc-agent-package/2.0", version: "9.9.9", system_prompt: "Fixture instructions", tools }));
 }
 const tool = (name: string, method: string, path: string, required: unknown = []) => ({
   name,
+  description: `Documentation for ${name}`,
   endpoint: { method, path },
   input_schema: { type: "object", required },
 });
@@ -42,6 +43,28 @@ describe("verdict 101 F1: the pin and the routing table cannot be changed at run
       expect(Object.isFrozen(endpoint), name).toBe(true);
       expect(Object.isFrozen(endpoint.required), name).toBe(true);
     }
+  });
+
+  it("deeply freezes all package instructions, descriptions and nested schema data", () => {
+    const assertFrozen = (value: unknown, location: string): void => {
+      if (value === null || typeof value !== "object") return;
+      expect(Object.isFrozen(value), location).toBe(true);
+      for (const [key, child] of Object.entries(value)) assertFrozen(child, `${location}.${key}`);
+    };
+    assertFrozen(AGENT_PACKAGE_DOCS, "AGENT_PACKAGE_DOCS");
+    const schema = AGENT_PACKAGE_DOCS.tools.pcc_report_attempt.input_schema;
+    for (const mutate of [
+      () => { (AGENT_PACKAGE_DOCS as any).instructions = "Changed instructions"; },
+      () => { (AGENT_PACKAGE_DOCS.tools as any).added_tool = {}; },
+      () => { (AGENT_PACKAGE_DOCS.tools.pcc_report_attempt as any).description = "Changed description"; },
+      () => { (schema.properties.seq as any).maximum = 1; },
+      () => { (schema.properties.phase.anyOf[0].enum as any).push("changed"); },
+      () => { (schema.properties.phases.items.required as any).reverse(); },
+    ]) expect(mutate).toThrow(TypeError);
+    expect(resolveToolRequest("get_kernel", { kernelId: "k" }, { baseUrl: GW })).toEqual({
+      method: "GET",
+      url: `${GW}/api/kernels/k`,
+    });
   });
 
   it("refuses the reviewer's rewrites and keeps resolving the pinned route", async () => {
@@ -83,7 +106,11 @@ describe("verdict 101 F1: the pin and the routing table cannot be changed at run
     };
     const pin: Record<string, any> = { schema: null, version: "test", toolCount: 1, sha256: `sha256:${"0".repeat(64)}` };
     vi.resetModules();
-    vi.doMock("../generated/agent-pin.js", () => ({ AGENT_TOOLS: tools, AGENT_PACKAGE_PIN: pin }));
+    vi.doMock("../generated/agent-pin.js", () => ({
+      AGENT_PACKAGE_DOCS: { instructions: "Fixture instructions", tools: {} },
+      AGENT_TOOLS: tools,
+      AGENT_PACKAGE_PIN: pin,
+    }));
     try {
       const fresh = await import("../agent-package.js");
       tools.get_kernel.method = "POST";
@@ -117,6 +144,7 @@ describe("verdict 101 F2/F3: the kit exports no key-sending client and no kernel
   it("exports exactly the reviewed surface, so a new export is a reviewed change", () => {
     expect(Object.keys(adk).sort()).toEqual([
       "ADK_CONTEXT",
+      "AGENT_PACKAGE_DOCS",
       "AGENT_PACKAGE_PIN",
       "AGENT_TOOLS",
       "AdkToolError",
@@ -239,6 +267,19 @@ describe("verdict 101 F5: endpoint semantics are validated when generating and w
     expect(renderError([ok, tool("make_ui", "POST", "http://localhost:3200/api/generate")])).toBeUndefined();
   });
 
+  it("refuses missing or malformed instructions, descriptions and input schemas", () => {
+    for (const system_prompt of [undefined, null, 42, {}]) {
+      expect(() => renderPin(Buffer.from(JSON.stringify({ version: "fixture", system_prompt, tools: [ok] }))))
+        .toThrow(/instructions.*system_prompt/);
+    }
+    for (const description of [undefined, null, 42, {}]) {
+      expect(renderError([{ ...ok, description }])).toMatch(/description/);
+    }
+    for (const input_schema of [undefined, null, [], false, "object"]) {
+      expect(renderError([{ ...ok, input_schema }])).toMatch(/input_schema/);
+    }
+  });
+
   it("refuses reserved, malformed and duplicate tool names", () => {
     for (const name of ["__proto__", "constructor", "prototype", "Has-Dash", "", "1st"]) {
       expect(renderError([tool(name, "GET", "/api/x")]), name).toMatch(/tool name/);
@@ -267,6 +308,7 @@ describe("verdict 101 F5: endpoint semantics are validated when generating and w
     NOT_PATHS.forEach((path, i) => (tools[`not_${i}`] = { method: "GET", path, required: [] }));
     vi.resetModules();
     vi.doMock("../generated/agent-pin.js", () => ({
+      AGENT_PACKAGE_DOCS: { instructions: "Fixture instructions", tools: {} },
       AGENT_TOOLS: tools,
       AGENT_PACKAGE_PIN: { schema: null, version: "t", toolCount: 0, sha256: `sha256:${"0".repeat(64)}` },
     }));

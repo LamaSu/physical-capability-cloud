@@ -17,8 +17,9 @@ The surface is an explicit list. A test pins it, so any new export is a reviewed
 - **The pinned agent package.** The ADK carries no hand-written tool JSON (#2392):
   - `AGENT_PACKAGE_PIN`: `{ schema, version, toolCount, sha256 }` of the exact `agent-package.json` bytes the dashboard serves.
   - `AGENT_TOOLS`: each tool's `{ method, path, required }`, generated.
+  - `AGENT_PACKAGE_DOCS`: `{ instructions, tools }`, generated in the same run. `instructions` is the served package's `system_prompt`; each tool name maps to its complete `{ description, input_schema }`. Schemas preserve nested data, optional keywords and array order.
 
-    Both are deeply frozen. `resolveToolRequest` and `checkAgentPackage` never read them after load; they use private copies.
+    All three are deeply frozen. `resolveToolRequest` and `checkAgentPackage` use private copies of the pin and routing table taken at load.
   - `resolveToolRequest(name, input, { baseUrl })`: a tool call becomes `{ method, url, body? }` against the configured gateway. It is pure: no network and **no credentials**, so the caller decides where a key may go. It refuses:
     - tools whose endpoint is not a gateway path (the `http://localhost:3200/...` class), or not a well-formed one (an unknown method, a query, fragment, backslash, percent-escape or dot segment in the path, a malformed placeholder);
     - input that is not plain JSON data: accessors, class instances, `toJSON`, symbols, holes, cycles, non-finite numbers;
@@ -48,6 +49,18 @@ const runbook = JSON.parse(contextFile("runbook/runbook.json").text);
 const failures = JSON.parse(contextFile("runbook/index.json").text);
 const prerequisites = contextFile("runbook/00-prerequisites.md").text;
 ```
+
+The installed ADK also supplies the agent package's standing instructions and each tool's documentation:
+
+```ts
+import { AGENT_PACKAGE_DOCS, AGENT_TOOLS } from "@pcc/adk";
+
+const instructions = AGENT_PACKAGE_DOCS.instructions;
+const { description, input_schema } = AGENT_PACKAGE_DOCS.tools.setup_validate;
+const endpoint = AGENT_TOOLS.setup_validate;
+```
+
+The documentation is advisory: reading it executes nothing. `resolveToolRequest` still checks required inputs and builds a request; it does not perform full JSON Schema validation or send the request.
 
 ## Worked adapter examples
 
@@ -122,11 +135,11 @@ Run **one keeper per host**, with a separate sign-in session per keeper; never s
 
 | Script | What it does |
 |---|---|
-| `pnpm --filter @pcc/adk generate` | Regenerates `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json` and `src/generated/context.ts` from the onboarding context in `starter/`. |
+| `pnpm --filter @pcc/adk generate` | Regenerates the pin, routing table and package documentation together in `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json`, plus `src/generated/context.ts` from the onboarding context in `starter/`. |
 | `pnpm --filter @pcc/adk check:generated` | Regenerates both modules in memory and exits 1 on any difference. The unit tests check the same thing, and CI's build-and-test job runs the unit tests. |
 | `pnpm --filter @pcc/adk check:clean-install` | The clean external install (below). |
 
-**When the agent package changes, regenerate the pin in the same PR.** The test `is generated from the package the dashboard serves, byte for byte` fails until you do.
+**When the agent package changes, regenerate the pin and documentation in the same PR.** The generated-file check and the test `is generated from the package the dashboard serves, byte for byte` fail until you do, including when only the instructions, a description or a schema changes.
 
 **When `starter/` changes, regenerate the context in the same PR.** The context test compares the generated module with the current source bytes and file list, including added or removed runbook files.
 

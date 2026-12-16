@@ -6,3 +6,10 @@ export interface AgentToolEndpoint {
   /** Required input fields, from the tool's input_schema. */
   required: readonly string[];
 }
+
+/** Served documentation, separate from the endpoint data used to resolve calls. */
+export interface AgentToolDocumentation {
+  readonly description: string;
+  /** The complete input_schema, preserved without interpreting its keywords. */
+  readonly input_schema: Readonly<Record<string, unknown>>;
+}
