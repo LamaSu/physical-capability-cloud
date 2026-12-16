@@ -9,7 +9,7 @@ import type { TouchstoneResult } from "./types.js";
  * Canonicalize a value to a stable JSON string for comparison.
  * Sorts object keys recursively to ensure deterministic output.
  */
-function canonicalize(value: unknown): string {
+export function canonicalize(value: unknown): string {
   if (value === undefined) {
     return "__undefined__";
   }

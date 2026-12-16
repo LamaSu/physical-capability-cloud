@@ -1,0 +1,11 @@
+nonfinite-array
+nonfinite-member
+nonfinite-negative
+nonfinite-positive
+unsafe-array
+unsafe-exponent
+unsafe-integer-lower
+unsafe-integer-upper
+unsafe-large-finite
+unsafe-member
+unsafe-rounded-integer
