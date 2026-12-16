@@ -72,7 +72,7 @@
     "identify.device-unknown": {
       "phase": "identify",
       "trigger": "Neither the device's own API, nor its manual, nor its label names the make and model.",
-      "do": "Describe it to POST /api/onboard/identify-device, or send a photo. Pass on only the clarifying questions you can't answer yourself.",
+      "do": "Use your own model to read the device's description, photo or nameplate; cross-check with its manual or a read-only probe. Show the human the make, model, firmware, adapterType and uncertainty, and get confirmation before applying configuration or registering the device. Keep unreadable firmware null, never a placeholder. Choose adapterType from the actual interface: octoprint, modbus, opcua, sila, ipp or generic-http. In phase 5, send the confirmed model, firmware and adapterType to POST /api/setup/register-device with its required fields.",
       "file": "01-identify.md",
       "section": "2. If the device can't say what it is",
       "report": null
@@ -139,7 +139,7 @@
     "register.signing-refused": {
       "phase": "register",
       "trigger": "register_kernel_signed refuses with signing_key_unusable, or mentions pynacl.",
-      "do": "Install the crypto extra, delete .pcc/node-keys.json and .pcc/node-public-key, run phase 0 step 3 again, then the signing step.",
+      "do": "Install the crypto extra, retire the node's signing key at the selected key location (default ~/.pcc-node/keys.json or PCC_NODE_KEY_PATH outside every checkout) and delete .pcc/node-public-key, run phase 0 step 3 again, then the signing step.",
       "file": "05-register.md",
       "section": "2. The kernel's signing key",
       "report": {
@@ -232,7 +232,7 @@
     "publish.asks-about-license": {
       "phase": "publish",
       "trigger": "The human asks what a kit license is, or what rate to choose.",
-      "do": "Explain it: 0-100 bps of each job's gross, 50 by default, 0 allowed, paid by the buyer on top, and shared with upstream kits when forked. Pay is shown in test mode for now. The rate is theirs to choose.",
+      "do": "Explain that a kit license is paid by the buyer and shared with upstream kits when forked. Pay is shown in test mode for now. Ask the human what license rate they want; never offer a default or choose the rate for them.",
       "file": "08-publish.md",
       "section": "How contributor pay works (tell the human this before they choose)",
       "report": null

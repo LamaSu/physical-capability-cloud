@@ -804,7 +804,6 @@ class TestProvisionPause(unittest.TestCase):
     def test_pause_guidance_is_verbatim_and_in_its_phase(self):
         texts = [
             ("00-prerequisites.md", "If the block stops and prints only a message, PCC has paused that feature (HTTP 409, error `feature_paused`). Tell the human the message. Don't retry it unless the human asks, and don't try another endpoint to get round the pause. An API key the operator already has still works."),
-            ("01-identify.md", "It answers 409 with error `feature_paused` when PCC has paused device identification. Tell the human the reply's message, then use the manual."),
             ("05-register.md", "If a call in this phase refuses with error `feature_paused`, PCC has paused that feature. Tell the human the message, keep `.pcc/kernel-id`, and report this phase blocked. Don't retry it unless the human asks."),
         ]
         for name, paragraph in texts:

@@ -32,7 +32,7 @@ describe("the pinned onboarding context", () => {
   });
 
   it("is regenerated from the current starter files, byte for byte", () => {
-    expect(readFileSync(TARGET, "utf8")).toBe(renderContext(sourceFiles()));
+    expect(readFileSync(TARGET, "utf8"), "run pnpm --filter @pcc/adk generate").toBe(renderContext(sourceFiles()));
   });
 
   it("changes both hashes when one byte of a copied source changes", () => {
