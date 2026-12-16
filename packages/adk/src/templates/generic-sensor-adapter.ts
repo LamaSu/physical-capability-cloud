@@ -23,6 +23,8 @@ export interface GenericSensorConfig {
   valueField: string;
   /** Poll interval in ms (default 1000) */
   sampleIntervalMs?: number;
+  /** Maximum time for a request, including its response body (default 5000 ms) */
+  requestTimeoutMs?: number;
   /** Auth config */
   auth?: {
     type: "header" | "bearer";
@@ -51,11 +53,17 @@ export class GenericSensorAdapter {
   /** The recording's sampling timer and each read in flight: what can still emit. */
   private readonly work = new OutstandingWork();
   private endRecording: (() => void) | null = null;
+  private readonly requestTimeoutMs: number;
+  private disposed = false;
 
   constructor(id: string, config: GenericSensorConfig) {
     this.id = id;
     this.type = config.sensorType;
     this.config = config;
+    this.requestTimeoutMs = config.requestTimeoutMs ?? 5_000;
+    if (!Number.isInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 0x7fffffff) {
+      throw new Error("requestTimeoutMs must be a positive integer within the timer range");
+    }
     this.source = {
       deviceId: id,
       deviceType: config.sensorType,
@@ -66,6 +74,7 @@ export class GenericSensorAdapter {
   }
 
   async startRecording(jobId: string): Promise<void> {
+    if (this.disposed) throw new Error("Sensor adapter is disposed");
     // A recording already running is replaced: its timer used to be overwritten and left sampling.
     this.stopSampling();
     const recording = { jobId, samples: [] as Array<{ timestamp: string; value: number }> };
@@ -140,16 +149,22 @@ export class GenericSensorAdapter {
   }
 
   async getCurrentReading(): Promise<Record<string, unknown>> {
-    const value = this.config.mockMode
-      ? this.generateMockValue()
-      : await this.readValue();
+    if (this.disposed) throw new Error("Sensor adapter is disposed");
+    const end = this.work.begin();
+    try {
+      const value = this.config.mockMode
+        ? this.generateMockValue()
+        : await this.readValue();
 
-    return {
-      channel: this.config.channel,
-      value,
-      unit: this.config.unit,
-      timestamp: new Date().toISOString(),
-    };
+      return {
+        channel: this.config.channel,
+        value,
+        unit: this.config.unit,
+        timestamp: new Date().toISOString(),
+      };
+    } finally {
+      end();
+    }
   }
 
   onEvidence(callback: (event: Omit<EvidenceEvent, "id" | "hash">) => void): void {
@@ -168,6 +183,7 @@ export class GenericSensorAdapter {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.stopSampling();
     await this.work.idle();
     this.listeners = [];
@@ -183,6 +199,7 @@ export class GenericSensorAdapter {
   // ── Internal ───────────────────────────────────────────────────────
 
   private async readValue(): Promise<number> {
+    if (this.disposed) throw new Error("Sensor adapter is disposed");
     const headers: Record<string, string> = {};
     if (this.config.auth) {
       if (this.config.auth.type === "bearer") {
@@ -192,10 +209,28 @@ export class GenericSensorAdapter {
       }
     }
 
-    const res = await fetch(this.config.readingUrl, { headers });
-    if (!res.ok) throw new Error(`Sensor read failed: ${res.status}`);
-
-    const data = await res.json();
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("Sensor read failed: request timed out"));
+      }, this.requestTimeoutMs);
+    });
+    let data: unknown;
+    try {
+      // Include body parsing, even if fetch or the body reader ignores the abort signal.
+      data = await Promise.race([
+        (async () => {
+          const res = await fetch(this.config.readingUrl, { headers, signal: controller.signal });
+          if (!res.ok) throw new Error(`Sensor read failed: ${res.status}`);
+          return await res.json();
+        })(),
+        deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     return Number(this.extractField(data, this.config.valueField));
   }
 

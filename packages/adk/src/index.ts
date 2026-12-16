@@ -8,11 +8,20 @@
  * Public surface today, as an explicit list (verdict 101): a new export is a
  * reviewed change, and src/__tests__/verdict-101.test.ts pins the list.
  *   - buildManifest from @pcc/kernel-sdk (a pure manifest builder);
+ *   - the pinned onboarding context: ADK_CONTEXT and contextFile;
  *   - the pinned agent package: AGENT_PACKAGE_PIN, AGENT_TOOLS, AGENT_PACKAGE_DOCS,
+ *     AdkToolError,
  *     resolveToolRequest (tool call -> gateway request, pure),
  *     checkAgentPackage (live package vs the pin).
- *   - operator-session SIWE sign-in, session key minting and renewal.
+ *   - operator-session SIWE sign-in, session key minting and renewal:
+ *     buildOperatorSignInMessage, mintOperatorSessionKey,
+ *     createOperatorSessionKeeper and OperatorSessionError.
  *   - checkListing for offline checks of listing request bodies.
+ * Type exports: ManifestBuilderInput; AdkToolErrorCode, AgentPackageCheck,
+ * AgentToolEndpoint, AgentToolName, ToolRequest; OperatorMessageSigner,
+ * OperatorSessionErrorCode, OperatorSessionEvent, OperatorSessionKey,
+ * OperatorSessionKeeper, OperatorSessionKeeperOptions, OperatorSessionOptions,
+ * OperatorSignInFields.
  *
  * Not re-exported: @pcc/kernel-sdk's registration client and job handler.
  * The kit offers neither until it has versions bound to a trusted gateway
