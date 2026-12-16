@@ -4504,7 +4504,7 @@
     },
     {
       "name": "get_operator_status",
-      "description": "Four-slot substrate view for an operator: kernels, capabilities (with sla + availability), notification channels, and the per-kernel A2A agent-card URLs. Returns totals and a `missing` list naming any of the four onboarding slots that are still empty. Use this from an onboarding agent's wrap-up step to confirm 'are all four slots wired before I go live?' status is `ready` | `partial` | `unconfigured`. Public — operator slug is non-secret and the response carries no credentials (channel `credentialRef` values are vault references, not secrets).",
+      "description": "Four-slot substrate view for an operator: kernels, capabilities (with sla + availability), notification channels, and the per-kernel A2A agent-card URLs. Returns totals, readiness, and a `missing` list of open onboarding slots and readiness requirements. Readiness also needs a verified run: this line fills by itself once a completed job's evidence verifies against the kernel's registered signing key and cannot be set by an operator or agent. Use this from an onboarding agent's wrap-up step to report what remains open. status is `ready` | `partial` | `unconfigured`. Requires an API key (any key). The response carries no credentials (channel `credentialRef` values are vault references, not secrets).",
       "input_schema": {
         "type": "object",
         "properties": {

@@ -94,7 +94,7 @@
       "id": "operate",
       "file": "07-operate.md",
       "goal": "The operating loop runs with all eight rules and refuses any job that carries money; with no job it may run on the current gateway, it reports blocked.",
-      "doneWhen": ["the loop runs and refuses jobs with a negotiation session or an escrow", "GET /api/operators/:slug/status shows no missing slot you can fill", "operate is reported blocked while it has no job it may run"],
+      "doneWhen": ["the loop runs and refuses jobs with a negotiation session or an escrow", "GET /api/operators/:slug/status shows no missing slot you can fill by hand; the verified run stays listed until a completed job's evidence verifies against the kernel's registered signing key, then fills by itself; you cannot fill it, and on the current gateway it stays open, so report it and do not try to fill it", "operate is reported blocked while it has no job it may run"],
       "asksHuman": [],
       "next": "publish"
     },
