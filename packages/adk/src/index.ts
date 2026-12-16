@@ -8,7 +8,7 @@
  * Public surface today, as an explicit list (verdict 101): a new export is a
  * reviewed change, and src/__tests__/verdict-101.test.ts pins the list.
  *   - buildManifest from @pcc/kernel-sdk (a pure manifest builder);
- *   - the pinned agent package: AGENT_PACKAGE_PIN, AGENT_TOOLS,
+ *   - the pinned agent package: AGENT_PACKAGE_PIN, AGENT_TOOLS, AGENT_PACKAGE_DOCS,
  *     resolveToolRequest (tool call -> gateway request, pure),
  *     checkAgentPackage (live package vs the pin).
  *   - operator-session SIWE sign-in, session key minting and renewal.
@@ -28,6 +28,7 @@ export type { ManifestBuilderInput } from "@pcc/kernel-sdk";
 export { ADK_CONTEXT, contextFile } from "./context.js";
 
 export {
+  AGENT_PACKAGE_DOCS,
   AGENT_PACKAGE_PIN,
   AGENT_TOOLS,
   AdkToolError,

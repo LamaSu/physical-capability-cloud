@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
+  AGENT_PACKAGE_DOCS,
   AGENT_PACKAGE_PIN,
   AGENT_TOOLS,
   AdkToolError,
@@ -27,6 +28,7 @@ async function withPinnedTools(
 ): Promise<void> {
   vi.resetModules();
   vi.doMock("../generated/agent-pin.js", () => ({
+    AGENT_PACKAGE_DOCS: { instructions: "Fixture instructions", tools: {} },
     AGENT_TOOLS: tools,
     AGENT_PACKAGE_PIN: {
       schema: null,
@@ -52,6 +54,62 @@ describe("the pinned agent package", () => {
     expect(Object.keys(AGENT_TOOLS)).toHaveLength(AGENT_PACKAGE_PIN.toolCount);
     expect(AGENT_PACKAGE_PIN.sha256).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
+
+  it("ships the served instructions and complete documentation for every tool", () => {
+    const served = JSON.parse(readFileSync(SOURCE, "utf8")) as {
+      system_prompt: string;
+      tools: Array<{ name: string; description: string; input_schema: Record<string, unknown> }>;
+    };
+    const tools = Object.fromEntries(
+      [...served.tools]
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .map(({ name, description, input_schema }) => [name, { description, input_schema }]),
+    );
+    expect(AGENT_PACKAGE_DOCS).toEqual({ instructions: served.system_prompt, tools });
+    expect(Object.keys(AGENT_PACKAGE_DOCS.tools)).toEqual(Object.keys(AGENT_TOOLS));
+  });
+
+  it("preserves nested schemas, optional keywords and the schema's required-field ordering", () => {
+    const schema = AGENT_PACKAGE_DOCS.tools.pcc_report_attempt.input_schema;
+    expect(schema.required).toEqual(["kind", "sessionId", "seq", "phase", "outcome"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.durationMs).toMatchObject({ type: ["integer", "null"], minimum: 0, maximum: 86400000 });
+    expect(schema.properties.phase.anyOf[0].enum).toContain("session");
+    expect(schema.properties.logs.items).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+      properties: { step: { type: ["integer", "null"], minimum: 0 } },
+    });
+    expect(schema.properties.phases.items.required).toEqual(["phase", "outcome"]);
+    expect(schema.if).toEqual({ properties: { phase: { not: { const: "session" } } } });
+    expect(schema.then).toEqual({ not: { required: ["phases"] } });
+  });
+
+  it.each(["instructions", "description", "schema"] as const)(
+    "makes a %s change stale beyond the package hash alone",
+    (field) => {
+      const pkg = {
+        schema: "pcc-agent-package/2.0",
+        version: "fixture",
+        system_prompt: "Fixture instructions",
+        tools: [{
+          name: "fixture_tool",
+          description: "Fixture description",
+          input_schema: { type: "object", properties: { config: { type: "object" } }, required: ["config"] },
+          endpoint: { method: "POST", path: "/api/fixture" },
+        }],
+      };
+      const render = () => renderPin(Buffer.from(JSON.stringify(pkg)));
+      // The old generator changed only the hash for these edits. Removing that
+      // line proves the generated documentation itself participates in --check.
+      const withoutHash = (text: string) => text.replace(/  sha256: "sha256:[0-9a-f]{64}",/, "");
+      const before = withoutHash(render());
+      if (field === "instructions") pkg.system_prompt = "Changed instructions";
+      if (field === "description") pkg.tools[0].description = "Changed description";
+      if (field === "schema") pkg.tools[0].input_schema.properties.config.type = "string";
+      expect(withoutHash(render())).not.toBe(before);
+    },
+  );
 
   it("matches the live bytes, and notices any change", async () => {
     const text = readFileSync(SOURCE, "utf8");

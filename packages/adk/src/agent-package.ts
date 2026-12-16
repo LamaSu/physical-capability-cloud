@@ -2,6 +2,8 @@
  * The agent package, pinned. The ADK carries no hand-written tool JSON
  * (#2392): generated/agent-pin.ts is generated from the package the dashboard
  * serves, with its version, tool count and the sha256 of its exact bytes.
+ * AGENT_PACKAGE_DOCS carries its instructions and each tool's description and
+ * complete input schema, generated in the same run and deeply frozen.
  *
  * `resolveToolRequest` turns a tool call into an HTTP request against the
  * configured gateway. It is pure: no network, and no credentials, so the
@@ -19,6 +21,7 @@ import { AGENT_PACKAGE_PIN, AGENT_TOOLS, type AgentToolName } from "./generated/
 import type { AgentToolEndpoint } from "./agent-package-types.js";
 
 export { AGENT_PACKAGE_PIN, AGENT_TOOLS };
+export { AGENT_PACKAGE_DOCS } from "./generated/agent-pin.js";
 export type { AgentToolName, AgentToolEndpoint };
 
 export type AdkToolErrorCode =
