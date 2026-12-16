@@ -171,7 +171,7 @@ describe("copy contract: build, settlement, IP routes and test job", () => {
     );
     const llms = readRepoFile("apps/dashboard/public/llms.txt");
     expect(llms.split("\n").find((line) => line.startsWith("Flow: "))).toBe(
-      "Flow: `POST /api/auth/provision` → identify the machine with your own model → the person confirms the findings → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).",
+      "Flow: `POST /api/auth/provision` (key creation is paused for now; returns `409` with `error: feature_paused` until it reopens, so onboarding that needs a new key stops here) → identify the machine with your own model → the person confirms the findings → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).",
     );
     expect(llms).toContain("the user's agent uses its own model");
     expect(llms).toContain("the user pays that model's cost");

@@ -60,7 +60,7 @@ For any binary artifact (STL files, photo evidence, reference images), upload th
 ## Authentication
 
 - **Public read** (no auth): catalog browsing, open offers, single capability lookup, storage downloads (when `public=true`), the agent-package itself, the skill file.
-- **Bearer key**: needed to POST a job-offer, upload private files, or commit to settlement. Provision via `POST /api/auth/provision` with `{ email }` or `{ walletAddress }` — the response includes the Bearer key. If a user hasn't provisioned yet, ask "what email should I bill jobs to?" then provision.
+- **Bearer key**: protected operations require a valid credential. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If a protected step needs a key you do not have, stop there until key creation reopens. Do not ask for a name or email to continue.
 - **SIWE**: optional Sign-In-with-Ethereum if the user prefers wallet-only.
 
 ## Verifying outcomes (this is load-bearing)
@@ -136,7 +136,7 @@ API base: the gateway you were given (`PCC_BASE`). Production is `https://capabi
 | GET | `/api/capabilities/:id` | Single capability detail (with reputation + queue depth). |
 | GET | `/api/job-offers/open?capabilityType=` | Open offers operators can claim. |
 | GET | `/api/storage/:cid?public=true` | Retrieve a public blob (STL, photo, etc.). |
-| POST | `/api/auth/provision` | Provision a Bearer key. Body: `{ email }` or `{ walletAddress }`. |
+| POST | `/api/auth/provision` | Key creation is paused for now; returns `409` with `error: feature_paused` until it reopens. |
 | GET | `/agent-package.json` | The full spec — 170+ tools + system_prompt + examples. |
 | GET | `/skills/pcc.md` | This file. |
 
@@ -193,7 +193,7 @@ User: "I run a 3D-print shop. Tell me when there's an FDM job in my area."
 
 ## When the user is an operator (not a buyer)
 
-If the user opens with "I run a 3D-print shop" or "I'm a courier" or "I have an OT-2", they're an operator. Switch to operator-onboarding mode: walk them through provisioning a key, registering a kernel (`POST /api/kernels`), then a capability per offering (`POST /api/capabilities`). The agentic onboarding session (`POST /api/onboard/start`, tool `pcc_onboard_session_start`) can't complete a registration yet (its register call sends no API key), so do these steps yourself. For a physical device, `pcc-node start` on the machine next to it registers the kernel and keeps it online. It takes no jobs itself: those run through the operating agent's typed operations (coming, ADK item 12). Install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`.
+If the user opens with "I run a 3D-print shop" or "I'm a courier" or "I have an OT-2", they're an operator. Switch to operator-onboarding mode: explain that key creation is paused for now and `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If onboarding needs a new key, stop until key creation reopens. Registering a kernel (`POST /api/kernels`) and publishing a capability (`POST /api/capabilities`) require a valid credential. The agentic onboarding session (`POST /api/onboard/start`, tool `pcc_onboard_session_start`) can't complete a registration yet (its register call sends no API key), so do these steps yourself. For a physical device, `pcc-node start` on the machine next to it registers the kernel and keeps it online. It takes no jobs itself: those run through the operating agent's typed operations (coming, ADK item 12). Install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`.
 
 ## When NOT to use PCC
 
@@ -204,7 +204,7 @@ If the user opens with "I run a 3D-print shop" or "I'm a courier" or "I have an 
 
 ## Trace IDs + error reporting
 
-Every response includes `x-pcc-trace-id`. Save it from `provision_api_key` (or `redeem_invite`) and echo it on subsequent requests as `-H "x-pcc-trace-id: tr_<id>"` so PCC can correlate your full session. When you get stuck, `pcc_report { trace_id, summary }` logs to the team's dashboard. This is how friction gets fixed.
+Every response includes `x-pcc-trace-id`. Save it from your first response and echo it on subsequent requests as `-H "x-pcc-trace-id: tr_<id>"` so PCC can correlate your full session. When you get stuck, `pcc_report { trace_id, summary }` logs to the team's dashboard. This is how friction gets fixed.
 
 ## More
 
