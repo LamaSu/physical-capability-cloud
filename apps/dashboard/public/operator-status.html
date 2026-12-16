@@ -159,11 +159,15 @@ function render(d) {
 
   // Missing
   if (d.missing && d.missing.length) {
-    html.push('<div class="missing"><h3>Unfilled slots ('+d.missing.length+')</h3><ul>');
+    html.push('<div class="missing"><h3>Still open ('+d.missing.length+')</h3><ul>');
     for (const m of d.missing) html.push('<li>'+escape(m)+'</li>');
-    html.push('</ul></div>');
+    html.push('</ul>');
+    if (d.readiness && d.readiness.verifiedRun === false) {
+      html.push('<p style="margin:12px 0 0;color:var(--fg);font-size:14px">The verified run line fills by itself once a completed job\'s evidence verifies against the kernel\'s registered signing key. You cannot fill it by hand.</p>');
+    }
+    html.push('</div>');
   } else if (d.status === 'ready') {
-    html.push('<div class="missing" style="background:rgba(108,242,181,.08);border-color:rgba(108,242,181,.3)"><h3 style="color:var(--emerald)">All four slots wired ✓</h3><p style="margin:0;color:var(--fg);font-size:14px">Your operator is A2A-callable. Other agents can discover you via the agent-card URL below.</p></div>');
+    html.push('<div class="missing" style="background:rgba(108,242,181,.08);border-color:rgba(108,242,181,.3)"><h3 style="color:var(--emerald)">All four slots wired and run verified ✓</h3><p style="margin:0;color:var(--fg);font-size:14px">A completed job\'s evidence verifies against the kernel\'s registered signing key. Your operator is A2A-callable. Other agents can discover you via the agent-card URL below.</p></div>');
   }
 
   // Kernels

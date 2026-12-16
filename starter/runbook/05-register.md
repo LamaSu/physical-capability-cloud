@@ -92,7 +92,7 @@ curl -s -X POST "$BASE/api/operators/$SLUG/channels" -H @.pcc/auth.header -H 'Co
   -d '{"label": "operating loop", "transport": "manual", "direction": "out", "endpoint": {}, "describe": "the local operating loop polls GET /api/operator/jobs; nothing is sent", "enabled": true}'
 curl -s "$BASE/api/operators/$SLUG/status" -H @.pcc/auth.header
 ```
-**Check:** the channel is created (201). The status lists what is still missing. On the current gateway, availability can't be set, so that slot stays open; it is not your error.
+**Check:** the channel is created (201). The status lists what is still missing. The verified run stays listed until a completed job's evidence verifies against the kernel's registered signing key, then fills by itself; you cannot fill it by hand. On the current gateway it stays open: report it and do not try to fill it. Availability can't be set on this gateway either, so that slot stays open; it is not your error.
 
 **Done when:** the kernel has a signing key, the capability is findable, and the device is registered.
 ```bash
