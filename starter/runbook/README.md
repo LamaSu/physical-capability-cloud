@@ -4,7 +4,9 @@ The kernel ends registered, with its emergency stop drilled. Its test job waits 
 
 Follow the phases **in order**. `runbook.json` is the same graph in machine-readable form: each phase's goal, done-when checks, what it asks the human, and the next phase.
 
-When something happens mid-phase (the human says "don't know", a register call answers 4xx, the emergency stop is set), look it up in `index.json`. Its 24 events, keyed `<phase>.<event>`, each say what to do, where the runbook covers it, and what to report.
+When something happens mid-phase (the human says "don't know", a register call answers 4xx, the emergency stop is set), look it up in `index.json`. Its 29 events, keyed `<phase>.<event>`, each say what to do, where the runbook covers it, and what to report.
+
+After editing anything under `starter/`, run `pnpm --filter @pcc/adk generate` to update the pinned ADK context.
 
 | # | Phase | You end with |
 |---|---|---|
