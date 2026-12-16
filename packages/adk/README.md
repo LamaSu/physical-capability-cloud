@@ -29,6 +29,7 @@ The surface is an explicit list. A test pins it, so any new export is a reviewed
     It reads the input once into a plain snapshot. The required check, the path parameters, the query and the body all come from that snapshot. Path parameters are URL-encoded.
   - `checkAgentPackage(text)`: compares a live `/agent-package.json` with the pin (sha256, version and tool count). A match says the bytes are the pinned ones. It does not authenticate the server that sent them, because anyone can serve these public bytes, so a match is no reason to send that server a key.
 - **Operator sessions:** `buildOperatorSignInMessage`, `mintOperatorSessionKey`, `createOperatorSessionKeeper`, and `OperatorSessionError` provide origin-bound wallet sign-in and in-memory session key renewal.
+- **Local listing checks:** `checkListing` checks the request bodies for `create_kernel` and `create_capability` before the caller sends them.
 
 Not in the kit yet: `@pcc/kernel-sdk`'s registration client and job handler.
 
@@ -61,6 +62,49 @@ const endpoint = AGENT_TOOLS.setup_validate;
 ```
 
 The documentation is advisory: reading it executes nothing. `resolveToolRequest` still checks required inputs and builds a request; it does not perform full JSON Schema validation or send the request.
+
+## Check listing request bodies before sending
+
+`checkListing({ kernel, capabilities, gatewayUrl })` takes the actual tool inputs, **not** an onboard-kit config file: `kernel.name`, optional `kernel.id` and `kernel.location`, and an array of capability bodies with `kernelId` and `type`. Capability bodies may include the gateway's `pricing` object (amounts as strings or numbers) and `assuranceTiers` (defaulting to `[0, 1]`). It reads no network, files or environment and sends nothing.
+
+The result is `{ valid, checks, errors, warnings, summary }`. Each issue has a field path in `name`, `passed: false`, a `severity` and a `message` describing the refusal without echoing input values. `valid` means there are no local errors; it does not predict server authorization or prove registration. Warnings still need review.
+
+Checks cover the spec's kernel ID restrictions for funded principals, coordinate ranges for usable locations, `registeredQuotePrice` and duplicate capability types per kernel for discovery quotes, and `COMMITTED_PROGRAM_REGISTRY` for funding an advertised assurance tier. Unknown capability types warn using only `@pcc/spec`'s `loadBuiltinCsds`; the gateway also supports types outside that local catalog. Tiers without a committed program and price settings that the plan path refuses also warn. Plain HTTP is allowed only for a loopback gateway (`localhost`, `127.0.0.1`, `[::1]`).
+
+An explicitly declared `deviceType` in `kernel.config.devices[]` or `kernel.config.adapters[]` is checked against `EVIDENCE_DEVICE_TYPES` for later evidence-schema refusal. The pinned tool describes `config` as an opaque object, and gateway registration does not persist it. These checks describe different lifecycle stages, rather than promising that every issue causes an HTTP registration refusal. They do not apply scaffold rules for source identifiers, environment variable names or reserved names, or look up existing server listings.
+
+Use the same reviewed bodies to build the requests:
+
+```ts
+import { checkListing, resolveToolRequest } from "@pcc/adk";
+
+const gatewayUrl = "https://capability.network";
+const kernel = {
+  id: "kernel_workshop_west", // optional gateway body field; no generated ID lookup
+  name: "West workshop",
+  location: { lat: 37.77, lng: -122.42 },
+};
+const capabilities = [{
+  kernelId: kernel.id,
+  type: "fdm",
+  name: "Workshop printer",
+  pricing: { currency: "USDC", baseCost: "25.00" },
+  assuranceTiers: [0],
+}];
+
+const review = checkListing({ kernel, capabilities, gatewayUrl });
+if (!review.valid || review.warnings.length > 0) {
+  // Review field paths and refusal messages, then correct the bodies and recheck.
+  console.log(review.checks);
+} else {
+  const requests = [
+    resolveToolRequest("create_kernel", kernel, { baseUrl: gatewayUrl }),
+    ...capabilities.map(body =>
+      resolveToolRequest("create_capability", body, { baseUrl: gatewayUrl })),
+  ];
+  // Your host decides when to send these requests and handles server responses.
+}
+```
 
 ## Worked adapter examples
 
@@ -135,6 +179,8 @@ Run **one keeper per host**, with a separate sign-in session per keeper; never s
 
 | Script | What it does |
 |---|---|
+| `pnpm --filter '@pcc/adk...' --filter '@pcc/kernel...' build` | Builds the installed workspace packages needed by the ADK and kernel tests. |
+| `pnpm --filter @pcc/adk test` | Verifies the ADK, including local listing checks and the pinned root export list. |
 | `pnpm --filter @pcc/adk generate` | Regenerates the pin, routing table and package documentation together in `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json`, plus `src/generated/context.ts` from the onboarding context in `starter/`. |
 | `pnpm --filter @pcc/adk check:generated` | Regenerates both modules in memory and exits 1 on any difference. The unit tests check the same thing, and CI's build-and-test job runs the unit tests. |
 | `pnpm --filter @pcc/adk check:clean-install` | The clean external install (below). |

@@ -12,6 +12,7 @@
  *     resolveToolRequest (tool call -> gateway request, pure),
  *     checkAgentPackage (live package vs the pin).
  *   - operator-session SIWE sign-in, session key minting and renewal.
+ *   - checkListing for offline checks of listing request bodies.
  *
  * Not re-exported: @pcc/kernel-sdk's registration client and job handler.
  * The kit offers neither until it has versions bound to a trusted gateway
@@ -26,6 +27,8 @@ export { buildManifest } from "@pcc/kernel-sdk";
 export type { ManifestBuilderInput } from "@pcc/kernel-sdk";
 
 export { ADK_CONTEXT, contextFile } from "./context.js";
+
+export { checkListing } from "./listing-checks.js";
 
 export {
   AGENT_PACKAGE_DOCS,
