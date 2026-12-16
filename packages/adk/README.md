@@ -4,6 +4,24 @@ The PCC Agent Development Kit (**working name**): the one package for building, 
 
 **Status:** interface work. The package is `"private": true` until the operator decides npm publishing and the public name (operator queue 36, D1 and D2). Nothing here publishes anything.
 
+## Start with the guides
+
+Read [where to start](context/index.md) for the intent-to-phase map and current
+blocks. It takes an operator's agent toward a machine in service and routes a
+user's agent to [requesting work](context/users.md). For device integration,
+read [adapters, evidence, testing and protocols](context/adapters.md).
+
+The agent identifies a machine with its own model; PCC calls no model for it.
+Key creation is paused for now, and these guides require no human name or email
+address. Paid jobs stay off until PCC can pay a wallet the human confirms. The
+onboarding test also waits for a server-enforced queue-only submission. Each guide
+states what works and what remains blocked.
+
+With only the installed ADK, start at `contextFile("context/index.md")`. The
+snapshot also carries `context/adapters.md` and `context/users.md`; source links
+are for readers with a repository checkout. Without the repository, send phase
+reports through the `pcc_report_attempt` tool.
+
 ## What it depends on
 
 Only the public `@pcc/spec` and `@pcc/kernel-sdk`, and their third-party dependencies (today `tweetnacl`, `@noble/hashes` and `zod`). `scripts/clean-install-check.mjs` checks this when it runs. It is not in CI yet; what it checks is listed under [Clean external install](#clean-external-install-scriptsclean-install-checkmjs).
@@ -13,7 +31,7 @@ Only the public `@pcc/spec` and `@pcc/kernel-sdk`, and their third-party depende
 The surface is an explicit list. A test pins it, so any new export is a reviewed change.
 
 - `buildManifest` from `@pcc/kernel-sdk`: a pure builder for a digital kernel's manifest.
-- **Pinned onboarding context:** `ADK_CONTEXT` contains a deeply frozen `{ sha256, files }` snapshot of every `starter/runbook/*.md` and `*.json` file, plus `starter/AGENTS.md` and `starter/CLAUDE.md`. Each file has its path relative to `starter/`, the SHA-256 of its exact bytes, and its text. The snapshot's SHA-256 covers the UTF-8 bytes of `JSON.stringify(files)`, sorted by path. `contextFile(path)` returns a fresh `{ path, sha256, text }` copy and throws for an unknown path. These exports read no files, network or environment at runtime; they ship inside `dist/`.
+- **Pinned onboarding context:** `ADK_CONTEXT` contains a deeply frozen `{ sha256, files }` snapshot of the three `context/*.md` guides, every `starter/runbook/*.md` and `*.json` file, plus `starter/AGENTS.md` and `starter/CLAUDE.md`. Guide keys are `context/index.md`, `context/adapters.md` and `context/users.md`; starter keys remain relative to `starter/`. Each file has its snapshot path, the SHA-256 of its exact bytes, and its text. The snapshot's SHA-256 covers the UTF-8 bytes of `JSON.stringify(files)`, sorted by path. `contextFile(path)` returns a fresh `{ path, sha256, text }` copy and throws for an unknown path. These exports read no files, network or environment at runtime; they ship inside `dist/`.
 - **The pinned agent package.** The ADK carries no hand-written tool JSON (#2392):
   - `AGENT_PACKAGE_PIN`: `{ schema, version, toolCount, sha256 }` of the exact `agent-package.json` bytes the dashboard serves.
   - `AGENT_TOOLS`: each tool's `{ method, path, required }`, generated.
@@ -28,7 +46,7 @@ The surface is an explicit list. A test pins it, so any new export is a reviewed
 
     It reads the input once into a plain snapshot. The required check, the path parameters, the query and the body all come from that snapshot. Path parameters are URL-encoded.
   - `checkAgentPackage(text)`: compares a live `/agent-package.json` with the pin (sha256, version and tool count). A match says the bytes are the pinned ones. It does not authenticate the server that sent them, because anyone can serve these public bytes, so a match is no reason to send that server a key.
-- **Operator sessions:** `buildOperatorSignInMessage`, `mintOperatorSessionKey`, `createOperatorSessionKeeper`, and `OperatorSessionError` provide origin-bound wallet sign-in and in-memory session key renewal.
+- **Operator session interfaces:** `buildOperatorSignInMessage`, `mintOperatorSessionKey`, `createOperatorSessionKeeper`, and `OperatorSessionError` remain exported. Key creation is paused; their presence is not an instruction to mint a key or bypass that pause.
 - **Local listing checks:** `checkListing` checks the request bodies for `create_kernel` and `create_capability` before the caller sends them.
 
 Not in the kit yet: `@pcc/kernel-sdk`'s registration client and job handler.
@@ -39,11 +57,14 @@ Next, per the reconciliation note (`returns/pcc-adk.md`):
 - the CapabilityProject driver (D4);
 - economics helpers (D6).
 
-An agent with only the installed ADK can read the runbook and its failure index:
+An agent with only the installed ADK can read the entry guide, runbook and failure index:
 
 ```ts
 import { ADK_CONTEXT, contextFile } from "@pcc/adk";
 
+const start = contextFile("context/index.md").text;
+const adapters = contextFile("context/adapters.md").text;
+const users = contextFile("context/users.md").text;
 const paths = ADK_CONTEXT.files.map(file => file.path);
 const rules = contextFile("AGENTS.md").text;
 const runbook = JSON.parse(contextFile("runbook/runbook.json").text);
@@ -78,7 +99,7 @@ Use the same reviewed bodies to build the requests:
 ```ts
 import { checkListing, resolveToolRequest } from "@pcc/adk";
 
-const gatewayUrl = "https://capability.network";
+const gatewayUrl = trustedGatewayUrl; // supplied by your host for this attempt
 const kernel = {
   id: "kernel_workshop_west", // optional gateway body field; no generated ID lookup
   name: "West workshop",
@@ -88,7 +109,7 @@ const capabilities = [{
   kernelId: kernel.id,
   type: "fdm",
   name: "Workshop printer",
-  pricing: { currency: "USDC", baseCost: "25.00" },
+  pricing: operatorReviewedPricing, // supplied by the operator, never defaulted
   assuranceTiers: [0],
 }];
 
@@ -120,60 +141,19 @@ import {
 } from "@pcc/adk/templates";
 ```
 
-The HTTP example declares its accepted commands. `prepare` stages the exact input bytes after checking their SHA-256 and returns `{ jobId, inputHash, deviceJobId }`; it never moves, heats or otherwise runs the machine. Adapt `endpoints.loadProgram` to a device API that only stages input, returns its own `deviceJobId`, and accepts the example's raw bytes and job/hash headers. `start` requires that staged job's acknowledgement and sends its `deviceJobId`. The kernel records `method_loaded` from the acknowledgement; the example emits execution events bound to that device job and stops polling when it completes, fails or is cancelled.
+The HTTP example declares its accepted commands. `prepare` stages the exact input bytes after checking their SHA-256 and returns `{ jobId, inputHash, deviceJobId }`; it never moves, heats or otherwise runs the machine. Adapt `endpoints.loadProgram` to a device API that only stages input, returns its own `deviceJobId`, and accepts the example's raw bytes and job/hash headers. `start` requires that staged job's acknowledgement and sends its `deviceJobId`. The kernel records `method_loaded` from the acknowledgement; the example emits execution events bound to that device job. Before real use, change its progress-based completion and cached-state stop shortcuts as described in the [adapter guide](context/adapters.md): only a device-reported terminal state ends a run, and stop always reaches the device.
 
 Each example uses `OutstandingWork` for `quiesceEvidence()`: it waits until loops and requests that can emit evidence have finished, so the kernel can safely move to the next job. A second call with no new work resolves immediately. Mock mode sends no requests and marks every emitted event's payload with `mock: true`; it does not prove physical execution. Tests stub `fetch` and never contact equipment. The examples depend only on `@pcc/spec` types and their relative helper; local adapter interfaces mirror the kernel contract without importing the kernel runtime. The root export list is unchanged.
 
-## Operator session keys
+## Operator session interfaces and the key pause
 
-`createOperatorSessionKeeper` obtains a public nonce, builds a fixed EIP-4361 message for the gateway's **public origin** (including its Host port), asks your operator wallet to sign the message with EIP-191 `personal_sign`, verifies that signature, and requests a session-scoped API key. Each renewal signs in on a **fresh session** before the current key becomes unusable. The gateway, not the kit, establishes authority and grants scopes. Session keys prove the signer wallet only on a gateway version that actually proves session-key SIWE addresses; their scopes alone do not confer decision authority.
-
-Bring your own wallet library and signing capability: the kit has no wallet, chain client, or signer dependency. A viem *local account* can supply a callback (the wallet itself must be secured by the host):
-
-```ts
-import { createOperatorSessionKeeper } from "@pcc/adk";
-
-// `account` is a viem LocalAccount supplied and secured by your host.
-const keeper = createOperatorSessionKeeper({
-  baseUrl: "https://gw.example:8443", // your trusted gateway deployment's public origin
-  address: account.address,
-  chainId: 84532,
-  signMessage: (message) => account.signMessage({ message }),
-});
-
-// During startup, race readiness against YOUR startup deadline / shutdown signal.
-const firstKey = await Promise.race([
-  keeper.ready(),
-  new Promise<null>(resolve => setTimeout(() => resolve(null), 15_000)),
-]);
-if (firstKey === null) {
-  await keeper.stop();
-  throw new Error("operator session unavailable before startup deadline");
-}
-
-// For EACH request, acquire the current key; never cache it across renewal.
-const key = keeper.key();
-if (key === null) {
-  // Do not send a request while there is no usable key.
-} else {
-  const hostKernelId = "your-host-kernel-id";
-  const reply = await fetch(`https://gw.example:8443/api/operator/jobs?kernelId=${encodeURIComponent(hostKernelId)}`, {
-    redirect: "error",
-    headers: { Authorization: `Bearer ${key.apiKey}` },
-  });
-  if (reply.status === 401) keeper.invalidate(key.keyId);
-  // Never invalidate for 403: a scope/proof refusal is not key expiry.
-}
-
-// During graceful shutdown:
-await keeper.stop();
-```
-
-Use the same trusted, authenticated public HTTPS gateway origin for your own job requests; the helper binds **its** requests to `baseUrl`, but does not make your other HTTP clients origin-safe. Plain HTTP is accepted only for loopback development (`localhost`, `127.0.0.1`, `[::1]`). The helper never sends the minted API key itself: your host sends it only in `Authorization: Bearer <key>` on your own requests. Never write keys to disk, logs, telemetry or exception messages; keep them in memory. The helper does not log, persist secrets or hold a chain client.
-
-Run **one keeper per host**, with a separate sign-in session per keeper; never share a session token between hosts, since re-minting on the same session revokes that session's prior keys. A keeper retains its session privately so `stop()` can log out and revoke its active key, and can log out an invalidated key. `invalidate(key.keyId)` is appropriate only after a **401 from a request that carried that exact key**, not after a 403 or a late 401 for an older key. When the keeper has no usable key, `key()` returns `null`; `ready()` waits across retries and is not itself a startup timeout.
-
-`mintOperatorSessionKey` is the one-shot alternative. It returns a key but does **not** keep its SIWE session, so that key **cannot be revoked through this helper** and instead lives until its expiry. Use the keeper if your host needs timely renewal and revocation. The sign-in statement is fixed to `Sign in to Physical Capability Cloud as an operator host.` and a host's scoped signer may pin that exact text. The host clock must not lag the gateway by more than five minutes: the gateway rejects older SIWE messages. A crash can leave the last key active for **up to 12 hours**, and the gateway allows **at most five active API keys per operator**. Plan restarts and monitoring accordingly.
+Key creation is paused for now. Use an existing authorized host credential where
+one is available; otherwise report the authenticated step blocked. Do not use an
+alternative route or the exported session interfaces to work around the pause.
+The retained interfaces build origin-bound sign-in messages and support
+in-memory session renewal when that flow is available; no key-creation example
+is part of the current onboarding path. No human name or email address is a
+condition for following the guides.
 
 ## Scripts
 
@@ -181,13 +161,27 @@ Run **one keeper per host**, with a separate sign-in session per keeper; never s
 |---|---|
 | `pnpm --filter '@pcc/adk...' --filter '@pcc/kernel...' build` | Builds the installed workspace packages needed by the ADK and kernel tests. |
 | `pnpm --filter @pcc/adk test` | Verifies the ADK, including local listing checks and the pinned root export list. |
-| `pnpm --filter @pcc/adk generate` | Regenerates the pin, routing table and package documentation together in `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json`, plus `src/generated/context.ts` from the onboarding context in `starter/`. |
+| `pnpm --filter @pcc/adk generate` | Regenerates the pin, routing table and package documentation together in `src/generated/agent-pin.ts` from `apps/dashboard/public/agent-package.json`, plus `src/generated/context.ts` from `context/*.md` and the onboarding context in `starter/`. |
 | `pnpm --filter @pcc/adk check:generated` | Regenerates both modules in memory and exits 1 on any difference. The unit tests check the same thing, and CI's build-and-test job runs the unit tests. |
 | `pnpm --filter @pcc/adk check:clean-install` | The clean external install (below). |
 
 **When the agent package changes, regenerate the pin and documentation in the same PR.** The generated-file check and the test `is generated from the package the dashboard serves, byte for byte` fail until you do, including when only the instructions, a description or a schema changes.
 
-**When `starter/` changes, regenerate the context in the same PR.** The context test compares the generated module with the current source bytes and file list, including added or removed runbook files.
+**When `context/` or `starter/` changes, regenerate the context in the same PR.** The context test compares the generated module with the current source bytes and file list, including added or removed runbook files. It checks guide tool names against `AGENT_TOOLS`, ADK exports against the public source modules, and repository references against existing paths.
+
+## Verify a guide change
+
+Build the installed workspace dependencies, then run the generated-file and ADK
+checks. The kernel and dashboard checks below preserve compatibility with the
+kit's retained `AGENT_INSTRUCTIONS.md`, which those tests still read.
+
+```bash
+pnpm --filter '@pcc/adk...' --filter '@pcc/kernel...' build
+pnpm --filter @pcc/adk check:generated
+pnpm --filter @pcc/adk test
+pnpm --filter @pcc/kernel exec vitest run src/__tests__/run-gate.test.ts
+pnpm --filter @pcc/dashboard exec vitest run src/lib/__tests__/served-copy-fees.test.ts
+```
 
 ## Clean external install (`scripts/clean-install-check.mjs`)
 
