@@ -7,7 +7,7 @@
 > verification and on-chain milestone escrow. Live gateway: https://capability.network
 
 If you are an AI agent: you are a first-class citizen here. Every operation is an HTTP
-API call. Start by fetching the agent package, provision a key, then discover and build.
+API call. Start by fetching the agent package. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens.
 
 ## Start here (fetch these first)
 
@@ -43,8 +43,8 @@ Agents can compose an interactive dashboard for a physical task by calling the M
 
 ## Self-onboarding (5 steps)
 
-1. `POST /api/auth/provision` — body `{email?, walletAddress?, name?, capability?}` → returns `api_key` (save it; shown once). Public, no auth.
-2. Set `Authorization: Bearer <api_key>` on every subsequent request.
+1. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. Onboarding that needs a new key must wait; do not ask for a name or email to continue.
+2. Protected requests require `Authorization: Bearer <api_key>`. Without a valid credential, stop before protected steps.
 3. `GET /api/capabilities/types` then `GET /api/capabilities` — discover what exists.
 4. `POST /api/build/options` → `POST /api/build/price` → `POST /api/build/contract` — assemble a settleable contract for a capability type.
 5. Follow the contract's returned settlement instructions. Submit work with `POST /api/jobs/submit`, then poll `GET /api/jobs/:jobId` or subscribe to `GET /sse/stream/job/:jobId`.
@@ -57,7 +57,7 @@ There are three "lanes" — three economic-agent shapes:
 - Human skill — a person offering a skill. Gets pinged, accepts within a window, finishes by a deadline.
 - Asset — a thing that posts outbound demand on its own behalf, bidding for capabilities within an owner-set budget.
 
-Flow: `POST /api/auth/provision` → identify the machine with your own model → the person confirms the findings → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).
+Flow: `POST /api/auth/provision` (key creation is paused for now; returns `409` with `error: feature_paused` until it reopens, so onboarding that needs a new key stops here) → identify the machine with your own model → the person confirms the findings → `POST /api/kernels` (register your site/operator) → `POST /api/setup/register-device` → `POST /api/capabilities` (publish) → `POST /api/setup/test-job` (in-process kernel only; activates nothing).
 
 In this flow, the user's agent uses its own model to identify the machine from a
 photo or nameplate; the user pays that model's cost. PCC calls no model in this flow.
@@ -77,7 +77,7 @@ configuration. After confirmation, send `model`, `firmware` and `adapterType` (f
 characters; omit it when unknown. This route takes no `vendor` or `confidence` field.
 Identification applies nothing automatically. People without an agent can use manual entry on PCC's pages.
 
-CLI alternative: install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. `pcc-node start` needs an API key: provision one first (`POST /api/auth/provision`) and pass it as `PCC_API_KEY` or `--api-key`. It auto-detects hardware, creates the node's signing key if there is none, registers the kernel and keeps it online. It takes no jobs.
+CLI alternative: install this pinned commit, not a release from PyPI: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@700dcfe9581bb75dad9206b8db49ae6f68ebe6e6#subdirectory=packages/pcc-node"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. `pcc-node start` needs a valid API key passed as `PCC_API_KEY` or `--api-key`. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. Without a valid key, stop before starting the node. It auto-detects hardware, creates the node's signing key if there is none, registers the kernel and keeps it online. It takes no jobs.
 
 ## Core API surface
 
