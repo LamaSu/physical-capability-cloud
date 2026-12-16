@@ -152,6 +152,7 @@ describe("verdict 101 F2/F3: the kit exports no key-sending client and no kernel
       "buildManifest",
       "buildOperatorSignInMessage",
       "checkAgentPackage",
+      "checkListing",
       "contextFile",
       "createOperatorSessionKeeper",
       "mintOperatorSessionKey",
