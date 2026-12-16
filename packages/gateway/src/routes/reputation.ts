@@ -7,6 +7,7 @@
  * propagate slashing without nuking the whole composition.
  *
  *   GET  /api/reputation/:agentId                       — state + last 20 deltas
+ *   GET  /api/reputation/:agentId/profile               — read-only stored-record profile
  *   GET  /api/reputation/:agentId/deltas                — paginated delta history
  *   GET  /api/reputation/leaderboard                    — top agents by score
  *   POST /api/compositions/:compositionId/step-outcome  — record a step result
@@ -47,6 +48,7 @@ import {
 import { z } from "zod";
 import { schema, eq, and, desc } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
+import { readReputationProfile, ReputationProfileSourceError } from "../readmodels/reputation-profile.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -558,6 +560,23 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
         limit: effectiveLimit,
         offset: effectiveOffset,
       };
+    },
+  );
+
+  app.get<{ Params: { agentId: string } }>(
+    "/api/reputation/:agentId/profile",
+    async (req, reply) => {
+      reply.header("cache-control", "no-store");
+      try {
+        const profile = readReputationProfile(req.params.agentId);
+        if (!profile) return reply.status(404).send({ error: "reputation_profile_not_found" });
+        return profile;
+      } catch (error) {
+        if (error instanceof ReputationProfileSourceError) {
+          return reply.status(503).send({ error: "source_unreadable" });
+        }
+        throw error;
+      }
     },
   );
 
