@@ -18,8 +18,8 @@ function read<T>(source: () => T): { ok: true; value: T } | { ok: false } {
 const unavailable = (reason: string) => ({ state: "unavailable" as const, reason });
 
 /**
- * Only a confirmed absence from both identity sources is a 404. If neither
- * source identifies the subject and either failed, its existence is unknown.
+ * Only a confirmed absence of a kernel and composition history is a 404. If
+ * neither identifies the subject and either source failed, existence is unknown.
  */
 export class ReputationProfileSourceError extends Error {}
 
@@ -31,32 +31,48 @@ export function readReputationProfile(agentId: string, now = Date.now()) {
     return at >= from && at <= now;
   };
   const repos = getRepos();
-  // Do not call getOrInitReputation: a profile read must never create a row.
-  const reputation = read(() => getStore().db.select().from(schema.agentReputations)
-    .where(eq(schema.agentReputations.agentId, agentId)).get());
   const kernel = read(() => repos.kernels.findById(agentId));
+  const row = kernel.ok ? kernel.value : undefined;
+  // The composition engine credits the step's operator, shared by its kernels.
+  const compositionAgentId = row ? row.operatorAddress : agentId;
+  // Do not call getOrInitReputation: a profile read must never create a row.
+  const reputation = read(() => {
+    const db = getStore().db;
+    const record = db.select().from(schema.agentReputations)
+      .where(eq(schema.agentReputations.agentId, compositionAgentId)).get();
+    if (!record) return undefined;
+    const delta = db.select({ seq: schema.reputationDeltas.seq }).from(schema.reputationDeltas)
+      .where(eq(schema.reputationDeltas.agentId, compositionAgentId)).get();
+    const hasCounts = record.positiveContributions > 0 || record.negativeContributions > 0
+      || record.disputesUpheld > 0 || record.disputesRejected > 0;
+    return { record, hasHistory: hasCounts && delta !== undefined };
+  });
 
-  if (!(kernel.ok && kernel.value) && !(reputation.ok && reputation.value)) {
+  if (!row && !(reputation.ok && reputation.value?.hasHistory)) {
     if (!kernel.ok || !reputation.ok) throw new ReputationProfileSourceError();
     return undefined;
   }
 
   const kernelUnavailable = !kernel.ok ? "source_unreadable" : "not_a_kernel";
-  const row = kernel.ok ? kernel.value : undefined;
+  const record = reputation.ok ? reputation.value?.record : undefined;
+  const operatorScore = !!row || record?.kind === "operator-kernel";
   const compositionScore = !reputation.ok
     ? unavailable("source_unreadable")
-    : !reputation.value
+    : !record
       ? unavailable("no_record")
-      : {
+      : !reputation.value?.hasHistory
+        ? unavailable("no_history")
+        : {
           state: "measured" as const,
-          score: reputation.value.score,
-          positiveContributions: reputation.value.positiveContributions,
-          negativeContributions: reputation.value.negativeContributions,
-          disputesUpheld: reputation.value.disputesUpheld,
-          disputesRejected: reputation.value.disputesRejected,
-          lastUpdatedAt: reputation.value.lastUpdatedAt,
-          basis: "composition_deltas",
-          rule: "This is the stored lifetime composition score and contribution and dispute counts; the deltas and physical work were not checked.",
+          agentId: record.agentId,
+          score: record.score,
+          positiveContributions: record.positiveContributions,
+          negativeContributions: record.negativeContributions,
+          disputesUpheld: record.disputesUpheld,
+          disputesRejected: record.disputesRejected,
+          lastUpdatedAt: record.lastUpdatedAt,
+          basis: operatorScore ? "operator_composition_deltas_shared_across_kernels" : "composition_deltas",
+          rule: `${operatorScore ? "This is the operator's stored lifetime composition score and contribution and dispute counts, shared by all of that operator's kernels" : "This is the stored lifetime composition score and contribution and dispute counts"}; only delta presence was checked, the deltas were not replayed and physical work was not checked.`,
         };
 
   const assuranceTier = row ? {
@@ -142,7 +158,7 @@ export function readReputationProfile(agentId: string, now = Date.now()) {
   })();
 
   return {
-    subject: { id: agentId, kind: row ? "kernel" : reputation.ok ? reputation.value?.kind : undefined },
+    subject: { id: agentId, kind: row ? "kernel" : record?.kind === "operator-kernel" ? "operator" : record?.kind },
     asOf,
     window: { days: WINDOW_DAYS, from: new Date(from).toISOString(), to: asOf },
     compositionScore,
