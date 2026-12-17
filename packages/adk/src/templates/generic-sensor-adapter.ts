@@ -23,6 +23,8 @@ export interface GenericSensorConfig {
   valueField: string;
   /** Poll interval in ms (default 1000) */
   sampleIntervalMs?: number;
+  /** Limit for each HTTP request, including its response body (default 15000 ms). */
+  requestTimeoutMs?: number;
   /** Auth config */
   auth?: {
     type: "header" | "bearer";
@@ -51,6 +53,7 @@ export class GenericSensorAdapter {
   /** The recording's sampling timer and each read in flight: what can still emit. */
   private readonly work = new OutstandingWork();
   private endRecording: (() => void) | null = null;
+  private disposed = false;
 
   constructor(id: string, config: GenericSensorConfig) {
     this.id = id;
@@ -66,6 +69,7 @@ export class GenericSensorAdapter {
   }
 
   async startRecording(jobId: string): Promise<void> {
+    if (this.disposed) throw new Error("Sensor adapter is disposed");
     // A recording already running is replaced: its timer used to be overwritten and left sampling.
     this.stopSampling();
     const recording = { jobId, samples: [] as Array<{ timestamp: string; value: number }> };
@@ -140,6 +144,7 @@ export class GenericSensorAdapter {
   }
 
   async getCurrentReading(): Promise<Record<string, unknown>> {
+    if (this.disposed) throw new Error("Sensor adapter is disposed");
     const value = this.config.mockMode
       ? this.generateMockValue()
       : await this.readValue();
@@ -168,7 +173,9 @@ export class GenericSensorAdapter {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.stopSampling();
+    // Every read has a deadline, so draining preserves its evidence without waiting forever.
     await this.work.idle();
     this.listeners = [];
   }
@@ -192,10 +199,28 @@ export class GenericSensorAdapter {
       }
     }
 
-    const res = await fetch(this.config.readingUrl, { headers });
-    if (!res.ok) throw new Error(`Sensor read failed: ${res.status}`);
-
-    const data = await res.json();
+    const controller = new AbortController();
+    const configuredTimeout = this.config.requestTimeoutMs ?? 15_000;
+    const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 15_000;
+    let timer!: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("Sensor read timed out"));
+        controller.abort();
+      }, timeoutMs);
+    });
+    const request = (async () => {
+      const res = await fetch(this.config.readingUrl, { headers, signal: controller.signal });
+      if (!res.ok) throw new Error(`Sensor read failed: ${res.status}`);
+      return res.json();
+    })();
+    let data: unknown;
+    try {
+      // Abort alone is insufficient when a fetch implementation or body read ignores it.
+      data = await Promise.race([request, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
     return Number(this.extractField(data, this.config.valueField));
   }
 

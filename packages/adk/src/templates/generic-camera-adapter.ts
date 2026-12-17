@@ -24,6 +24,8 @@ export interface GenericCameraConfig {
   inspectionConfidenceField?: string;
   /** JSON path to findings array in inspection response */
   inspectionFindingsField?: string;
+  /** Limit for each HTTP request, including its response body (default 15000 ms). */
+  requestTimeoutMs?: number;
   /** Auth config */
   auth?: {
     type: "header" | "bearer";
@@ -45,6 +47,7 @@ export class GenericCameraAdapter {
   private mockImageCounter = 0;
   /** Captures and inspections in flight: the only things that emit. */
   private readonly work = new OutstandingWork();
+  private disposed = false;
 
   constructor(id: string, config: GenericCameraConfig) {
     this.id = id;
@@ -59,6 +62,7 @@ export class GenericCameraAdapter {
   }
 
   captureSnapshot(): Promise<{ imageHash: string; storageRef: string }> {
+    if (this.disposed) return Promise.reject(new Error("Camera adapter is disposed"));
     // Count before capture() can emit, including synchronous mock emissions.
     const end = this.work.begin();
     return this.capture().finally(end);
@@ -68,10 +72,7 @@ export class GenericCameraAdapter {
     if (this.config.mockMode) return this.captureMock();
 
     const headers = this.buildHeaders();
-    const res = await fetch(this.config.captureUrl, { method: "POST", headers });
-    if (!res.ok) throw new Error(`Camera capture failed: ${res.status}`);
-
-    const data = await res.json();
+    const data = await this.requestJson(this.config.captureUrl, { method: "POST", headers }, "Camera capture");
     const imageHash = String(this.extractField(data, this.config.imageHashField));
     const storageRef = String(this.extractField(data, this.config.storageRefField));
 
@@ -91,6 +92,7 @@ export class GenericCameraAdapter {
     findings: string[];
     imageHash: string;
   }> {
+    if (this.disposed) return Promise.reject(new Error("Camera adapter is disposed"));
     const end = this.work.begin();
     return this.inspect(referenceHash).finally(end);
   }
@@ -111,14 +113,11 @@ export class GenericCameraAdapter {
     }
 
     const headers = this.buildHeaders();
-    const res = await fetch(this.config.inspectUrl, {
+    const data = await this.requestJson(this.config.inspectUrl, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ imageHash: snapshot.imageHash, referenceHash }),
-    });
-    if (!res.ok) throw new Error(`Camera inspect failed: ${res.status}`);
-
-    const data = await res.json();
+    }, "Camera inspect");
     const passed = Boolean(this.extractField(data, this.config.inspectionPassedField ?? "passed"));
     const confidence = Number(this.extractField(data, this.config.inspectionConfidenceField ?? "confidence"));
     const findings = (this.extractField(data, this.config.inspectionFindingsField ?? "findings") as string[]) ?? [];
@@ -147,11 +146,37 @@ export class GenericCameraAdapter {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    // An inspection makes at most two bounded requests; keep listeners until both settle.
     await this.work.idle();
     this.listeners = [];
   }
 
   // ── Internal ──────────────────────────────────────────────────────
+
+  private async requestJson(url: string, init: RequestInit, operation: string): Promise<unknown> {
+    const controller = new AbortController();
+    const configuredTimeout = this.config.requestTimeoutMs ?? 15_000;
+    const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 15_000;
+    let timer!: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${operation} timed out`));
+        controller.abort();
+      }, timeoutMs);
+    });
+    const request = (async () => {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (!res.ok) throw new Error(`${operation} failed: ${res.status}`);
+      return res.json();
+    })();
+    try {
+      // Abort alone is insufficient when a fetch implementation or body read ignores it.
+      return await Promise.race([request, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   private buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {};
