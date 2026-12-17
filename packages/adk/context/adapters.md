@@ -45,13 +45,19 @@ The example's `bodyTemplate` is for ordinary endpoint requests. It does not repl
 
 ## Let the device end the run, and always deliver stop
 
-**Only a state the device reports ends a run.** Emit `execution_completed` only after the device reports successful terminal completion for that device job. Emit terminal failure or cancellation only when supported by the device's observations. An elapsed estimate, a locally incremented percentage, an HTTP acknowledgement that merely accepted a command, or a lost connection does not establish a terminal device state.
+**Only a state the device reports establishes a physical end.** Emit `execution_completed` only after the device reports successful terminal completion for that device job. Report device failure or confirmed cancellation from the device's observations. An elapsed estimate, a locally incremented percentage, an HTTP acknowledgement that merely accepted a command, or a lost connection does not establish a terminal device state. The cancel-confirm deadline described below can end evidence with a failure that explicitly leaves the physical outcome unconfirmed.
 
 Map unknown status values conservatively. A status read failure means the state is unknown or offline, never idle or successfully finished. A device can report full progress while it is still running; require its documented terminal state. Continue tracking an uncertain run and keep the device unavailable to subsequent work until its state is resolved through the kernel's failure and recovery path.
 
 **Stop always reaches the device.** Forward a stop request to the device even when the adapter's cached state says idle, its local run record is missing, or another command is in flight. Arrange command ordering or a separate emergency-stop channel so a pending prepare or start cannot swallow the stop. Clearing a timer, discarding an active-job reference or resolving a promise is not a physical stop. After sending stop, obtain the device's terminal cancellation state; a transport error is a failed stop attempt and must remain visible.
 
-The HTTP example demonstrates staging and evidence lifetimes, but its sample polling uses full progress as completion, turns transport errors into terminal failures, and its stop implementation has local early returns. Replace those assumptions for a physical device: use its terminal-state API and make stop delivery independent of cached run state. Its mock mode simulates progress without device requests; that behavior is for tests only. Do not enable physical operation on the strength of a mock run.
+The HTTP example reads status on every poll, including when progress fails or is null, absent, blank or not numeric. It retains the last progress the device reported; unreadable progress alone never ends a run or establishes completion. A mapped `error` status fails the run regardless of progress. A mapped `idle` status confirms an accepted stop as cancelled; otherwise, idle completes the run only if its last reported progress reached 100, and fails it as ending before completion if it did not. Full progress while the device is still running does not end the run. Adapt the status mapping to the device's documented terminal states.
+
+A failed or unclear status read keeps the run tracked and polling, as do refused pause or resume requests. A start whose connection fails remains uncertain until a device state resolves it, and stop can still reach that job. Stop waits for in-flight preparation and start to settle before it is sent, so a pending command cannot start work after the stop. The real-device stop request is sent even without a local active run, using the retained device-job ID when available.
+
+After the device accepts stop, `cancelConfirmMs` bounds the wait for a terminal device state. Healthy reads do not clear that deadline. If it expires, the example emits `execution_failed` with `reason: "cancel-unconfirmed"` and drains evidence, while retaining the unresolved device-job binding and refusing new preparation; a later stop still reaches that job. A failed stop request does not arm the deadline. Ordinary failed reads have no recovery deadline. Each request is bounded by `requestTimeoutMs`; disposal drains requests and preserves an accepted stop's cancel deadline, while a run without a confirmed end or expired cancel deadline keeps `quiesceEvidence()` pending.
+
+Its mock mode simulates progress without device requests; that behavior is for tests only. Do not enable physical operation on the strength of a mock run.
 
 ## Collect evidence and drain it before handoff
 
@@ -137,9 +143,9 @@ For the adapter you build, cover these behaviors with stubbed transport and cont
 
 - Preparation changes no physical state, preserves binary bytes and rejects missing input, altered hashes, missing device IDs and mismatched starts.
 - Concurrent preparation or start cannot replace work already in flight. A failed preparation cannot leave an older acknowledgement available to start.
-- Full progress while the device still reports running does not end a run. Only the matching device job's reported terminal state emits terminal evidence.
-- Stop is delivered during preparation, starting, normal running and uncertain local state. Cancellation remains pending until the device reports its outcome; stale polls cannot emit a later success.
-- Quiescence waits for a terminal observation and every in-flight read, command, capture and inspection. Repeated idle checks resolve, and no evidence arrives after resolution.
+- Full progress while the device still reports running does not end a run. Status is still read when progress is unreadable; mapped error ends the run, and mapped idle uses the last reported progress or confirms an accepted stop.
+- Stop is delivered during preparation, starting, normal running and uncertain local state. Cancellation remains pending until the device reports its outcome or the cancel-confirm deadline emits an unconfirmed failure; stale polls cannot emit a later success.
+- Quiescence waits for a terminal observation or the accepted stop's cancel-confirm deadline, and every in-flight read, command, capture and inspection. Repeated idle checks resolve, and no evidence arrives after resolution.
 - Mock mode makes no device requests and marks every observation as simulated. An absent inspection endpoint does not become a quality assertion.
 
 Integrate these checks with the runtime through `@pcc/kernel`. Its [neutral command tests](../../kernel/src/__tests__/job-runner-neutral-commands.test.ts), [evidence handoff tests](../../kernel/src/__tests__/job-runner-evidence-handoff.test.ts) and [run-gate tests](../../kernel/src/__tests__/run-gate.test.ts) show the runtime boundaries. Keep runner construction and execution admission in that integration, outside the ADK guide examples.

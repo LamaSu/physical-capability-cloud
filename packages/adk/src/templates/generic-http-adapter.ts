@@ -456,21 +456,24 @@ export class GenericHttpAdapter {
 
   private async poll(run: ActiveJob): Promise<void> {
     try {
-      let progress: number | null;
+      const previousProgress = run.lastProgress;
       let status: MachineStatus;
       let mapped = true;
       if (this.config.mockMode) {
         if (!this.mockPaused) this.mockProgress = Math.min(100, this.mockProgress + 10);
-        progress = this.mockProgress;
-        status = progress >= 100 ? "idle" : this.mockStatus;
+        run.lastProgress = this.mockProgress;
+        status = run.lastProgress >= 100 ? "idle" : this.mockStatus;
       } else {
-        progress = await this.readProgress();
-        if (progress === null || this.disposed || this.active !== run) return;
-        const observation = await this.readStatus();
+        // Progress can disappear at a device end; it must never gate the status read.
+        const progress = await this.readProgress().catch(() => null);
+        if (this.disposed || this.active !== run) return;
+        if (progress !== null) run.lastProgress = progress;
+        const observation = await this.readStatus().catch(() => ({ status: "offline" as const, mapped: false }));
         status = observation.status;
         mapped = observation.mapped;
       }
       if (this.disposed || this.active !== run) return;
+      const progress = run.lastProgress;
       // The configured default still applies, but an unknown vocabulary is no terminal proof.
       if (mapped && status === "error") {
         this.finishRun(run, "execution_failed", { error: "Device reported error status", progress, origin: "device" });
@@ -482,10 +485,9 @@ export class GenericHttpAdapter {
         } else {
           this.finishRun(run, "execution_failed", { error: "Device went idle before completion", progress, origin: "device" });
         }
-      } else if (Math.floor(progress / 25) > Math.floor(run.lastProgress / 25)) {
+      } else if (Math.floor(progress / 25) > Math.floor(previousProgress / 25)) {
         this.emitExecution("execution_progress", run.staged.deviceJobId, { progress });
       }
-      run.lastProgress = progress;
     } catch {
       // Failed/timed-out/unreadable observations and listener errors are not device ends.
       // Keep polling; a later good observation resumes progress without a recovery deadline.
