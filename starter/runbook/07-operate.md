@@ -27,11 +27,11 @@ Paid operation turns on only when the gateway can pay a wallet the human confirm
 Do **not** run `pcc-node start` beside the loop. Its daemon takes no jobs, and its heartbeat says so (`acceptingJobs: false`), so the gateway stops refreshing your listing and it ages out. The loop's own heartbeat (rule 7) keeps the kernel online and listed.
 
 ## Keep the listing honest
-- `GET $BASE/api/operators/<slug>/status` lists what is still missing. Fill what you can.
+- `GET $BASE/api/operators/<slug>/status` lists what is still missing. Fill the slots you can. The `verified run` line stays listed until a completed job's evidence verifies against the kernel's registered signing key; it fills by itself and the agent cannot fill it. On the current gateway it stays open: report it and do not try to fill it.
 - On the current gateway, availability can't be set; that is not your error.
 - If the device goes down, or its consumables run out, stop taking jobs. Say so in the capability description, or through the emergency stop, and report it.
 
-**Done when:** the loop runs with all eight rules, and the status shows nothing you can still fill. On the current gateway it has no job it may run, so report it blocked until payouts can be bound or a test job can be submitted safely:
+**Done when:** the loop runs with all eight rules, and the status shows nothing you can still fill. Report the `verified run` line, which the agent cannot fill and which stays open on the current gateway until a completed job's evidence verifies against the kernel's registered signing key. The loop has no job it may run on this gateway, so report it blocked until payouts can be bound or a test job can be submitted safely:
 ```bash
 bin/pcc-report operate blocked "loop ready, heartbeat every 60 s; no job it may run on this gateway: paid jobs wait for payout binding, test jobs for a queue-only submission" --kernel-id "$(cat .pcc/kernel-id)"
 ```
