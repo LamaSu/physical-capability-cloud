@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReputationRegistryClient } from "@pcc/identity-8004";
+import type { ComposeResponse } from "@pcc/spec";
 import { schema, sql } from "@pcc/store";
 import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { readReputationProfile } from "../readmodels/reputation-profile.js";
+import { executeComposition } from "../routes/compose.js";
 import { reputationRoutes } from "../routes/reputation.js";
 import * as jobOffers from "../services/job-offers-store.js";
 
@@ -21,10 +23,10 @@ type JobRow = typeof schema.jobs.$inferSelect;
 type BundleInsert = typeof schema.evidenceBundles.$inferInsert;
 type ReputationInsert = typeof schema.agentReputations.$inferInsert;
 
-// All identifiers are generated; required descriptive, address and key fields are empty.
+// Identifiers and operator addresses are generated; descriptive and key fields are empty.
 function kernel(overrides: Partial<KernelInsert> = {}) {
   return getStore().db.insert(schema.shopKernels).values({
-    id: randomUUID(), name: "", operatorAddress: "", location: { lat: 0, lng: 0 },
+    id: randomUUID(), name: "", operatorAddress: `0x${randomBytes(20).toString("hex")}`, location: { lat: 0, lng: 0 },
     physicalAddress: "", maxAssuranceTier: 3, publicKey: "", status: "online",
     registeredAt: iso(FROM - DAY), lastHeartbeat: iso(NOW), version: "",
     ...overrides,
@@ -56,12 +58,24 @@ function bundle(parent: JobRow, overrides: Partial<BundleInsert> = {}) {
   }).returning().get();
 }
 
-function reputation(agentId: string, overrides: Partial<ReputationInsert> = {}) {
-  return getStore().db.insert(schema.agentReputations).values({
+function delta(agentId: string) {
+  const data = {
+    deltaId: randomUUID(), agentId, delta: 10, reason: "step_completed" as const,
+    compositionId: randomUUID(), stepIndex: 0, appliedAt: iso(FROM - DAY), appliedBy: "compose-engine",
+  };
+  return getStore().db.insert(schema.reputationDeltas).values({
+    ...data, createdAt: data.appliedAt, data,
+  }).returning().get();
+}
+
+function reputation(agentId: string, overrides: Partial<ReputationInsert> = {}, withDelta = true) {
+  const record = getStore().db.insert(schema.agentReputations).values({
     agentId, kind: "composer", score: 520, positiveContributions: 7,
     negativeContributions: 2, disputesUpheld: 1, disputesRejected: 3,
     lastUpdatedAt: iso(FROM - DAY), createdAt: iso(FROM - 2 * DAY), ...overrides,
   }).returning().get();
+  if (withDelta) delta(agentId);
+  return record;
 }
 
 function samples(count = 5) {
@@ -87,6 +101,7 @@ beforeEach(async () => {
   vi.stubEnv("DATABASE_URL", ":memory:");
   vi.stubEnv("PCC_DB_PATH", ":memory:");
   vi.stubEnv("TENANT_ENFORCE", "false");
+  vi.stubEnv("PCC_COMPOSE_EXECUTE_REAL", "false");
   closeStore();
   initStore({ seed: false });
   vi.spyOn(Date, "now").mockReturnValue(NOW);
@@ -105,7 +120,7 @@ afterEach(async () => {
 describe("read-only reputation profile", () => {
   it("reports stored composition counters and declared tier with explicit limits", async () => {
     const { subject } = samples();
-    const record = reputation(subject.id, { kind: "operator-kernel" });
+    const record = reputation(subject.operatorAddress, { kind: "operator-kernel" });
     const response = await app.inject({ method: "GET", url: `/api/reputation/${subject.id}/profile` });
     expect(response.statusCode).toBe(200);
     const profile = response.json();
@@ -113,10 +128,10 @@ describe("read-only reputation profile", () => {
     expect(profile.asOf).toBe(iso(NOW));
     expect(profile.window).toEqual({ days: 30, from: iso(FROM), to: iso(NOW) });
     expect(profile.compositionScore).toMatchObject({
-      state: "measured", score: record.score,
+      state: "measured", agentId: subject.operatorAddress, score: record.score,
       positiveContributions: record.positiveContributions, negativeContributions: record.negativeContributions,
       disputesUpheld: record.disputesUpheld, disputesRejected: record.disputesRejected,
-      lastUpdatedAt: record.lastUpdatedAt, basis: "composition_deltas",
+      lastUpdatedAt: record.lastUpdatedAt, basis: "operator_composition_deltas_shared_across_kernels",
     });
     expect(profile.compositionScore.rule).toMatch(/lifetime.*not checked/);
     expect(profile.assuranceTier).toMatchObject({ state: "declared", tier: 3, basis: "kernel_record" });
@@ -135,6 +150,57 @@ describe("read-only reputation profile", () => {
     });
     expect(profile.uptime.rule).toContain("not measured");
     expect(profile.uptime.current.rule).toContain("only flags online kernels");
+  });
+
+  it("reads executeComposition's operator credit through every kernel belonging to that operator", async () => {
+    const subject = kernel();
+    const otherKernel = kernel({ operatorAddress: subject.operatorAddress });
+    const listing = capability(subject.id);
+    const composition: ComposeResponse = {
+      compositionId: randomUUID(), status: "proposed",
+      steps: [{
+        index: 0, capabilityType: listing.type, capabilityId: listing.id,
+        kernelId: subject.id, operatorAddress: subject.operatorAddress,
+        estimatedPriceUSD: 10, estimatedDurationMs: 1000, assuranceTier: 1, dependsOn: [],
+      }],
+      totalPriceUSD: 10, totalDurationMs: 1000, effectiveAssuranceTier: 1,
+      budgetUSD: 20, budgetRemainingUSD: 10, optimizedFor: "price",
+      proposedAt: iso(NOW), expiresAt: iso(NOW + DAY),
+    };
+    const execution = await executeComposition(composition, { runStep: () => {} });
+    expect(execution.status).toBe("completed");
+    expect(execution.stepsExecuted).toBe(1);
+    expect(execution.deltasApplied).toHaveLength(2);
+    expect(execution.deltasApplied.map(({ agentId }) => agentId)).toEqual([
+      subject.operatorAddress, subject.operatorAddress,
+    ]);
+    const stored = getStore().db.select().from(schema.agentReputations).all();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ agentId: subject.operatorAddress, kind: "operator-kernel", score: 515 });
+
+    const before = rowCounts();
+    for (const id of [subject.id, otherKernel.id]) {
+      const response = await app.inject({ method: "GET", url: `/api/reputation/${id}/profile` });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().subject).toEqual({ id, kind: "kernel" });
+      expect(response.json().compositionScore).toMatchObject({
+        state: "measured", agentId: subject.operatorAddress, score: 515,
+        positiveContributions: 2, negativeContributions: 0, disputesUpheld: 0, disputesRejected: 0,
+        basis: "operator_composition_deltas_shared_across_kernels",
+      });
+    }
+    expect(rowCounts()).toEqual(before);
+  });
+
+  it("ignores a reputation record under the kernel id when resolving the operator's record", () => {
+    const subject = kernel();
+    reputation(subject.id, { kind: "operator-kernel", score: 900 });
+    expect(readReputationProfile(subject.id, NOW)!.compositionScore).toEqual(unavailable("no_record"));
+    const record = reputation(subject.operatorAddress, { kind: "operator-kernel" });
+    expect(readReputationProfile(subject.id, NOW)!.compositionScore).toMatchObject({
+      state: "measured", agentId: record.agentId, score: record.score,
+      basis: "operator_composition_deltas_shared_across_kernels",
+    });
   });
 
   it.each([0, 4, 5])("uses the five-sample threshold for %i stored bundles and completed jobs", (count) => {
@@ -222,6 +288,22 @@ describe("read-only reputation profile", () => {
     }
   });
 
+  it("presents an operator address as an operator with no kernel-only fields", async () => {
+    const subject = kernel();
+    const record = reputation(subject.operatorAddress, { kind: "operator-kernel" });
+    const response = await app.inject({ method: "GET", url: `/api/reputation/${record.agentId}/profile` });
+    expect(response.statusCode).toBe(200);
+    const profile = response.json();
+    expect(profile.subject).toEqual({ id: record.agentId, kind: "operator" });
+    expect(profile.compositionScore).toMatchObject({
+      state: "measured", agentId: record.agentId, score: record.score,
+      basis: "operator_composition_deltas_shared_across_kernels",
+    });
+    for (const field of ["assuranceTier", "evidenceTiers", "evidenceCompleteness", "uptime"]) {
+      expect(profile[field]).toEqual(unavailable("not_a_kernel"));
+    }
+  });
+
   it("leaves a kernel's missing composition record unavailable and unknown subjects absent", async () => {
     const subject = kernel();
     expect(readReputationProfile(subject.id, NOW)!.compositionScore).toEqual(unavailable("no_record"));
@@ -229,6 +311,72 @@ describe("read-only reputation profile", () => {
     expect(response.statusCode).toBe(404);
     expect(response.json()).toEqual({ error: "reputation_profile_not_found" });
   });
+
+  it("keeps an unknown id absent after the legacy lookup creates a neutral placeholder", async () => {
+    const id = randomUUID();
+    const url = `/api/reputation/${id}/profile`;
+    const before = await app.inject({ method: "GET", url });
+    expect(before.statusCode).toBe(404);
+    const lookup = await app.inject({ method: "GET", url: `/api/reputation/${id}` });
+    expect(lookup.statusCode).toBe(200);
+    expect(lookup.json()).toMatchObject({
+      reputation: {
+        agentId: id, kind: "operator-kernel", score: 500,
+        positiveContributions: 0, negativeContributions: 0, disputesUpheld: 0, disputesRejected: 0,
+      },
+      recentDeltas: [],
+    });
+    const counts = rowCounts();
+    const after = await app.inject({ method: "GET", url });
+    expect(after.statusCode).toBe(before.statusCode);
+    expect(after.json()).toEqual(before.json());
+    expect(after.headers["cache-control"]).toBe("no-store");
+    expect(rowCounts()).toEqual(counts);
+  });
+
+  it("keeps a kernel's profile unchanged after a legacy lookup under the kernel id", async () => {
+    const subject = kernel();
+    const url = `/api/reputation/${subject.id}/profile`;
+    const before = await app.inject({ method: "GET", url });
+    expect(before.statusCode).toBe(200);
+    expect(before.json().compositionScore).toEqual(unavailable("no_record"));
+    const lookup = await app.inject({ method: "GET", url: `/api/reputation/${subject.id}` });
+    expect(lookup.statusCode).toBe(200);
+    const after = await app.inject({ method: "GET", url });
+    expect(after.statusCode).toBe(before.statusCode);
+    expect(after.json()).toEqual(before.json());
+  });
+
+  it.each([
+    { label: "neither deltas nor counters", withDelta: false, contributions: 0 },
+    { label: "counters without deltas", withDelta: false, contributions: 1 },
+    { label: "deltas without counters", withDelta: true, contributions: 0 },
+  ])("withholds rows with $label from scores and subject existence", async ({ withDelta, contributions }) => {
+    const subject = kernel();
+    reputation(subject.operatorAddress, {
+      kind: "operator-kernel", score: 500, positiveContributions: contributions,
+      negativeContributions: 0, disputesUpheld: 0, disputesRejected: 0,
+    }, withDelta);
+    const response = await app.inject({ method: "GET", url: `/api/reputation/${subject.id}/profile` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().compositionScore).toEqual(unavailable("no_history"));
+    const direct = await app.inject({ method: "GET", url: `/api/reputation/${subject.operatorAddress}/profile` });
+    expect(direct.statusCode).toBe(404);
+    expect(direct.json()).toEqual({ error: "reputation_profile_not_found" });
+  });
+
+  it.each(["positiveContributions", "negativeContributions", "disputesUpheld", "disputesRejected"] as const)(
+    "keeps a neutral stored score measured when deltas and %s establish history", (counter) => {
+      const subject = kernel();
+      reputation(subject.operatorAddress, {
+        kind: "operator-kernel", score: 500, positiveContributions: 0,
+        negativeContributions: 0, disputesUpheld: 0, disputesRejected: 0, [counter]: 1,
+      });
+      expect(readReputationProfile(subject.id, NOW)!.compositionScore).toMatchObject({
+        state: "measured", agentId: subject.operatorAddress, score: 500, [counter]: 1,
+      });
+    },
+  );
 
   it("does not write any table or create a reputation record when profiles are read", async () => {
     const { subject } = samples();
@@ -291,7 +439,7 @@ describe("source failures and tenant enforcement", () => {
 
   it("marks both bundle-dependent fields unavailable when the bundle source throws", () => {
     const { subject } = samples();
-    reputation(subject.id);
+    reputation(subject.operatorAddress, { kind: "operator-kernel" });
     vi.spyOn(getRepos().evidence, "findByKernel").mockImplementation(() => { throw new Error(); });
     const profile = readReputationProfile(subject.id, NOW)!;
     expect(profile.evidenceTiers).toEqual(unavailable("source_unreadable"));
@@ -300,9 +448,10 @@ describe("source failures and tenant enforcement", () => {
     expect(profile.assuranceTier.state).toBe("declared");
   });
 
-  it("isolates an unreadable composition record from readable kernel fields", () => {
+  it.each(["agent_reputations", "reputation_deltas"])("isolates unreadable %s from readable kernel fields", (table) => {
     const { subject } = samples();
-    vi.spyOn(getStore().db, "select").mockImplementationOnce(() => { throw new Error(); });
+    reputation(subject.operatorAddress, { kind: "operator-kernel" });
+    getStore().db.run(sql.raw(`DROP TABLE ${table}`));
     const profile = readReputationProfile(subject.id, NOW)!;
     expect(profile.compositionScore).toEqual(unavailable("source_unreadable"));
     expect(profile.assuranceTier.state).toBe("declared");
@@ -335,6 +484,15 @@ describe("source failures and tenant enforcement", () => {
   it("returns 503 instead of a false 404 when existence cannot be established", async () => {
     vi.spyOn(getRepos().kernels, "findById").mockImplementation(() => { throw new Error(); });
     const response = await app.inject({ method: "GET", url: `/api/reputation/${randomUUID()}/profile` });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: "source_unreadable" });
+    expect(response.headers["cache-control"]).toBe("no-store");
+  });
+
+  it.each(["agent_reputations", "reputation_deltas"])("returns 503 when %s prevents establishing a non-kernel subject", async (table) => {
+    const record = reputation(randomUUID());
+    getStore().db.run(sql.raw(`DROP TABLE ${table}`));
+    const response = await app.inject({ method: "GET", url: `/api/reputation/${record.agentId}/profile` });
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({ error: "source_unreadable" });
     expect(response.headers["cache-control"]).toBe("no-store");
