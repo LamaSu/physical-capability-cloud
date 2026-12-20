@@ -80,6 +80,38 @@ export type {
   TierAssuranceCheck,
   TierAssuranceViolation,
 } from "./committed-program.js";
+// Verified registry logs; signer and vocabulary overrides remain test-only.
+export {
+  REGISTRY_SCHEMA,
+  REGISTRY_ENTRY_KINDS,
+  REGISTRY_ENVIRONMENTS,
+  REGISTRY_SIGNERS,
+  ADMISSION_THRESHOLD,
+  REVOCATION_THRESHOLD,
+  REGISTRY_ERROR_CODES,
+  computeRegistryEntryId,
+  registryGenesis,
+  verifyRegistryLog,
+  checkRegistryConformance,
+  resolveRegistryProgram,
+} from "./verification-registry.js";
+export type {
+  RegistryEnvironment,
+  RegistryEntryKind,
+  RegistryErrorCode,
+  RegistryEntryId,
+  RegistryEntry,
+  RegistryEntryInput,
+  RegistryScope,
+  RegistryRecord,
+  SignedRegistryRecord,
+  RegistryGenesis,
+  VerifiedRegistry,
+  RegistryLogInput,
+  RegistryCheck,
+  RegistryVerifyResult,
+  RegistryResolveResult,
+} from "./verification-registry.js";
 export * from "./delegation-rules.js";
 export * from "./eligibility.js";
 export * from "./measurement-profile.js";
