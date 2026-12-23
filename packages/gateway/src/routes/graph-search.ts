@@ -56,8 +56,9 @@ import type {
   RegisterGraphEdgeInput,
 } from "@pcc/spec";
 import { schema, eq, sql } from "@pcc/store";
-import { getStore, initStore } from "../db.js";
+import { getRepos, getStore, initStore } from "../db.js";
 import { demoSurfacesEnabled } from "../config/demo-surfaces.js";
+import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -502,7 +503,14 @@ function runGraphSearch(req: GraphSearchRequest): GraphSearchResponse {
   };
 
   // Load the graph snapshot from SQLite for this traversal.
-  const all = loadNodes();
+  let all = loadNodes();
+  if (!demoSurfacesEnabled()) {
+    // Match the public listing before selecting endpoints or intermediate nodes.
+    const listedIds = new Set(
+      filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
+    );
+    all = all.filter((n) => listedIds.has(n.capabilityId));
+  }
   const edgeList = loadEdges();
   const edgesByKey = new Map(
     edgeList.map((e) => [edgeKey(e.fromCapabilityId, e.toCapabilityId), e] as const),
