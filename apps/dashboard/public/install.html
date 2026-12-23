@@ -380,16 +380,15 @@ async function identify() {
       const body = await res.json().catch(() => ({}));
       if (res.status === 409 && body && typeof body === 'object' && !Array.isArray(body) &&
           body.error === 'feature_paused' && typeof body.message === 'string' && body.message.length > 0) {
-        resultsEl.innerHTML = '';
-        showErr(body.message);
+        showIdentificationFailure(body.message);
         return;
       }
       throw new Error(body.error || ('HTTP ' + res.status));
     }
-    data = await res.json();
+    data = await res.json().catch(() => { throw new Error('the reply could not be read.'); });
+    renderResults(data);
   } catch (err) {
-    resultsEl.innerHTML = '';
-    showErr(controller.signal.aborted
+    showIdentificationFailure(controller.signal.aborted
       ? 'Identification failed: the page stopped waiting after 90 seconds. Try again.'
       : 'Identification failed: ' + (err.message || err));
     return;
@@ -399,14 +398,23 @@ async function identify() {
     identifyBtn.disabled = photoPreparing || identifyInFlight;
     identifyBtn.textContent = 'Identify →';
   }
+}
 
-  if (data.candidates) data.candidates.forEach((c, i) => { c._idx = i; });
-  renderResults(data);
+function showIdentificationFailure(message) {
+  resultsEl.innerHTML = '';
+  cmdBlock.style.display = 'none';
+  showErr(message + ' You can choose the adapter below and continue by hand.');
 }
 
 function renderResults(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      ('candidates' in data && (!Array.isArray(data.candidates) ||
+        data.candidates.some(c => !c || typeof c !== 'object' || Array.isArray(c))))) {
+    throw new Error('the reply could not be read.');
+  }
   const parts = [];
   const candidates = data.candidates || [];
+  candidates.forEach((c, i) => { c._idx = i; });
   if (candidates.length === 0 && (!data.clarifyingQuestions || data.clarifyingQuestions.length === 0)) {
     parts.push('<div class="candidate">No matches. Try adding more detail (manufacturer, model number) or attach a photo of the device label.</div>');
   }

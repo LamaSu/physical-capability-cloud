@@ -87,6 +87,15 @@ export type MachineIdentificationResult =
   | {
       identified: false;
       reason: string;
+      manualEntry: true;
+      registered: false;
+      prefill: {
+        make?: string;
+        model?: string;
+        firmware?: string;
+        mappedAdapterType?: (typeof IDENTIFY_ADAPTER_TYPES)[number];
+        confidence?: number;
+      };
     };
 
 // ── Discovered device ───────────────────────────────────────────
@@ -319,10 +328,29 @@ export class SetupAgent {
    * for display.
    */
   async identifyMachineFromPhoto(identification: unknown): Promise<MachineIdentificationResult> {
+    const prefill: Extract<MachineIdentificationResult, { identified: false }>["prefill"] = {};
+    const refuse = (reason: string): MachineIdentificationResult => ({
+      identified: false, reason, manualEntry: true, registered: false, prefill,
+    });
     if (identification === null || typeof identification !== "object" || Array.isArray(identification)) {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return refuse(IDENTIFY_FAILED);
     }
     const c = identification as Record<string, unknown>;
+    for (const [source, field, cap] of [
+      ["vendor", "make", 80], ["model", "model", 120], ["firmware", "firmware", 64],
+    ] as const) {
+      const value = c[source];
+      if (typeof value === "string") {
+        const cleaned = cleanMachineName(value, cap);
+        if (cleaned !== "") prefill[field] = cleaned;
+      }
+    }
+    if (IDENTIFY_ADAPTER_TYPES.includes(c.mappedAdapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number])) {
+      prefill.mappedAdapterType = c.mappedAdapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number];
+    }
+    if (typeof c.confidence === "number" && Number.isFinite(c.confidence) && c.confidence >= 0 && c.confidence <= 1) {
+      prefill.confidence = c.confidence;
+    }
     if (
       typeof c.vendor !== "string" ||
       typeof c.model !== "string" ||
@@ -330,20 +358,20 @@ export class SetupAgent {
       typeof c.confidence !== "number" || !Number.isFinite(c.confidence) ||
       c.confidence < 0 || c.confidence > 1
     ) {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return refuse(IDENTIFY_FAILED);
     }
     if (!IDENTIFY_ADAPTER_TYPES.includes(c.mappedAdapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number])) {
       const registrationReason = DEVICE_ADAPTER_TYPE_VALUES.includes(c.mappedAdapterType as (typeof DEVICE_ADAPTER_TYPE_VALUES)[number])
         ? "PCC registration does not accept this adapter yet. "
         : "";
-      return { identified: false, reason: registrationReason + UNSUPPORTED_ADAPTER };
+      return refuse(registrationReason + UNSUPPORTED_ADAPTER);
     }
 
     const make = cleanMachineName(c.vendor, 80);
     const model = cleanMachineName(c.model, 120);
     const firmware = typeof c.firmware === "string" ? cleanMachineName(c.firmware, 64) : null;
     if (make === "" || model === "" || firmware === "") {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return refuse(IDENTIFY_FAILED);
     }
 
     return {
@@ -465,6 +493,7 @@ export class SetupAgent {
           "Use your own model, at the user's cost, to read the machine photo or nameplate, then submit the typed facts here. " +
           "This tool only validates those facts locally; it makes no model or HTTP calls. " +
           "Returns make, model, firmware, confidence and suggestedAdapterType with requiresConfirmation: true. " +
+          "A refusal returns identified: false with reason, manualEntry: true and prefill; use prefill to start manual entry, show the reason, and never register without the person's confirmation. " +
           "Show the findings and uncertainty to the person and get explicit confirmation before applying configuration or registering the device. " +
           "Only adapter kinds accepted by registration are offered; unknown kinds and the mock test adapter are refused. If firmware is unreadable, check the device's status screen or use a read-only probe; leave it null or omit it when unknown, and never invent it. " +
           "People without an agent can use manual entry on PCC's pages.",

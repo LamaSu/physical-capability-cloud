@@ -462,7 +462,10 @@ describe("SetupAgent", () => {
       const result = await agent.executeTool("identify_machine_from_photo", {
         imageBase64: "data:image/png;base64,iVBORw0KGgo=",
       });
-      expect(result).toStrictEqual({ identified: false, reason: expect.stringContaining("own model") });
+      expect(result).toStrictEqual({
+        identified: false, reason: expect.stringContaining("own model"),
+        manualEntry: true, registered: false, prefill: {},
+      });
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
@@ -483,6 +486,7 @@ describe("SetupAgent", () => {
       expect(tool.description).toMatch(/own model/i);
       expect(tool.description).toMatch(/confirm/i);
       expect(tool.description).toMatch(/manual/i);
+      expect(tool.description).toContain("A refusal returns identified: false with reason, manualEntry: true and prefill; use prefill to start manual entry, show the reason, and never register without the person's confirmation.");
       const definition = agent.getToolDefinitions().find((d) => d.function.name === tool.name)!;
       expect((definition.function.parameters as any).required.sort()).toEqual([
         "confidence", "mappedAdapterType", "model", "vendor",
@@ -681,6 +685,9 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringMatching(/Unsupported adapter kind.*octoprint.*generic-http.*mock test adapter/i),
+        manualEntry: true,
+        registered: false,
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", confidence: 0.92 },
       });
     });
 
@@ -689,6 +696,9 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringContaining("registration does not accept this adapter yet"),
+        manualEntry: true,
+        registered: false,
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", confidence: 0.92 },
       });
     });
 
@@ -736,7 +746,112 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringMatching(/own model|Unsupported adapter kind/),
+        manualEntry: true,
+        registered: false,
+        prefill: expect.any(Object),
       });
+    });
+
+    it.each(["mock", "ipp", "laser"])("M1: offers manual entry for unsupported adapter %s using only readable facts", async (mappedAdapterType) => {
+      const result = await agent.identifyMachineFromPhoto({
+        ...MACHINE_IDENTIFICATION, mappedAdapterType,
+        reasoning: "A readable nameplate", raw: "model output", registered: true,
+      });
+      expect(result).toStrictEqual({
+        identified: false,
+        reason: expect.stringContaining("Unsupported adapter kind"),
+        manualEntry: true,
+        registered: false,
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", confidence: 0.92 },
+      });
+    });
+
+    it.each([
+      { label: "null", input: null, prefill: {} },
+      { label: "an array", input: [MACHINE_IDENTIFICATION], prefill: {} },
+      { label: "a string", input: "Prusa MK4", prefill: {} },
+      {
+        label: "confidence 2", input: { ...MACHINE_IDENTIFICATION, confidence: 2 },
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", mappedAdapterType: "octoprint" },
+      },
+      {
+        label: "confidence NaN", input: { ...MACHINE_IDENTIFICATION, confidence: NaN },
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", mappedAdapterType: "octoprint" },
+      },
+      {
+        label: "vendor 42", input: { ...MACHINE_IDENTIFICATION, vendor: 42 },
+        prefill: { model: "MK4", firmware: "6.1.0", mappedAdapterType: "octoprint", confidence: 0.92 },
+      },
+      {
+        label: "an object model", input: { ...MACHINE_IDENTIFICATION, model: {} },
+        prefill: { make: "Prusa", firmware: "6.1.0", mappedAdapterType: "octoprint", confidence: 0.92 },
+      },
+      {
+        label: "numeric firmware", input: { ...MACHINE_IDENTIFICATION, firmware: 6.1 },
+        prefill: { make: "Prusa", model: "MK4", mappedAdapterType: "octoprint", confidence: 0.92 },
+      },
+      {
+        label: "text that cleans to empty",
+        input: { ...MACHINE_IDENTIFICATION, vendor: "\n\u200B\t", model: " \uD800", firmware: "\u2028\u00AD\r" },
+        prefill: { mappedAdapterType: "octoprint", confidence: 0.92 },
+      },
+    ])("M2: keeps only valid fields in manual prefill for $label", async ({ input, prefill }) => {
+      expect(await agent.identifyMachineFromPhoto(input)).toStrictEqual({
+        identified: false,
+        reason: expect.stringContaining("own model"),
+        manualEntry: true,
+        registered: false,
+        prefill,
+      });
+    });
+
+    it.each([
+      {
+        label: "control characters",
+        vendor: "\u200B\tPrusa\nResearch\u001B", model: "\u202EMK\r\n4\u202C", firmware: "\t6.1\u00000\n",
+        expected: { make: "Prusa Research", model: "MK 4", firmware: "6.1 0" },
+      },
+      {
+        label: "200-character text",
+        vendor: "A".repeat(200), model: "B".repeat(200), firmware: "C".repeat(200),
+        expected: { make: "A".repeat(80), model: "B".repeat(120), firmware: "C".repeat(64) },
+      },
+      {
+        label: "text capped before cleaning",
+        vendor: "\u200B".repeat(10) + "A".repeat(190),
+        model: "\u200B".repeat(10) + "B".repeat(190),
+        firmware: "\u200B".repeat(10) + "C".repeat(190),
+        expected: { make: "A".repeat(70), model: "B".repeat(110), firmware: "C".repeat(54) },
+      },
+    ])("M3: cleans $label in manual prefill exactly as on success", async ({ vendor, model, firmware, expected }) => {
+      const finding = { ...MACHINE_IDENTIFICATION, vendor, model, firmware };
+      expect(await agent.identifyMachineFromPhoto(finding)).toStrictEqual({ ...IDENTIFIED_MACHINE, ...expected });
+      expect(await agent.identifyMachineFromPhoto({ ...finding, mappedAdapterType: "laser" })).toStrictEqual({
+        identified: false,
+        reason: expect.stringContaining("Unsupported adapter kind"),
+        manualEntry: true,
+        registered: false,
+        prefill: { ...expected, confidence: 0.92 },
+      });
+    });
+
+    it("M4: preserves the existing fixture's complete success result", async () => {
+      expect(await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION)).toStrictEqual(IDENTIFIED_MACHINE);
+    });
+
+    it("M5: executes accepted, unsupported and malformed findings without fetching or sending messages", async () => {
+      const localFetch = vi.fn();
+      vi.stubGlobal("fetch", localFetch);
+      for (const [finding, identified] of [
+        [MACHINE_IDENTIFICATION, true],
+        [{ ...MACHINE_IDENTIFICATION, mappedAdapterType: "mock" }, false],
+        [{ ...MACHINE_IDENTIFICATION, vendor: 42 }, false],
+      ] as const) {
+        const result = await agent.executeTool("identify_machine_from_photo", finding);
+        expect(result).toMatchObject({ identified });
+      }
+      expect(localFetch).not.toHaveBeenCalled();
+      expect(bus.send).not.toHaveBeenCalled();
     });
 
     it.each([

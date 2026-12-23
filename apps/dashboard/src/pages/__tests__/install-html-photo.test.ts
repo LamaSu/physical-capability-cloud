@@ -11,6 +11,7 @@ const PREFIX = "data:image/jpeg;base64,";
 const DATA_URL = PREFIX + "AAAA";
 const TOO_LARGE = "This photo is too large to send, even after scaling it down. Try another photo.";
 const UNREADABLE = "This page couldn't read that file as a photo. Try a JPEG, PNG or WebP.";
+const MANUAL_ENTRY = " You can choose the adapter below and continue by hand.";
 
 const fetchMock = vi.fn(async (_url: string, _options?: RequestInit): Promise<Pick<Response, "ok" | "status" | "json">> => ({
   ok: true,
@@ -351,7 +352,7 @@ describe("/install.html photo sending and status", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(signal!.aborted).toBe(true);
     expect(error.style.display).toBe("");
-    expect(error.textContent).toBe("Identification failed: the page stopped waiting after 90 seconds. Try again.");
+    expect(error.textContent).toBe("Identification failed: the page stopped waiting after 90 seconds. Try again." + MANUAL_ENTRY);
     expect(document.getElementById("results")!.innerHTML).toBe("");
     expect(button.textContent).toBe("Identify →");
     expect(button.disabled).toBe(false);
@@ -371,7 +372,7 @@ describe("/install.html photo sending and status", () => {
     await vi.advanceTimersByTimeAsync(90_000);
     expect(firstSignal!.aborted).toBe(true);
     expect(document.getElementById("resolver-err")!.textContent)
-      .toBe("Identification failed: the page stopped waiting after 90 seconds. Try again.");
+      .toBe("Identification failed: the page stopped waiting after 90 seconds. Try again." + MANUAL_ENTRY);
 
     fetchMock.mockImplementationOnce((_url, options) => {
       if (options?.signal?.aborted) {
@@ -407,7 +408,7 @@ describe("/install.html photo sending and status", () => {
 
     await vi.advanceTimersByTimeAsync(90_000);
     expect(document.getElementById("resolver-err")!.textContent)
-      .toBe("Identification failed: the page stopped waiting after 90 seconds. Try again.");
+      .toBe("Identification failed: the page stopped waiting after 90 seconds. Try again." + MANUAL_ENTRY);
     const button = document.getElementById("identify-btn") as HTMLButtonElement;
     expect(button.textContent).toBe("Identify →");
     expect(button.disabled).toBe(false);
@@ -427,7 +428,7 @@ describe("/install.html photo sending and status", () => {
     await pressIdentify("Prusa MK4");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(document.getElementById("resolver-err")!.textContent).toBe(message);
+    expect(document.getElementById("resolver-err")!.textContent).toBe(message + MANUAL_ENTRY);
     expect(document.getElementById("resolver-err")!.style.display).toBe("");
     expect(document.getElementById("results")!.innerHTML).toBe("");
     const button = document.getElementById("identify-btn") as HTMLButtonElement;
@@ -846,11 +847,89 @@ describe("/install.html identification replies", () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({ text: "Prusa MK4" });
     const error = document.getElementById("resolver-err")!;
     expect(error.style.display).toBe("");
-    expect(error.textContent).toBe(text);
+    expect(error.textContent).toBe(text + MANUAL_ENTRY);
     expect(error.querySelector("b")).toBeNull();
     expect(document.getElementById("results")!.innerHTML).toBe("");
     const button = document.getElementById("identify-btn") as HTMLButtonElement;
     expect(button.disabled).toBe(false);
     expect(button.textContent).toBe("Identify →");
+  });
+});
+
+describe("/install.html manual entry after identification failures", () => {
+  function expectManualFailure(message: string) {
+    const error = document.getElementById("resolver-err")!;
+    expect(error.textContent).toBe(message + MANUAL_ENTRY);
+    expect(error.style.display).toBe("");
+    expect(document.getElementById("results")!.innerHTML).toBe("");
+    expect(document.getElementById("cmd-block")!.style.display).toBe("none");
+    const button = document.getElementById("identify-btn") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("Identify →");
+  }
+
+  function expectOnlyIdentificationRequest() {
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/onboard/identify-device"]);
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("/api/setup/"))).toBe(false);
+  }
+
+  it.each([
+    { name: "null", body: null },
+    { name: "an array", body: [] },
+    { name: "a string", body: "x" },
+    { name: "non-array candidates", body: { candidates: "x" } },
+    { name: "a null candidate", body: { candidates: [null] } },
+    { name: "an array candidate", body: { candidates: [[]] } },
+    { name: "a string candidate", body: { candidates: ["x"] } },
+  ])("M6/M8: $name is unreadable and leaves manual entry available after one request", async ({ body }) => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
+    boot();
+    await pressIdentify("Prusa MK4");
+
+    expectManualFailure("Identification failed: the reply could not be read.");
+    expectOnlyIdentificationRequest();
+  });
+
+  it.each([
+    { cause: "timeout", message: "Identification failed: the page stopped waiting after 90 seconds. Try again." },
+    { cause: "network failure", message: "Identification failed: Failed to fetch" },
+    { cause: "502", message: "Identification failed: Identification model unavailable, try again" },
+    { cause: "409 pause", message: "Device identification is paused." },
+  ])("M7/M8: a $cause allows a confirmed manual adapter after one request", async ({ cause, message }) => {
+    if (cause === "timeout") {
+      fetchMock.mockImplementationOnce((_url, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      }));
+    } else if (cause === "network failure") {
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    } else if (cause === "502") {
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: "Identification model unavailable, try again" }),
+      });
+    } else {
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        json: async () => ({ error: "feature_paused", message }),
+      });
+    }
+    boot();
+    await pressIdentify("Prusa MK4");
+    if (cause === "timeout") await vi.advanceTimersByTimeAsync(90_000);
+
+    expectManualFailure(message);
+    const command = document.getElementById("cmd-block")!;
+    (document.getElementById("manual-adapter") as HTMLSelectElement).value = "octoprint";
+    expect(command.style.display).toBe("none");
+    document.getElementById("manual-adapter-use")!.click();
+    expect(command.style.display).toBe("");
+    expect(document.querySelector("#cmd code")!.textContent)
+      .toBe("curl -fsSL https://capability.network/install.sh | bash -s -- --vendor=octoprint");
+    expectOnlyIdentificationRequest();
   });
 });
