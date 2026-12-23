@@ -202,11 +202,11 @@ describe("capability discovery tenant visibility", () => {
     }
   });
 
-  it("graph search offers only public capabilities in production and preserves demo options", async () => {
+  it("graph search returns no options in production and preserves demo options", async () => {
     seedGraph();
     const response = await app.inject({ method: "POST", url: "/api/capabilities/graph-search", payload: graphRequest });
     expect(response.statusCode).toBe(201);
-    expect(optionIds(response.json())).toEqual(["P"]);
+    expect(response.json().options).toEqual([]);
 
     vi.stubEnv("PCC_DEMOS_ENABLED", "true");
     const demo = await app.inject({ method: "POST", url: "/api/capabilities/graph-search", payload: graphRequest });
@@ -214,11 +214,11 @@ describe("capability discovery tenant visibility", () => {
     expect(optionIds(demo.json())).toEqual(["P", "S"]);
   });
 
-  it("graph stats count only public capabilities in production", async () => {
+  it("graph stats are empty in production and count all demo capabilities", async () => {
     seedGraph();
     const response = await app.inject({ method: "GET", url: "/api/capabilities/graph-stats" });
     expect(response.statusCode).toBe(200);
-    expect(response.json().nodeCount).toBe(1);
+    expect(response.json().nodeCount).toBe(0);
 
     vi.stubEnv("PCC_DEMOS_ENABLED", "true");
     const demo = await app.inject({ method: "GET", url: "/api/capabilities/graph-stats" });
@@ -226,7 +226,7 @@ describe("capability discovery tenant visibility", () => {
     expect(demo.json().nodeCount).toBe(2);
   });
 
-  it("graph retrieval filters scoped options from a stored demo proposal", async () => {
+  it("graph retrieval hides stored demo options in production", async () => {
     seedGraph();
     vi.stubEnv("PCC_DEMOS_ENABLED", "true");
     const created = await app.inject({ method: "POST", url: "/api/capabilities/graph-search", payload: graphRequest });
@@ -238,7 +238,7 @@ describe("capability discovery tenant visibility", () => {
     const url = `/api/capabilities/graph-search/${proposal.searchId}`;
     const retrieved = await app.inject({ method: "GET", url });
     expect(retrieved.statusCode).toBe(200);
-    expect(optionIds(retrieved.json())).toEqual(["P"]);
+    expect(retrieved.json().options).toEqual([]);
 
     vi.stubEnv("PCC_DEMOS_ENABLED", "true");
     const demo = await app.inject({ method: "GET", url });

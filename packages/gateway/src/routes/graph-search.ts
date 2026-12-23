@@ -16,9 +16,8 @@
  * Storage: SQLite via @pcc/store (graph_search_nodes + graph_search_edges +
  * graph_search_proposals), following the marketplace / requests persistence
  * pattern. The graph + search proposals survive gateway redeploys. A search
- * loads the node/edge snapshot from SQLite and runs the traversal in memory; in
- * production the `_dev/register-*` endpoints are replaced by a CapabilityFacade-
- * backed graph rebuild. The HTTP shape stays identical.
+ * loads the node/edge snapshot from SQLite and runs the traversal in memory
+ * only when demo surfaces are enabled. The HTTP shape stays identical.
  *
  * Algorithm: for each (start, end) capability pair we run a bounded best-path
  * search (Dijkstra-style — explores in composite-score order, prunes on a
@@ -56,9 +55,8 @@ import type {
   RegisterGraphEdgeInput,
 } from "@pcc/spec";
 import { schema, eq, sql } from "@pcc/store";
-import { getRepos, getStore, initStore } from "../db.js";
+import { getStore, initStore } from "../db.js";
 import { demoSurfacesEnabled } from "../config/demo-surfaces.js";
-import { filterListedCapabilities } from "../facades/capability.facade.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -114,12 +112,9 @@ function loadEdges(): CapabilityGraphEdge[] {
   return rows.map((r) => r.data as CapabilityGraphEdge);
 }
 
-/** Match the current public listing, unless demo graph data is enabled. */
-function getListedCapabilityIds(): Set<string> | null {
-  if (demoSurfacesEnabled()) return null;
-  return new Set(
-    filterListedCapabilities(getRepos().capabilities.findAll()).map((c) => c.id),
-  );
+/** The graph has no production writer; its data is available only in demo mode. */
+function graphSourceEnabled(): boolean {
+  return demoSurfacesEnabled();
 }
 
 /**
@@ -510,14 +505,9 @@ function runGraphSearch(req: GraphSearchRequest): GraphSearchResponse {
     cappedAtBudget: false,
   };
 
-  // Load the graph snapshot from SQLite for this traversal.
-  let all = loadNodes();
-  const listedIds = getListedCapabilityIds();
-  if (listedIds !== null) {
-    // Match the public listing before selecting endpoints or intermediate nodes.
-    all = all.filter((n) => listedIds.has(n.capabilityId));
-  }
-  const edgeList = loadEdges();
+  const sourceEnabled = graphSourceEnabled();
+  const all = sourceEnabled ? loadNodes() : [];
+  const edgeList = sourceEnabled ? loadEdges() : [];
   const edgesByKey = new Map(
     edgeList.map((e) => [edgeKey(e.fromCapabilityId, e.toCapabilityId), e] as const),
   );
@@ -643,15 +633,17 @@ function upsertEdge(input: RegisterGraphEdgeInput): CapabilityGraphEdge {
 }
 
 function buildStats(): GraphStatsResponse {
-  let nodes = loadNodes();
-  let edges = loadEdges();
-  const listedIds = getListedCapabilityIds();
-  if (listedIds !== null) {
-    nodes = nodes.filter((n) => listedIds.has(n.capabilityId));
-    edges = edges.filter(
-      (e) => listedIds.has(e.fromCapabilityId) && listedIds.has(e.toCapabilityId),
-    );
+  if (!graphSourceEnabled()) {
+    return {
+      nodeCount: 0,
+      edgeCount: 0,
+      capabilityTypeCount: 0,
+      capabilityTypes: [],
+      lastRebuiltAt: null,
+    };
   }
+  const nodes = loadNodes();
+  const edges = loadEdges();
   const typeSet = new Set<string>();
   for (const n of nodes) typeSet.add(n.capabilityType);
   const capabilityTypes = [...typeSet].sort();
@@ -703,16 +695,7 @@ export async function graphSearchRoutes(app: FastifyInstance): Promise<void> {
           searchId,
         });
       }
-      const listedIds = getListedCapabilityIds();
-      if (listedIds !== null) {
-        return {
-          ...s,
-          options: s.options.filter((option) =>
-            option.steps.every((step) => listedIds.has(step.capabilityId)),
-          ),
-        };
-      }
-      return s;
+      return graphSourceEnabled() ? s : { ...s, options: [] };
     },
   );
 
