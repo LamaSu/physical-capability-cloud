@@ -240,6 +240,11 @@ export class CourierJobsStore {
     return o ? offerToCourierJob(o) : undefined;
   }
 
+  readView(id: string): CourierJob | undefined {
+    const o = getJobOffersStore().readView(id);
+    return o ? offerToCourierJob(o) : undefined;
+  }
+
   isParty(id: string, caller: OfferCaller | null): boolean {
     return getJobOffersStore().isParty(id, caller);
   }
@@ -248,26 +253,16 @@ export class CourierJobsStore {
     return eventsToCourier(getJobOffersStore().getEvents(id));
   }
 
-  size(): number { return getJobOffersStore().size(); }
+  size(): number { return getJobOffersStore().size(COURIER_CAPABILITY_TYPE); }
 
   countByStatus(status: CourierJobStatus): number {
     const store = getJobOffersStore();
-    // v0.2's "in_transit" maps to generic "in_progress" — count by mapped status.
-    let n = 0;
-    for (const o of (store as unknown as { offers: Map<string, JobOffer> }).offers?.values() ?? []) {
-      if (o.capabilityType !== COURIER_CAPABILITY_TYPE) continue;
-      const mapped = offerToCourierJob(o).status;
-      if (mapped === status) n++;
+    if (status === "delivered") {
+      return store.countByStatus("delivered", COURIER_CAPABILITY_TYPE)
+        + store.countByStatus("settled", COURIER_CAPABILITY_TYPE)
+        + store.countByStatus("disputed", COURIER_CAPABILITY_TYPE);
     }
-    // Defensive fallback if private offers map isn't exposed (shouldn't
-    // happen in same-process use, but covers future internal refactor).
-    if (n === 0 && status === "open") n = store.countByStatus("open");
-    if (n === 0 && status === "expired") n = store.countByStatus("expired");
-    if (n === 0 && status === "claimed") n = store.countByStatus("claimed");
-    if (n === 0 && status === "in_transit") n = store.countByStatus("in_progress");
-    if (n === 0 && status === "delivered") n = store.countByStatus("delivered");
-    if (n === 0 && status === "cancelled") n = store.countByStatus("cancelled");
-    return n;
+    return store.countByStatus(status === "in_transit" ? "in_progress" : status, COURIER_CAPABILITY_TYPE);
   }
 
   async create(
