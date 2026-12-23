@@ -199,12 +199,20 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
     });
 
-    it.each([null, "", "not-a-date"])("keeps a listing with validUntil = %j", (validUntil) => {
+    it.each([null, ""])("keeps a listing with validUntil = %j", (validUntil) => {
       getRepos().capabilities.update(RIDESHARE_CAP, { validUntil });
 
       const result = matchListings("rideshare-driver");
       expect(result.matches).toHaveLength(1);
       expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
+    });
+
+    it("returns no match when the listing expiry is unparseable", () => {
+      getRepos().capabilities.update(RIDESHARE_CAP, { validUntil: "not-a-date" });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches).toHaveLength(0);
+      expect(result.reason).toBe('No registered listing offers capability type "rideshare-driver"');
     });
 
     it("returns only the live listing when another listing of the same type has expired", () => {

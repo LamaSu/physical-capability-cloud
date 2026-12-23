@@ -55,7 +55,10 @@ function filterVisibleCapabilities<
   });
 }
 
-/** Live capabilities visible to the caller; omitting a tenant lists public rows only. */
+/**
+ * Live capabilities visible to the caller, excluding invalid expiry dates.
+ * Omitting a tenant lists public rows only.
+ */
 export function filterListedCapabilities<
   T extends {
     validUntil?: string | null;
@@ -64,7 +67,11 @@ export function filterListedCapabilities<
     tenant_id?: string | null;
   },
 >(rows: T[], opts?: { now?: Date; tenantId?: string | null }): T[] {
-  return filterVisibleCapabilities(filterCapabilitiesByTtl(rows, opts?.now), opts?.tenantId);
+  const nowMs = (opts?.now ?? new Date()).getTime();
+  return filterVisibleCapabilities(rows, opts?.tenantId).filter((row) => {
+    const raw = row.validUntil ?? row.valid_until;
+    return raw == null || raw === "" || Date.parse(raw) > nowMs;
+  });
 }
 
 /** Input shape for creating a new capability instance */
@@ -155,17 +162,18 @@ export class CapabilityFacade extends BaseFacade {
   }
 
   /**
-   * Distinct capability `type` values currently registered in the catalog,
-   * INCLUDING ad-hoc types the network priced/composed but has no compile-time
-   * template for. Backs the public GET /api/capabilities/types union.
-   *
-   * Pushed to SQL as SELECT DISTINCT (see CapabilityRepository.distinctTypes) —
-   * never materializes the full capability set. No enrichment, no TTL filter:
-   * a type on offer at any row is a type the network advertises.
+   * Unique, non-empty capability types on live public listings, including
+   * ad-hoc types with no compile-time template. Backs the public
+   * GET /api/capabilities/types union; tenant-scoped listings never count.
    */
   async distinctTypes(): Promise<Result<string[]>> {
     return this.execute("distinctTypes", async () => {
-      return this.repos.capabilities.distinctTypes();
+      const capabilities = filterListedCapabilities(this.repos.capabilities.findAll());
+      return [...new Set(
+        capabilities
+          .map((capability) => capability.type)
+          .filter((type) => typeof type === "string" && type.length > 0),
+      )];
     });
   }
 

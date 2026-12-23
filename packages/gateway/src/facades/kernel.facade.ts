@@ -19,6 +19,7 @@ import {
   verifyKernelRegistrationProof,
 } from "../auth/kernel-registration.js";
 import { BaseFacade } from "./base.facade.js";
+import { filterListedCapabilities } from "./capability.facade.js";
 import type {
   KernelDTO,
   KernelHealthSnapshot,
@@ -213,7 +214,7 @@ export class KernelFacade extends BaseFacade {
    */
   async list(
     filters?: KernelFilters,
-    ctx?: Partial<PopulationContext>,
+    ctx?: Partial<PopulationContext> & { tenantId?: string | null },
   ): Promise<Result<KernelDTO[]>> {
     return this.execute("list", async () => {
       const context = this.defaultContext(ctx);
@@ -223,9 +224,19 @@ export class KernelFacade extends BaseFacade {
         : this.repos.kernels.findAll();
 
       // Batch-load all capabilities for these kernels (prevents N+1)
-      const capabilityMap = this.buildCapabilityMap(kernels.map((k) => k.id));
+      const allCapabilityMap = this.buildCapabilityMap(kernels.map((k) => k.id));
+      const capabilityMap = new Map([...allCapabilityMap].map(([kernelId, rows]) => [
+        kernelId,
+        filterListedCapabilities(rows, { tenantId: ctx?.tenantId }),
+      ]));
 
-      return populateKernelList(kernels as any as RawKernel[], capabilityMap, context);
+      return populateKernelList(
+        kernels as any as RawKernel[],
+        capabilityMap,
+        context,
+        undefined,
+        allCapabilityMap,
+      );
     });
   }
 
@@ -235,7 +246,7 @@ export class KernelFacade extends BaseFacade {
    */
   async getById(
     kernelId: string,
-    ctx?: Partial<PopulationContext>,
+    ctx?: Partial<PopulationContext> & { tenantId?: string | null },
   ): Promise<Result<KernelHealthSnapshot>> {
     return this.execute("getById", async () => {
       const context = this.defaultContext({ includeReputation: true, ...ctx });
@@ -245,7 +256,8 @@ export class KernelFacade extends BaseFacade {
         throw new NotFoundError("kernel", kernelId);
       }
 
-      const capabilities = this.repos.capabilities.findByKernel(kernelId);
+      const allCapabilities = this.repos.capabilities.findByKernel(kernelId);
+      const capabilities = filterListedCapabilities(allCapabilities, { tenantId: ctx?.tenantId });
       const devices = this.repos.kernels.findDevicesByKernel(kernelId);
       const recentJobs = this.repos.jobs.findByKernel(kernelId);
 
@@ -259,6 +271,8 @@ export class KernelFacade extends BaseFacade {
         devices as any[],
         recentJobs as any[],
         context,
+        undefined,
+        allCapabilities,
       );
     });
   }

@@ -93,13 +93,15 @@ interface RawJob {
 
 /**
  * Populate a single ShopKernel into a KernelDTO.
- * Capability types and staleness are computed from pre-loaded data.
+ * Capability types and counts use the visible rows; allCapabilities, when
+ * supplied, preserves the kernel's listing grace independently of visibility.
  */
 export function populateKernelDTO(
   model: RawKernel,
   capabilities: RawCapability[],
   ctx: PopulationContext,
   activeJobCount?: number,
+  allCapabilities: RawCapability[] = capabilities,
 ): KernelDTO {
   const capabilityTypes = capabilities.map((c) => c.type);
   const capabilityCount = capabilities.length;
@@ -107,7 +109,7 @@ export function populateKernelDTO(
   // A kernel with an active listing (≥1 capability) is open for business and
   // gets a keepalive grace, so low-traffic operators stay available without
   // periodic heartbeats. Kernels with no listing keep the bare 5-min threshold.
-  const isStale = isKernelStale(model.status, model.lastHeartbeat, capabilityCount > 0);
+  const isStale = isKernelStale(model.status, model.lastHeartbeat, allCapabilities.length > 0);
 
   const reputationService = getReputationService();
   const totalJobsCompleted = model.totalJobsCompleted ?? 0;
@@ -199,8 +201,9 @@ export function populateKernelHealthSnapshot(
   recentJobs: RawJob[],
   ctx: PopulationContext,
   activeJobCount?: number,
+  allCapabilities: RawCapability[] = capabilities,
 ): KernelHealthSnapshot {
-  const base = populateKernelDTO(model, capabilities, ctx, activeJobCount);
+  const base = populateKernelDTO(model, capabilities, ctx, activeJobCount, allCapabilities);
   const devices = rawDevices.map(populateDeviceStatusDTO);
   const jobDTOs = recentJobs.map((job) => populateJobDTO(job, model));
 
@@ -221,6 +224,7 @@ export function populateKernelList(
   capabilityMap: Map<string, RawCapability[]>,
   ctx: PopulationContext,
   activeJobCountMap?: Map<string, number>,
+  allCapabilityMap?: Map<string, RawCapability[]>,
 ): KernelDTO[] {
   return models.map((model) =>
     populateKernelDTO(
@@ -228,6 +232,7 @@ export function populateKernelList(
       capabilityMap.get(model.id) ?? [],
       ctx,
       activeJobCountMap?.get(model.id),
+      allCapabilityMap?.get(model.id),
     ),
   );
 }
