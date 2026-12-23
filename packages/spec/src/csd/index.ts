@@ -19,3 +19,4 @@ export * from "./builtins/dashboard-v1.js";
 // Republishable composition templates: immutable shape, identity and supersession (N41).
 export * from "./composition-template.js";
 export * from "./contribution-rights.js";
+export * from "./contribution-entitlements.js";
