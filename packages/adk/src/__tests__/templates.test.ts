@@ -459,6 +459,116 @@ function unreadableProgress(problem: UnreadableProgress): Response | Promise<Res
   });
 }
 
+describe("HTTP terminal states need a fresh attempt", () => {
+  it("ignores stale full progress until this run is observed live", async () => {
+    let observation = { state: "ready", percent: 100 };
+    const fetchMock = vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: "device-1" } : observation));
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-stale-full-progress", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(events.map(event => event.type)).toEqual(["execution_started"]);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/status"))).toHaveLength(10);
+
+    observation = { state: "running", percent: 40 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ type: "execution_progress", payload: { progress: 40 } });
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("confirms an accepted stop despite stale full progress before any live observation", async () => {
+    const fetchMock = vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: "device-1" } : { state: "ready", percent: 100 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-stale-full-progress-stop", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await http.execute({ type: "stop" })).success).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/stop"))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_failed", payload: { cancelled: true, origin: "device" },
+    }]);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("fails a mapped error on the first poll even without progress", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/progress")) return unreadableProgress("404");
+      return respond({ state: "error" });
+    }));
+    const http = new GenericHttpAdapter("http-first-poll-error", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_failed", payload: { error: "Device reported error status", origin: "device" },
+    }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("completes after a fresh running observation followed by idle full progress", async () => {
+    let observation = { state: "running", percent: 40 };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: "device-1" } : observation)));
+    const http = new GenericHttpAdapter("http-fresh-success", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("does not borrow stale full progress when later idle polls have no progress", async () => {
+    let stale = true;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/progress")) return stale ? respond({ percent: 100 }) : unreadableProgress("404");
+      return respond({ state: "ready" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-stale-then-no-progress", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    stale = false;
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(events.map(event => event.type)).toEqual(["execution_started"]);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/status"))).toHaveLength(10);
+  });
+});
+
 describe("HTTP uncertain observations and commands", () => {
   it("fails a mapped device error even at full progress", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")

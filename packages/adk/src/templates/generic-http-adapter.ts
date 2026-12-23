@@ -86,6 +86,7 @@ interface StagedJob {
 interface ActiveJob {
   staged: StagedJob;
   lastProgress: number;
+  sawLive: boolean;
   pollInFlight: boolean;
   cancelAccepted: boolean;
 }
@@ -283,7 +284,7 @@ export class GenericHttpAdapter {
     let settled!: () => void;
     this.startSettled = new Promise(resolve => { settled = resolve; });
     // A lost start reply cannot prove the device did not start. Own its evidence work now.
-    const run: ActiveJob = { staged, lastProgress: 0, pollInFlight: false, cancelAccepted: false };
+    const run: ActiveJob = { staged, lastProgress: 0, sawLive: false, pollInFlight: false, cancelAccepted: false };
     this.active = run;
     this.endPolling = this.work.begin();
     try {
@@ -467,10 +468,13 @@ export class GenericHttpAdapter {
         // Progress can disappear at a device end; it must never gate the status read.
         const progress = await this.readProgress().catch(() => null);
         if (this.disposed || this.active !== run) return;
-        if (progress !== null) run.lastProgress = progress;
         const observation = await this.readStatus().catch(() => ({ status: "offline" as const, mapped: false }));
         status = observation.status;
         mapped = observation.mapped;
+        if (!mapped || status !== "idle") run.sawLive = true;
+        // An idle snapshot can still belong to the previous job, including its progress.
+        else if (!run.sawLive && !run.cancelAccepted) return;
+        if (progress !== null) run.lastProgress = progress;
       }
       if (this.disposed || this.active !== run) return;
       const progress = run.lastProgress;
