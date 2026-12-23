@@ -6,6 +6,7 @@ import {
   compileAcceptedPlan,
   type AcceptedPlanInput,
   type AcceptedPlanNode,
+  type CompiledAcceptedPlan,
   type ProgramGate,
 } from "./accepted-plan-compiler.js";
 import { canonicalize } from "../util/canonical.js";
@@ -79,6 +80,26 @@ function goldenPlan(over: { print?: Partial<AcceptedPlanNode>; mail?: Partial<Ac
   };
 }
 
+function bondedPlan(): Omit<CompiledAcceptedPlan, "acceptedDealDigest"> {
+  const result = compileAcceptedPlan(goldenPlan(), { assertProgramForTier: gate });
+  if (!result.ok) throw new Error("Golden plan did not compile");
+  const { acceptedDealDigest: _sealed, ...rest } = result.plan;
+  return structuredClone({
+    ...rest,
+    bonds: {
+      fundingOrder: [rest.jobs[0].jobId],
+      entries: [{
+        nodeId: "print",
+        jobId: rest.jobs[0].jobId,
+        operator: rest.jobs[0].operator,
+        kind: "lead" as const,
+        amountBaseUnits: 1n,
+        covered: [],
+      }],
+    },
+  });
+}
+
 function digest(text: string): string {
   return `0x${Array.from(sha256(new TextEncoder().encode(text)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
@@ -131,23 +152,98 @@ describe("stored accepted-deal v2 bytes", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const { acceptedDealDigest: _sealed, ...rest } = result.plan;
-    const bonded = {
-      ...rest,
-      bonds: {
-        fundingOrder: [rest.jobs[0].jobId],
-        entries: [{
-          nodeId: "print",
-          jobId: rest.jobs[0].jobId,
-          operator: rest.jobs[0].operator,
-          kind: "lead" as const,
-          amountBaseUnits: 1n,
-          covered: [],
-        }],
-      },
-    };
-    const plan = name === "golden-bonded" ? bonded : rest;
+    const plan = name === "golden-bonded" ? bondedPlan() : rest;
     expect(acceptedDealPreimage(plan)).toBe(preimage);
     expect(acceptedDealDigest(plan)).toBe(digest);
+  });
+
+  describe("golden-bonded bond fields", () => {
+    const cases: Array<{
+      name: string;
+      change: (plan: ReturnType<typeof bondedPlan>) => void;
+      expectedDigest?: string;
+    }> = [
+      {
+        name: "entry nodeId",
+        change: (plan) => { plan.bonds!.entries[0].nodeId = "mail"; },
+      },
+      {
+        name: "entry jobId",
+        change: (plan) => { plan.bonds!.entries[0].jobId = plan.jobs[1].jobId; },
+      },
+      {
+        name: "entry operator",
+        change: (plan) => { plan.bonds!.entries[0].operator = ADDR("cd"); },
+      },
+      {
+        name: "entry kind",
+        change: (plan) => { plan.bonds!.entries[0].kind = "unit"; },
+      },
+      {
+        name: "entry amountBaseUnits",
+        change: (plan) => { plan.bonds!.entries[0].amountBaseUnits = 2n; },
+      },
+      {
+        name: "entry covered",
+        change: (plan) => { plan.bonds!.entries[0].covered = ["mail"]; },
+      },
+      {
+        name: "fundingOrder jobId",
+        change: (plan) => { plan.bonds!.fundingOrder = [plan.jobs[1].jobId]; },
+      },
+      {
+        name: "fundingOrder emptied",
+        change: (plan) => { plan.bonds!.fundingOrder = []; },
+      },
+      {
+        name: "second entry appended",
+        change: (plan) => {
+          plan.bonds!.entries.push({
+            nodeId: "mail",
+            jobId: plan.jobs[1].jobId,
+            operator: plan.jobs[1].operator,
+            kind: "unit",
+            amountBaseUnits: 1n,
+            covered: [],
+          });
+        },
+      },
+      {
+        name: "bonds removed entirely",
+        change: (plan) => { delete plan.bonds; },
+        expectedDigest: unbonded.digest,
+      },
+    ];
+
+    it("reproduces the golden-bonded digest before any change", () => {
+      expect(acceptedDealDigest(bondedPlan()), "unchanged bonded plan").toBe(bonded.digest);
+    });
+
+    it("has at least ten uniquely named bond field cases", () => {
+      expect(cases.length, "bond field cases").toBeGreaterThanOrEqual(10);
+      expect(new Set(cases.map(({ name }) => name)).size, "bond field case names").toBe(cases.length);
+    });
+
+    it.each(cases)("refuses a stale approval when $name changes", ({ name, change, expectedDigest }) => {
+      const changed = bondedPlan();
+      change(changed);
+      const newPreimage = acceptedDealPreimage(changed);
+      const newDigest = acceptedDealDigest(changed);
+      expect(newPreimage, name).not.toBe(bonded.preimage);
+      expect(readSealedAcceptedDeal(newPreimage, bonded.digest), name).toEqual({ ok: false, reason: "digest-mismatch" });
+      expect(readSealedAcceptedDeal(newPreimage, newDigest).ok, name).toBe(true);
+      if (expectedDigest !== undefined) expect(newDigest, name).toBe(expectedDigest);
+    });
+
+    it("keeps approval when only entry operator hex case changes", () => {
+      const name = "entry operator hex case";
+      const changed = bondedPlan();
+      const entry = changed.bonds!.entries[0];
+      entry.operator = `0x${entry.operator.slice(2).toUpperCase()}`;
+      const preimage = acceptedDealPreimage(changed);
+      expect(acceptedDealDigest(changed), name).toBe(bonded.digest);
+      expect(readSealedAcceptedDeal(preimage, bonded.digest).ok, name).toBe(true);
+    });
   });
 
   describe.each(stored.deals)("$name version checks", ({ preimage }) => {
