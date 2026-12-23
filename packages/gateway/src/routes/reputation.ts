@@ -194,14 +194,16 @@ interface DeltaContext {
 /**
  * Atomically apply a signed delta to an agent's reputation: lazy-init the
  * agent, bump the relevant contribution counter, clamp the new score to
- * [0, 1000], persist a ReputationDelta, and return it.
+ * [0, 1000], persist a ReputationDelta, and return it. Unowned ids return null.
  */
 export function applyDelta(
   agentId: string,
   delta: number,
   reason: ReputationDelta["reason"],
   context: DeltaContext = {},
-): ReputationDelta {
+): ReputationDelta | null {
+  if (ownerOf(agentId) === null) return null;
+
   const rep = getOrInitReputation(agentId, context.kind);
 
   if (delta > 0) rep.positiveContributions += 1;
@@ -439,26 +441,24 @@ export function finalizeReputation(
     }
 
     if (outcome.status === "success") {
-      deltasApplied.push(
-        applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
-          compositionId,
-          stepIndex: outcome.stepIndex,
-          evidenceBundleId: outcome.evidenceBundleId,
-          appliedBy: finalizerId,
-        }),
-      );
+      const delta = applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
+        compositionId,
+        stepIndex: outcome.stepIndex,
+        evidenceBundleId: outcome.evidenceBundleId,
+        appliedBy: finalizerId,
+      });
+      if (delta) deltasApplied.push(delta);
       outcome.reputationDelta = STEP_COMPLETED_DELTA;
       outcome.finalReputationApplied = true;
       saveOutcome(outcome);
     } else if (outcome.status === "failed") {
-      deltasApplied.push(
-        applyDelta(outcome.agentId, STEP_FAILED_DELTA, "step_failed", {
-          compositionId,
-          stepIndex: outcome.stepIndex,
-          evidenceBundleId: outcome.evidenceBundleId,
-          appliedBy: finalizerId,
-        }),
-      );
+      const delta = applyDelta(outcome.agentId, STEP_FAILED_DELTA, "step_failed", {
+        compositionId,
+        stepIndex: outcome.stepIndex,
+        evidenceBundleId: outcome.evidenceBundleId,
+        appliedBy: finalizerId,
+      });
+      if (delta) deltasApplied.push(delta);
       outcome.reputationDelta = STEP_FAILED_DELTA;
       outcome.finalReputationApplied = true;
       saveOutcome(outcome);
@@ -477,14 +477,13 @@ export function finalizeReputation(
     const participants = [...new Set(compOutcomes.map((o) => o.agentId))];
     for (const agentId of participants) {
       if (ownerOf(agentId) === null) continue;
-      deltasApplied.push(
-        applyDelta(
-          agentId,
-          COMPOSITION_COMPLETED_DELTA,
-          "composition_completed",
-          { compositionId, appliedBy: finalizerId },
-        ),
+      const delta = applyDelta(
+        agentId,
+        COMPOSITION_COMPLETED_DELTA,
+        "composition_completed",
+        { compositionId, appliedBy: finalizerId },
       );
+      if (delta) deltasApplied.push(delta);
     }
   }
 
@@ -754,14 +753,13 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
       if (decision === "upheld") {
         // Slash the disputed agent.
         if (disputedAgentId && ownerOf(disputedAgentId) !== null) {
-          applied.push(
-            applyDelta(disputedAgentId, DISPUTE_UPHELD_DELTA, "dispute_upheld", {
-              compositionId: dispute.compositionId,
-              stepIndex: dispute.stepIndex,
-              appliedBy: resolverId,
-              note: `dispute ${disputeId} upheld: ${dispute.reason}`,
-            }),
-          );
+          const delta = applyDelta(disputedAgentId, DISPUTE_UPHELD_DELTA, "dispute_upheld", {
+            compositionId: dispute.compositionId,
+            stepIndex: dispute.stepIndex,
+            appliedBy: resolverId,
+            note: `dispute ${disputeId} upheld: ${dispute.reason}`,
+          });
+          if (delta) applied.push(delta);
           const rep = getOrInitReputation(disputedAgentId);
           rep.disputesUpheld += 1;
           saveReputation(rep);
@@ -774,54 +772,51 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
             typeof outcome.reputationDelta === "number" &&
             outcome.reputationDelta > 0
           ) {
-            applied.push(
-              applyDelta(
-                disputedAgentId,
-                -outcome.reputationDelta,
-                "manual_adjustment",
-                {
-                  compositionId: dispute.compositionId,
-                  stepIndex: dispute.stepIndex,
-                  appliedBy: resolverId,
-                  note: `revert step_completed credit after dispute ${disputeId} upheld`,
-                },
-              ),
+            const revert = applyDelta(
+              disputedAgentId,
+              -outcome.reputationDelta,
+              "manual_adjustment",
+              {
+                compositionId: dispute.compositionId,
+                stepIndex: dispute.stepIndex,
+                appliedBy: resolverId,
+                note: `revert step_completed credit after dispute ${disputeId} upheld`,
+              },
             );
+            if (revert) applied.push(revert);
           }
         }
       } else {
         // Rejected: vindicate the disputed agent, penalize the frivolous filer.
         if (disputedAgentId && ownerOf(disputedAgentId) !== null) {
-          applied.push(
-            applyDelta(
-              disputedAgentId,
-              DISPUTE_REJECTED_VINDICATION_DELTA,
-              "dispute_rejected",
-              {
-                compositionId: dispute.compositionId,
-                stepIndex: dispute.stepIndex,
-                appliedBy: resolverId,
-                note: `dispute ${disputeId} rejected — agent vindicated`,
-              },
-            ),
-          );
-          const rep = getOrInitReputation(disputedAgentId);
-          rep.disputesRejected += 1;
-          saveReputation(rep);
-        }
-        applied.push(
-          applyDelta(
-            dispute.disputerId,
-            DISPUTE_REJECTED_FRIVOLOUS_DELTA,
+          const delta = applyDelta(
+            disputedAgentId,
+            DISPUTE_REJECTED_VINDICATION_DELTA,
             "dispute_rejected",
             {
               compositionId: dispute.compositionId,
               stepIndex: dispute.stepIndex,
               appliedBy: resolverId,
-              note: `frivolous dispute ${disputeId} penalty`,
+              note: `dispute ${disputeId} rejected — agent vindicated`,
             },
-          ),
+          );
+          if (delta) applied.push(delta);
+          const rep = getOrInitReputation(disputedAgentId);
+          rep.disputesRejected += 1;
+          saveReputation(rep);
+        }
+        const delta = applyDelta(
+          dispute.disputerId,
+          DISPUTE_REJECTED_FRIVOLOUS_DELTA,
+          "dispute_rejected",
+          {
+            compositionId: dispute.compositionId,
+            stepIndex: dispute.stepIndex,
+            appliedBy: resolverId,
+            note: `frivolous dispute ${disputeId} penalty`,
+          },
         );
+        if (delta) applied.push(delta);
       }
 
       dispute.status = decision;
