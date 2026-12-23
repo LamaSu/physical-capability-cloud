@@ -97,13 +97,13 @@ describe("plan-path trace baseline", () => {
   it("uses default live-row wiring and reports all five unwired accept pieces as blocked", async () => {
     const log = vi.spyOn(console, "log");
     const trace = await runTrace({ fixtureId: FIXTURE_ID });
-    const [validate, accept] = trace.steps;
+    const [validate, accept, verdict] = trace.steps;
     const wiring = agentPlanRouteModule.productionAgentPlanDeps().accept;
     if (!("missing" in wiring)) throw new Error("The baseline expects production accept wiring to be incomplete.");
 
     expect(trace.runId).toBe("trace/v1/courier-one-node");
     expect(trace.fixtureId).toBe(FIXTURE_ID);
-    expect(trace.steps).toHaveLength(2);
+    expect(trace.steps).toHaveLength(3);
     expect(validate).toEqual({
       step: "validate",
       method: "POST",
@@ -126,6 +126,20 @@ describe("plan-path trace baseline", () => {
     });
     expect(accept!.dependencies.map(({ name }) => name)).toEqual(wiring.missing);
     expect(accept!.dependencies).toHaveLength(5);
+    expect(verdict).toEqual({
+      step: "verdict",
+      method: "CALL",
+      url: "in-process:oracle-verdict",
+      inputDigest: digest({
+        runId: "trace/v1/courier-one-node",
+        fixtureId: FIXTURE_ID,
+        accept: accept!.observed,
+      }),
+      status: 0,
+      observed: {},
+      disposition: "blocked",
+      dependencies: [{ name: "settlement-oracle", kind: "missing" }],
+    });
     expect(trace.result).toBe("blocked");
     for (const step of trace.steps) {
       expect(log.mock.calls).toContainEqual([JSON.stringify({ runId: trace.runId, fixtureId: FIXTURE_ID, ...step })]);
@@ -153,16 +167,99 @@ describe("plan-path trace baseline", () => {
   it("labels injected in-memory dependencies as stand-ins even when both requests pass", async () => {
     const trace = await runTrace({ fixtureId: FIXTURE_ID, deps: memoryStandIns(), withStore: false });
 
-    expect(trace.steps.map(({ status, disposition }) => ({ status, disposition }))).toEqual([
+    expect(trace.steps).toHaveLength(3);
+    expect(trace.steps.slice(0, 2).map(({ status, disposition }) => ({ status, disposition }))).toEqual([
       { status: 200, disposition: "pass" },
       { status: 200, disposition: "pass" },
     ]);
     expect(trace.steps[0]!.observed).toEqual({ ok: true });
+    for (const step of trace.steps.slice(0, 2)) {
+      expect(step.dependencies.length).toBeGreaterThan(0);
+      expect(step.dependencies.every(({ kind }) => kind === "stand-in")).toBe(true);
+    }
+    expect(trace.steps[2]).toMatchObject({
+      step: "verdict",
+      disposition: "blocked",
+      dependencies: [{ name: "settlement-oracle", kind: "missing" }],
+    });
+    expect(trace.result).toBe("blocked");
+  });
+
+  it("cannot prove a pass when an injected oracle accepts the stand-in requests", async () => {
+    const oracle = vi.fn(() => ({ verdict: "accepted" }));
+    const trace = await runTrace({ fixtureId: FIXTURE_ID, deps: memoryStandIns(), withStore: false, oracle });
+
+    expect(oracle).toHaveBeenCalledTimes(1);
+    expect(oracle).toHaveBeenCalledWith({
+      runId: trace.runId,
+      fixtureId: FIXTURE_ID,
+      accept: trace.steps[1]!.observed,
+    });
+    expect(trace.steps.map(({ disposition }) => disposition)).toEqual(["pass", "pass", "pass"]);
+    expect(trace.steps[2]).toMatchObject({
+      step: "verdict",
+      method: "CALL",
+      url: "in-process:oracle-verdict",
+      status: 0,
+      observed: { verdict: "accepted" },
+      dependencies: [{ name: "settlement-oracle", kind: "stand-in" }],
+    });
     for (const step of trace.steps) {
       expect(step.dependencies.length).toBeGreaterThan(0);
       expect(step.dependencies.every(({ kind }) => kind === "stand-in")).toBe(true);
     }
     expect(trace.result).toBe("not-proven");
+  });
+
+  it("does not call an injected oracle when default accept wiring is blocked", async () => {
+    const oracle = vi.fn(() => ({ verdict: "accepted" }));
+    const trace = await runTrace({ fixtureId: FIXTURE_ID, oracle });
+
+    expect(oracle).not.toHaveBeenCalled();
+    expect(trace.steps[1]!.disposition).toBe("blocked");
+    expect(trace.steps[2]).toMatchObject({
+      step: "verdict",
+      status: 0,
+      observed: {},
+      disposition: "blocked",
+      dependencies: [{ name: "settlement-oracle", kind: "stand-in" }],
+    });
+    expect(trace.result).toBe("blocked");
+  });
+
+  it("records rejecting and throwing oracle failures and cleans up the throwing run", async () => {
+    const rejected = await runTrace({
+      fixtureId: FIXTURE_ID,
+      deps: memoryStandIns(),
+      oracle: () => ({ verdict: "rejected" }),
+    });
+
+    expect(rejected.steps[2]).toMatchObject({
+      step: "verdict",
+      status: 0,
+      observed: { verdict: "rejected" },
+      disposition: "fail",
+      dependencies: [{ name: "settlement-oracle", kind: "stand-in" }],
+    });
+    expect(rejected.result).toBe("not-proven");
+    const envBefore = { dbPath: process.env.PCC_DB_PATH, databaseUrl: process.env.DATABASE_URL };
+    const threw = await runTrace({
+      fixtureId: FIXTURE_ID,
+      deps: memoryStandIns(),
+      oracle: () => { throw new Error("Injected oracle failed."); },
+    });
+
+    expect(threw.steps[2]).toMatchObject({
+      step: "verdict",
+      status: 0,
+      observed: { error: "oracle-threw" },
+      disposition: "fail",
+      dependencies: [{ name: "settlement-oracle", kind: "stand-in" }],
+    });
+    expect(threw.result).toBe("not-proven");
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(() => db.getRepos()).toThrow();
+    expect({ dbPath: process.env.PCC_DB_PATH, databaseUrl: process.env.DATABASE_URL }).toEqual(envBefore);
   });
 
   it("requires real dependencies for pass and gives missing dependencies precedence", () => {
@@ -207,6 +304,8 @@ describe("plan-path trace baseline", () => {
 
     expect(first.runId).toBe("trace/v1/courier-one-node");
     expect(second.runId).toBe(first.runId);
+    expect(first.steps.map(({ step }) => step)).toEqual(["validate", "accept", "verdict"]);
+    expect(second.steps).toHaveLength(3);
     expect(second.steps).toEqual(first.steps);
     expect(validationAsOf).toEqual([FIXED_INSTANT.toISOString(), FIXED_INSTANT.toISOString()]);
     expect(first.steps[0]!.dependencies).toEqual([{ name: "live-rows-and-csd-registry", kind: "real" }]);

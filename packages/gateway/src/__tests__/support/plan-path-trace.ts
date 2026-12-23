@@ -74,12 +74,12 @@ export interface TraceDependency {
 }
 
 export interface TraceStep {
-  step: "validate" | "accept";
-  method: "POST";
+  step: "validate" | "accept" | "verdict";
+  method: "POST" | "CALL";
   url: string;
   inputDigest: string;
   status: number;
-  observed: { error?: string; ok?: boolean; missing?: string[] };
+  observed: { error?: string; ok?: boolean; missing?: string[]; verdict?: string };
   disposition: "pass" | "fail" | "blocked";
   dependencies: TraceDependency[];
 }
@@ -98,13 +98,14 @@ export function result(steps: readonly TraceStep[]): TraceResult {
 export interface TraceOptions {
   fixtureId: keyof typeof FIXTURES;
   deps?: AgentPlanRouteOptions["deps"];
+  oracle?: (input: { runId: string; fixtureId: string; accept: TraceStep["observed"] }) => { verdict: string };
   withStore?: boolean;
   /** Replaces the fixture rows; empty arrays explicitly seed nothing. */
   seedRows?: TraceSeedRows;
 }
 
-/** Test-only HTTP trace: real default route wiring, an isolated DB, and no listening socket. */
-export async function runTrace({ fixtureId, deps, withStore = true, seedRows }: TraceOptions) {
+/** Test-only plan-path trace: real default route wiring, an isolated DB, and no listening socket. */
+export async function runTrace({ fixtureId, deps, oracle, withStore = true, seedRows }: TraceOptions) {
   const runId = `trace/v1/${fixtureId}`;
   const fixture = FIXTURES[fixtureId];
   const steps: TraceStep[] = [];
@@ -179,6 +180,32 @@ export async function runTrace({ fixtureId, deps, withStore = true, seedRows }: 
       steps.push(step);
       console.log(JSON.stringify({ runId, fixtureId, ...step }));
     }
+
+    const accept = steps[1]!;
+    const input = { runId, fixtureId, accept: accept.observed };
+    const payload = JSON.stringify(input);
+    const verdictStep: TraceStep = {
+      step: "verdict",
+      method: "CALL",
+      url: "in-process:oracle-verdict",
+      inputDigest: createHash("sha256").update(payload).digest("hex"),
+      status: 0,
+      observed: {},
+      disposition: "blocked",
+      dependencies: [{ name: "settlement-oracle", kind: oracle ? "stand-in" : "missing" }],
+    };
+    if (oracle && accept.disposition === "pass") {
+      try {
+        const verdict = oracle(input)?.verdict;
+        if (typeof verdict === "string") verdictStep.observed.verdict = verdict;
+        verdictStep.disposition = verdict === "accepted" ? "pass" : "fail";
+      } catch {
+        verdictStep.observed = { error: "oracle-threw" };
+        verdictStep.disposition = "fail";
+      }
+    }
+    steps.push(verdictStep);
+    console.log(JSON.stringify({ runId, fixtureId, ...verdictStep }));
 
     const verdict = result(steps);
     console.log(JSON.stringify({ runId, fixtureId, result: verdict }));
