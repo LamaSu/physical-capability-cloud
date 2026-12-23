@@ -19,7 +19,10 @@
  *   - operator-session types: OperatorMessageSigner, OperatorSessionErrorCode,
  *     OperatorSessionEvent, OperatorSessionKey, OperatorSessionKeeper,
  *     OperatorSessionKeeperOptions, OperatorSessionOptions, and OperatorSignInFields;
- *   - checkListing for offline checks of listing request bodies.
+ *   - checkListing for offline checks of listing request bodies;
+ *   - checkKitProvenance for offline kit parent-chain gap reports, with types
+ *     CheckKitProvenanceInput, KitProvenanceLimits, KitProvenanceCode,
+ *     KitProvenanceKit, KitProvenanceGap, and KitProvenanceReport.
  * Worked adapters are available separately at @pcc/adk/templates; their runtime
  * exports and the package export map are pinned by template-surface.test.ts.
  *
@@ -38,6 +41,16 @@ export type { ManifestBuilderInput } from "@pcc/kernel-sdk";
 export { ADK_CONTEXT, contextFile } from "./context.js";
 
 export { checkListing } from "./listing-checks.js";
+
+export { checkKitProvenance } from "./kit-provenance.js";
+export type {
+  CheckKitProvenanceInput,
+  KitProvenanceLimits,
+  KitProvenanceCode,
+  KitProvenanceKit,
+  KitProvenanceGap,
+  KitProvenanceReport,
+} from "./kit-provenance.js";
 
 export {
   AGENT_PACKAGE_DOCS,
