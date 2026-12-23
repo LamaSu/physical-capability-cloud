@@ -30,7 +30,11 @@ export function refuseDeviceBinding(
     return { status: 503, body: { error: "read_failed", message: "The device could not be read to check its current kernel. Try again shortly." } };
   }
   if (!device || device.kernelId === targetKernelId) return null;
-  return refuseKernelAction(req, authority, device.kernelId, "operate");
+  const previousRefusal = refuseKernelAction(req, authority, device.kernelId, "operate");
+  if (previousRefusal) return previousRefusal;
+  const targetDecisionRefusal = refuseKernelAction(req, authority, targetKernelId, "decide");
+  if (targetDecisionRefusal) return targetDecisionRefusal;
+  return refuseKernelAction(req, authority, device.kernelId, "decide");
 }
 
 /** Resolve the current host each time; an unknown device keeps the route's response. */
