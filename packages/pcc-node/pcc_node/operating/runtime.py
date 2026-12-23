@@ -42,13 +42,13 @@ only part that touches the device, and it keeps these promises:
    evidence verifies on its own.
 
 :meth:`AdapterRuntime.cancel` cancels the run in progress, or the next run if
-none is: a cancel is never erased by the run that follows it.
+none is: a cancel is never erased by the run that follows it. In contrast,
+:meth:`AdapterRuntime.cancel_run` cancels only the run identified by its token.
 
 This first cut drives generic-HTTP devices, the kind with their own run API
 (``POST /runs``, poll ``GET /runs/{runId}``). OctoPrint and Opentrons bindings
-come next. It must not be armed for physical work until the emergency stop's
-device half returns (held out of #454), since nothing here can stop a device
-whose run outlived its deadline.
+come next. An optional device stop binding is sent once when a started run is
+cancelled, loses its lease, or outlives its deadline.
 """
 
 import errno
@@ -80,6 +80,7 @@ _METHODS = ("POST", "PUT")
 _MAX_RESPONSE_BYTES = 1 << 20
 _MAX_LOG_BYTES = 4 << 20
 _IDLE_CHECK_S = 10.0
+DEVICE_STOP_TIMEOUT_S = 10.0
 # How often a request, a connect or a wait between polls checks whether it must stop.
 _WATCH_S = 0.02
 _CONNECTING = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK)}
@@ -121,6 +122,23 @@ class DeviceStatus:
         if not isinstance(d.get("field"), str) or not d["field"]:
             raise BindingError("status.field must name the response field that holds the state")
         return cls(path=_check_path(d.get("path"), "status.path"), field=d["field"], idle=tuple(idle))
+
+
+@dataclass(frozen=True)
+class DeviceStop:
+    """The device's fixed request to stop one run."""
+
+    method: str
+    path: str
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DeviceStop":
+        if not isinstance(d, dict):
+            raise BindingError("stop must bind a method and a path")
+        method = str(d.get("method", "POST")).upper()
+        if method not in _METHODS:
+            raise BindingError(f"stop.method must be one of {', '.join(_METHODS)}")
+        return cls(method, _check_path(d.get("path"), "stop.path", run_id=True))
 
 
 @dataclass(frozen=True)
@@ -582,6 +600,7 @@ class AdapterRuntime:
         public_hex: str,
         secret_hex: str,
         *,
+        device_stop: Optional[DeviceStop] = None,
         source: str = "device",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -590,6 +609,7 @@ class AdapterRuntime:
         self._keys = (public_hex, secret_hex)
         self._status = status
         self._bindings = dict(bindings)
+        self._device_stop = device_stop
         self._source = source
         self._clock = clock
         # Generation-scoped cancel (verdict 117b): a cancel names the run in progress, or the
@@ -597,6 +617,8 @@ class AdapterRuntime:
         self._gen_lock = threading.Lock()
         self._generation = 0
         self._cancel_upto = -1
+        self._active_run: Optional[object] = None
+        self._cancelled_generation: Optional[int] = None
         self._running = threading.Lock()
 
     @classmethod
@@ -611,6 +633,7 @@ class AdapterRuntime:
             {name: OperationBinding.from_dict(name, b) for name, b in operations.items()},
             public_hex,
             secret_hex,
+            device_stop=None if device.get("stop") is None else DeviceStop.from_dict(device["stop"]),
             **kwargs,
         )
 
@@ -618,6 +641,30 @@ class AdapterRuntime:
     def signer(self) -> str:
         """The ``0x``-prefixed Ed25519 public key that signs this runtime's evidence."""
         return self._signer
+
+    @property
+    def has_device_stop(self) -> bool:
+        """Whether the profile declares a request to stop a device run."""
+        return self._device_stop is not None
+
+    def timeout_s(self, operation: str) -> float:
+        """The total deadline declared for an operation."""
+        return self._bindings[operation].timeout_s
+
+    def failed_states(self, operation: str) -> Tuple[str, ...]:
+        """The device states the operation declares as failures."""
+        return self._bindings[operation].failed
+
+    def current_run(self) -> Optional[object]:
+        """An opaque token for the run in progress, or None while idle."""
+        with self._gen_lock:
+            return self._active_run
+
+    def cancel_run(self, token: Optional[object]) -> None:
+        """Stop only the named active run; stale tokens and None do nothing."""
+        with self._gen_lock:
+            if token is not None and token is self._active_run:
+                self._cancelled_generation = self._generation
 
     def cancel(self) -> None:
         """Stop the run in progress, or the next run if none is in progress.
@@ -639,7 +686,8 @@ class AdapterRuntime:
             return False
         return answer.body.get(self._status.field) in self._status.idle
 
-    def run(self, operation: str, params: Dict[str, Any], *, claim: Any) -> RunResult:
+    def run(self, operation: str, params: Dict[str, Any], *, claim: Any,
+            last_check: Optional[Stop] = None) -> RunResult:
         """Run one bound operation for a claimed job, with already-checked params, and sign what the device reports.
 
         ``claim`` is the job's claim (a :class:`~pcc_node.operating.jobport.ClaimedJob`): its
@@ -650,12 +698,15 @@ class AdapterRuntime:
             return RunResult(False, error="busy")
         with self._gen_lock:
             generation = self._generation
+            self._active_run = object()
         result = RunResult(False, error="runtime_error")
         try:
-            result = self._run(operation, params, claim, generation)
+            result = self._run(operation, params, claim, generation, last_check)
             return result
         finally:
             with self._gen_lock:
+                self._active_run = None
+                self._cancelled_generation = None
                 self._generation = generation + 1
                 if self._cancel_upto >= generation and not (result.error or "").startswith("cancelled"):
                     # A cancel this run's result does not report (it came as the run finished)
@@ -663,7 +714,8 @@ class AdapterRuntime:
                     self._cancel_upto = generation + 1
             self._running.release()
 
-    def _run(self, operation: str, params: Dict[str, Any], claim: Any, generation: int) -> RunResult:
+    def _run(self, operation: str, params: Dict[str, Any], claim: Any, generation: int,
+             last_check: Optional[Stop] = None) -> RunResult:
         if not _claim_ok(claim):
             return RunResult(False, error="no_claim")
         binding = self._bindings.get(operation)
@@ -675,7 +727,7 @@ class AdapterRuntime:
             return RunResult(False, error=f"param_missing:{missing.args[0]}")
 
         def stop() -> Optional[str]:
-            if self._cancel_upto >= generation:
+            if self._cancel_upto >= generation or self._cancelled_generation == generation:
                 return "cancelled"
             try:
                 alive = claim.lease_alive()
@@ -698,6 +750,13 @@ class AdapterRuntime:
         except (TypeError, ValueError):
             return RunResult(False, error="param_not_json:not_started")
         key = idempotency_key(claim.job_id, claim.kernel_id, claim.claim_token)
+        if last_check is not None:
+            try:
+                reason = last_check()
+            except Exception:
+                return RunResult(False, error="gate_error")
+            if reason is not None:
+                return RunResult(False, error=reason)
         try:
             started = call(binding.method, binding.path, body, headers={"Idempotency-Key": key})
         except _Abort as halt:
@@ -746,6 +805,8 @@ class AdapterRuntime:
                 self._wait(binding.poll_interval_s, deadline, stop)
         except _Abort as halt:
             # The device was started: whatever stopped the run, its state is unknown.
+            if halt.reason in ("cancelled", "lease_lost", "timeout"):
+                self._stop_device(segment)
             evidence = self._evidence(operation, run_id, record, None, claim)
             return RunResult(False, output=record, evidence=evidence, error=f"{halt.reason}:device_state_unknown")
 
@@ -774,6 +835,16 @@ class AdapterRuntime:
                 return RunResult(False, output=record, evidence=evidence, error=f"{reason}:run_finished")
             return RunResult(True, output=record, evidence=evidence)
         return RunResult(False, output=record, evidence=evidence, error=f"run_{state}")
+
+    def _stop_device(self, segment: str) -> None:
+        """Try the declared stop once, with a fresh deadline independent of the halted run."""
+        if self._device_stop is None:
+            return
+        try:
+            _request(self._device_stop.method, self._base + _run_path(self._device_stop.path, segment),
+                     deadline=self._clock() + DEVICE_STOP_TIMEOUT_S, clock=self._clock)
+        except Exception:
+            pass  # the stop cannot establish a safe device state, even when it succeeds
 
     def _wait(self, seconds: float, deadline: float, stop: Stop) -> None:
         """The pause between polls, in slices, cut short by a cancel, a lost lease or the deadline.

@@ -234,6 +234,10 @@ class DeviceLock(Protocol):
 
     def release(self) -> None: ...
 
+    def record_state(self, job_key: str) -> Optional[str]:
+        """Read the run record without reserving it: terminal, start_sent, reserved, or None."""
+        ...
+
     def reserve(self, job_key: str) -> str:
         """Durably take the job: "reserved" (nothing sent yet), "start_sent" (an earlier attempt
         may have reached the device) or "terminal" (it ran to a known end)."""
@@ -439,6 +443,18 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
     if not _claimed(job):
         return fail("no_claim")
 
+    key = _job_key(job)
+    if key is None:
+        return fail("job_unidentified")
+    # An earlier start may still be running. Read its record before resolving any
+    # parameters or asking the device anything, even whether it is idle.
+    try:
+        state = lock.record_state(key)
+    except Exception:
+        return fail("run_record_unavailable")
+    if state == "start_sent":
+        return fail("job_needs_reconciliation")
+
     # Step 1: resolve the buyer's typed parameters. A port that raises has resolved nothing.
     try:
         params = jobs.resolve_params(job)
@@ -471,10 +487,6 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
         envelope_problems = ["unchecked"]
     if envelope_problems:
         return fail("envelope_violation:" + "; ".join(envelope_problems))
-
-    key = _job_key(job)
-    if key is None:
-        return fail("job_unidentified")
 
     # Step 4: this host's hold on the device, kept from the idle check until run()
     # returns, so no other loop can drive the device in between (astra 554 F1).

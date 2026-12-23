@@ -172,6 +172,9 @@ class FakeLock:
         self.calls.append("release")
         self.held = False
 
+    def record_state(self, key):
+        return self.states.get(key)
+
     def reserve(self, key):
         self.calls.append("reserve")
         if self.raise_on == "reserve":
