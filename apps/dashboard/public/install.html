@@ -115,7 +115,7 @@
         <input type="text" id="device-text" class="device-text"
           placeholder="e.g. Hamilton Microlab Prep, Prusa MK4, ThermoFisher iQ200…"
           autocomplete="off" autocapitalize="off" spellcheck="false">
-        <p class="examples">Type the make/model, paste a description, or <b>add a photo</b> of the device label/screen. Works on every instrument — known adapters auto-fill, unknowns hand off to your LLM.</p>
+        <p class="examples">Type the make/model, paste a description, or <b>add a photo</b> of the device label/screen. Works on every instrument — known adapters are suggested for you to confirm, unknowns hand off to your LLM.</p>
         <div class="row">
           <input type="file" id="device-photo" accept="image/*" capture="environment" style="display:none">
           <button type="button" class="secondary" id="photo-btn">📷 Photo of device</button>
@@ -125,6 +125,17 @@
         </div>
         <div class="err" id="resolver-err" style="display:none"></div>
         <div class="results" id="results"></div>
+
+        <label for="manual-adapter">Adapter</label>
+        <select id="manual-adapter">
+          <option value="">Choose an adapter</option>
+          <option value="hamilton">Hamilton</option>
+          <option value="opentrons">Opentrons</option>
+          <option value="octoprint">OctoPrint</option>
+          <option value="sila">SiLA</option>
+          <option value="mock">Mock</option>
+        </select>
+        <button type="button" id="manual-adapter-use">Use this adapter</button>
 
         <div id="cmd-block" style="display:none">
           <p class="steps" style="margin-top:18px">Run this on the machine that can reach your hardware over the LAN:</p>
@@ -205,6 +216,7 @@ const photoStatus  = document.getElementById('photo-status');
 const identifyBtn  = document.getElementById('identify-btn');
 const resolverErr  = document.getElementById('resolver-err');
 const resultsEl    = document.getElementById('results');
+const manualAdapterEl = document.getElementById('manual-adapter');
 const cmdBlock     = document.getElementById('cmd-block');
 const cmdEl        = document.getElementById('cmd');
 
@@ -320,6 +332,16 @@ photoFileEl.addEventListener('change', async () => {
   photoStatus.classList.add('ok');
 });
 
+document.getElementById('manual-adapter-use').addEventListener('click', () => {
+  const adapterType = manualAdapterEl.value;
+  if (!KNOWN_ADAPTERS.has(adapterType)) {
+    cmdBlock.style.display = 'none';
+    showErr('Choose an adapter first.');
+    return;
+  }
+  selectAdapter(adapterType);
+});
+
 identifyBtn.addEventListener('click', identify);
 deviceTextEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (deviceTextEl.value.trim() || photoDataUrl)) {
@@ -398,12 +420,11 @@ function renderResults(data) {
   });
   resultsEl.innerHTML = parts.join('');
 
-  // If top candidate maps to a known adapter, preselect it on the curl command
+  // Suggest a known top adapter without showing the command until confirmed.
+  cmdBlock.style.display = 'none';
   const top = candidates[0];
   if (top && KNOWN_ADAPTERS.has(top.mappedAdapterType)) {
-    selectAdapter(top.mappedAdapterType);
-  } else {
-    cmdBlock.style.display = 'none';
+    manualAdapterEl.value = top.mappedAdapterType;
   }
 
   // Wire candidate buttons
@@ -449,6 +470,8 @@ function handleCandidateAction(btn, candidates) {
 }
 
 function selectAdapter(adapterType) {
+  manualAdapterEl.value = adapterType;
+  resolverErr.style.display = 'none';
   cmdEl.querySelector('code').textContent =
     'curl -fsSL https://capability.network/install.sh | bash -s -- --vendor=' + adapterType;
   cmdBlock.style.display = '';
