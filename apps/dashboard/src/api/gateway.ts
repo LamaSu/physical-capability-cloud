@@ -217,6 +217,8 @@ export const api = {
     batchEnabled: boolean;
     pending: number;
     totalValue: string;
+    oldestAge: number;
+    autoFlush: boolean;
     smartAccountAddress: string | null;
   }>("/settlement/status"),
 
