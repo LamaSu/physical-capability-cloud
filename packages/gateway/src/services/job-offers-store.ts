@@ -206,6 +206,8 @@ const defaultSchemaValidator: CapabilitySchemaValidator = async () => {
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
+const HEARTBEAT_GRACE_MS = 5 * 60 * 1000;
+
 export const nowIso = (): string => new Date().toISOString();
 export const nowMs = (): number => Date.now();
 
@@ -389,6 +391,17 @@ export class JobOffersStore {
     return this.nowFn().getTime();
   }
 
+  private lapseReason(offer: JobOffer, nowMs: number): "ttl_passed" | "heartbeat_lost" | null {
+    if (offer.status !== "open") return null;
+    const validUntilMs = isoToMs(offer.validUntil);
+    if (validUntilMs != null && validUntilMs < nowMs) return "ttl_passed";
+    if (offer.requireHeartbeat) {
+      const lastHbMs = isoToMs(offer.lastHeartbeatAt) ?? isoToMs(offer.postedAt);
+      if (lastHbMs != null && nowMs - lastHbMs > HEARTBEAT_GRACE_MS) return "heartbeat_lost";
+    }
+    return null;
+  }
+
   private isPoster(offer: JobOffer, caller: OfferCaller): boolean {
     return this.posterDigests.get(offer.id) === identityDigest(caller.identity) || (
       caller.wallet !== null && typeof offer.posterDid === "string" &&
@@ -499,13 +512,30 @@ export class JobOffersStore {
 
   get(id: string): JobOffer | undefined { return this.offers.get(id); }
 
+  readStatus(offer: JobOffer): JobOfferStatus {
+    return this.lapseReason(offer, this.nowMs()) !== null ? "expired" : offer.status;
+  }
+
+  readView(id: string): JobOffer | undefined {
+    const offer = this.offers.get(id);
+    return offer ? { ...offer, status: this.readStatus(offer) } : undefined;
+  }
+
   getEvents(id: string): JobOfferEvent[] { return this.events.get(id) ?? []; }
 
-  size(): number { return this.offers.size; }
-
-  countByStatus(status: JobOfferStatus): number {
+  size(capabilityType?: string): number {
+    if (capabilityType === undefined) return this.offers.size;
     let n = 0;
-    for (const o of this.offers.values()) if (o.status === status) n++;
+    for (const o of this.offers.values()) if (o.capabilityType === capabilityType) n++;
+    return n;
+  }
+
+  countByStatus(status: JobOfferStatus, capabilityType?: string): number {
+    let n = 0;
+    for (const o of this.offers.values()) {
+      if (capabilityType !== undefined && o.capabilityType !== capabilityType) continue;
+      if (this.readStatus(o) === status) n++;
+    }
     return n;
   }
 
@@ -616,7 +646,7 @@ export class JobOffersStore {
     tier?: 0 | 1 | 2 | 3 | null;
     within?: { lat: number; lng: number; miles: number } | null;
   } = {}): JobOffer[] {
-    let open = Array.from(this.offers.values()).filter((o) => o.status === "open");
+    let open = Array.from(this.offers.values()).filter((o) => this.readStatus(o) === "open");
     if (filters.capabilityType) {
       open = open.filter((o) => o.capabilityType === filters.capabilityType);
     }
@@ -857,7 +887,6 @@ export class JobOffersStore {
    */
   async sweep(): Promise<{ expired: number; reverified: number; autoCancelled: number }> {
     const now = this.nowMs();
-    const HEARTBEAT_GRACE_MS = 5 * 60 * 1000;
     const REVERIFY_EARLY_INTERVAL_MS = 60 * 1000;
     const REVERIFY_LATE_INTERVAL_MS = 5 * 60 * 1000;
     const REVERIFY_EARLY_WINDOW_MS = 10 * 60 * 1000;
@@ -867,36 +896,22 @@ export class JobOffersStore {
     for (const o of this.offers.values()) {
       if (o.status !== "open") continue;
 
-      // 1) TTL
-      const validUntilMs = isoToMs(o.validUntil);
-      if (validUntilMs != null && validUntilMs < now) {
+      const reason = this.lapseReason(o, now);
+      if (reason !== null) {
         o.status = "expired";
         o.expiredAt = this.nowIso();
         this.persistOffer(o);
-        this.appendEvent(o.id, { at: o.expiredAt, event: "expired", reason: "ttl_passed" });
+        this.appendEvent(o.id, {
+          at: o.expiredAt,
+          event: "expired",
+          reason,
+          ...(reason === "heartbeat_lost" ? { lastHeartbeatAt: o.lastHeartbeatAt } : {}),
+        });
         expired++;
         continue;
       }
 
-      // 2) heartbeat grace
-      if (o.requireHeartbeat) {
-        const lastHbMs = isoToMs(o.lastHeartbeatAt) ?? isoToMs(o.postedAt);
-        if (lastHbMs != null && now - lastHbMs > HEARTBEAT_GRACE_MS) {
-          o.status = "expired";
-          o.expiredAt = this.nowIso();
-          this.persistOffer(o);
-          this.appendEvent(o.id, {
-            at: o.expiredAt,
-            event: "expired",
-            reason: "heartbeat_lost",
-            lastHeartbeatAt: o.lastHeartbeatAt,
-          });
-          expired++;
-          continue;
-        }
-      }
-
-      // 3) periodic re-verify
+      // Periodic re-verify
       if (o.sourceVerifyUrl) {
         const postedMs = isoToMs(o.postedAt) ?? now;
         const lastVMs = isoToMs(o.lastVerifyAt) ?? postedMs;

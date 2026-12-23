@@ -253,7 +253,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
   app.get<{ Params: { id: string } }>("/api/job-offers/:id", async (req, reply) => {
     reply.header("cache-control", "no-store");
     const store = getJobOffersStore();
-    const o = store.get(req.params.id);
+    const o = store.readView(req.params.id);
     if (!o) return reply.code(404).send({ error: "not_found" });
     const party = isAdminCaller(req) || store.isParty(o.id, offerCaller(req));
     return party

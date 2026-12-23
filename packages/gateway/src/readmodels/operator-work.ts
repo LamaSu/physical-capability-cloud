@@ -525,18 +525,14 @@ function offerItem(
   events: JobOfferEvent[],
   mine: boolean,
   candidateKernels: string[],
-  nowMs: number,
 ): OperatorWorkItem {
   const { phase, source } = operatorPhaseOf(JOB_OFFER_PHASE_MAP, offer.status);
   const actions: OperatorWorkAction[] = [];
   if (offer.status === "open") {
-    const lapsed = Number.isFinite(Date.parse(offer.validUntil)) && Date.parse(offer.validUntil) < nowMs;
     const reasonIfNot =
       candidateKernels.length === 0
         ? `None of your kernels offers the capability type '${offer.capabilityType}'.`
-        : lapsed
-          ? "The time to accept this offer has passed."
-          : null;
+        : null;
     actions.push({
       op: "claim",
       allowed: reasonIfNot == null,
@@ -666,7 +662,7 @@ export function buildOperatorWorkDTO(src: OperatorWorkSources, asOf: string, opt
   if (offersOk && src.claimedOffers.ok) {
     for (const { offer, events } of src.claimedOffers.value) {
       claimedIds.add(offer.id);
-      items.push(offerItem(offer, events, true, [], opts.nowMs));
+      items.push(offerItem(offer, events, true, []));
     }
   }
   let offeredCount = 0;
@@ -675,7 +671,7 @@ export function buildOperatorWorkDTO(src: OperatorWorkSources, asOf: string, opt
       const candidates = kernelsByType.get(offer.capabilityType);
       if (!candidates || claimedIds.has(offer.id)) continue;
       offeredCount++;
-      items.push(offerItem(offer, [], false, candidates, opts.nowMs));
+      items.push(offerItem(offer, [], false, candidates));
     }
   }
 

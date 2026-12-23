@@ -158,7 +158,7 @@ async function handleListOpen(req: FastifyRequest<{ Querystring: CourierOpenQuer
 async function handleGetById(req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) {
   reply.header("cache-control", "no-store");
   const store = getCourierJobsStore();
-  const j = store.get(req.params.id);
+  const j = store.readView(req.params.id);
   if (!j) return reply.code(404).send({ error: "not_found" });
   const party = isAdminCaller(req) || store.isParty(j.id, offerCaller(req));
   return party

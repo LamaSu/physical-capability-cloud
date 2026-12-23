@@ -37,7 +37,7 @@ function baseRequest(
     requesterEmail: "buyer@example.com",
     budget: 100,
     currency: "USDC",
-    deadline: "2026-12-31T23:59:59Z",
+    deadline: new Date(Date.parse(now) + 7 * 24 * 60 * 60 * 1000).toISOString(),
     urgency: "standard",
     status: "decomposed",
     capabilityDag,

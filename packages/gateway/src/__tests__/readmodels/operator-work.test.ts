@@ -22,7 +22,7 @@ import {
   type OperatorWorkSources,
 } from "../../readmodels/operator-work.js";
 import { buildSettlementAxis, type JobRow, type SettlementSource } from "../../readmodels/job-execution.js";
-import type { JobOffer } from "../../services/job-offers-store.js";
+import { JobOffersStore, type JobOffer } from "../../services/job-offers-store.js";
 
 const AS_OF = "2026-09-24T12:00:00.000Z";
 const NOW = Date.parse(AS_OF);
@@ -246,9 +246,16 @@ describe("job offers", () => {
     expect(work({ openOffers: { ok: true, value: [offer({ capabilityType: "cnc" })] } }).items).toEqual([]);
   });
 
-  it("NEGATIVE: a lapsed offer cannot be claimed, and says why", () => {
-    const [item] = work({ openOffers: { ok: true, value: [offer({ validUntil: "2026-09-24T11:00:00.000Z" })] } }).items;
-    expect(item!.actions[0]).toMatchObject({ op: "claim", allowed: false, reasonIfNot: "The time to accept this offer has passed." });
+  it("NEGATIVE: a lapsed offer is not listed", async () => {
+    let nowMs = Date.parse("2026-09-24T10:00:00.000Z");
+    const store = new JobOffersStore({ now: () => new Date(nowMs) });
+    await store.create({
+      capabilityType: "fdm", requirements: { title: "Print a bracket" },
+      pricing: { amount: 25, currency: "USDC", model: "fixed" },
+      validUntilIso: "2026-09-24T11:00:00.000Z",
+    });
+    nowMs = NOW;
+    expect(work({ openOffers: { ok: true, value: store.listOpen({}) } }).items).toEqual([]);
   });
 
   it("an offer not yet the caller's shows an approximate location; a claimed one shows it exactly", () => {
