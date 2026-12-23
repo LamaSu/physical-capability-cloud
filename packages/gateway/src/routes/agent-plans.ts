@@ -32,6 +32,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { CompiledAcceptedPlan } from "@pcc/spec";
 import { getRepos } from "../db.js";
 import { getCsdRegistry } from "./csd.js";
+import { getKitRegistry } from "../services/kit-registry.js";
 import {
   acceptExternalPlan,
   snapshotSubmission,
@@ -40,7 +41,7 @@ import {
   type SeamDeps,
   type SeamResult,
 } from "../services/external-plan-seam.js";
-import { csdSlugFromUrl, revalidatePlanSnapshots, type RevalidationDeps, type SnapshotClaim } from "../services/plan-snapshot-revalidation.js";
+import { csdSlugFromUrl, readKitBindings, revalidatePlanSnapshots, type LiveKitBinding, type RevalidationDeps, type SnapshotClaim } from "../services/plan-snapshot-revalidation.js";
 import { bindDeal, type DealEncoder } from "../services/agent-plan-deal.js";
 import { presentPlan } from "../services/plan-presentation.js";
 
@@ -79,6 +80,8 @@ export interface AgentPlanAcceptWiring {
 export interface AgentPlanRouteDeps {
   /** R10's live reads. Wired in production today. */
   revalidation: RevalidationDeps;
+  /** Async registry read, preloaded before R10's synchronous revalidation. */
+  kitBindings?(): Promise<LiveKitBinding[]>;
   /** Accept's wiring, or the pieces that do not exist yet (accept then answers 503 and consumes nothing). */
   accept: AgentPlanAcceptWiring | { missing: string[] };
 }
@@ -114,7 +117,16 @@ export function productionAgentPlanDeps(): AgentPlanRouteDeps {
           .kernels.findByIds(ids)
           .map((k) => ({ id: k.id, operatorAddress: k.operatorAddress, status: k.status })),
       csdForType: (type) => csdSlugFromUrl(getCsdRegistry().findUrlByType(type)),
+      csdUrlForType: (type) => getCsdRegistry().findUrlByType(type) ?? null,
     },
+    kitBindings: async () => (await getKitRegistry().listBindings())
+      .filter(({ withdrawal }) => withdrawal === null)
+      .map(({ binding }) => ({
+        capabilityId: binding.target.capabilityId,
+        kernelId: binding.target.kernelId,
+        csdUrl: binding.csdUrl,
+        kitDigest: binding.kitDigest,
+      })),
     accept: {
       missing: [
         "reservation-store (R13; operator decision #2240)",
@@ -162,8 +174,32 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
     const nodes = typeof body === "object" && body !== null ? (body as { nodes?: unknown }).nodes : undefined;
     if (!Array.isArray(nodes)) return reply.status(400).send({ error: "malformed-body", message: "Expected { nodes: SnapshotClaim[] }." });
     try {
-      const { revalidation } = depsOf();
-      const result = revalidatePlanSnapshots(nodes as SnapshotClaim[], revalidation, { tenantId: req.tenantId ?? null });
+      const deps = depsOf();
+      const revalidation = deps.revalidation;
+      const kitBindings = deps.kitBindings;
+      let liveReads = revalidation;
+      if (kitBindings !== undefined && nodes.some((node: unknown) =>
+        typeof node === "object" && node !== null && (node as SnapshotClaim).kitDigest !== undefined)) {
+        if (typeof kitBindings !== "function") throw new TypeError("agent-plans validate: kitBindings must be a function");
+        const bindings = readKitBindings(await Reflect.apply(kitBindings, deps, []));
+        // Pin each member once and preserve its original receiver when adding the preloaded reader.
+        const r = revalidation as unknown as Record<keyof RevalidationDeps, unknown>;
+        const onRevalidation = (f: unknown): unknown => typeof f === "function"
+          ? (...args: unknown[]) => Reflect.apply(f, revalidation, args)
+          : f;
+        liveReads = {
+          loadCapabilities: onRevalidation(r.loadCapabilities),
+          loadKernels: onRevalidation(r.loadKernels),
+          csdForType: onRevalidation(r.csdForType),
+          csdUrlForType: onRevalidation(r.csdUrlForType),
+          loadKitBindings: (ids: string[]) => {
+            if (bindings === null) return null;
+            const visible = new Set(ids);
+            return bindings.filter((binding) => visible.has(binding.capabilityId));
+          },
+        } as RevalidationDeps;
+      }
+      const result = revalidatePlanSnapshots(nodes as SnapshotClaim[], liveReads, { tenantId: req.tenantId ?? null });
       return reply.status(200).send(jsonSafe({ ok: result.ok, verdicts: result.verdicts, asOf: new Date().toISOString() }));
     } catch (err) {
       req.log.error({ err }, "agent-plans validate: server fault");

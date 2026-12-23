@@ -59,6 +59,7 @@ import {
 import {
   revalidatePlanSnapshots,
   type LiveCapability,
+  type LiveKitBinding,
   type LiveKernel,
   type NodeVerdict,
   type ResolvedNodeTerms,
@@ -291,6 +292,7 @@ export type ExecJsonSnapshot =
   | { readonly kind: "invalid"; readonly reason: PlanJsonRefusal };
 
 export type SubmissionNodeSnapshot = Readonly<Record<(typeof NODE_FIELDS)[number], unknown>> & {
+  readonly kitDigest: unknown;
   readonly inputs: ExecJsonSnapshot;
   readonly constraints: ExecJsonSnapshot;
 };
@@ -332,8 +334,9 @@ export function snapshotSubmission(sub: unknown): SubmissionSnapshot | null {
     const nodes = nodesRaw.map((n) => {
       if (typeof n !== "object" || n === null) return null;
       const o = n as Record<string, unknown>;
-      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
+      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { kitDigest: unknown; inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
       for (const f of NODE_FIELDS) out[f] = leaf(o[f]);
+      out.kitDigest = leaf(o.kitDigest);
       out.inputs = execSnapshot(o.inputs);
       out.constraints = execSnapshot(o.constraints);
       return Object.freeze(out);
@@ -367,14 +370,18 @@ function execTag(e: ExecJsonSnapshot): unknown[] {
 
 /**
  * sha256 over a deterministic encoding of the submission AS EVALUATED (fields in a fixed order).
- * v2 added each node's execution JSON (N25).
+ * v2 added each node's execution JSON (N25). A present kitDigest adds a tagged suffix; nodes without
+ * a kit keep their existing v2 fingerprint byte for byte.
  */
 export function submissionDigest(snap: SubmissionSnapshot): `0x${string}` {
   const pre = JSON.stringify([
     "PCC:external-plan-submission:v2",
     tag(snap.requestId),
     tag(snap.reservationId),
-    snap.nodes.map((n) => (n === null ? ["null-node"] : [...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints)])),
+    snap.nodes.map((n) => (n === null ? ["null-node"] : [
+      ...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints),
+      ...(n.kitDigest === undefined ? [] : [["k", tag(n.kitDigest)]]),
+    ])),
     snap.edges.map((e) => (e === null ? ["null-edge"] : [tag(e.from), tag(e.to)])),
   ]);
   return `0x${createHash("sha256").update(pre, "utf8").digest("hex")}`;
@@ -464,6 +471,8 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
   let loadCapabilitiesFn: unknown;
   let loadKernelsFn: unknown;
   let csdForTypeFn: unknown;
+  let loadKitBindingsFn: unknown;
+  let csdUrlForTypeFn: unknown;
   try {
     revalidation = deps.revalidation;
     // R10's callables are captured HERE, before any submission property is read, like every other
@@ -474,6 +483,8 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
       loadCapabilitiesFn = rv.loadCapabilities;
       loadKernelsFn = rv.loadKernels;
       csdForTypeFn = rv.csdForType;
+      loadKitBindingsFn = rv.loadKitBindings;
+      csdUrlForTypeFn = rv.csdUrlForType;
     }
     resolveProgramFn = deps.resolveProgram;
     gateFn = deps.assertProgramForTier;
@@ -505,6 +516,8 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     typeof loadCapabilitiesFn !== "function" ||
     typeof loadKernelsFn !== "function" ||
     typeof csdForTypeFn !== "function" ||
+    (loadKitBindingsFn !== undefined && typeof loadKitBindingsFn !== "function") ||
+    (csdUrlForTypeFn !== undefined && typeof csdUrlForTypeFn !== "function") ||
     typeof resolveProgram !== "function" ||
     typeof assertProgramForTier !== "function" ||
     typeof evidenceFor !== "function" ||
@@ -516,7 +529,7 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     (economicsRaw !== undefined && (typeof unitGrossFn !== "function" || typeof econSplitFn !== "function"))
   ) {
     throw new TypeError(
-      "acceptExternalPlan: malformed SeamDeps (functions, revalidation as { loadCapabilities, loadKernels, csdForType }, an integer reclaimAfterSec, and economics as { unitGross, splitNet } when present)",
+      "acceptExternalPlan: malformed SeamDeps (functions, revalidation as { loadCapabilities, loadKernels, csdForType } with optional loadKitBindings and csdUrlForType, an integer reclaimAfterSec, and economics as { unitGross, splitNet } when present)",
     );
   }
   // R10 gets ONLY this frozen object: the captured callables, each called with its original receiver.
@@ -525,6 +538,12 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     loadCapabilities: (ids: string[]) => Reflect.apply(loadCapabilitiesFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveCapability[],
     loadKernels: (ids: string[]) => Reflect.apply(loadKernelsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKernel[],
     csdForType: (type: string) => Reflect.apply(csdForTypeFn as (...a: unknown[]) => unknown, rvReceiver, [type]) as string | null,
+    ...(loadKitBindingsFn !== undefined ? {
+      loadKitBindings: (ids: string[]) => Reflect.apply(loadKitBindingsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKitBinding[],
+    } : {}),
+    ...(csdUrlForTypeFn !== undefined ? {
+      csdUrlForType: (type: string) => Reflect.apply(csdUrlForTypeFn as (...a: unknown[]) => unknown, rvReceiver, [type]) as string | null,
+    } : {}),
   });
 
   // The authenticated context, read once BEFORE the submission and without running caller code: only
