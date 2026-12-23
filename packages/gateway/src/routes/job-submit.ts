@@ -17,6 +17,7 @@ import type { SubmitJobInput, RegisterDeviceInput } from "../facades/index.js";
 import { getStore } from "../db.js";
 import { schema, eq } from "@pcc/store";
 import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
+import { refuseDeviceBinding, refuseDeviceAction } from "../services/device-binding-authority.js";
 
 const { operatorPolicies, captureVerdicts, captureAnchors } = schema;
 
@@ -270,7 +271,16 @@ export async function jobSubmitRoutes(app: FastifyInstance) {
    */
   app.post<{ Body: RegisterDeviceInput }>("/api/devices/register", async (req, reply) => {
     if (!isFeatureEnabled("signups")) return reply.code(409).send(featurePaused("signups"));
-    const result = await facade.registerDevice(req.body);
+    const body = (req.body ?? {}) as RegisterDeviceInput;
+    if (!body.kernelId || !body.id || !body.type || !body.model || !body.adapterType) {
+      return reply.code(400).send({
+        error: "missing_required_fields",
+        message: "kernelId, id, type, model, adapterType are all required",
+      });
+    }
+    const refusal = refuseDeviceBinding(req, body.kernelId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
+    const result = await facade.registerDevice(body);
     if (!result.success) {
       // Map duplicate error to 409
       if (result.error.message?.includes("UNIQUE") || result.error.message?.includes("unique")) {
@@ -298,6 +308,8 @@ export async function jobSubmitRoutes(app: FastifyInstance) {
    * Trigger a health check on a device.
    */
   app.post<{ Params: { deviceId: string } }>("/api/devices/:deviceId/health", async (req, reply) => {
+    const refusal = refuseDeviceAction(req, req.params.deviceId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
     const result = await facade.checkDeviceHealth(req.params.deviceId, {
       operatorId: (req as unknown as { operatorId?: string | null }).operatorId ?? null,
     });

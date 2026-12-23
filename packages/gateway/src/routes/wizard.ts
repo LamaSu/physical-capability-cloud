@@ -24,6 +24,7 @@ import type {
 } from "@pcc/spec";
 import type { IRepositories } from "@pcc/store";
 import { getRepos } from "../db.js";
+import { refuseDeviceBinding } from "../services/device-binding-authority.js";
 
 /**
  * Z3 — returns repos when the store is initialised, null otherwise (tests /
@@ -370,6 +371,7 @@ export async function wizardRoutes(app: FastifyInstance) {
         const result = await orchestrateCompletion(session, {
           // Wave 4.1 — same tenant backfill as POST /api/onboard/register
           tenantId: (req as any).tenantId ?? null,
+          refuseDeviceBinding: (kernelId) => refuseDeviceBinding(req, kernelId),
         });
 
         const now = new Date().toISOString();
@@ -438,11 +440,12 @@ export async function wizardRoutes(app: FastifyInstance) {
 /** Request-scoped context threaded into orchestration (Wave 4.1 tenancy). */
 interface CompletionContext {
   tenantId: string | null;
+  refuseDeviceBinding: (kernelId: string) => ReturnType<typeof refuseDeviceBinding>;
 }
 
 async function orchestrateCompletion(
   session: WizardSession,
-  ctx: CompletionContext = { tenantId: null },
+  ctx: CompletionContext,
 ): Promise<WizardCompletionResult> {
   const executedSteps: WizardCompletionResult["executedSteps"] = [];
 
@@ -456,7 +459,7 @@ async function orchestrateCompletion(
       case "machine-onboarding":
         return await orchestrateMachineOnboarding(session, executedSteps, ctx);
       case "device-builder":
-        return await orchestrateDeviceBuilder(session, executedSteps);
+        return await orchestrateDeviceBuilder(session, executedSteps, ctx);
       default:
         return {
           success: false,
@@ -638,6 +641,7 @@ async function orchestrateMachineOnboarding(
 async function orchestrateDeviceBuilder(
   session: WizardSession,
   executedSteps: WizardCompletionResult["executedSteps"],
+  ctx: CompletionContext,
 ): Promise<WizardCompletionResult> {
   const allData: Record<string, unknown> = {};
   for (const step of session.steps) {
@@ -685,6 +689,17 @@ async function orchestrateDeviceBuilder(
       name: "register-devices",
       status: "skipped",
       message: "No devices to register",
+      data: { deviceIds: [] },
+    });
+    return { success: true, executedSteps, kernelConfig, registeredDevices };
+  }
+
+  const refused = ctx.refuseDeviceBinding(kernelConfig.kernelId);
+  if (refused) {
+    executedSteps.push({
+      name: "register-devices",
+      status: "skipped",
+      message: `Devices were NOT registered — caller does not operate the kernel '${kernelConfig.kernelId}'.`,
       data: { deviceIds: [] },
     });
     return { success: true, executedSteps, kernelConfig, registeredDevices };
