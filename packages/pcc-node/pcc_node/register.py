@@ -21,6 +21,7 @@ from .http_util import pcc_request
 from .crypto import sign_announcement
 from .log_capture import (
     assert_ed25519_available, canonicalize, sign_ed25519_bytes, sign_ed25519_utf8, LogSigningRefused,
+    NonCanonicalValueError,
 )
 from .challenge_store import (
     binding, clear_hold, clear_refusal, hold_path, hold_remaining, load as load_challenge,
@@ -314,7 +315,7 @@ def _validated_registration_bytes(challenge, kernel_id, public_key_hex, host):
         raise invalid("unexpected fields")
     try:
         canonical = canonicalize(fields)
-    except RecursionError:
+    except (NonCanonicalValueError, RecursionError):
         raise invalid("not in canonical form") from None
     if canonical != text:
         raise invalid("not in canonical form")

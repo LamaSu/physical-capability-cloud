@@ -68,7 +68,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from pcc_node.http_util import USER_AGENT
-from pcc_node.log_capture import LogCapture, canonicalize
+from pcc_node.log_capture import LogCapture, NonCanonicalValueError, canonicalize
 from pcc_node.operating.commitment import idempotency_key, portable, record_commitment
 
 log = logging.getLogger("pcc-node.operating.runtime")
@@ -755,6 +755,8 @@ class AdapterRuntime:
                 fetched = call("GET", _run_path(binding.log_path, segment), max_bytes=_MAX_LOG_BYTES)
                 if fetched.status == 200 and fetched.body is not None:
                     log_text = fetched.body if isinstance(fetched.body, str) else canonicalize(fetched.body)
+            except NonCanonicalValueError:
+                log.warning("run %s: log not fetched (non-canonical value)", run_id)
             except _Abort as halt:
                 if halt.reason in ("cancelled", "lease_lost", "timeout"):
                     # Control or the deadline was lost after the run finished: say so, never report

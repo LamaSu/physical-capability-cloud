@@ -27,6 +27,7 @@ key), signing raises :class:`LogSigningRefused` -- fail CLOSED.
 import hashlib
 import json
 import logging
+import math
 
 log = logging.getLogger("pcc-node.log_capture")
 
@@ -57,53 +58,69 @@ class LogSigningRefused(RuntimeError):
 # Canonicalization  (faithful Python mirror of spec/src/util/canonical.ts)
 # ---------------------------------------------------------------------------
 
+class NonCanonicalValueError(ValueError):
+    """Raised for a value outside the reference canonical JSON domain."""
+
+
 def _json_string(s):
     """JS ``JSON.stringify(<string>)`` equivalent.
 
     ``json.dumps(s, ensure_ascii=False)`` escapes exactly the set JS escapes:
     ``"`` ``\\`` and control chars U+0000-U+001F (with the ``\\b \\t \\n \\f
     \\r`` shortcuts, else ``\\u00xx`` lowercase). Non-ASCII is emitted raw
-    (UTF-8); ``/`` is NOT escaped. ``separators`` are irrelevant for a bare
-    string but passed for intent-parity with the binding wire contract.
+    (UTF-8); ``/`` is NOT escaped. Join UTF-16 surrogate pairs as JS does,
+    and escape any remaining lone surrogates so the result is strict UTF-8.
     """
-    return json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+    s = s.encode("utf-16-be", "surrogatepass").decode("utf-16-be", "surrogatepass")
+    quoted = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+    return "".join(
+        "\\u%04x" % ord(c) if 0xD800 <= ord(c) <= 0xDFFF else c
+        for c in quoted
+    )
 
 
 def _number_string(n):
-    """JS ``String(<number>)`` equivalent for the values this producer emits.
+    """Lay out finite numbers as ECMAScript Number::toString does.
 
-    Only strings are hashed in the #52 entry payload, so the number path is not
-    parity-critical for the money seam; it is provided for a faithful mirror.
-    JS has one numeric type: an integer-valued float renders without a
-    fractional part (``String(5.0) === "5"``), unlike Python ``str(5.0) ==
-    "5.0"`` -- normalized here. NaN/Infinity follow ``String()`` (raw JSON has
-    no such literals, but canonicalize predates JSON.stringify here, matching TS).
+    The caller enforces the reference's safe-integer boundary. Python supplies
+    the shortest round-trip digits; JS uses fixed notation for [1e-6, 1e21)
+    and scientific notation elsewhere, without leading exponent zeroes.
     """
-    if n != n:  # NaN
-        return "NaN"
-    if n == float("inf"):
-        return "Infinity"
-    if n == float("-inf"):
-        return "-Infinity"
-    if isinstance(n, float) and n.is_integer():
-        return str(int(n))
-    return repr(n) if isinstance(n, float) else str(n)
+    if isinstance(n, int):
+        return str(n)
+    if n == 0:
+        return "0"
+    sign = "-" if n < 0 else ""
+    mantissa, _, exponent = repr(abs(n)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    point = len(whole) + int(exponent or "0")
+    point -= len(whole + fraction) - len(digits)
+    digits = digits.rstrip("0")
+    if 0 < point <= 21:
+        if point >= len(digits):
+            return sign + digits + "0" * (point - len(digits))
+        return sign + digits[:point] + "." + digits[point:]
+    if -6 < point <= 0:
+        return sign + "0." + "0" * -point + digits
+    coefficient = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+    power = point - 1
+    return sign + coefficient + "e" + ("+" if power >= 0 else "") + str(power)
 
 
 def canonicalize(value):
-    """Deterministic JSON string: keys sorted lexicographically at all depths,
-    no whitespace. Byte-identical to ``canonicalize()`` in
-    ``packages/spec/src/util/canonical.ts`` (proven by ``tests/goldens.json``).
+    """Reference canonical JSON: UTF-16 member order, JS escaping and numbers.
 
-    Rules (from canonical.ts):
-      1. ``None`` -> ``"null"`` (JS ``null``/``undefined`` -> ``"null"``).
-      2. ``str`` -> JS ``JSON.stringify``.
-      3. ``bool``/number -> JS ``String()`` (``true``/``false`` / decimal).
-      4. array -> ``[`` elems joined by ``,`` ``]``.
-      5. object -> keys sorted, ``JSON.stringify(k)+":"+canonicalize(v)`` joined
-         by ``,``, wrapped in ``{}``. (JS omits ``undefined`` values; Python has
-         no ``undefined`` so ``None`` maps to JSON ``null`` and is INCLUDED.)
+    Refuse nonfinite numbers, unsafe integers, non-string keys, unsupported
+    types and excessive nesting with :class:`NonCanonicalValueError`.
     """
+    try:
+        return _canonicalize(value)
+    except RecursionError as exc:
+        raise NonCanonicalValueError("canonical JSON nesting is too deep") from exc
+
+
+def _canonicalize(value):
     if value is None:
         return "null"
     # bool BEFORE int/float -- in Python ``bool`` is a subclass of ``int``.
@@ -112,17 +129,23 @@ def canonicalize(value):
     if isinstance(value, str):
         return _json_string(value)
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise NonCanonicalValueError("nonfinite numbers are not canonical JSON")
+        if (isinstance(value, int) or value.is_integer()) and abs(value) > 2 ** 53 - 1:
+            raise NonCanonicalValueError("integer outside the safe range")
         return _number_string(value)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(canonicalize(v) for v in value) + "]"
+        return "[" + ",".join(_canonicalize(v) for v in value) + "]"
     if isinstance(value, dict):
-        keys = sorted(value.keys())
+        if any(not isinstance(k, str) for k in value):
+            raise NonCanonicalValueError("canonical JSON requires string object keys")
+        keys = sorted(value, key=lambda k: k.encode("utf-16-be", "surrogatepass"))
         pairs = [
-            _json_string(k) + ":" + canonicalize(value[k])
+            _json_string(k) + ":" + _canonicalize(value[k])
             for k in keys
         ]
         return "{" + ",".join(pairs) + "}"
-    return str(value)
+    raise NonCanonicalValueError("unsupported canonical JSON type")
 
 
 def sha256_hex(canonical):

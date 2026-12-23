@@ -65,7 +65,9 @@ def portable(value: Any, depth: int = 0) -> bool:
     if isinstance(value, int):
         return -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER
     if isinstance(value, float):
-        return math.isfinite(value) and not (value == 0.0 and math.copysign(1.0, value) < 0)
+        return (math.isfinite(value)
+                and not (value.is_integer() and abs(value) > MAX_SAFE_INTEGER)
+                and not (value == 0.0 and math.copysign(1.0, value) < 0))
     if isinstance(value, str):
         return _unicode(value)
     if isinstance(value, list):
