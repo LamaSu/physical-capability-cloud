@@ -207,6 +207,9 @@ class _FreeLock:
     def __init__(self):
         self.states = {}
 
+    def stop_state(self):
+        return "clear"
+
     def acquire(self):
         return True
 

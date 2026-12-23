@@ -18,6 +18,7 @@ The invariants, in order:
   4b. emergency stop        -- Gate.allows_jobs(), read before the claim (run_loop), inside the hold before the run record, and after the start record
   4b'. the claim's lease    -- lease_alive(), re-read inside the hold before the run record only
   4b''. the loop's stop     -- stop.is_set(), re-read inside the hold before the run record and after the start record, just before the device call
+  4b'''. the host stop      -- DeviceLock.stop_state(), exactly 'clear' before every claim, inside the hold after the loop-stop check before the run record, and again after the start record
   4c. the run record        -- DeviceLock.reserve(job), then mark_start_sent(job)
   5. run exactly one op     -- DeviceRuntime.run()   <- only step that touches hardware
   5b. the record's end      -- DeviceLock.mark_terminal(job), only for a known outcome
@@ -53,6 +54,13 @@ Only an answer of exactly True opens it; False, any other value or an
 exception keeps it shut. pcc-node's stop guard implements it (wired in once
 #454 is certified); stopping a run already in progress is the runtime's job
 (AdapterRuntime.cancel), not the loop's.
+
+The host stop is durable across process restarts and covers every device and loop using
+the lock's directory. Only stop_state() returning exactly 'clear' allows a claim or run;
+a missing method, an exception or any other value keeps it stopped. run_loop waits while
+stopped until the operator explicitly clears the marker. run_once re-reads it inside the
+hold after the loop-stop check, before the run record, and again after the start record,
+before the device call.
 
 The loop also fails closed on its seams:
 - a resolve_params that raises is an unresolved job;
@@ -223,7 +231,7 @@ class Gate(Protocol):
 
 @runtime_checkable
 class DeviceLock(Protocol):
-    """This host's exclusive hold on the device, and its record of the jobs run on it.
+    """This host's exclusive device hold, durable host stop and record of jobs run on it.
 
     Implemented by pcc_node.operating.devicelock.HostDeviceLock.
     """
@@ -233,6 +241,10 @@ class DeviceLock(Protocol):
         ...
 
     def release(self) -> None: ...
+
+    def stop_state(self) -> str:
+        """'clear', 'stopped' or 'unavailable' in the lock's directory; only 'clear' allows work."""
+        ...
 
     def reserve(self, job_key: str) -> str:
         """Durably take the job: "reserved" (nothing sent yet), "start_sent" (an earlier attempt
@@ -264,6 +276,15 @@ def _stopped(stop: Any) -> bool:
         return stop.is_set() is not False
     except Exception:
         return True
+
+
+def _host_clear(lock: Any) -> bool:
+    """Only exactly 'clear' allows work; a missing or unreadable host stop stays stopped."""
+    try:
+        state = lock.stop_state()
+        return type(state) is str and state == "clear"
+    except Exception:
+        return False
 
 
 def _idle(runtime: Any) -> bool:
@@ -413,6 +434,9 @@ def run_once(profile: Any, runtime: DeviceRuntime, jobs: JobPort, job: Job, *, g
     before the run record and after the start record, just before the device call.
     The claim's lease is re-read inside the hold before the run record only.
     Re-reads the loop's stop inside the hold before the run record and after the start record, just before the device call.
+    Re-reads the durable host stop after each loop-stop check, before the run record and
+    after the start record. Only exactly 'clear' allows the job to run; otherwise refuses
+    with 'host_stopped', recording a terminal outcome if the start record already exists.
 
     Whatever escapes it -- an exception from the port, or a KeyboardInterrupt
     or other BaseException from anywhere inside -- first ends the claim's lease
@@ -499,6 +523,9 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
         elif _stopped(stop):
             # Step 4b'': the loop's stop, re-read inside the hold before the run record.
             refusal = "stopped"
+        elif not _host_clear(lock):
+            # Step 4b''': the durable host stop, read inside the hold before reserving.
+            refusal = "host_stopped"
         else:
             # Step 4c: the run record, made durable before the device moves (steward #5981).
             state = _reserve(lock, key)
@@ -518,6 +545,9 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
             elif _stopped(stop):
                 _terminal(lock, key, "stopped")
                 refusal = "stopped"
+            elif not _host_clear(lock):
+                _terminal(lock, key, "host_stopped")
+                refusal = "host_stopped"
             else:
                 # Step 5: run exactly one operation. Only now does the device move.
                 # The job goes to the runtime as the claim it is.
@@ -584,18 +614,22 @@ def run_loop(
     hold before the run record and after the start record, just before the device call. Strictly synchronous -- each run_once
     call fully completes before the next claim_next. It never
     CLAIMS while the emergency stop is engaged (or its state is unknown), while
+    the durable host stop is anything but exactly 'clear', while
     another loop holds the device, or while the device is not idle: after a
     "*:device_state_unknown" run the device may still be running (adk #4813),
-    and a claimed job would only be refused. So the loop waits until all three
+    and a claimed job would only be refused. So the loop waits until all four
     allow it. run_once still takes the hold itself; the check here only avoids
     claiming a job another loop would make it refuse.
+    A host stop survives a restart: the loop keeps waiting idle_sleep without claiming
+    until it is explicitly cleared. It never clears the marker itself. run_once reads it
+    again inside the hold before the run record and after the start record.
 
     Raises CompletionNotAccepted, and stops, the first time the gateway does not
     accept a job's completion. Exceptions from claim_next, report or complete
     propagate and stop it too.
     """
     while not stop_event.is_set():
-        if not _gate_open(gate) or not _probe(lock) or not _idle(runtime):
+        if not _gate_open(gate) or not _host_clear(lock) or not _probe(lock) or not _idle(runtime):
             stop_event.wait(idle_sleep)
             continue
         job = jobs.claim_next(profile.kernel_id)

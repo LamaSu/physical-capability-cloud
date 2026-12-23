@@ -29,10 +29,13 @@ HostDeviceLock provides it for every process on one host:
   whose ``start_sent`` has no ``terminal`` may have reached the device: it is never replayed,
   and only device reconciliation or a human resolves it. A ``terminal`` job never runs
   again. A safe retry is a new job (gateway #4835). Only ``reserved`` alone, with nothing
-  sent, may go on. Markers are never removed; anything already at a marker's path, a
+  sent, may go on. Run-record markers are never removed; anything already at a marker's path, a
   symlink included, counts as present.
+- **The host stop.** ``write_stop()`` durably writes a ``stop`` marker that survives a
+  process restart. It covers every device and loop using that directory. Only an explicit
+  ``clear_stop()`` removes it: the host stop is the one marker that can be removed.
 
-Both live in a private directory: ``~/.pcc-node/device-locks`` by default, created 0700 if it
+All live in a private directory: ``~/.pcc-node/device-locks`` by default, created 0700 if it
 is missing, and refused unless it is a real directory owned by this user with mode exactly
 0700. Files are opened relative to that directory, never through a symlink.
 
@@ -55,7 +58,7 @@ import stat
 import threading
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Literal, Optional
 
 # The device URL rule the runtime already enforces (astra 580 F2: reuse, never reinvent):
 # scheme://host:port and nothing else, so no path, query or fragment can move /identity.
@@ -176,6 +179,62 @@ def _open_private_dir(path: str, dir_fd: Optional[int] = None) -> int:
     return fd
 
 
+def _open_lock_dir(directory: Optional[str]) -> int:
+    directory = directory or DEFAULT_DIRECTORY
+    parent = os.path.dirname(os.path.abspath(directory))
+    if not os.path.isdir(parent):
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    return _open_private_dir(directory)
+
+
+def write_stop(directory: Optional[str] = None) -> None:
+    """Durably stop every device and loop using this directory until clear_stop is called.
+
+    An existing marker is accepted only if it is this user's regular file.
+    """
+    directory_fd = _open_lock_dir(directory)
+    try:
+        try:
+            fd = os.open("stop", os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600,
+                         dir_fd=directory_fd)
+        except FileExistsError:
+            info = os.lstat("stop", dir_fd=directory_fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                return
+            raise DeviceLockError(errno.EPERM, "host stop is not this user's regular file") from None
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory_fd)
+    except OSError as why:
+        raise DeviceLockError(why.errno, f"host stop cannot be written: {why}") from why
+    finally:
+        os.close(directory_fd)
+
+
+def clear_stop(directory: Optional[str] = None) -> None:
+    """Remove only this user's regular host-stop marker and sync the directory.
+
+    A missing marker is a no-op. The directory has the same private-directory checks as
+    HostDeviceLock and defaults to DEFAULT_DIRECTORY.
+    """
+    directory_fd = _open_lock_dir(directory)
+    try:
+        try:
+            info = os.lstat("stop", dir_fd=directory_fd)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise DeviceLockError(errno.EPERM, "host stop is not this user's regular file")
+        os.unlink("stop", dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except OSError as why:
+        raise DeviceLockError(why.errno, f"host stop cannot be cleared: {why}") from why
+    finally:
+        os.close(directory_fd)
+
+
 def _let_go(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -205,11 +264,7 @@ class HostDeviceLock:
         reported = read_device_identity(device_url, timeout_s=self._timeout)
         if reported != serial:
             raise DeviceLockError(errno.EPERM, "the device at this URL does not report its registered serial")
-        directory = directory or DEFAULT_DIRECTORY
-        parent = os.path.dirname(os.path.abspath(directory))
-        if not os.path.isdir(parent):
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-        self._dir: Optional[int] = _open_private_dir(directory)
+        self._dir: Optional[int] = _open_lock_dir(directory)
         try:
             self._records: Optional[int] = _open_private_dir(_RECORDS, dir_fd=self._dir)
         except BaseException:
@@ -223,6 +278,26 @@ class HostDeviceLock:
     def serial(self) -> str:
         """The registered serial the hold is keyed by."""
         return self._serial
+
+    def stop_state(self) -> Literal["clear", "stopped", "unavailable"]:
+        """Read the host stop in this lock's open directory without creating anything.
+
+        Only a missing marker is clear. An untrusted marker, an unreadable directory or a
+        closed lock is unavailable; this read never raises.
+        """
+        try:
+            directory_fd = self._dir
+            if directory_fd is None:
+                return "unavailable"
+            try:
+                info = os.lstat("stop", dir_fd=directory_fd)
+            except FileNotFoundError:
+                return "clear"
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                return "stopped"
+        except Exception:
+            pass
+        return "unavailable"
 
     def acquire(self) -> bool:
         """Take the hold without waiting: True if this object now holds the device, False if
