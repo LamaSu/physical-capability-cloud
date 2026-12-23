@@ -24,6 +24,7 @@ interface EligibleOffer {
 }
 interface Gap {
   predicateIndex: number;
+  factKeys: string[];
   reason: PredicateEligibilityResult["reason"];
   missingEvidence?: string[];
   remedy?: PredicateEligibilityResult["remedy"];
@@ -131,7 +132,7 @@ export function selectEligibleOffers(input: unknown): SelectionResult {
         const gaps: Gap[] = [];
         evaluation.results.forEach((result, predicateIndex) => {
           if (result.status !== "satisfied") gaps.push({
-            predicateIndex, reason: result.reason,
+            predicateIndex, factKeys: [...result.factKeys], reason: result.reason,
             ...(result.missingEvidence === undefined ? {} : { missingEvidence: result.missingEvidence }),
             ...(result.remedy === undefined ? {} : { remedy: result.remedy }),
           });

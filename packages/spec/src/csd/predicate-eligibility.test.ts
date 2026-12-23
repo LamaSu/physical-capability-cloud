@@ -3,6 +3,7 @@ import type { Predicate } from "./composition.js";
 import {
   evaluateEligibility,
   evaluatePredicate,
+  predicateFactKeys,
   REASON_CODES,
   type EligibilityOptions,
   type PredicateFacts,
@@ -26,6 +27,133 @@ const comparison = (operator: "lt" | "lte" | "gt" | "gte", bound = 20.05): Predi
 });
 const equals = (left: unknown, right: unknown) => ({ kind: "equals", left, right });
 const value = (item: string | number | boolean) => ({ kind: "literal", value: item });
+
+describe("predicate fact keys", () => {
+  it.each([
+    {
+      name: "contradicted material equality",
+      predicate: equals(ref("material"), value("paper-A4")),
+      known: { "fact:material": { value: "polyester-film" } },
+      expected: { status: "contradicted", reason: "value-mismatch", factKeys: ["fact:material"] },
+    },
+    {
+      name: "comparison with a missing right operand",
+      predicate: { kind: "comparison", operator: "lte", left: ref("a"), right: ref("b") },
+      known: { "fact:a": { quantity: literal(20).quantity } },
+      expected: { status: "unresolved", reason: "fact-missing", factKeys: ["fact:a", "fact:b"] },
+    },
+    {
+      name: "equality references in left-to-right order",
+      predicate: equals(ref("material", "asset"), ref("material", "node-output")),
+      known: { "asset:material": { value: "paper-A4" }, "node-output:material": { value: "paper-A4" } },
+      expected: { status: "satisfied", reason: "within-bounds", factKeys: ["asset:material", "node-output:material"] },
+    },
+    {
+      name: "range references in value-minimum-maximum order",
+      predicate: {
+        kind: "within-range", value: ref("width", "node-output"),
+        minimum: ref("minimum"), maximum: ref("maximum", "asset"),
+      },
+      known: {
+        "node-output:width": { quantity: literal(20).quantity },
+        "fact:minimum": { quantity: literal(19).quantity },
+        "asset:maximum": { quantity: literal(21).quantity },
+      },
+      expected: {
+        status: "satisfied", reason: "within-bounds", factKeys: ["node-output:width", "fact:minimum", "asset:maximum"],
+      },
+    },
+    {
+      name: "range references deduplicated at their first position",
+      predicate: { kind: "within-range", value: ref("width"), minimum: ref("minimum"), maximum: ref("width") },
+      known: { "fact:width": { quantity: literal(20).quantity }, "fact:minimum": { quantity: literal(19).quantity } },
+      expected: { status: "satisfied", reason: "within-bounds", factKeys: ["fact:width", "fact:minimum"] },
+    },
+    {
+      name: "literal-only comparison",
+      predicate: { kind: "comparison", operator: "lte", left: literal(20), right: literal(21) },
+      known: {},
+      expected: { status: "satisfied", reason: "within-bounds", factKeys: [] },
+    },
+    {
+      name: "literal-only range",
+      predicate: { kind: "within-range", value: literal(20), minimum: literal(19), maximum: literal(21) },
+      known: {},
+      expected: { status: "satisfied", reason: "within-bounds", factKeys: [] },
+    },
+  ])("names $name", ({ predicate, known, expected }) => {
+    const result = evaluatePredicate(predicate, known, options);
+    expect(result).toMatchObject(expected);
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
+  });
+
+  it.each([
+    [20.02, 0.01, "satisfied", "within-bounds"],
+    [20.04, 0.01, "satisfied", "within-bounds"],
+    [20.04, 0.02, "unresolved", "uncertainty-overlaps-bound"],
+    [20.09, 0.01, "contradicted", "outside-bounds"],
+  ] as const)("names fact:width for section 5.2 vector %s ± %s", (measurement, uncertainty, status, reason) => {
+    const predicate = { ...range(), value: ref("width") };
+    const result = evaluatePredicate(predicate, {
+      "fact:width": { quantity: literal(measurement, "mm", uncertainty).quantity },
+    }, options);
+    expect(result).toMatchObject({ status, reason, factKeys: ["fact:width"] });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
+  });
+
+  it("names an exists subject when required evidence is missing", () => {
+    const predicate = { kind: "exists", subject: { kind: "fact", id: "calibrated" } };
+    const result = evaluatePredicate(predicate, { "fact:calibrated": {} }, {
+      ...options, requiredEvidence: ["calibration"],
+    });
+    expect(result).toMatchObject({
+      status: "unresolved", reason: "evidence-missing", missingEvidence: ["calibration"], factKeys: ["fact:calibrated"],
+    });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
+  });
+
+  it("keeps independent keys across different fact sets and statuses", () => {
+    const predicate = equals(ref("material"), value("paper-A4"));
+    const keys = predicateFactKeys(predicate);
+    const results = [
+      { "fact:material": { value: "paper-A4" }, "fact:unused": { value: "extra" } },
+      { "fact:material": { value: "polyester-film" } },
+      {},
+    ].map((known) => evaluatePredicate(predicate, known, options));
+    expect(results.map((result) => result.status)).toEqual(["satisfied", "contradicted", "unresolved"]);
+    for (const result of results) {
+      expect(result.factKeys).toEqual(["fact:material"]);
+      expect(result.factKeys).toEqual(keys);
+      expect(result.factKeys).not.toBe(keys);
+    }
+    results[0].factKeys.push("fact:injected");
+    expect(results[1].factKeys).toEqual(["fact:material"]);
+    expect(results[2].factKeys).toEqual(["fact:material"]);
+    expect(keys).toEqual(["fact:material"]);
+    expect(predicateFactKeys(predicate)).toEqual(["fact:material"]);
+  });
+
+  it("returns independent empty arrays for invalid predicates", () => {
+    const first = evaluatePredicate(null, {}, options);
+    const second = evaluatePredicate(null, {}, options);
+    const keys = predicateFactKeys(null);
+    first.factKeys.push("fact:injected");
+    keys.push("fact:injected");
+    expect(second.factKeys).toEqual([]);
+    expect(predicateFactKeys(null)).toEqual([]);
+  });
+
+  it("rejects nested getters without invoking them", () => {
+    let reads = 0;
+    const predicate = equals(ref("material"), Object.defineProperty({ kind: "literal" }, "value", {
+      get() { reads++; throw new Error("read"); },
+    }));
+    const result = evaluatePredicate(predicate, {}, options);
+    expect(result).toMatchObject({ reason: "invalid-predicate", factKeys: [] });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
+    expect(reads).toBe(0);
+  });
+});
 
 describe("exact predicate eligibility", () => {
   it.each([
@@ -258,7 +386,10 @@ describe("exact predicate eligibility", () => {
     [2, "2", "unresolved", "value-type-mismatch"],
     [false, 0, "unresolved", "value-type-mismatch"],
   ] as const)("equals compares %s with %s", (left, right, status, reason) => {
-    expect(evaluatePredicate(equals(value(left), value(right)), {}, options)).toMatchObject({ status, reason });
+    const predicate = equals(value(left), value(right));
+    const result = evaluatePredicate(predicate, {}, options);
+    expect(result).toMatchObject({ status, reason, factKeys: [] });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
   });
 
   it("equals supports fact/fact and literal/fact values without coercion", () => {
@@ -274,18 +405,20 @@ describe("exact predicate eligibility", () => {
     { kind: "has-state", subject: { kind: "fact", id: "bore" }, state: "ready" },
     { kind: "authorized", subject: { kind: "fact", id: "bore" }, action: "inspect", authorityRequirementRef: "owner" },
   ])("leaves $kind unsupported", (predicate) => {
-    expect(evaluatePredicate(predicate, {}, options))
-      .toMatchObject({ status: "unresolved", reason: "predicate-kind-unsupported" });
+    const result = evaluatePredicate(predicate, {}, options);
+    expect(result).toMatchObject({ status: "unresolved", reason: "predicate-kind-unsupported", factKeys: [] });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
   });
 
   it.each([
-    null, undefined, {}, { kind: "unknown" }, { ...range(), extra: true },
+    null, undefined, [], {}, { kind: "unknown" }, { kind: "nope" }, { ...range(), extra: true },
     { ...comparison("lt"), operator: "eq" },
     { ...range(), minimum: literal(Infinity) }, { ...range(), maximum: literal(20, "unknown") },
     { ...range(), value: ref("") },
   ])("contains malformed predicates without throwing: %j", (predicate) => {
-    expect(evaluatePredicate(predicate, facts(20), options))
-      .toMatchObject({ status: "unresolved", reason: "invalid-predicate" });
+    const result = evaluatePredicate(predicate, facts(20), options);
+    expect(result).toMatchObject({ status: "unresolved", reason: "invalid-predicate", factKeys: [] });
+    expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
   });
 
   it.each([
@@ -310,7 +443,7 @@ describe("exact predicate eligibility", () => {
   it("requires repeatAllowed with no runtime default", () => {
     for (const badOptions of [undefined, null, {}, { repeatAllowed: "true" }, { repeatAllowed: true, requiredEvidence: [1] }]) {
       expect(evaluatePredicate(range(), facts(20), badOptions as EligibilityOptions))
-        .toMatchObject({ status: "unresolved", reason: "invalid-predicate" });
+        .toMatchObject({ status: "unresolved", reason: "invalid-predicate", factKeys: predicateFactKeys(range()) });
     }
   });
 
@@ -321,7 +454,9 @@ describe("exact predicate eligibility", () => {
     const accessor = Object.defineProperty({}, "kind", { get() { reads++; throw new Error("read"); } });
     const proxy = new Proxy({}, { ownKeys() { throw new Error("keys"); } });
     for (const predicate of [cycle, accessor, proxy]) {
-      expect(evaluatePredicate(predicate, {}, options).reason).toBe("invalid-predicate");
+      const result = evaluatePredicate(predicate, {}, options);
+      expect(result).toMatchObject({ reason: "invalid-predicate", factKeys: [] });
+      expect(predicateFactKeys(predicate)).toEqual(result.factKeys);
     }
     const invalidFact = Object.defineProperty({}, "quantity", { get() { reads++; throw new Error("read"); } });
     expect(evaluatePredicate(range(), { "fact:bore": invalidFact }, options).reason).toBe("invalid-fact");
