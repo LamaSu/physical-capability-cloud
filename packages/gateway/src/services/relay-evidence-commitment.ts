@@ -31,7 +31,11 @@
  *                         requires it to equal the signed digest (canonical tagged form,
  *                         `sha256:` + 64 lowercase hex). The document must name THIS job
  *                         (`jobId`) and the job's kernel (`kernelId`): a document signed for
- *                         another job or kernel is refused. Nothing verifies the signature here.
+ *                         another job or kernel is refused. A document whose own schema is
+ *                         `pcc-node.job-evidence/1` must also be complete and self-consistent:
+ *                         exact fields, canonical record committed by the first log entry,
+ *                         one or two linked entries with reproducible hashes, and matching
+ *                         Ed25519 signer metadata. Nothing verifies the signature here.
  *
  * Anything else is refused:
  *   - a device-signed digest with no document and no events: it names no job, so job A's
@@ -42,6 +46,8 @@
  */
 import {
   canonicalize,
+  computeLogEntryHash,
+  GENESIS_HASH,
   hashBundle,
   hashEvent,
   hashKernelWrittenEvent,
@@ -80,6 +86,7 @@ export type RelayEvidenceRefusal =
   | { error: "evidence_not_lo_ev" }
   | { error: "evidence_not_canonical" }
   | { error: "evidence_not_bound" }
+  | { error: "evidence_incomplete"; reason: string }
   | { error: "job_mismatch"; eventIndex?: number }
   | { error: "kernel_mismatch"; eventIndex?: number };
 
@@ -117,6 +124,70 @@ function isLoEvEvent(e: unknown): e is Record<string, unknown> & RelayStoredEven
     isPlainObject(e.source) &&
     isPlainObject(e.payload)
   );
+}
+
+function hasExactlyKeys(o: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(o).length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(o, k));
+}
+
+/** Validate only the node's versioned package, using the document text already hashed.
+ * Signature metadata must agree; cryptographic verification belongs to settlement. */
+async function nodePackageRefusal(documentCanonical: string, signature: unknown): Promise<RelayEvidenceRefusal | null> {
+  const incomplete = (reason: string): RelayEvidenceRefusal => ({ error: "evidence_incomplete", reason });
+  try {
+    const document = JSON.parse(documentCanonical) as Record<string, unknown>;
+    if (!hasExactlyKeys(document, ["schema", "jobId", "kernelId", "claim", "operation", "runId", "recordCanonical", "logChain", "signerPublicKey"]) ||
+        typeof document.claim !== "string" || !/^[0-9a-f]{64}$/.test(document.claim) ||
+        typeof document.operation !== "string" || document.operation.length === 0 ||
+        typeof document.runId !== "string" || document.runId.length === 0 || document.runId.length > 256 ||
+        typeof document.recordCanonical !== "string" || typeof document.signerPublicKey !== "string") {
+      return incomplete("document_malformed");
+    }
+    if (!isPlainObject(signature) || own(signature, "signer") !== document.signerPublicKey || own(signature, "algorithm") !== "ed25519") {
+      return incomplete("signer_mismatch");
+    }
+
+    const record: unknown = JSON.parse(document.recordCanonical);
+    if (record === null || canonicalize(record) !== document.recordCanonical) return incomplete("document_malformed");
+    if (!Array.isArray(document.logChain)) return incomplete("document_malformed");
+    if (document.logChain.length === 0) return incomplete("chain_empty");
+    if (document.logChain.length > 2) return incomplete("document_malformed");
+
+    const committedRecord = canonicalize({
+      claim: document.claim, jobId: document.jobId, kernelId: document.kernelId,
+      operation: document.operation, record, runId: document.runId,
+    });
+    let previousHash: string = GENESIS_HASH;
+    for (let i = 0; i < document.logChain.length; i++) {
+      const entry: unknown = document.logChain[i];
+      if (!isPlainObject(entry) || !hasExactlyKeys(entry, ["type", "timestamp", "payload"]) ||
+          entry.type !== "log_hash_chain_entry" || typeof entry.timestamp !== "string" || !isPlainObject(entry.payload)) {
+        return incomplete("document_malformed");
+      }
+      const payload = entry.payload;
+      if (!hasExactlyKeys(payload, ["rawContent", "source", "capturedAt", "entryId", "previousHash", "entryHash", "kernelSignature"]) ||
+          typeof payload.rawContent !== "string" || typeof payload.source !== "string" || typeof payload.capturedAt !== "string" ||
+          entry.timestamp !== payload.capturedAt) {
+        return incomplete("document_malformed");
+      }
+      if (payload.entryId !== `${document.runId}:${i === 0 ? "record" : "log"}` || payload.previousHash !== previousHash) {
+        return incomplete("chain_broken");
+      }
+      const entryHash = await computeLogEntryHash(payload.rawContent, payload.source, payload.capturedAt);
+      if (payload.entryHash !== entryHash) {
+        return incomplete("entry_hash_mismatch");
+      }
+      if (!isPlainObject(payload.kernelSignature) || own(payload.kernelSignature, "signer") !== document.signerPublicKey ||
+          own(payload.kernelSignature, "algorithm") !== "ed25519") {
+        return incomplete("signer_mismatch");
+      }
+      if (i === 0 && payload.rawContent !== committedRecord) return incomplete("record_not_committed");
+      previousHash = entryHash;
+    }
+    return null;
+  } catch {
+    return incomplete("document_malformed");
+  }
 }
 
 export async function commitRelayEvidence(
@@ -194,13 +265,19 @@ export async function commitRelayEvidence(
     if (!TAGGED_DIGEST.test(captured.bundleHash)) return { ok: false, refusal: { error: "bundle_hash_malformed" } };
     // pcc-node's job port: sha256 over the canonical document without bundleHash and kernelSignature.
     const { bundleHash: _signed, kernelSignature: _signature, ...document } = b;
+    let documentCanonical: string;
     let recomputed: string;
     try {
-      recomputed = await sha256(canonicalize(document));
+      documentCanonical = canonicalize(document);
+      recomputed = await sha256(documentCanonical);
     } catch {
       return { ok: false, refusal: { error: "evidence_not_canonical" } };
     }
     if (recomputed !== captured.bundleHash) return { ok: false, refusal: { error: "bundle_hash_mismatch" } };
+    if (own(document, "schema") === "pcc-node.job-evidence/1") {
+      const refusal = await nodePackageRefusal(documentCanonical, _signature);
+      if (refusal) return { ok: false, refusal };
+    }
     return { ok: true, commitment: { bundleHash: recomputed, hashModel: "device_signed_document", events: [] } };
   }
 
