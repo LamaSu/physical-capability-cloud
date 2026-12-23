@@ -26,8 +26,8 @@ import type { LiveCapability, LiveKernel } from "../services/plan-snapshot-reval
 
 const AGREEMENT = economics.examplePrintAndMail();
 const NOW = AGREEMENT.asOf + 60;
-function payTo(partyId: string): Address {
-  const address = AGREEMENT.parties.find((p) => p.partyId === partyId)?.payTo;
+function payTo(partyId: string, agreement: EconomicAgreement = AGREEMENT): Address {
+  const address = agreement.parties.find((p) => p.partyId === partyId)?.payTo;
   if (!address) throw new Error(`fixture party has no payTo: ${partyId}`);
   return address as Address;
 }
@@ -106,7 +106,7 @@ function serverFacts(agreement: EconomicAgreement = AGREEMENT): ServerEconomicsF
     feeBps: 235,
     feeRecipient: AGREEMENT.fee.feeRecipient!,
     currency: { code: "USDC", decimals: 6 },
-    now: NOW,
+    now: agreement.asOf + 60,
     intendedUse: structuredClone(agreement.use),
     licenses: structuredClone(agreement.licenses),
     parties: agreement.parties.flatMap((p) => p.payTo === null ? [] : [{ partyId: p.partyId, payTo: p.payTo }]),
@@ -128,14 +128,27 @@ function agentDag(currency: string): ExternalPlanSubmission {
   };
 }
 
-function run(over: { agreement?: EconomicAgreement; server?: ServerEconomicsFacts; accepted?: AcceptedAgreementHashes; currency?: string } = {}) {
-  const agreement = over.agreement ?? structuredClone(AGREEMENT);
-  const server = over.server ?? serverFacts();
+function run(
+  over: { agreement?: EconomicAgreement; server?: ServerEconomicsFacts; accepted?: AcceptedAgreementHashes; currency?: string } = {},
+  fixture = {
+    agreement: AGREEMENT,
+    reservation: RESERVATION,
+    liveCaps: LIVE_CAPS,
+    liveKernels: LIVE_KERNELS,
+    csdOfType: CSD_OF_TYPE,
+    evidence: EVIDENCE,
+    agentDag,
+  },
+) {
+  const agreement = over.agreement ?? structuredClone(fixture.agreement);
+  const server = over.server ?? serverFacts(fixture.agreement);
+  const reservation = fixture.reservation;
+  const now = fixture.agreement.asOf + 60;
   const accepted = over.accepted ?? null;
   const currency = over.currency ?? "USDC";
   const store = new ReservationStoreStandIn();
-  store.issue({ ...RESERVATION, currency });
-  const caps = LIVE_CAPS.map((c) => ({ ...c, pricing: { ...c.pricing, currency } }));
+  store.issue({ ...reservation, currency });
+  const caps = fixture.liveCaps.map((c) => ({ ...c, pricing: { ...c.pricing, currency } }));
   const binding: EconomicsBinding = {
     unitGross: () => economics.agreementUnitGross(agreement),
     splitNet: economics.netSplitterFor({ agreement, accepted, server }),
@@ -143,24 +156,24 @@ function run(over: { agreement?: EconomicAgreement; server?: ServerEconomicsFact
   const deps: SeamDeps = {
     revalidation: {
       loadCapabilities: (ids) => caps.filter((c) => ids.includes(c.id)),
-      loadKernels: (ids) => LIVE_KERNELS.filter((k) => ids.includes(k.id)),
-      csdForType: (t) => CSD_OF_TYPE[t] ?? null,
+      loadKernels: (ids) => fixture.liveKernels.filter((k) => ids.includes(k.id)),
+      csdForType: (t) => fixture.csdOfType[t] ?? null,
     },
     resolveProgram: (csd, tierKey) => PROGRAMS[`${csd}|${tierKey}`] ?? null,
     assertProgramForTier: ({ csd, tierKey, committedProgramHash }) =>
       committedProgramHash !== null && PROGRAMS[`${csd}|${tierKey}`] === committedProgramHash.toLowerCase()
         ? { ok: true }
         : { ok: false, code: "program-hash-mismatch" },
-    evidenceFor: (csd, tierKey) => EVIDENCE[`${csd}|${tierKey}`] ?? null,
+    evidenceFor: (csd, tierKey) => fixture.evidence[`${csd}|${tierKey}`] ?? null,
     loadReservation: store.load,
     policy: { feeBps: 235, feeRecipient: AGREEMENT.fee.feeRecipient! as Address, reclaimAfterSec: 7 * 24 * 3600 },
-    now: () => NOW,
+    now: () => now,
     economics: binding,
   };
-  const result = acceptExternalPlan(agentDag(currency), CTX, deps);
+  const result = acceptExternalPlan(fixture.agentDag(currency), CTX, deps);
   // The route's order: consume only the plan the seam successfully compiled.
-  const consumeResult = result.ok ? store.consume(RESERVATION.reservationId, CTX.principal, result.plan, NOW) : null;
-  return { result, store, consumeResult };
+  const consumeResult = result.ok ? store.consume(reservation.reservationId, CTX.principal, result.plan, now) : null;
+  return { result, store, consumeResult, reservation };
 }
 
 function expectRefused(outcome: ReturnType<typeof run>, refusal: SeamRefusal): void {
@@ -170,8 +183,8 @@ function expectRefused(outcome: ReturnType<typeof run>, refusal: SeamRefusal): v
   expect(outcome.consumeResult).toBeNull();
   expect(outcome.store.consumeCalls).toBe(0);
   expect(outcome.store.consumedCount).toBe(0);
-  expect(outcome.store.load(RESERVATION.reservationId)?.state).toBe("issued");
-  expect(outcome.store.sealed(RESERVATION.reservationId)).toBeUndefined();
+  expect(outcome.store.load(outcome.reservation.reservationId)?.state).toBe("issued");
+  expect(outcome.store.sealed(outcome.reservation.reservationId)).toBeUndefined();
 }
 
 function expectBindingRefused(outcome: ReturnType<typeof run>, reason: string): void {
@@ -298,5 +311,117 @@ describe("accept seam with the real economics binding, before reservation consum
     expect(store.consumedCount).toBe(1);
     expect(store.load(RESERVATION.reservationId)?.state).toBe("consumed");
     expect(store.sealed(RESERVATION.reservationId)).toBe(result.plan.acceptedDealDigest);
+  });
+});
+
+describe("accept seam pays nested lab-assay license contributors before reservation consume", () => {
+  const agreement = economics.exampleLabAssay();
+  const now = agreement.asOf + 60;
+  const lab = payTo("lab", agreement);
+  const assay = "hplc-assay";
+  const csd = "hplc-assay";
+  const reservation: ReservationRecord = {
+    ...RESERVATION,
+    reservationId: "resv-assay",
+    requestId: "req-assay",
+    maxAmountBaseUnits: 500_000_000n,
+    expiresAt: now + 3600,
+    payer: payTo("client", agreement),
+  };
+  const liveCaps: LiveCapability[] = [
+    { id: "cap-assay", type: assay, kernelId: "k-lab", pricing: { currency: "USDC", baseCost: "320.00", minimum: "320.00" }, assuranceTiers: [0], tenantId: null },
+  ];
+  const liveKernels: LiveKernel[] = [{ id: "k-lab", operatorAddress: lab, status: "online" }];
+  const csdOfType: Record<string, string> = { [assay]: csd };
+  const evidence: Record<string, EvidenceRequirement[]> = {
+    [`${csd}|tier0`]: [{ requirementId: "assay.declared", evidenceTypeId: "decl.self_attested", tier: 0 }],
+  };
+  const fixture = {
+    agreement,
+    reservation,
+    liveCaps,
+    liveKernels,
+    csdOfType,
+    evidence,
+    agentDag: (currency: string): ExternalPlanSubmission => ({
+      requestId: reservation.requestId,
+      reservationId: reservation.reservationId,
+      nodes: [{ nodeId: "assay", capabilityId: "cap-assay", price: "320.00", currency, tierKey: "tier0", kernelId: "k-lab", operator: lab }],
+      edges: [],
+    }),
+  };
+  const runLab = (over: Parameters<typeof run>[0] = {}) => run(over, fixture);
+  const compiled = economics.compileEconomics(agreement);
+  if (!compiled.ok) throw new Error("the lab-assay agreement must compile");
+  const accepted: AcceptedAgreementHashes = {
+    agreementHash: compiled.agreementHash,
+    economicTermsHash: compiled.economicTermsHash,
+    rightsTermsHash: compiled.rightsTermsHash,
+  };
+
+  it("pays each nested contributor exactly, honors the explicit protocol clause, and consumes once", () => {
+    const { result, store, consumeResult } = runLab();
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected the lab-assay agreement to be accepted");
+    expect(consumeResult).toEqual({ ok: true });
+    expect(store.consumeCalls).toBe(1);
+    expect(store.consumedCount).toBe(1);
+    expect(store.load(reservation.reservationId)?.state).toBe("consumed");
+    expect(store.sealed(reservation.reservationId)).toBe(result.plan.acceptedDealDigest);
+    expect(result.plan.totalObligationBaseUnits).toBe(400_000_000n);
+    expect(result.plan.nodeToUnit.map((b) => b.nodeId)).toEqual([agreement.units[0]!.unitRef]);
+    expect(result.plan.jobs).toHaveLength(1);
+    expect(result.plan.jobs[0]!.payer).toBe(payTo("client", agreement));
+    expect(result.plan.jobs[0]!.units).toHaveLength(1);
+    const unit = result.plan.jobs[0]!.units[0]!;
+    expect({ g: unit.g, f: unit.f, n: unit.n }).toEqual({ g: 400_000_000n, f: 9_400_000n, n: 390_600_000n });
+    // 3% of $400 is $12, so the $15 minimum is split 7000/1800/1200.
+    expect(unit.payouts).toHaveLength(6);
+    expect(unit.payouts).toEqual(expect.arrayContaining([
+      { recipient: payTo("model-author", agreement), amount: 10_500_000n },
+      { recipient: payTo("dataset-a", agreement), amount: 2_700_000n },
+      { recipient: payTo("dataset-b", agreement), amount: 1_800_000n },
+      { recipient: lab, amount: 320_000_000n },
+      { recipient: lab, amount: 53_647_000n },
+      { recipient: payTo("protocol-author", agreement), amount: 1_953_000n },
+    ]));
+    expect(agreement.licenses.find((l) => l.licenseId === "lic-hplc-protocol")!.requires.payments).toEqual([]);
+    expect(unit.payouts.reduce((sum, p) => sum + p.amount, 0n)).toBe(unit.n);
+    expect(unit.f + unit.n).toBe(unit.g);
+    expect(unit.feeBps).toBe(235);
+    expect(unit.feeRecipient).toBe(AGREEMENT.fee.feeRecipient);
+    expect(store.consume(reservation.reservationId, CTX.principal, result.plan, now)).toEqual({ ok: false, reason: "not-issued" });
+    expect(store.consumeCalls).toBe(2);
+    expect(store.consumedCount).toBe(1);
+  });
+
+  it("refuses a nested dataset contributor's payout swapped to the lab while the registry stays unchanged", () => {
+    const swapped = structuredClone(agreement);
+    swapped.parties.find((p) => p.partyId === "dataset-b")!.payTo = lab;
+    expectBindingRefused(runLab({ agreement: swapped }), "economics:PARTY_MISMATCH:dataset-b");
+  });
+
+  it("refuses a changed dataset weight in both the split and license distribution after acceptance", () => {
+    const changed = structuredClone(agreement);
+    changed.splits.find((s) => s.splitId === "model-lineage")!.members.find((m) => "party" in m.to && m.to.party === "dataset-b")!.weight = 2400;
+    const payee = changed.licenses.find((l) => l.licenseId === "lic-peak-detect")!.requires.payments[0]!.payee;
+    if (!("distribution" in payee)) throw new Error("expected the model license's contributor distribution");
+    payee.distribution.find((p) => p.party === "dataset-b")!.weight = 2400;
+    // bind.ts joins the changed rights and economics hashes because both distributions changed.
+    expectBindingRefused(runLab({ agreement: changed, accepted }), "economics:AGREEMENT_HASH_MISMATCH:rights+economics");
+  });
+
+  it("accepts the unchanged assay with all three accepted hashes and consumes once", () => {
+    const { result, store, consumeResult } = runLab({ accepted });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected the unchanged accepted lab-assay agreement to succeed");
+    expect(result.plan.agreementHash).toBe(accepted.agreementHash);
+    expect(result.plan.economicTermsHash).toBe(accepted.economicTermsHash);
+    expect(result.plan.rightsTermsHash).toBe(accepted.rightsTermsHash);
+    expect(consumeResult).toEqual({ ok: true });
+    expect(store.consumeCalls).toBe(1);
+    expect(store.consumedCount).toBe(1);
+    expect(store.load(reservation.reservationId)?.state).toBe("consumed");
+    expect(store.sealed(reservation.reservationId)).toBe(result.plan.acceptedDealDigest);
   });
 });
