@@ -129,6 +129,19 @@ if (!review.valid || review.warnings.length > 0) {
 }
 ```
 
+## Check kit provenance offline
+
+`checkKitProvenance({ roots, known, authors?, limits? })` checks kit manifests and follows their parents using only the digest-keyed manifests the caller supplies in `known`. It returns `{ ok, kits, gaps, truncated }`; each gap has a stable code, fixed detail text, a `blocking` flag and a `nextAction`. `ok` is false when any gap blocks. Missing licenses, evidence recipes, parents, invalid digests and conflicting bases block; other completeness gaps and unknown authors remain advisory. The check is pure and offline.
+
+```ts
+import { checkKitProvenance } from "@pcc/adk";
+
+const report = await checkKitProvenance({ roots: [kitManifest], known: kitsByDigest });
+for (const gap of report.gaps) console.log(gap.code, gap.nextAction);
+```
+
+`limits.maxDepth` defaults to 16 and `limits.maxKits` to 64. Integer limits are clamped to 1–256; other values use the defaults. A stopped walk sets `truncated` and reports a blocking `walk-limit` gap.
+
 ## Worked adapter examples
 
 `@pcc/adk/templates` contains examples to read and adapt: `GenericHttpAdapter`, `GenericSensorAdapter`, `GenericCameraAdapter`, and their `OutstandingWork` evidence helper. The operator's agent reads these worked adapters and writes its own device integration. Nothing in the ADK generates code; these are not a generator. The operator's kernel, not PCC, runs the machine.
