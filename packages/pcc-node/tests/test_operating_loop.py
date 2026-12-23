@@ -666,6 +666,116 @@ class GateAndSeamTests(unittest.TestCase):
         self.assertEqual(runtime.run_calls, [])
         self.assertEqual(jobs.complete_calls, [("s1", False, "emergency_stop")])
 
+    def _assert_gate_refuses_after_start_record(self, second_answer):
+        job = claimed("late-gate", self.op)
+        jobs = FakeJobPort(params_by_job={job.job_id: valid_params()})
+        runtime = FakeRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1}))
+        gate = FakeGate(True, second_answer)
+        lock = FakeLock()
+
+        outcome = run_once(self.profile, runtime, jobs, job, gate=gate, lock=lock)
+
+        self.assertEqual(runtime.run_calls, [])
+        self.assertEqual(outcome.reason, "emergency_stop")
+        self.assertFalse(outcome.ran)
+        self.assertEqual(jobs.complete_calls, [(job.job_id, False, "emergency_stop")])
+        self.assertEqual(lock.states["job:" + job.job_id], "terminal")
+        self.assertEqual(lock.calls, ["acquire", "reserve", "start_sent", "terminal", "release"])
+        self.assertFalse(lock.held)
+        self.assertEqual(gate.calls, 2)
+
+    def test_a_gate_that_shuts_after_the_start_record_refuses_without_running(self):
+        self._assert_gate_refuses_after_start_record(False)
+
+    def test_a_gate_that_raises_after_the_start_record_refuses_without_running(self):
+        self._assert_gate_refuses_after_start_record(RuntimeError("stop state unreadable"))
+
+    def test_a_truthy_gate_answer_after_the_start_record_refuses_without_running(self):
+        self._assert_gate_refuses_after_start_record("yes")
+
+    def test_a_late_gate_stop_with_a_failed_terminal_record_needs_reconciliation(self):
+        job = claimed("late-gate-record", self.op)
+        jobs = FakeJobPort(params_by_job={job.job_id: valid_params()})
+        runtime = FakeRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1}))
+        lock = FakeLock(raise_on="terminal")
+
+        first = run_once(self.profile, runtime, jobs, job, gate=FakeGate(True, False), lock=lock)
+
+        self.assertEqual((first.ran, first.reason), (False, "emergency_stop"))
+        self.assertEqual(runtime.run_calls, [])
+        self.assertEqual(lock.states["job:" + job.job_id], "start_sent")
+        self.assertFalse(lock.held)
+
+        again = run_once(self.profile, runtime, jobs, job, gate=FakeGate(True), lock=lock)
+
+        self.assertEqual((again.ran, again.reason), (False, "job_needs_reconciliation"))
+        self.assertEqual(runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [(job.job_id, False, "emergency_stop"),
+                                              (job.job_id, False, "job_needs_reconciliation")])
+        self.assertEqual(lock.states["job:" + job.job_id], "start_sent")
+        self.assertFalse(lock.held)
+
+    def test_a_gate_stop_after_the_start_record_takes_priority_over_the_loop_stop(self):
+        gate = FakeGate(True)
+        stop = threading.Event()
+
+        class StoppingLock(FakeLock):
+            def mark_start_sent(self, key):
+                super().mark_start_sent(key)
+                gate.answers = [False]
+                stop.set()
+
+        job = claimed("both-stopped", self.op)
+        jobs = FakeJobPort(params_by_job={job.job_id: valid_params()})
+        runtime = FakeRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1}))
+        lock = StoppingLock()
+
+        outcome = run_once(self.profile, runtime, jobs, job, gate=gate, lock=lock, stop=stop)
+
+        self.assertEqual((outcome.ran, outcome.reason), (False, "emergency_stop"))
+        self.assertEqual(runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [(job.job_id, False, "emergency_stop")])
+        self.assertEqual(lock.states["job:" + job.job_id], "terminal")
+        self.assertFalse(lock.held)
+
+    def test_a_late_gate_stop_for_one_job_does_not_block_a_different_job(self):
+        job_a, job_b = claimed("a", self.op), claimed("b", self.op)
+        jobs = FakeJobPort(params_by_job={"a": valid_params(), "b": valid_params()})
+        runtime = FakeRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1}))
+        lock = FakeLock()
+
+        first = run_once(self.profile, runtime, jobs, job_a, gate=FakeGate(True, False), lock=lock)
+
+        self.assertEqual((first.ran, first.reason), (False, "emergency_stop"))
+        self.assertEqual(runtime.run_calls, [])
+        self.assertEqual(lock.states, {"job:a": "terminal"})
+        a_record = lock.states["job:a"]
+
+        second = run_once(self.profile, runtime, jobs, job_b, gate=FakeGate(True, True), lock=lock)
+
+        self.assertTrue(second.ran)
+        self.assertTrue(second.passed)
+        self.assertIsNone(second.reason)
+        self.assertEqual(len(runtime.run_calls), 1)
+        self.assertIs(runtime.run_calls[0]["claim"], job_b)
+        self.assertEqual(jobs.complete_calls, [("a", False, "emergency_stop"), ("b", True, None)])
+        self.assertEqual(lock.states["job:a"], a_record)
+        self.assertEqual(lock.states["job:b"], "terminal")
+        self.assertFalse(lock.held)
+
+    def test_a_gate_open_on_both_reads_runs_exactly_once(self):
+        job = claimed("open-gate", self.op)
+        jobs = FakeJobPort(params_by_job={job.job_id: valid_params()})
+        runtime = FakeRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1}))
+        gate = FakeGate(True, True)
+
+        outcome = run_once(self.profile, runtime, jobs, job, gate=gate, lock=FakeLock())
+
+        self.assertEqual(len(runtime.run_calls), 1)
+        self.assertTrue(outcome.passed)
+        self.assertIsNone(outcome.reason)
+        self.assertEqual(gate.calls, 2)
+
     def test_a_run_that_raises_is_device_state_unknown_and_completes_failed(self):
         class RaisingRuntime(FakeRuntime):
             def run(self, operation, params, *, claim):
@@ -935,7 +1045,7 @@ class OneDeviceOneRunTests(unittest.TestCase):
         gate = SimpleNamespace(allows_jobs=lambda: log.append("gate") or True)
         run_once(self.profile, LoggingRuntime(idle=True, result=RuntimeResult(ok=True, evidence={"x": 1})),
                  FakeJobPort(params_by_job={"o": valid_params()}), claimed("o", "runPlate"), gate=gate, lock=LoggingLock())
-        self.assertEqual(log, ["acquire", "is_idle", "gate", "reserve", "start_sent", "run", "terminal", "release"])
+        self.assertEqual(log, ["acquire", "is_idle", "gate", "reserve", "start_sent", "gate", "run", "terminal", "release"])
 
     def test_run_loop_claims_nothing_while_another_loop_holds_the_device(self):
         jobs = FakeJobPort(claim_queue=[claimed("w", "runPlate")], params_by_job={"w": valid_params()})
