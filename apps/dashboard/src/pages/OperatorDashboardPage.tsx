@@ -9,6 +9,7 @@ import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { OPERATOR_SIGN_IN_NOTICE, requiresOperatorSignIn } from "../lib/auth-notices.js";
 import { emergencyResume, emergencyStop, kernelsOf, machineLabel, type OperatorMachine } from "../lib/operator-api.js";
 import { InboxPanel } from "../components/inbox/InboxPanel.js";
+import { OpenOffersPanel } from "../components/inbox/OpenOffersPanel.js";
 
 const tabs = ["inbox", "overview", "approvals"] as const;
 const YOUR_MACHINES = "Your Machines";
@@ -247,7 +248,10 @@ export function OperatorDashboardPage() {
         ))}
       </div>
 
-      {activeTab === "inbox" && <InboxPanel />}
+      {activeTab === "inbox" && <>
+        <InboxPanel />
+        <OpenOffersPanel />
+      </>}
 
       {/* Keep confirmed outcomes across tabs; a different identity gets a fresh panel. */}
       <div hidden={activeTab !== "overview"}>
