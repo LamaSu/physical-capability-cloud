@@ -405,13 +405,21 @@ def test_a_malformed_claim_answer_claims_nothing(answer):
 
 @pytest.mark.parametrize("record", [{"value": float("nan")}, {"count": 2 ** 53}, {"v": float("inf")}])
 def test_a_record_that_is_not_portable_json_is_never_signed(record):
+    from pcc_node.log_capture import NonCanonicalValueError
+
+    with pytest.raises(NonCanonicalValueError):
+        canonicalize(record)
     keys = _keys()
     gw = Gateway()
     port = _port(gw, keys)
     job = port.claim_next(KERNEL)
-    acks = [port.report(job, _signed_evidence(keys, claim, record=record)) for claim in (job, None)]
+    shapes = [_signed_evidence(keys, claim, record={"value": 1}) for claim in (job, None)]
+    for evidence in shapes:
+        evidence["record"] = record
+    acks = [port.report(job, evidence) for evidence in shapes]
     assert not any(ack.stored for ack in acks)
     assert acks[0].reason == "evidence_invalid:record_not_portable", acks[0].reason
+    assert not [c for c in gw.calls if c[1] == "/api/operator/evidence"]
     port.complete(job, passed=False, reason="test")
 
 

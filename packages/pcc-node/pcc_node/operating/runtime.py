@@ -68,7 +68,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from pcc_node.http_util import USER_AGENT
-from pcc_node.log_capture import LogCapture, canonicalize
+from pcc_node.log_capture import LogCapture, NonCanonicalValueError, canonicalize
 from pcc_node.operating.commitment import idempotency_key, portable, record_commitment
 
 log = logging.getLogger("pcc-node.operating.runtime")
@@ -268,6 +268,7 @@ class _Answer:
     status: int
     body: Any
     sent: bool
+    raw_text: Optional[str] = None
 
 
 def _stop_reason(deadline: float, clock: Callable[[], float], stop: Optional[Stop]) -> Optional[str]:
@@ -546,9 +547,9 @@ def _request(method: str, url: str, body: Any = None, *, deadline: float, clock:
         if conn is not None:
             conn.close()
     try:
-        return _Answer(status, json.loads(raw), sent)
+        return _Answer(status, json.loads(raw), sent, raw_text=raw)
     except ValueError:
-        return _Answer(status, raw, sent)
+        return _Answer(status, raw, sent, raw_text=raw)
 
 
 def _now() -> str:
@@ -754,7 +755,11 @@ class AdapterRuntime:
             try:
                 fetched = call("GET", _run_path(binding.log_path, segment), max_bytes=_MAX_LOG_BYTES)
                 if fetched.status == 200 and fetched.body is not None:
-                    log_text = fetched.body if isinstance(fetched.body, str) else canonicalize(fetched.body)
+                    try:
+                        log_text = fetched.body if isinstance(fetched.body, str) else canonicalize(fetched.body)
+                    except NonCanonicalValueError as error:
+                        log_text = fetched.raw_text
+                        log.debug("run %s: log kept as text (not canonical JSON: %s)", run_id, error)
             except _Abort as halt:
                 if halt.reason in ("cancelled", "lease_lost", "timeout"):
                     # Control or the deadline was lost after the run finished: say so, never report
