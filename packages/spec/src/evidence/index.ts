@@ -80,6 +80,12 @@ export type {
   TierAssuranceCheck,
   TierAssuranceViolation,
 } from "./committed-program.js";
+export { resolvePinnedDefinition } from "./pinned-definition.js";
+export type {
+  PinnedDefinitionFailureCode,
+  PinnedDefinitionPin,
+  PinnedDefinitionResult,
+} from "./pinned-definition.js";
 export * from "./delegation-rules.js";
 export * from "./eligibility.js";
 export * from "./measurement-profile.js";
