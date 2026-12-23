@@ -425,3 +425,66 @@ describe("accept seam pays nested lab-assay license contributors before reservat
     expect(store.sealed(reservation.reservationId)).toBe(result.plan.acceptedDealDigest);
   });
 });
+
+describe("accept seam refuses unresolved rights, stale terms and fee drift before reservation consume", () => {
+  it("refuses a license missing from the server registry", () => {
+    const server = serverFacts();
+    server.licenses = server.licenses.filter((l) => l.licenseId !== "lic-address-verify");
+    expectBindingRefused(run({ server }), "economics:LICENSE_NOT_REGISTERED:lic-address-verify@1");
+  });
+
+  it("refuses a registry license that differs from the agreement", () => {
+    const agreement = structuredClone(AGREEMENT);
+    agreement.licenses.find((l) => l.licenseId === "lic-address-verify")!.authority = "externally-attested";
+    const server = serverFacts();
+    expectBindingRefused(run({ agreement, server }), "economics:LICENSE_MISMATCH:lic-address-verify@1");
+  });
+
+  it("refuses externally attested rights even when the registry agrees", () => {
+    const agreement = structuredClone(AGREEMENT);
+    agreement.licenses.find((l) => l.licenseId === "lic-address-verify")!.authority = "externally-attested";
+    const server = serverFacts(agreement);
+    expectBindingRefused(run({ agreement, server }), "economics:LICENSE_ATTESTATION_UNSUPPORTED:lic-address-verify@1");
+  });
+
+  it("refuses a licensor without a registered payout", () => {
+    const server = serverFacts();
+    expect(server.parties.find((p) => p.partyId === "inventor")?.payTo).toBe(INVENTOR);
+    server.parties = server.parties.filter((p) => p.partyId !== "inventor");
+    expectBindingRefused(run({ server }), "economics:PARTY_NOT_REGISTERED:inventor");
+  });
+
+  it("refuses a stale agreement", () => {
+    const server = serverFacts();
+    server.now = AGREEMENT.asOf + 86_400 + 1;
+    expectBindingRefused(run({ server }), `economics:AS_OF_OUT_OF_WINDOW:${AGREEMENT.asOf}`);
+  });
+
+  it("refuses an expired offer while the agreement is still within the age window", () => {
+    const acceptBy = AGREEMENT.terms.acceptBy;
+    expect(acceptBy).not.toBeNull();
+    if (acceptBy === null) throw new Error("expected the agreement to have an acceptance deadline");
+    const server = serverFacts();
+    server.now = acceptBy + 1;
+    server.maxAgreementAgeSeconds = 2 * 86_400;
+    expectBindingRefused(run({ server }), `economics:OFFER_EXPIRED:${acceptBy}`);
+  });
+
+  it("refuses a server fee policy that differs from the agreement", () => {
+    const server = serverFacts();
+    server.feeBps = server.feeBps + 1;
+    expectBindingRefused(run({ server }), "economics:FEE_MISMATCH");
+  });
+
+  it("refuses a server fee recipient that differs from the agreement", () => {
+    const server = serverFacts();
+    server.feeRecipient = OP_PRINT;
+    expectBindingRefused(run({ server }), "economics:FEE_MISMATCH");
+  });
+
+  it("still accepts the unchanged agreement and consumes the reservation", () => {
+    const { result, consumeResult } = run();
+    expect(result.ok).toBe(true);
+    expect(consumeResult).toEqual({ ok: true });
+  });
+});
