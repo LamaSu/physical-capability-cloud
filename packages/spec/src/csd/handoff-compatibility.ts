@@ -1,6 +1,7 @@
 /** Pure, per-edge physical handoff checks. Time and signature verification are supplied as data. */
-import { canonicalize } from "../util/canonical.js";
-import type { Predicate, Quantity } from "./composition.js";
+import { z } from "zod";
+import { canonicalize, canonicalSnapshot } from "../util/canonical.js";
+import { PredicateSchema, QuantitySchema, type Predicate, type Quantity } from "./composition.js";
 import { evaluateEligibility, type EligibilityResult, type PredicateFacts } from "./predicate-eligibility.js";
 
 export const HANDOFF_REASON_CODES = Object.freeze([
@@ -9,9 +10,13 @@ export const HANDOFF_REASON_CODES = Object.freeze([
   "conflicting-records",
   "container-not-accepted",
   "custodian-not-allowed",
+  "custody-after-ack",
+  "custody-before-release",
   "custody-empty",
   "custody-end-mismatch",
   "custody-gap",
+  "custody-out-of-order",
+  "custody-outside-window",
   "custody-start-mismatch",
   "damaged",
   "discrepancy",
@@ -21,7 +26,10 @@ export const HANDOFF_REASON_CODES = Object.freeze([
   "invalid-fact",
   "invalid-predicate",
   "invalid-range",
+  "invalid-record",
+  "invalid-requirement",
   "item-ids-mismatch",
+  "job-mismatch",
   "lost",
   "outside-bounds",
   "predicate-kind-unsupported",
@@ -44,6 +52,7 @@ export const HANDOFF_REASON_CODES = Object.freeze([
 export type HandoffReason = (typeof HANDOFF_REASON_CODES)[number];
 
 export interface HandoffRequirement {
+  jobId: string;
   edgeId: string;
   sourceNodeId: string;
   destinationNodeId: string;
@@ -71,6 +80,7 @@ interface HandoffSignature {
 }
 
 export interface HandoffRecord {
+  jobId: string;
   edgeId: string;
   sourceNodeId: string;
   destinationNodeId: string;
@@ -104,6 +114,51 @@ export interface HandoffEvaluation {
 
 type SignatureVerifier = (signerId: string, message: string, signature: string) => boolean;
 
+const TimeSchema = z.number().int().safe();
+const SignatureSchema = z.object({ signerId: z.string(), at: TimeSchema, signature: z.string() });
+const FactSchema = z.object({
+  quantity: QuantitySchema.optional(),
+  value: z.union([z.string(), z.number().finite(), z.boolean()]).optional(),
+  evidence: z.array(z.string()).optional(),
+}).strict();
+const RequirementSchema: z.ZodType<HandoffRequirement> = z.object({
+  jobId: z.string(),
+  edgeId: z.string(),
+  sourceNodeId: z.string(),
+  destinationNodeId: z.string(),
+  semanticType: z.string(),
+  expectedItemIds: z.array(z.string()).optional(),
+  allowedSubstitutes: z.array(z.string()).optional(),
+  quantity: z.object({ minimum: QuantitySchema, maximum: QuantitySchema }),
+  repeatAllowed: z.boolean(),
+  acceptedContainers: z.array(z.string()),
+  window: z.object({ notBefore: TimeSchema, notAfter: TimeSchema })
+    .refine(({ notBefore, notAfter }) => notBefore <= notAfter),
+  maxTransitSeconds: TimeSchema.optional(),
+  senderId: z.string(),
+  receiverId: z.string(),
+  allowedCustodians: z.array(z.string()),
+  receivingPrerequisites: z.array(PredicateSchema),
+  requiredEvidence: z.array(z.string()),
+});
+const RecordSchema: z.ZodType<HandoffRecord> = z.object({
+  jobId: z.string(),
+  edgeId: z.string(),
+  sourceNodeId: z.string(),
+  destinationNodeId: z.string(),
+  semanticType: z.string(),
+  itemIds: z.array(z.string()),
+  quantity: QuantitySchema,
+  container: z.string(),
+  stateFacts: z.record(FactSchema),
+  custody: z.array(z.object({ from: z.string(), to: z.string(), at: TimeSchema })),
+  status: z.enum(["delivered", "lost", "damaged"]),
+  observations: z.array(z.string()),
+  discrepancy: z.boolean(),
+  senderRelease: SignatureSchema.optional(),
+  receiverAck: SignatureSchema.optional(),
+});
+
 const compareText = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
 
 function sameItems(expected: string[], actual: string[]): boolean {
@@ -112,27 +167,57 @@ function sameItems(expected: string[], actual: string[]): boolean {
   return expectedSet.size === actualSet.size && [...expectedSet].every((id) => actualSet.has(id));
 }
 
-function withoutSignature({ signature: _signature, ...statement }: HandoffSignature): Omit<HandoffSignature, "signature"> {
-  return statement;
+/** Read routing data without invoking accessors on malformed input. */
+function ownString(input: unknown, key: string): string | undefined {
+  try {
+    if (input === null || typeof input !== "object") return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    return descriptor !== undefined && Object.hasOwn(descriptor, "value") && typeof descriptor.value === "string"
+      ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-/** Both parties sign the same record, retaining signer IDs and times but neither signature value. */
-function signatureMessage(record: HandoffRecord): string {
+/** The sender can release an item before any delivery facts or receiver statement exist. */
+function releaseMessage(record: HandoffRecord, release: HandoffSignature): string {
+  const { jobId, edgeId, sourceNodeId, destinationNodeId, semanticType, itemIds, quantity, container } = record;
+  const { signerId, at } = release;
+  return "pcc.handoff.release.v1\n" + canonicalize({
+    jobId, edgeId, sourceNodeId, destinationNodeId, semanticType, itemIds, quantity, container, signerId, at,
+  });
+}
+
+/** The receiver signs the delivered record and countersigns the sender's signature value. */
+function receiptMessage(record: HandoffRecord, release: HandoffSignature, ack: HandoffSignature): string {
   const { senderRelease, receiverAck, ...content } = record;
-  return "pcc.handoff.v1\n" + canonicalize({
+  return "pcc.handoff.receipt.v1\n" + canonicalize({
     ...content,
-    ...(senderRelease === undefined ? {} : { senderRelease: withoutSignature(senderRelease) }),
-    ...(receiverAck === undefined ? {} : { receiverAck: withoutSignature(receiverAck) }),
+    senderRelease: { signerId: release.signerId, at: release.at, signature: release.signature },
+    receiverAck: { signerId: ack.signerId, at: ack.at },
   });
 }
 
 function evaluateEdge(
-  requirement: HandoffRequirement, records: HandoffRecord[], verifySignature: SignatureVerifier,
+  requirement: HandoffRequirement, candidates: unknown[], verifySignature: SignatureVerifier,
 ): HandoffEdgeResult {
   const edge: HandoffEdgeResult = {
     edgeId: requirement.edgeId, destinationNodeId: requirement.destinationNodeId, decision: "advance", reasons: [],
   };
-  if (records.length === 0) return { ...edge, decision: "pending", reasons: ["record-missing"] };
+  if (candidates.length === 0) return { ...edge, decision: "pending", reasons: ["record-missing"] };
+  const records: HandoffRecord[] = [];
+  try {
+    for (const candidate of candidates) {
+      // Evaluate only the plain data that the signature messages will serialize.
+      const snapshot = canonicalSnapshot<HandoffRecord>(candidate).value;
+      if (!RecordSchema.safeParse(snapshot).success || snapshot.edgeId !== requirement.edgeId) {
+        return { ...edge, decision: "blocked", reasons: ["invalid-record"] };
+      }
+      records.push(snapshot);
+    }
+  } catch {
+    return { ...edge, decision: "blocked", reasons: ["invalid-record"] };
+  }
   if (records.length > 1) return { ...edge, decision: "blocked", reasons: ["conflicting-records"] };
 
   const [record] = records;
@@ -151,6 +236,7 @@ function evaluateEdge(
     }
   };
 
+  if (record.jobId !== requirement.jobId) issue("job-mismatch", "blocked");
   if (record.sourceNodeId !== requirement.sourceNodeId || record.destinationNodeId !== requirement.destinationNodeId) {
     issue("endpoint-mismatch", "blocked");
   }
@@ -173,6 +259,8 @@ function evaluateEdge(
   eligibility(evaluateEligibility(requirement.receivingPrerequisites, record.stateFacts, options));
   if (requirement.requiredEvidence.some((kind) => !record.observations.includes(kind))) issue("evidence-missing", "pending");
 
+  const { senderRelease, receiverAck } = record;
+  const outsideWindow = (at: number) => at < requirement.window.notBefore || at > requirement.window.notAfter;
   if (record.custody.length === 0) {
     issue("custody-empty", "blocked");
   } else {
@@ -181,15 +269,18 @@ function evaluateEdge(
     const permitted = new Set([requirement.senderId, requirement.receiverId, ...requirement.allowedCustodians]);
     record.custody.forEach((transfer, index) => {
       if (index > 0 && record.custody[index - 1].to !== transfer.from) issue("custody-gap", "blocked");
+      if (index > 0 && record.custody[index - 1].at > transfer.at) issue("custody-out-of-order", "blocked");
+      if (outsideWindow(transfer.at)) issue("custody-outside-window", "blocked");
       if (!permitted.has(transfer.from) || !permitted.has(transfer.to)) issue("custodian-not-allowed", "blocked");
     });
+    if (senderRelease !== undefined && record.custody[0].at < senderRelease.at) issue("custody-before-release", "blocked");
+    if (receiverAck !== undefined && record.custody[record.custody.length - 1].at > receiverAck.at) {
+      issue("custody-after-ack", "blocked");
+    }
   }
   if (record.status === "lost" || record.status === "damaged") issue(record.status, "blocked");
   if (record.discrepancy) issue("discrepancy", "blocked");
 
-  const { senderRelease, receiverAck } = record;
-  const outsideWindow = (at: number) => !Number.isSafeInteger(at)
-    || at < requirement.window.notBefore || at > requirement.window.notAfter;
   if (senderRelease === undefined) issue("sender-release-missing", "pending");
   else if (outsideWindow(senderRelease.at)) issue("sender-release-outside-window", "blocked");
   if (receiverAck === undefined) issue("receiver-ack-missing", "pending");
@@ -201,42 +292,65 @@ function evaluateEdge(
     }
   }
 
-  if (senderRelease !== undefined || receiverAck !== undefined) {
-    let message: string | undefined;
-    try { message = signatureMessage(record); }
-    catch { issue("signature-invalid", "blocked"); }
-    for (const [signature, expectedSigner] of [
-      [senderRelease, requirement.senderId], [receiverAck, requirement.receiverId],
-    ] as const) {
-      if (signature === undefined) continue;
-      let valid = false;
-      if (message !== undefined) {
-        try { valid = verifySignature(signature.signerId, message, signature.signature) === true; }
-        catch { /* A failed verifier is an invalid signature, independently of the other party. */ }
-      }
-      if (!valid || signature.signerId !== expectedSigner) issue("signature-invalid", "blocked");
-    }
+  for (const [signature, expectedSigner, message] of [
+    [senderRelease, requirement.senderId, () => releaseMessage(record, senderRelease!)],
+    [receiverAck, requirement.receiverId, () => {
+      if (senderRelease === undefined) throw new Error("a receipt requires a release");
+      return receiptMessage(record, senderRelease, receiverAck!);
+    }],
+  ] as const) {
+    if (signature === undefined) continue;
+    let valid = false;
+    try { valid = verifySignature(signature.signerId, message(), signature.signature) === true; }
+    catch { /* Serialization or verifier failure invalidates only this edge's signature. */ }
+    if (!valid || signature.signerId !== expectedSigner) issue("signature-invalid", "blocked");
   }
 
   edge.reasons = [...reasons].sort();
   return edge;
 }
 
+function evaluateRequirement(
+  input: unknown, byEdge: Map<string, unknown[]>, verifySignature: SignatureVerifier,
+): HandoffEdgeResult {
+  const invalid: HandoffEdgeResult = {
+    edgeId: ownString(input, "edgeId") ?? "",
+    destinationNodeId: ownString(input, "destinationNodeId") ?? "",
+    decision: "blocked", reasons: ["invalid-requirement"],
+  };
+  let requirement: HandoffRequirement;
+  try {
+    requirement = canonicalSnapshot<HandoffRequirement>(input).value;
+    if (!RequirementSchema.safeParse(requirement).success) return invalid;
+  } catch {
+    return invalid;
+  }
+  try {
+    return evaluateEdge(requirement, byEdge.get(requirement.edgeId) ?? [], verifySignature);
+  } catch {
+    // No malformed edge may prevent unrelated destinations from being evaluated.
+    return {
+      edgeId: requirement.edgeId, destinationNodeId: requirement.destinationNodeId,
+      decision: "blocked", reasons: ["invalid-record"],
+    };
+  }
+}
+
 /** Evaluate edges independently; a destination starts only after all its inbound handoffs advance. */
 export function evaluateHandoffs(
   requirements: HandoffRequirement[], records: HandoffRecord[], verifySignature: SignatureVerifier,
 ): HandoffEvaluation {
-  const knownEdges = new Set(requirements.map((requirement) => requirement.edgeId));
-  const byEdge = new Map<string, HandoffRecord[]>();
+  const byEdge = new Map<string, unknown[]>();
   for (const record of records) {
-    if (!knownEdges.has(record.edgeId)) continue;
-    const group = byEdge.get(record.edgeId) ?? [];
+    const edgeId = ownString(record, "edgeId");
+    if (edgeId === undefined) continue;
+    const group = byEdge.get(edgeId) ?? [];
     group.push(record);
-    byEdge.set(record.edgeId, group);
+    byEdge.set(edgeId, group);
   }
-  const edges = [...requirements].sort((left, right) => compareText(left.edgeId, right.edgeId)
-    || compareText(left.destinationNodeId, right.destinationNodeId))
-    .map((requirement) => evaluateEdge(requirement, byEdge.get(requirement.edgeId) ?? [], verifySignature));
+  const edges = Array.from(requirements, (requirement) => evaluateRequirement(requirement, byEdge, verifySignature))
+    .sort((left, right) => compareText(left.edgeId, right.edgeId)
+      || compareText(left.destinationNodeId, right.destinationNodeId));
 
   const inbound = new Map<string, HandoffEdgeResult[]>();
   for (const edge of edges) {
