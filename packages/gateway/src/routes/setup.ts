@@ -570,7 +570,7 @@ export async function setupRoutes(app: FastifyInstance) {
   const identificationSchema = z.object({
     vendor: z.string().trim().min(1).max(200),
     model: z.string().trim().min(1).max(200),
-    firmware: z.string().trim().min(1).max(64),
+    firmware: z.string().trim().min(1).max(64).nullish(),
     mappedAdapterType: z.string().refine((value) =>
       identificationAdapterTypes.some((type) => type === value),
     ),
@@ -582,7 +582,7 @@ export async function setupRoutes(app: FastifyInstance) {
     if (!parsed.success) {
       const errors = parsed.error.flatten();
       const fields = (errors.formErrors.length > 0
-        ? Object.keys(identificationSchema.shape)
+        ? ["confidence", "mappedAdapterType", "model", "vendor"]
         : Object.keys(errors.fieldErrors)).sort();
       return reply.code(400).send({
         valid: false,
@@ -596,7 +596,7 @@ export async function setupRoutes(app: FastifyInstance) {
     const { vendor, model, firmware, mappedAdapterType, confidence } = parsed.data;
     return {
       valid: true,
-      finding: { make: vendor, model, firmware, adapterType: mappedAdapterType, confidence },
+      finding: { make: vendor, model, firmware: firmware ?? null, adapterType: mappedAdapterType, confidence },
       requiresConfirmation: true,
       registered: false,
     };
