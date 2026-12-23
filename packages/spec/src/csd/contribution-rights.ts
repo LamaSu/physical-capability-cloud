@@ -67,6 +67,12 @@ const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 
 /**
  * Resolve rights and invocation evidence for the root's declared dependency DAG.
+ * An ok:true result means every reached license is bound by id and version,
+ * has a matching subject, allows commercial use, grants each edge's derivative,
+ * and satisfies share-alike requirements on modify edges.
+ * It does not check validity dates, authority, field of use, region, or resell.
+ * Callers must still run compileEconomics for those checks and must not treat
+ * ok as full rights clearance.
  * Each edge is checked once, including edges to finished nodes. Memoized subtree
  * heights bound the longest chain without enumerating paths through shared nodes.
  */
@@ -91,6 +97,17 @@ export function resolveContributionRights(value: unknown): ContributionRightsRes
       if (nodes.has(node.ref)) {
         return refuse("CONTRIBUTION_INPUT_INVALID", `duplicate contribution ref: ${node.ref}`, ["contributions", String(index), "ref"]);
       }
+      const dependencyRefs = new Set<string>();
+      for (const [edgeIndex, edge] of node.dependsOn.entries()) {
+        if (dependencyRefs.has(edge.ref)) {
+          return refuse(
+            "CONTRIBUTION_INPUT_INVALID",
+            `duplicate dependency ref: ${edge.ref}`,
+            ["contributions", String(index), "dependsOn", String(edgeIndex), "ref"],
+          );
+        }
+        dependencyRefs.add(edge.ref);
+      }
       nodes.set(node.ref, { node, index });
     }
     const licenses = new Map<string, License>();
@@ -114,6 +131,9 @@ export function resolveContributionRights(value: unknown): ContributionRightsRes
       if (!license) return refuse("CONTRIBUTION_RIGHTS_UNKNOWN", `missing registry license for ${ref}`, [...path, "license"]);
       if (license.subject !== ref) {
         return refuse("CONTRIBUTION_RIGHTS_UNKNOWN", `license subject does not match ${ref}`, [...path, "license"]);
+      }
+      if (license.class === "noncommercial" || license.grants.commercialUse === false) {
+        return refuse("CONTRIBUTION_LICENSE_INCOMPATIBLE", `commercial use is not allowed for ${ref}`, [...path, "license"]);
       }
       let contribution = reached.get(ref);
       if (!contribution) {
