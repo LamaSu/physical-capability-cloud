@@ -471,7 +471,7 @@ export class GenericHttpAdapter {
         const observation = await this.readStatus().catch(() => ({ status: "offline" as const, mapped: false }));
         status = observation.status;
         mapped = observation.mapped;
-        if (!mapped || status !== "idle") run.sawLive = true;
+        if (mapped && status !== "idle") run.sawLive = true;
         // An idle snapshot can still belong to the previous job, including its progress.
         else if (!run.sawLive && !run.cancelAccepted) return;
         if (progress !== null) run.lastProgress = progress;
