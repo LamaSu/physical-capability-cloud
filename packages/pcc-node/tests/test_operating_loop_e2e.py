@@ -213,6 +213,9 @@ class _FreeLock:
     def release(self):
         pass
 
+    def record_state(self, key):
+        return self.states.get(key)
+
     def reserve(self, key):
         return self.states.setdefault(key, "reserved")
 

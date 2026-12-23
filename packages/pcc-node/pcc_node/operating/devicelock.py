@@ -176,6 +176,88 @@ def _open_private_dir(path: str, dir_fd: Optional[int] = None) -> int:
     return fd
 
 
+def _open_marker_directory() -> int:
+    parent = os.path.dirname(os.path.abspath(DEFAULT_DIRECTORY))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    return _open_private_dir(DEFAULT_DIRECTORY)
+
+
+def _read_marker(name: str) -> str:
+    try:
+        directory = _open_marker_directory()
+        try:
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return "clear"
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                return "stopped"
+            return "unavailable"
+        finally:
+            os.close(directory)
+    except OSError:
+        return "unavailable"
+
+
+def _write_marker(name: str) -> None:
+    directory = _open_marker_directory()
+    try:
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS,
+                         0o600, dir_fd=directory)
+        except FileExistsError:
+            return
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _clear_marker(name: str) -> None:
+    directory = _open_marker_directory()
+    try:
+        try:
+            os.unlink(name, dir_fd=directory)
+        except FileNotFoundError:
+            return
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_stop() -> None:
+    """Durably stop this host until the operator explicitly clears the marker."""
+    _write_marker("stop")
+
+
+def clear_stop() -> None:
+    """Clear this host's durable operator stop."""
+    _clear_marker("stop")
+
+
+def read_stop_state() -> str:
+    """Return ``clear``, ``stopped`` or ``unavailable`` for the host stop marker."""
+    return _read_marker("stop")
+
+
+def breaker_open(serial: str) -> bool:
+    """An unreadable device breaker is treated as open, so the device stays stopped."""
+    return _read_marker(_name("breaker:" + serial)) != "clear"
+
+
+def write_breaker(serial: str) -> None:
+    """Durably open the breaker for one registered device serial."""
+    _write_marker(_name("breaker:" + serial))
+
+
+def reset_breaker(serial: str) -> None:
+    """Clear the breaker for one registered device serial."""
+    _clear_marker(_name("breaker:" + serial))
+
+
 def _let_go(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -312,6 +394,16 @@ class HostDeviceLock:
             return "start_sent"
         self._create(base + ".reserved", b"", may_exist=True)
         return "reserved"
+
+    def record_state(self, job_key: str) -> Optional[str]:
+        """Read the most advanced durable run state without changing the record."""
+        if not isinstance(job_key, str) or not job_key:
+            raise ValueError("a job needs a key")
+        base = _name(job_key)
+        for state in ("terminal", "start_sent", "reserved"):
+            if self._present(base + "." + state):
+                return state
+        return None
 
     def mark_start_sent(self, job_key: str) -> None:
         """Record, durably and just before the device is driven, that this job's start is being sent."""

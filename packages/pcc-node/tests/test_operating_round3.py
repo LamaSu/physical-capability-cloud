@@ -30,6 +30,7 @@ nacl_signing = pytest.importorskip("nacl.signing")
 
 from pcc_node.log_capture import LogCapture, canonicalize
 from pcc_node.operating import jobport as jobport_mod
+from pcc_node.operating import runtime as runtime_mod
 from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort
 from pcc_node.operating.runtime import AdapterRuntime
 
@@ -525,41 +526,89 @@ def test_evidence_is_checked_exactly(where):
     port.complete(job, passed=False, reason="test")
 
 
-def test_a_cancel_as_a_run_finishes_is_never_lost():
-    # The cancel lands while the device answers the poll that ends the run: either this run
-    # reports it, or the next run refuses. It is never silently dropped.
-    holder = {}
+def test_a_cancel_as_a_run_finishes_is_never_lost(monkeypatch):
+    runtime = AdapterRuntime.from_profile(_profile("http://device.test:4311"), *_keys())
+    requests = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+    def request(method, url, body=None, **kwargs):
+        requests.append(method)
+        if method == "POST":
+            return runtime_mod._Answer(201, {"id": "run-1"}, True)
+        return runtime_mod._Answer(200, {"id": "run-1", "status": "succeeded"}, True)
 
-        def _send(self, obj):
-            raw = json.dumps(obj).encode()
-            self.send_response(200 if self.command == "GET" else 201)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+    monkeypatch.setattr(runtime_mod, "_request", request)
+    original = runtime._run
+    cancel_after_result = True
 
-        def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            self._send({"id": "run-1"})
+    def finish_then_cancel(*args, **kwargs):
+        nonlocal cancel_after_result
+        result = original(*args, **kwargs)
+        if cancel_after_result:
+            # The result is complete, but run() has not yet retired this generation.
+            assert result.ok
+            cancel_after_result = False
+            runtime.cancel()
+        return result
 
-        def do_GET(self):
-            if holder.pop("cancel_now", False):
-                holder["runtime"].cancel()
-            self._send({"id": "run-1", "status": "succeeded"})
+    monkeypatch.setattr(runtime, "_run", finish_then_cancel)
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).error == "cancelled:not_started"
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok
+    assert requests == ["POST", "GET", "POST", "GET"]
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        runtime = AdapterRuntime.from_profile(_profile(f"http://127.0.0.1:{server.server_port}"), *_keys())
-        holder["runtime"], holder["cancel_now"] = runtime, True
-        first = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
-        second = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
-        assert (first.error or "").startswith("cancelled") or second.error == "cancelled:not_started", (first, second)
-        assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok  # and then it is spent
-    finally:
-        server.shutdown()
-        server.server_close()
+
+def test_cancel_run_stops_only_the_named_run(monkeypatch):
+    runtime = AdapterRuntime.from_profile(_profile("http://device.test:4311"), *_keys())
+    requests, tokens = [], []
+    assert runtime.current_run() is None
+
+    def request(method, url, body=None, **kwargs):
+        requests.append(method)
+        token = runtime.current_run()
+        assert token is not None
+        if method == "POST":
+            tokens.append(token)
+            if len(tokens) > 1:
+                assert token != tokens[0]
+                # A stale token must also be harmless while a different run is active.
+                runtime.cancel_run(tokens[0])
+                runtime.cancel_run(None)
+                assert kwargs["stop"]() is None
+            return runtime_mod._Answer(201, {"id": "run-1"}, True)
+        if len(tokens) == 1:
+            runtime.cancel_run(token)
+            assert kwargs["stop"]() == "cancelled"
+            return runtime_mod._Answer(200, {"id": "run-1", "status": "running"}, True)
+        return runtime_mod._Answer(200, {"id": "run-1", "status": "succeeded"}, True)
+
+    monkeypatch.setattr(runtime_mod, "_request", request)
+    first = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
+    assert (first.ok, first.error) == (False, "cancelled:device_state_unknown")
+    assert runtime.current_run() is None
+    runtime.cancel_run(tokens[0])
+    runtime.cancel_run(None)
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok
+    assert runtime.current_run() is None
+    assert requests == ["POST", "GET", "POST", "GET"]
+
+
+def test_cancel_run_on_a_finished_token_or_none_does_nothing(monkeypatch):
+    runtime = AdapterRuntime.from_profile(_profile("http://device.test:4311"), *_keys())
+    requests, tokens = [], []
+
+    def request(method, url, body=None, **kwargs):
+        requests.append(method)
+        if method == "POST":
+            tokens.append(runtime.current_run())
+            return runtime_mod._Answer(201, {"id": "run-1"}, True)
+        return runtime_mod._Answer(200, {"id": "run-1", "status": "succeeded"}, True)
+
+    monkeypatch.setattr(runtime_mod, "_request", request)
+    runtime.cancel_run(None)
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok
+    assert tokens[0] is not None and runtime.current_run() is None
+    runtime.cancel_run(tokens[0])
+    runtime.cancel_run(None)
+    assert _run(runtime, "read_absorbance", {"wavelengthNm": 450}).ok
+    assert tokens[1] != tokens[0] and runtime.current_run() is None
+    assert requests == ["POST", "GET", "POST", "GET"]
