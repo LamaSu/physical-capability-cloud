@@ -1,6 +1,6 @@
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import type { MachineRegistration } from "@pcc/spec";
+import type { Address, MachineRegistration, OperatorProfile } from "@pcc/spec";
 import { UnifiedKeychain } from "@pcc/agent-runtime";
 import { auditService } from "../services/audit-service.js";
 import { pipelineTelemetry } from "../telemetry.js";
@@ -41,6 +41,25 @@ export function isOnboardAdmin(req: FastifyRequest): boolean {
   } catch {
     return false;
   }
+}
+
+/** Record the caller's approved wallet proof, preserving claimed profile details. */
+export function recordedOperator(req: FastifyRequest, claimed: unknown): OperatorProfile {
+  const authority = { ...authorityOf(req), admin: false };
+  const walletAddress: Address = authority.provenWallet != null
+    && mayWriteKernelAsOwner(authority, authority.provenWallet)
+    ? authority.provenWallet as Address
+    : "0x0000000000000000000000000000000000000000";
+  const profile = claimed != null && typeof claimed === "object" && !Array.isArray(claimed)
+    ? claimed as Partial<OperatorProfile>
+    : {};
+  return {
+    ...profile,
+    displayName: profile.displayName ?? "Unknown",
+    certifications: profile.certifications ?? [],
+    trainingAcknowledgments: profile.trainingAcknowledgments ?? {},
+    walletAddress,
+  };
 }
 
 export function toListedRegistration(r: { id: string; status: string; name: string; createdAt: string }) {
@@ -138,12 +157,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         vibrationIsolation: false,
       },
       pricing: body.pricing ?? { baseCost: "0", minimum: "0", currency: "USDC" },
-      operator: body.operator ?? {
-        walletAddress: "0x0000000000000000000000000000000000000000",
-        displayName: "Unknown",
-        certifications: [],
-        trainingAcknowledgments: {},
-      },
+      operator: recordedOperator(req, body.operator),
       // T2.3 — persist compliance regulations the operator claims to meet
       complianceRegulations: Array.isArray(body.complianceRegulations)
         ? body.complianceRegulations.filter((s) => typeof s === "string" && s.length > 0)

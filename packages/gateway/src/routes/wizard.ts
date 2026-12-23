@@ -21,9 +21,11 @@ import type {
   WizardSessionStatus,
   WizardStepData,
   WizardCompletionResult,
+  OperatorProfile,
 } from "@pcc/spec";
 import type { IRepositories } from "@pcc/store";
 import { getRepos } from "../db.js";
+import { recordedOperator } from "./onboard.js";
 import { refuseDeviceBinding } from "../services/device-binding-authority.js";
 
 /**
@@ -371,6 +373,7 @@ export async function wizardRoutes(app: FastifyInstance) {
         const result = await orchestrateCompletion(session, {
           // Wave 4.1 — same tenant backfill as POST /api/onboard/register
           tenantId: (req as any).tenantId ?? null,
+          recordedOperator: (claimed) => recordedOperator(req, claimed),
           refuseDeviceBinding: (kernelId) => refuseDeviceBinding(req, kernelId),
         });
 
@@ -440,6 +443,7 @@ export async function wizardRoutes(app: FastifyInstance) {
 /** Request-scoped context threaded into orchestration (Wave 4.1 tenancy). */
 interface CompletionContext {
   tenantId: string | null;
+  recordedOperator: (claimed: unknown) => OperatorProfile;
   refuseDeviceBinding: (kernelId: string) => ReturnType<typeof refuseDeviceBinding>;
 }
 
@@ -592,16 +596,7 @@ async function orchestrateMachineOnboarding(
           ? allData.pricing
           : { baseCost: "0", minimum: "0", currency: "USDC" }
       ) as never,
-      operator: (
-        allData.operator && typeof allData.operator === "object"
-          ? allData.operator
-          : {
-              walletAddress: "0x0000000000000000000000000000000000000000",
-              displayName: "Unknown",
-              certifications: [],
-              trainingAcknowledgments: {},
-            }
-      ) as never,
+      operator: ctx.recordedOperator(allData.operator),
       complianceRegulations: Array.isArray(allData.complianceRegulations)
         ? (allData.complianceRegulations as string[]).filter(
             (s) => typeof s === "string" && s.length > 0,
