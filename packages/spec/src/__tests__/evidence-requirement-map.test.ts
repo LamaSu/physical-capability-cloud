@@ -1,0 +1,695 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it, vi } from "vitest";
+
+import printAndMail from "../csds/document-print-and-mail.csd.json" with { type: "json" };
+import printLeg from "../csds/document-print-leg.csd.json" with { type: "json" };
+import { computeContractDigest } from "../csd/capability-contract-identity.js";
+import { CsdSchema, type CSD } from "../csd/schema.js";
+import { resolveAcceptedProgram } from "../evidence/committed-program.js";
+import * as evidence from "../evidence/index.js";
+import {
+  checkPackageAgainstMap,
+  requirementMapEntry,
+  requirementsForTier,
+  type RequirementMapEntry,
+} from "../evidence/requirement-map.js";
+import { compileTierLadder, PINNED_TIER_LADDER_DIGESTS } from "../evidence/tier-ladder.js";
+import type { EvidenceEvent, EvidenceEventType } from "../types/evidence.js";
+import { hashEvent } from "../util/canonical.js";
+
+const NOW = 2_000;
+const OTHER_PROGRAM_HASH = `0x${"a".repeat(64)}`;
+const KERNEL = "kernel-synthetic-1";
+const OTHER_KERNEL = "kernel-synthetic-2";
+const LABEL = `0x${"1".repeat(64)}`;
+const PROFILE = `0x${"2".repeat(64)}`;
+const csd = (document: unknown = printLeg): CSD => CsdSchema.parse(structuredClone(document));
+
+async function pinFor(document: CSD, tierKey = "tier1") {
+  const name = document.url.split("/")[3]!;
+  const accepted = resolveAcceptedProgram(name, tierKey);
+  return {
+    csdUrl: document.url,
+    csdVersion: document.version,
+    contractDigest: await computeContractDigest(document),
+    ladderDigest: PINNED_TIER_LADDER_DIGESTS[document.url]!,
+    tierKey,
+    programHash: accepted.ok ? accepted.programHash : OTHER_PROGRAM_HASH,
+    notBefore: NOW - 100,
+    notAfter: NOW + 100,
+  };
+}
+
+function stepFor(pin: Awaited<ReturnType<typeof pinFor>>, extra: Record<string, unknown> = {}) {
+  return {
+    nodeId: "node-print",
+    tierKey: pin.tierKey,
+    committedProgramHash: pin.programHash,
+    kernelId: KERNEL,
+    reclaimAt: 1_900_000_000n,
+    ...extra,
+  };
+}
+
+/** A synthetic definition that is not bundled anywhere: its own url and tiers. */
+function syntheticDefinition(tiers: Record<string, unknown>): CSD {
+  const document = csd();
+  return CsdSchema.parse({
+    ...document,
+    url: "pcc://capabilities/synthetic-widget-press/v1",
+    evidence: tiers,
+  });
+}
+
+/** A proxy whose every trap is recorded and throws. */
+function trappedProxy<T extends object>(target: T) {
+  const trapped: string[] = [];
+  const handler: ProxyHandler<T> = {};
+  for (const trap of [
+    "apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor",
+    "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf",
+  ] as const) {
+    (handler as Record<string, unknown>)[trap] = () => {
+      trapped.push(trap);
+      throw new Error(`trap ${trap} ran`);
+    };
+  }
+  return { proxy: new Proxy(target, handler), trapped };
+}
+
+function isDeepFrozen(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return true;
+  return Object.isFrozen(value) && Object.values(value).every(isDeepFrozen);
+}
+
+async function event(type: EvidenceEventType, options: { kernelId?: string; simulated?: boolean; payload?: Record<string, unknown> } = {}): Promise<EvidenceEvent> {
+  const body = {
+    type,
+    timestamp: "2026-12-01T00:00:00.000Z",
+    source: {
+      deviceId: "printer-synthetic-1",
+      deviceType: "controller" as const,
+      kernelId: options.kernelId ?? KERNEL,
+      ...(options.simulated === undefined ? {} : { simulated: options.simulated }),
+    },
+    payload: { jobId: "job-synthetic-1", ...options.payload },
+  };
+  return { id: `evt-${type}`, ...body, hash: await hashEvent(body) };
+}
+
+async function printLegTier1Entry(): Promise<RequirementMapEntry> {
+  const document = csd();
+  const pin = await pinFor(document);
+  const result = await requirementMapEntry(stepFor(pin, { inputs: { labelHash: LABEL } }), pin, document, NOW);
+  if (!result.ok) throw new Error(`print leg tier1 must map, got ${result.code}`);
+  return result.entry;
+}
+
+async function printLegTier0Entry(): Promise<RequirementMapEntry> {
+  const document = csd();
+  const pin = await pinFor(document, "tier0");
+  const result = await requirementMapEntry(stepFor(pin), pin, document, NOW);
+  if (!result.ok) throw new Error(`print leg tier0 must map, got ${result.code}`);
+  return result.entry;
+}
+
+async function completePackage(overrides: Record<string, unknown> = {}) {
+  return {
+    nodeId: "node-print",
+    kernelId: KERNEL,
+    labelHash: LABEL,
+    events: [await event("execution_started"), await event("execution_completed")],
+    ...overrides,
+  };
+}
+
+describe("requirementsForTier", () => {
+  it("maps a synthetic non-bundled definition's two tier-one primitives, in order", () => {
+    const definition = syntheticDefinition({
+      tier0: { description: "started", required: ["execution_started"], primitives: [{ id: "decl.self_attested" }] },
+      tier1: {
+        description: "completed",
+        required: ["execution_started", "execution_completed"],
+        primitives: [
+          { id: "receipt.kernel_signed", bind: "execution_completed" },
+          { id: "decl.self_attested" },
+        ],
+      },
+    });
+    const result = requirementsForTier(definition, "tier1");
+    expect(result).toEqual({
+      ok: true,
+      kind: "required",
+      requirements: [
+        { requirementId: "tier1.0", evidenceTypeId: "receipt.kernel_signed", tier: 1 },
+        { requirementId: "tier1.1", evidenceTypeId: "decl.self_attested", tier: 1 },
+      ],
+    });
+    expect(isDeepFrozen(result)).toBe(true);
+  });
+
+  it("returns none-required only for an explicit empty primitives and required", () => {
+    const definition = syntheticDefinition({ tier0: { description: "nothing", required: [], primitives: [] } });
+    expect(requirementsForTier(definition, "tier0")).toEqual({ ok: true, kind: "none-required", requirements: [] });
+  });
+
+  it("refuses a tier with no primitives field as no-mapping, not none-required", () => {
+    const definition = syntheticDefinition({ tier0: { description: "legacy", required: [] } });
+    expect(requirementsForTier(definition, "tier0")).toEqual({ ok: false, code: "no-mapping" });
+  });
+
+  it("refuses empty primitives with a non-empty required as no-mapping", () => {
+    const definition = syntheticDefinition({ tier0: { description: "unbound", required: ["execution_started"], primitives: [] } });
+    expect(requirementsForTier(definition, "tier0")).toEqual({ ok: false, code: "no-mapping" });
+  });
+
+  it("refuses a missing tier and a definition with no evidence as no-mapping", () => {
+    expect(requirementsForTier(csd(), "tier3")).toEqual({ ok: false, code: "no-mapping" });
+    const { evidence: _evidence, ...bare } = csd();
+    expect(requirementsForTier(bare, "tier0")).toEqual({ ok: false, code: "no-mapping" });
+  });
+
+  it.each(["Tier1", "tier01", 7, " tier1", "tier1 ", null])("refuses the malformed tier key %s as unsupported-tier", (key) => {
+    expect(requirementsForTier(csd(), key)).toEqual({ ok: false, code: "unsupported-tier" });
+  });
+
+  it.each([
+    ["undefined", () => undefined],
+    ["a string", () => "definition"],
+    ["a document missing required fields", () => ({ url: printLeg.url })],
+    ["a class instance", () => Object.assign(new (class Definition {})(), csd())],
+  ])("refuses %s as invalid-definition", (_description, make) => {
+    expect(requirementsForTier(make(), "tier1")).toEqual({ ok: false, code: "invalid-definition" });
+  });
+
+  it("refuses a getter and a proxy without running either", () => {
+    const document = csd();
+    const getter = vi.fn(() => document.evidence);
+    Object.defineProperty(document, "evidence", { enumerable: true, get: getter });
+    expect(requirementsForTier(document, "tier1")).toEqual({ ok: false, code: "invalid-definition" });
+    expect(getter).not.toHaveBeenCalled();
+
+    const { proxy, trapped } = trappedProxy(csd());
+    expect(requirementsForTier(proxy, "tier1")).toEqual({ ok: false, code: "invalid-definition" });
+    expect(trapped).toEqual([]);
+  });
+
+  it("refuses a proxy nested in the evidence without running it", () => {
+    const document = csd();
+    const { proxy, trapped } = trappedProxy(document.evidence!.tier1!);
+    document.evidence!.tier1 = proxy;
+    expect(requirementsForTier(document, "tier1")).toEqual({ ok: false, code: "invalid-definition" });
+    expect(trapped).toEqual([]);
+  });
+});
+
+describe("requirementMapEntry", () => {
+  it("maps the print-leg tier-zero pin to an entry from its own definition, with no absent types", async () => {
+    const leg = csd();
+    const legPin = await pinFor(leg, "tier0");
+    const legResult = await requirementMapEntry(stepFor(legPin), legPin, leg, NOW);
+    if (!legResult.ok) throw new Error("the print-leg tier-zero pin must map");
+    const own = requirementsForTier(leg, "tier0");
+    if (!own.ok) throw new Error("tier0 must map");
+    expect(legResult.entry.requirements).toEqual(own.requirements);
+    expect(legResult.entry.requiredEventTypes).toEqual((await compileTierLadder(leg)).tiers[0]!.requiredEventTypes);
+    expect(legResult.entry.requiredEventTypes).toEqual([["execution_started"]]);
+    expect(legResult.entry.contractDigest).toBe(await computeContractDigest(leg));
+    expect(legResult.entry.programHash).toBeNull();
+    expect(legResult.entry.independence).toEqual([]);
+    expect(legResult.entry.absentEventTypes).toEqual([]);
+  });
+
+  it("refuses the print-and-mail tier-zero pin as unsupported-tier: its non-event requirements cannot be proven by events", async () => {
+    const mail = csd(printAndMail);
+    const mailPin = await pinFor(mail, "tier0");
+    expect(await evidence.resolvePinnedDefinition(mailPin, mail, NOW)).toMatchObject({ ok: true });
+    expect((await compileTierLadder(mail)).tiers[0]!.nonEventRequirements).toEqual(["jobId", "pageCount", "timestamp"]);
+    expect(await requirementMapEntry({ ...stepFor(mailPin), nodeId: "node-mail" }, mailPin, mail, NOW))
+      .toEqual({ ok: false, code: "unsupported-tier" });
+  });
+
+  it("reads each definition's own tier one: print-leg and print-and-mail give different requirement lists", () => {
+    const leg = requirementsForTier(csd(), "tier1");
+    const mail = requirementsForTier(csd(printAndMail), "tier1");
+    expect(leg).toEqual({
+      ok: true,
+      kind: "required",
+      requirements: [{ requirementId: "tier1.0", evidenceTypeId: "receipt.kernel_signed", tier: 1 }],
+    });
+    expect(mail).toEqual({
+      ok: true,
+      kind: "required",
+      requirements: [
+        { requirementId: "tier1.0", evidenceTypeId: "machine.execution_log", tier: 1 },
+        { requirementId: "tier1.1", evidenceTypeId: "machine.execution_log", tier: 1 },
+        { requirementId: "tier1.2", evidenceTypeId: "receipt.kernel_signed", tier: 1 },
+        { requirementId: "tier1.3", evidenceTypeId: "artifact.hash", tier: 1 },
+      ],
+    });
+    expect(leg).not.toEqual(mail);
+  });
+
+  it("maps a step and pin whose program hash has uppercase hex digits, keeping the lowercase registry hash", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const accepted = resolveAcceptedProgram("document-print-leg", "tier1");
+    if (!accepted.ok || accepted.programHash === null) throw new Error("print leg tier1 has a registry program");
+    const upper = `0x${accepted.programHash.slice(2).toUpperCase()}` as `0x${string}`;
+    expect(upper).not.toBe(accepted.programHash);
+    const upperPin = { ...pin, programHash: upper };
+    const result = await requirementMapEntry(stepFor(upperPin), upperPin, document, NOW);
+    expect(result).toMatchObject({ ok: true, entry: { programHash: accepted.programHash } });
+    if (!result.ok) throw new Error("must map");
+    expect(result.entry.programHash).toBe(accepted.programHash.toLowerCase());
+  });
+
+  it("returns every entry field, deeply frozen", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const result = await requirementMapEntry(
+      stepFor(pin, { measurementProfileDigest: PROFILE, inputs: { labelHash: LABEL, measurementProfileDigest: PROFILE } }),
+      pin, document, NOW,
+    );
+    expect(result).toEqual({
+      ok: true,
+      entry: {
+        nodeId: "node-print",
+        csdUrl: printLeg.url,
+        csdVersion: printLeg.version,
+        contractDigest: pin.contractDigest,
+        tierKey: "tier1",
+        tier: 1,
+        kernelId: KERNEL,
+        requirementKind: "required",
+        requirements: [{ requirementId: "tier1.0", evidenceTypeId: "receipt.kernel_signed", tier: 1 }],
+        requiredEventTypes: [["execution_completed"], ["execution_started"]],
+        independence: [],
+        absentEventTypes: ["execution_failed"],
+        measurementProfileDigest: PROFILE,
+        deadline: "1900000000",
+        programHash: pin.programHash,
+        labelHash: LABEL,
+      },
+    });
+    expect(isDeepFrozen(result)).toBe(true);
+  });
+
+  it("writes reclaimAt as the same canonical decimal from a bigint, a safe integer and a decimal string", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    for (const reclaimAt of [1_900_000_000n, 1_900_000_000, "1900000000"]) {
+      const result = await requirementMapEntry(stepFor(pin, { reclaimAt }), pin, document, NOW);
+      expect(result).toMatchObject({ ok: true, entry: { deadline: "1900000000", labelHash: null, measurementProfileDigest: null } });
+    }
+  });
+
+  it("refuses each definition paired with the other's pin as definition-not-pinned", async () => {
+    const leg = csd();
+    const mail = csd(printAndMail);
+    const legPin = await pinFor(leg, "tier0");
+    const mailPin = await pinFor(mail, "tier0");
+    expect(await requirementMapEntry(stepFor(mailPin), mailPin, leg, NOW)).toEqual({ ok: false, code: "definition-not-pinned" });
+    expect(await requirementMapEntry(stepFor(legPin), legPin, mail, NOW)).toEqual({ ok: false, code: "definition-not-pinned" });
+  });
+
+  it("passes the resolver's refusals through unchanged", async () => {
+    const document = csd();
+    const pin = await pinFor(document, "tier0");
+    expect(await requirementMapEntry(stepFor(pin), pin, undefined, NOW)).toEqual({ ok: false, code: "invalid-input" });
+    expect(await requirementMapEntry(stepFor(pin), pin, document, pin.notAfter)).toEqual({ ok: false, code: "expired" });
+    const edited = csd();
+    edited.evidence!.tier0!.primitives = [];
+    expect(await requirementMapEntry(stepFor(pin), pin, edited, NOW)).toEqual({ ok: false, code: "evidence-requirements-changed" });
+    expect(await requirementMapEntry(stepFor(pin), { ...pin, extra: undefined }, document, NOW)).toEqual({ ok: false, code: "invalid-pin" });
+    expect(await requirementMapEntry(stepFor(pin), null, document, NOW)).toEqual({ ok: false, code: "invalid-pin" });
+  });
+
+  it("refuses a print-and-mail tier-two pin as unsupported-tier", async () => {
+    const document = csd(printAndMail);
+    const pin = await pinFor(document, "tier2");
+    expect(await evidence.resolvePinnedDefinition(pin, document, NOW)).toMatchObject({ ok: true });
+    expect(await requirementMapEntry(stepFor(pin), pin, document, NOW)).toEqual({ ok: false, code: "unsupported-tier" });
+  });
+
+  it("refuses a tier-one step under a tier-zero pin as tier-mismatch", async () => {
+    const document = csd();
+    const pin = await pinFor(document, "tier0");
+    expect(await requirementMapEntry(stepFor(pin, { tierKey: "tier1" }), pin, document, NOW)).toEqual({ ok: false, code: "tier-mismatch" });
+  });
+
+  it("refuses a step whose program hash is not the resolved one as program-mismatch", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    expect(await requirementMapEntry(stepFor(pin, { committedProgramHash: OTHER_PROGRAM_HASH }), pin, document, NOW))
+      .toEqual({ ok: false, code: "program-mismatch" });
+    expect(await requirementMapEntry(stepFor(pin, { committedProgramHash: null }), pin, document, NOW))
+      .toEqual({ ok: false, code: "program-mismatch" });
+    const tier0Pin = await pinFor(document, "tier0");
+    expect(await requirementMapEntry(stepFor(tier0Pin, { committedProgramHash: OTHER_PROGRAM_HASH }), tier0Pin, document, NOW))
+      .toEqual({ ok: false, code: "program-mismatch" });
+  });
+
+  it.each([
+    ["no nodeId", { nodeId: undefined }],
+    ["an empty kernelId", { kernelId: "" }],
+    ["a malformed tier key", { tierKey: "Tier1" }],
+    ["a malformed program hash", { committedProgramHash: "0x1234" }],
+    ["a zero reclaimAt", { reclaimAt: 0n }],
+    ["a uint64-overflowing reclaimAt", { reclaimAt: 1n << 64n }],
+    ["a fractional reclaimAt", { reclaimAt: 1.5 }],
+    ["a noncanonical decimal reclaimAt", { reclaimAt: "01900000000" }],
+    ["a malformed profile digest", { measurementProfileDigest: "0xABC" }],
+    ["conflicting profile digests", { measurementProfileDigest: PROFILE, inputs: { measurementProfileDigest: `0x${"3".repeat(64)}` } }],
+    ["an empty labelHash", { inputs: { labelHash: "" } }],
+    ["non-object inputs", { inputs: "label" }],
+  ])("refuses a step with %s as invalid-step", async (_description, change) => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const step: Record<string, unknown> = { ...stepFor(pin), ...change };
+    if (Object.hasOwn(change, "nodeId") && change.nodeId === undefined) delete step.nodeId;
+    expect(await requirementMapEntry(step, pin, document, NOW)).toEqual({ ok: false, code: "invalid-step" });
+  });
+
+  it("refuses getters and proxies in the step, pin and definition without running them", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+
+    const step = stepFor(pin);
+    const getter = vi.fn(() => KERNEL);
+    Object.defineProperty(step, "kernelId", { enumerable: true, get: getter });
+    expect(await requirementMapEntry(step, pin, document, NOW)).toEqual({ ok: false, code: "invalid-step" });
+    expect(getter).not.toHaveBeenCalled();
+
+    const stepProxy = trappedProxy(stepFor(pin));
+    expect(await requirementMapEntry(stepProxy.proxy, pin, document, NOW)).toEqual({ ok: false, code: "invalid-step" });
+    expect(stepProxy.trapped).toEqual([]);
+
+    const pinProxy = trappedProxy({ ...pin });
+    expect(await requirementMapEntry(stepFor(pin), pinProxy.proxy, document, NOW)).toEqual({ ok: false, code: "invalid-pin" });
+    expect(pinProxy.trapped).toEqual([]);
+
+    const definitionProxy = trappedProxy(csd());
+    expect(await requirementMapEntry(stepFor(pin), pin, definitionProxy.proxy, NOW)).toEqual({ ok: false, code: "invalid-input" });
+    expect(definitionProxy.trapped).toEqual([]);
+  });
+
+  it("gives deep-equal results for the same call twice", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const step = stepFor(pin, { inputs: { labelHash: LABEL } });
+    expect(await requirementMapEntry(step, pin, document, NOW)).toEqual(await requirementMapEntry(step, pin, document, NOW));
+    expect(requirementsForTier(document, "tier1")).toEqual(requirementsForTier(document, "tier1"));
+  });
+
+  it("keeps no definition JSON, name or url of its own", () => {
+    const source = readFileSync(fileURLToPath(new URL("../evidence/requirement-map.ts", import.meta.url)), "utf8");
+    expect(source).not.toContain("csds/");
+    expect(source).not.toContain(".json");
+    expect(source).not.toContain("pcc://capabilities/");
+    expect(source).not.toContain("document-print");
+  });
+
+  it("is exported through the evidence entry point", () => {
+    expect(evidence.requirementsForTier).toBe(requirementsForTier);
+    expect(evidence.requirementMapEntry).toBe(requirementMapEntry);
+    expect(evidence.checkPackageAgainstMap).toBe(checkPackageAgainstMap);
+  });
+});
+
+describe("checkPackageAgainstMap", () => {
+  it("is met by kernel-hashed start and completion events on the mapped kernel and label", async () => {
+    const entry = await printLegTier1Entry();
+    const verdicts = checkPackageAgainstMap([entry], [await completePackage()]);
+    expect(verdicts).toEqual([{ nodeId: "node-print", verdict: "met" }]);
+    expect(isDeepFrozen(verdicts)).toBe(true);
+  });
+
+  it("reports a node with no package as missing-step", async () => {
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [])).toEqual([{ nodeId: "node-print", verdict: "missing-step" }]);
+  });
+
+  it("reports another kernel as substituted-device", async () => {
+    const pkg = await completePackage({ kernelId: OTHER_KERNEL });
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [pkg])).toEqual([{ nodeId: "node-print", verdict: "substituted-device" }]);
+  });
+
+  it("reports a changed or absent label as label-mismatch", async () => {
+    const entry = await printLegTier1Entry();
+    const { labelHash: _label, ...unlabelled } = await completePackage();
+    expect(checkPackageAgainstMap([entry], [await completePackage({ labelHash: `0x${"9".repeat(64)}` })]))
+      .toEqual([{ nodeId: "node-print", verdict: "label-mismatch" }]);
+    expect(checkPackageAgainstMap([entry], [unlabelled])).toEqual([{ nodeId: "node-print", verdict: "label-mismatch" }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ labelHash: null })])).toEqual([{ nodeId: "node-print", verdict: "label-mismatch" }]);
+  });
+
+  it("reports an empty or absent event list as no-evidence", async () => {
+    const entry = await printLegTier1Entry();
+    const { events: _events, ...eventless } = await completePackage();
+    expect(checkPackageAgainstMap([entry], [await completePackage({ events: [] })])).toEqual([{ nodeId: "node-print", verdict: "no-evidence" }]);
+    expect(checkPackageAgainstMap([entry], [eventless])).toEqual([{ nodeId: "node-print", verdict: "no-evidence" }]);
+  });
+
+  it("reports a dropped completion as missing-evidence with its group", async () => {
+    const pkg = await completePackage({ events: [await event("execution_started")] });
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [pkg]))
+      .toEqual([{ nodeId: "node-print", verdict: "missing-evidence", missing: ["execution_completed"] }]);
+  });
+
+  it("reports a mock or simulated event as simulated, never met", async () => {
+    const entry = await printLegTier1Entry();
+    const tier0 = await printLegTier0Entry();
+    const mock = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { payload: { mock: true } })],
+    });
+    const simulated = await completePackage({
+      events: [await event("execution_started", { simulated: true }), await event("execution_completed")],
+    });
+    const incomplete = await completePackage({ events: [await event("execution_started", { simulated: true })] });
+    expect(checkPackageAgainstMap([entry], [mock])).toEqual([{ nodeId: "node-print", verdict: "simulated" }]);
+    expect(checkPackageAgainstMap([entry], [simulated])).toEqual([{ nodeId: "node-print", verdict: "simulated" }]);
+    expect(checkPackageAgainstMap([entry], [incomplete])).toEqual([{ nodeId: "node-print", verdict: "simulated" }]);
+    expect(checkPackageAgainstMap([tier0], [incomplete])).toEqual([{ nodeId: "node-print", verdict: "simulated" }]);
+    expect(checkPackageAgainstMap([tier0], [{ ...incomplete, events: [await event("execution_started")] }]))
+      .toEqual([{ nodeId: "node-print", verdict: "met" }]);
+  });
+
+  it("reports an extra package for an unknown node as unmapped-package", async () => {
+    const extra = await completePackage({ nodeId: "node-unknown" });
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [await completePackage(), extra])).toEqual([
+      { nodeId: "node-print", verdict: "unmapped-package" },
+      { nodeId: "node-unknown", verdict: "unmapped-package" },
+    ]);
+  });
+
+  it("keeps missing-step ahead of unmapped-package, and verdicts in entry order", async () => {
+    const entry = await printLegTier1Entry();
+    const other = { ...entry, nodeId: "node-second" };
+    expect(checkPackageAgainstMap([other, entry], [await completePackage({ nodeId: "node-unknown" })])).toEqual([
+      { nodeId: "node-second", verdict: "missing-step" },
+      { nodeId: "node-print", verdict: "missing-step" },
+      { nodeId: "node-unknown", verdict: "unmapped-package" },
+    ]);
+    expect(checkPackageAgainstMap([other, entry], [await completePackage()])).toEqual([
+      { nodeId: "node-second", verdict: "missing-step" },
+      { nodeId: "node-print", verdict: "met" },
+    ]);
+  });
+
+  it("treats a none-required entry with no events as met", () => {
+    const entry = {
+      nodeId: "node-declared", kernelId: KERNEL, requirementKind: "none-required",
+      requiredEventTypes: [], independence: [], absentEventTypes: [], labelHash: null,
+    };
+    expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, events: [] }]))
+      .toEqual([{ nodeId: "node-declared", verdict: "met" }]);
+  });
+
+  it("requires the independence provenance an entry names", async () => {
+    const entry = {
+      nodeId: "node-mail", kernelId: KERNEL, requirementKind: "required",
+      requiredEventTypes: [["courier_pickup_confirmed"]],
+      independence: [{ stageId: "mail", eventType: "courier_pickup_confirmed", allowedProvenance: ["independent_carrier_scan"] }],
+      absentEventTypes: [],
+      labelHash: null,
+    };
+    const selfReported = { nodeId: "node-mail", kernelId: KERNEL, events: [await event("courier_pickup_confirmed")] };
+    const scanned = {
+      nodeId: "node-mail", kernelId: KERNEL,
+      events: [await event("courier_pickup_confirmed", { payload: { provenance: "independent_carrier_scan" } })],
+    };
+    expect(checkPackageAgainstMap([entry], [selfReported]))
+      .toEqual([{ nodeId: "node-mail", verdict: "missing-evidence", missing: ["courier_pickup_confirmed"] }]);
+    expect(checkPackageAgainstMap([entry], [scanned])).toEqual([{ nodeId: "node-mail", verdict: "met" }]);
+  });
+
+  it("reports a package holding a program-forbidden event as forbidden-evidence, and met without it", async () => {
+    const entry = await printLegTier1Entry();
+    expect(entry.absentEventTypes).toEqual(["execution_failed"]);
+    const failed = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed"), await event("execution_failed")],
+    });
+    expect(checkPackageAgainstMap([entry], [failed]))
+      .toEqual([{ nodeId: "node-print", verdict: "forbidden-evidence", present: ["execution_failed"] }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage()])).toEqual([{ nodeId: "node-print", verdict: "met" }]);
+  });
+
+  it("reads the device from the events: another kernel in an event's source or payload is substituted-device", async () => {
+    const entry = await printLegTier1Entry();
+    const bySource = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { kernelId: OTHER_KERNEL })],
+    });
+    const byPayload = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { payload: { kernelId: OTHER_KERNEL } })],
+    });
+    expect(bySource.kernelId).toBe(KERNEL);
+    expect(byPayload.kernelId).toBe(KERNEL);
+    expect(checkPackageAgainstMap([entry], [bySource])).toEqual([{ nodeId: "node-print", verdict: "substituted-device" }]);
+    expect(checkPackageAgainstMap([entry], [byPayload])).toEqual([{ nodeId: "node-print", verdict: "substituted-device" }]);
+    const samePayload = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { payload: { kernelId: KERNEL } })],
+    });
+    expect(checkPackageAgainstMap([entry], [samePayload])).toEqual([{ nodeId: "node-print", verdict: "met" }]);
+  });
+
+  it("refuses an event with no source.kernelId as invalid-input", async () => {
+    const entry = await printLegTier1Entry();
+    const kernelless = await event("execution_completed");
+    delete (kernelless.source as { kernelId?: string }).kernelId;
+    const { source: _source, ...sourceless } = await event("execution_completed");
+    const emptyKernel = await event("execution_completed", { kernelId: "" });
+    for (const bad of [kernelless, sourceless, emptyKernel]) {
+      const pkg = await completePackage({ events: [await event("execution_started"), bad] });
+      expect(checkPackageAgainstMap([entry], [pkg])).toEqual([{ nodeId: "node-print", verdict: "invalid-input" }]);
+    }
+  });
+
+  it("is never empty: no entries give no-steps, then one unmapped-package per readable package", async () => {
+    expect(checkPackageAgainstMap([], [])).toEqual([{ nodeId: null, verdict: "no-steps" }]);
+    expect(checkPackageAgainstMap([], [await completePackage()])).toEqual([
+      { nodeId: null, verdict: "no-steps" },
+      { nodeId: "node-print", verdict: "unmapped-package" },
+    ]);
+    const unreadable = checkPackageAgainstMap([], [null]);
+    expect(unreadable.length).toBeGreaterThan(0);
+    expect(unreadable.some((v) => v.verdict === "met")).toBe(false);
+    expect(unreadable).toEqual([{ nodeId: null, verdict: "no-steps" }, { nodeId: null, verdict: "invalid-input" }]);
+  });
+
+  it("reports a second package for one node as unmapped-package, after the entry verdict", async () => {
+    const entry = await printLegTier1Entry();
+    expect(checkPackageAgainstMap([entry], [await completePackage(), await completePackage()])).toEqual([
+      { nodeId: "node-print", verdict: "unmapped-package" },
+      { nodeId: "node-print", verdict: "unmapped-package" },
+    ]);
+  });
+
+  it("refuses an entry without a well-formed absentEventTypes as invalid-input", async () => {
+    const entry = await printLegTier1Entry();
+    const { absentEventTypes: _absent, ...withoutAbsent } = entry;
+    for (const bad of [withoutAbsent, { ...entry, absentEventTypes: [""] }, { ...entry, absentEventTypes: "execution_failed" }]) {
+      expect(checkPackageAgainstMap([bad], [await completePackage()])).toEqual([
+        { nodeId: null, verdict: "invalid-input" },
+        { nodeId: "node-print", verdict: "unmapped-package" },
+      ]);
+    }
+  });
+
+  it("refuses getters and proxies in packages and entries without reading them", async () => {
+    const entry = await printLegTier1Entry();
+    const pkg = await completePackage();
+    const getter = vi.fn(() => KERNEL);
+    Object.defineProperty(pkg, "kernelId", { enumerable: true, get: getter });
+    expect(checkPackageAgainstMap([entry], [pkg])).toEqual([{ nodeId: "node-print", verdict: "invalid-input" }]);
+    expect(getter).not.toHaveBeenCalled();
+
+    const packageProxy = trappedProxy(await completePackage());
+    expect(checkPackageAgainstMap([entry], [packageProxy.proxy])).toEqual([{ nodeId: "node-print", verdict: "invalid-input" }]);
+    expect(packageProxy.trapped).toEqual([]);
+
+    const listProxy = trappedProxy([await completePackage()]);
+    expect(checkPackageAgainstMap([entry], listProxy.proxy)).toEqual([{ nodeId: "node-print", verdict: "invalid-input" }]);
+    expect(listProxy.trapped).toEqual([]);
+
+    const entriesProxy = trappedProxy([entry]);
+    expect(checkPackageAgainstMap(entriesProxy.proxy, [await completePackage()])).toEqual([{ nodeId: null, verdict: "invalid-input" }]);
+    expect(entriesProxy.trapped).toEqual([]);
+  });
+
+  it("never throws on malformed input", async () => {
+    const entry = await printLegTier1Entry();
+    for (const [entries, packages] of [
+      [undefined, undefined], [null, []], ["entries", []], [[entry], "packages"], [[entry], [null]],
+      [[{ nodeId: 7 }], []], [[entry], [{ nodeId: "node-print", kernelId: KERNEL, events: [{ type: 1 }] }]],
+    ] as const) {
+      expect(() => checkPackageAgainstMap(entries, packages)).not.toThrow();
+      const verdicts = checkPackageAgainstMap(entries, packages);
+      expect(verdicts.length).toBeGreaterThan(0);
+      expect(verdicts.every((v) => v.verdict === "invalid-input")).toBe(true);
+    }
+  });
+});
+
+// The pinned resolver only returns registry programs, and every registry stage
+// uses a known predicate and a vocabulary event type, so a synthetic stage
+// cannot reach requirementMapEntry through it. These tests load a fresh copy
+// of requirement-map.ts whose resolver import returns the real resolution with
+// the program's stages replaced, so the stage walk itself is exercised.
+describe("requirementMapEntry program stage walk", () => {
+  async function mapWithStages(stages: unknown[]) {
+    vi.resetModules();
+    vi.doMock("../evidence/pinned-definition.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../evidence/pinned-definition.js")>();
+      return {
+        ...actual,
+        resolvePinnedDefinition: async (...args: Parameters<typeof actual.resolvePinnedDefinition>) => {
+          const resolved = await actual.resolvePinnedDefinition(...args);
+          return resolved.ok && resolved.program !== null
+            ? { ...resolved, program: { ...resolved.program, stages } }
+            : resolved;
+        },
+      };
+    });
+    try {
+      const fresh = await import("../evidence/requirement-map.js");
+      const document = csd();
+      const pin = await pinFor(document);
+      return await fresh.requirementMapEntry(stepFor(pin), pin, document, NOW);
+    } finally {
+      vi.doUnmock("../evidence/pinned-definition.js");
+      vi.resetModules();
+    }
+  }
+
+  it("enforces event-present and event-absent stages, in program order", async () => {
+    const result = await mapWithStages([
+      { id: "done", predicate: "event-present", eventType: "execution_completed" },
+      { id: "log", predicate: "event-present", eventType: "printer_log_captured" },
+      { id: "no-fail", predicate: "event-absent", eventType: "execution_failed" },
+      { id: "no-anomaly", predicate: "event-absent", eventType: "sensor_anomaly_detected" },
+      { id: "auth", predicate: "not-simulated" },
+    ]);
+    expect(result).toMatchObject({
+      ok: true,
+      entry: {
+        requiredEventTypes: [["execution_completed"], ["execution_started"], ["printer_log_captured"]],
+        absentEventTypes: ["execution_failed", "sensor_anomaly_detected"],
+        independence: [],
+      },
+    });
+  });
+
+  it.each([
+    ["an unknown predicate", { id: "seq", predicate: "event-sequence", eventType: "execution_completed" }],
+    ["an event-present stage with no event type", { id: "done", predicate: "event-present" }],
+    ["an event-absent stage outside the vocabulary", { id: "no-x", predicate: "event-absent", eventType: "not_an_event" }],
+    ["an independent stage outside the vocabulary", {
+      id: "mail", predicate: "event-present-independent", eventType: "not_an_event", allowedProvenance: ["independent_carrier_scan"],
+    }],
+  ])("refuses %s as unsupported-tier", async (_description, stage) => {
+    expect(await mapWithStages([{ id: "done", predicate: "event-present", eventType: "execution_completed" }, stage]))
+      .toEqual({ ok: false, code: "unsupported-tier" });
+  });
+});
