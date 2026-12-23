@@ -41,6 +41,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
+import { refuseOfferClaimKernel } from "../services/offer-claim-kernel.js";
 import { publicEvent, publicEvents, publicOffer, publicViewEvents, publicViewOffer } from "../services/job-offer-public.js";
 import {
   getJobOffersStore,
@@ -272,6 +273,8 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     }
     const caller = offerCaller(req);
     if (caller === null) return reply.code(401).send(MISSING_IDENTITY);
+    const refusal = refuseOfferClaimKernel(req, b.kernelId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
     const store = getJobOffersStore();
     const claim: ClaimInput = {
       kernelId: b.kernelId,

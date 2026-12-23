@@ -35,6 +35,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
+import { refuseOfferClaimKernel } from "../services/offer-claim-kernel.js";
 import { publicCourierJob, publicEvent, publicEvents, publicViewCourierJob, publicViewEvents } from "../services/job-offer-public.js";
 import { getCourierJobsStore, type CourierJob } from "../services/courier-jobs-store.js";
 
@@ -208,6 +209,8 @@ export async function courierJobsRoutes(app: FastifyInstance) {
     }
     const caller = offerCaller(req);
     if (caller === null) return reply.code(401).send(MISSING_IDENTITY);
+    const refusal = refuseOfferClaimKernel(req, b.driverAgent);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
     const store = getCourierJobsStore();
     const result = await store.claim(req.params.id, {
       driverAgent: b.driverAgent,
