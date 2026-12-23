@@ -235,6 +235,73 @@ def clear_stop(directory: Optional[str] = None) -> None:
         os.close(directory_fd)
 
 
+def breaker_open(serial: str, directory: Optional[str] = None) -> bool:
+    """Fail closed unless this device's breaker marker is clearly absent.
+
+    Any marker, including an untrusted file or symlink, keeps the breaker open. An
+    unreadable or untrusted lock directory also keeps it open.
+    """
+    try:
+        name = _name("device:" + serial) + ".breaker"
+        directory_fd = _open_lock_dir(directory)
+        try:
+            try:
+                os.lstat(name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                return False
+            return True
+        finally:
+            os.close(directory_fd)
+    except Exception:
+        return True
+
+
+def write_breaker(serial: str, directory: Optional[str] = None) -> None:
+    """Durably open this device's breaker until reset_breaker is called.
+
+    An existing marker is accepted only if it is this user's regular file.
+    """
+    name = _name("device:" + serial) + ".breaker"
+    directory_fd = _open_lock_dir(directory)
+    try:
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600,
+                         dir_fd=directory_fd)
+        except FileExistsError:
+            info = os.lstat(name, dir_fd=directory_fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                return
+            raise DeviceLockError(errno.EPERM, "device breaker is not this user's regular file") from None
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory_fd)
+    except OSError as why:
+        raise DeviceLockError(why.errno, f"device breaker cannot be written: {why}") from why
+    finally:
+        os.close(directory_fd)
+
+
+def reset_breaker(serial: str, directory: Optional[str] = None) -> None:
+    """Remove only this user's regular device-breaker marker and sync the directory."""
+    name = _name("device:" + serial) + ".breaker"
+    directory_fd = _open_lock_dir(directory)
+    try:
+        try:
+            info = os.lstat(name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise DeviceLockError(errno.EPERM, "device breaker is not this user's regular file")
+        os.unlink(name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except OSError as why:
+        raise DeviceLockError(why.errno, f"device breaker cannot be reset: {why}") from why
+    finally:
+        os.close(directory_fd)
+
+
 def _let_go(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
