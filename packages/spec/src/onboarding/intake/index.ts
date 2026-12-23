@@ -53,6 +53,7 @@ import { walkValue } from "./walk.js";
 
 export * from "./fields.js";
 export * from "./contract-fields.js";
+export * from "./contract-draft.js";
 export * from "./json-schema.js";
 export * from "./form-html.js";
 export { CONFIRMATION_REQUIRED_FIELDS, intakeValueHash } from "./confirmation.js";
