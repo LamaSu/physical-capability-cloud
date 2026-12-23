@@ -489,9 +489,9 @@ describe("T2.2 — Edit / Delete Registration", () => {
 
   it("PATCH happy path: owner can update mutable fields", async () => {
     const wallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
     await app.close();
     const a = await buildOwnerApp(wallet);
+    const opId = await registerMachine(a, { name: "Acme", operatorWallet: wallet });
 
     const res = await a.inject({
       method: "PATCH",
@@ -511,10 +511,14 @@ describe("T2.2 — Edit / Delete Registration", () => {
   });
 
   it("PATCH non-owner returns 403", async () => {
-    const wallet = "0xowner000000000000000000000000000000acme";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
+    const ownerWallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
+    const otherWallet = "0x2222222222222222222222222222222222222222";
     await app.close();
-    const a = await buildAuthedApp("0xinterloperaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const ownerApp = await buildOwnerApp(ownerWallet);
+    const opId = await registerMachine(ownerApp, { name: "Acme", operatorWallet: ownerWallet });
+    expect(getRepos().registrations.findById(opId)?.operator.walletAddress).toBe(ownerWallet.toLowerCase());
+    await ownerApp.close();
+    const a = await buildOwnerApp(otherWallet);
 
     const res = await a.inject({
       method: "PATCH",
@@ -528,9 +532,9 @@ describe("T2.2 — Edit / Delete Registration", () => {
 
   it("PATCH rejects status changes with 400 (immutable via this route)", async () => {
     const wallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
     await app.close();
     const a = await buildOwnerApp(wallet);
+    const opId = await registerMachine(a, { name: "Acme", operatorWallet: wallet });
 
     const res = await a.inject({
       method: "PATCH",
@@ -555,9 +559,9 @@ describe("T2.2 — Edit / Delete Registration", () => {
 
   it("DELETE soft-deletes (sets status=deleted, row stays in DB)", async () => {
     const wallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
     await app.close();
     const a = await buildOwnerApp(wallet);
+    const opId = await registerMachine(a, { name: "Acme", operatorWallet: wallet });
 
     const res = await a.inject({
       method: "DELETE",
@@ -577,10 +581,14 @@ describe("T2.2 — Edit / Delete Registration", () => {
   });
 
   it("DELETE non-owner returns 403", async () => {
-    const wallet = "0xowner000000000000000000000000000000acme";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
+    const ownerWallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
+    const otherWallet = "0x2222222222222222222222222222222222222222";
     await app.close();
-    const a = await buildAuthedApp("0xinterloperaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const ownerApp = await buildOwnerApp(ownerWallet);
+    const opId = await registerMachine(ownerApp, { name: "Acme", operatorWallet: ownerWallet });
+    expect(getRepos().registrations.findById(opId)?.operator.walletAddress).toBe(ownerWallet.toLowerCase());
+    await ownerApp.close();
+    const a = await buildOwnerApp(otherWallet);
 
     const res = await a.inject({
       method: "DELETE",
@@ -592,9 +600,9 @@ describe("T2.2 — Edit / Delete Registration", () => {
 
   it("DELETE is idempotent (already-deleted returns 200 with alreadyDeleted flag)", async () => {
     const wallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
     await app.close();
     const a = await buildOwnerApp(wallet);
+    const opId = await registerMachine(a, { name: "Acme", operatorWallet: wallet });
 
     const first = await a.inject({
       method: "DELETE",
@@ -614,9 +622,9 @@ describe("T2.2 — Edit / Delete Registration", () => {
 
   it("PATCH on a soft-deleted registration returns 410", async () => {
     const wallet = "0xaAbBcCdDeEfF00112233445566778899aAbBcCdD";
-    const opId = await registerMachine(app, { name: "Acme", operatorWallet: wallet });
     await app.close();
     const a = await buildOwnerApp(wallet);
+    const opId = await registerMachine(a, { name: "Acme", operatorWallet: wallet });
 
     await a.inject({
       method: "DELETE",

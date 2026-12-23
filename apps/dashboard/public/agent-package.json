@@ -1693,7 +1693,7 @@
     },
     {
       "name": "onboard_machine",
-      "description": "Register a new machine on the PCC network. Provide machine details to create a registration record. Include `operator` ({walletAddress, displayName, email}): without it the registration is recorded as operator 0x0000000000000000000000000000000000000000 / \"Unknown\", and prove cannot match it to you.",
+      "description": "Register a new machine on the PCC network. Provide machine details to create a registration record. The operator wallet is the wallet the caller proves through a wallet session key or an agent self-link. A walletAddress sent in the body is ignored. Without such proof, the registration records 0x0000000000000000000000000000000000000000, and only the API key that created it (or the admin) can manage it.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1726,7 +1726,7 @@
           },
           "operator": {
             "type": "object",
-            "description": "Who owns this machine. prove and activate match the caller against operator.walletAddress (or operator.email).",
+            "description": "Operator profile details. The operator wallet is the wallet the caller proves through a wallet session key or an agent self-link; a walletAddress sent in the body is ignored. Without such proof, the registration records 0x0000000000000000000000000000000000000000, and only the API key that created it (or the admin) can manage it.",
             "properties": {
               "walletAddress": {
                 "type": "string",
