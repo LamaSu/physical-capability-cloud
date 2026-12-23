@@ -65,8 +65,9 @@ If the local setup tool `identify_machine_from_photo` is available, use it to
 validate the finding before asking the person to confirm.
 
 Give the local tool a typed finding with `vendor` (make), `model`, `firmware`,
-`mappedAdapterType` and `confidence` (a finite number from 0 to 1). It makes no
-model or network call. The adapter must be one of
+`mappedAdapterType` and `confidence` (a finite number from 0 to 1). It calls no model;
+with a PCC API key it asks the gateway check, which calls no model and registers nothing;
+manual entry stays available. The adapter must be one of
 `octoprint`, `modbus`, `opcua`, `sila`, or `generic-http`; unknown kinds and `mock`
 are refused. Use `generic-http` only when the device has a documented HTTP API.
 If firmware is unreadable, check the status page or a read-only probe, then leave

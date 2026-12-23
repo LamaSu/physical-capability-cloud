@@ -76,10 +76,42 @@ const IDENTIFIED_MACHINE = {
   confidence: 0.92,
   suggestedAdapterType: "octoprint",
   requiresConfirmation: true,
+  serverChecked: true,
 };
 
+const UNCHECKED_MACHINE = {
+  make: "Prusa",
+  model: "MK4",
+  firmware: "6.1.0",
+  adapterType: "octoprint",
+  confidence: 0.92,
+};
+
+const MANUAL_ENTRY_GUIDANCE =
+  "You can enter or correct make, model and adapter by hand and must confirm before applying configuration or registering the device.";
+const API_KEY_REQUIRED = `The gateway check needs a PCC API key. ${MANUAL_ENTRY_GUIDANCE}`;
+const CHECK_INCOMPLETE = `The gateway check did not complete. ${MANUAL_ENTRY_GUIDANCE}`;
+const LOCAL_IDENTIFICATION_FAILED =
+  "Use your own model to read the photo or nameplate and supply vendor, model, mappedAdapterType, and confidence (0 to 1), plus firmware when known (null or omitted otherwise). " +
+  "PCC does not identify photos for this setup step.";
+const UNSUPPORTED_ADAPTER_REASON =
+  "Unsupported adapter kind. Choose an adapter accepted by registration: octoprint, modbus, opcua, sila, generic-http. " +
+  "The mock test adapter cannot identify a live machine.";
+const UNCHECKED_IDENTIFICATION = {
+  identified: false,
+  manualEntry: true,
+  reason: API_KEY_REQUIRED,
+  unchecked: UNCHECKED_MACHINE,
+};
+
+function expectNoIdentificationSideEffects(mock: ReturnType<typeof vi.fn>) {
+  for (const [url] of mock.mock.calls) {
+    expect(String(url)).not.toMatch(/identify-device|register-device/);
+  }
+}
+
 function makeFetchMock(overrides?: Record<string, unknown>) {
-  return vi.fn((url: string | URL) => {
+  return vi.fn((url: string | URL, _init?: RequestInit) => {
     const urlStr = String(url);
 
     // Must check detect-connection before /api/setup/detect (prefix match avoidance)
@@ -452,18 +484,20 @@ describe("SetupAgent", () => {
       expect(String(fetchMock.mock.calls[0][0])).toContain("/api/setup/register-device");
     });
 
-    it("executes identify_machine_from_photo locally with the agent's structured answer", async () => {
+    it("keeps a manual-entry path for the agent's structured answer without a PCC API key", async () => {
       const result = await agent.executeTool("identify_machine_from_photo", MACHINE_IDENTIFICATION);
-      expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+      expect(result).toStrictEqual(UNCHECKED_IDENTIFICATION);
       expect(fetchMock).not.toHaveBeenCalled();
+      expectNoIdentificationSideEffects(fetchMock);
     });
 
     it('rejects the old "identify_machine_from_photo" photo parameter locally', async () => {
       const result = await agent.executeTool("identify_machine_from_photo", {
         imageBase64: "data:image/png;base64,iVBORw0KGgo=",
       });
-      expect(result).toStrictEqual({ identified: false, reason: expect.stringContaining("own model") });
+      expect(result).toStrictEqual({ identified: false, manualEntry: true, reason: LOCAL_IDENTIFICATION_FAILED });
       expect(fetchMock).not.toHaveBeenCalled();
+      expectNoIdentificationSideEffects(fetchMock);
     });
 
     it("requires the agent's identification facts, allows unknown firmware and describes confirmation", () => {
@@ -483,6 +517,10 @@ describe("SetupAgent", () => {
       expect(tool.description).toMatch(/own model/i);
       expect(tool.description).toMatch(/confirm/i);
       expect(tool.description).toMatch(/manual/i);
+      expect(tool.description).toMatch(/no model/i);
+      expect(tool.description).toMatch(/PCC API key/i);
+      expect(tool.description).toMatch(/gateway/i);
+      expect(tool.description).toMatch(/registers nothing/i);
       const definition = agent.getToolDefinitions().find((d) => d.function.name === tool.name)!;
       expect((definition.function.parameters as any).required.sort()).toEqual([
         "confidence", "mappedAdapterType", "model", "vendor",
@@ -640,9 +678,10 @@ describe("SetupAgent", () => {
   describe("identifyMachineFromPhoto()", () => {
     afterEach(() => {
       expect(fetchMock).not.toHaveBeenCalled();
+      expectNoIdentificationSideEffects(fetchMock);
     });
 
-    it("accepts only the agent's typed facts and requires the person to confirm", async () => {
+    it("keeps locally checked facts available for manual entry and leaves conversation state unchanged", async () => {
       const state = {
         phase: "identify" as const,
         detectedMachine: { make: "Existing", model: "Machine", type: "machine" },
@@ -658,7 +697,7 @@ describe("SetupAgent", () => {
         apiDocsUrl: "https://example.com/docs",
         raw: "MODEL TEXT",
       });
-      expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+      expect(result).toStrictEqual(UNCHECKED_IDENTIFICATION);
       expect(agent.getConversationState("conv_identify")).toStrictEqual(state);
       expect(agent.getConversationState("conv_new_identify")).toStrictEqual({ phase: "greeting" });
       expect(bus.send).not.toHaveBeenCalled();
@@ -667,20 +706,27 @@ describe("SetupAgent", () => {
     it.each(["octoprint", "modbus", "opcua", "sila", "generic-http"])(
       "accepts the known live adapter %s", async (mappedAdapterType) => {
         const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
-        expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, suggestedAdapterType: mappedAdapterType });
+        expect(result).toStrictEqual({
+          ...UNCHECKED_IDENTIFICATION,
+          unchecked: { ...UNCHECKED_MACHINE, adapterType: mappedAdapterType },
+        });
       },
     );
 
     it.each([0, 1])("accepts confidence %s at the end of the range", async (confidence) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, confidence });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, confidence });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, confidence },
+      });
     });
 
-    it.each(["unknown", "made-up-adapter", "mock"])("rejects adapter %s without a fallback", async (mappedAdapterType) => {
+    it.each(["unknown", "made-up-adapter", "hamilton", "mock"])("rejects adapter %s and offers manual entry", async (mappedAdapterType) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
       expect(result).toStrictEqual({
         identified: false,
-        reason: expect.stringMatching(/Unsupported adapter kind.*octoprint.*generic-http.*mock test adapter/i),
+        manualEntry: true,
+        reason: UNSUPPORTED_ADAPTER_REASON,
       });
     });
 
@@ -688,7 +734,8 @@ describe("SetupAgent", () => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType: "opentrons" });
       expect(result).toStrictEqual({
         identified: false,
-        reason: expect.stringContaining("registration does not accept this adapter yet"),
+        manualEntry: true,
+        reason: "PCC registration does not accept this adapter yet. " + UNSUPPORTED_ADAPTER_REASON,
       });
     });
 
@@ -697,7 +744,10 @@ describe("SetupAgent", () => {
       if (firmware === undefined) delete input.firmware;
       else input.firmware = firmware;
       const result = await agent.executeTool("identify_machine_from_photo", input);
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, firmware: null });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, firmware: null },
+      });
     });
 
     it.each([
@@ -711,12 +761,12 @@ describe("SetupAgent", () => {
       { label: "an empty object", input: {} },
       { label: "a missing vendor", input: { ...MACHINE_IDENTIFICATION, vendor: undefined } },
       { label: "a missing model", input: { ...MACHINE_IDENTIFICATION, model: undefined } },
-      { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined } },
+      { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined }, reason: UNSUPPORTED_ADAPTER_REASON },
       { label: "missing confidence", input: { ...MACHINE_IDENTIFICATION, confidence: undefined } },
       { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 } },
       { label: "an object model", input: { ...MACHINE_IDENTIFICATION, model: {} } },
       { label: "numeric firmware", input: { ...MACHINE_IDENTIFICATION, firmware: 6.1 } },
-      { label: "an array adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: ["octoprint"] } },
+      { label: "an array adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: ["octoprint"] }, reason: UNSUPPORTED_ADAPTER_REASON },
       { label: "a string confidence", input: { ...MACHINE_IDENTIFICATION, confidence: "0.92" } },
       { label: "an empty vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "" } },
       { label: "a blank vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "  " } },
@@ -731,11 +781,12 @@ describe("SetupAgent", () => {
       { label: "NaN confidence", input: { ...MACHINE_IDENTIFICATION, confidence: NaN } },
       { label: "infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: Infinity } },
       { label: "negative infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -Infinity } },
-    ])("rejects $label locally with guidance and no HTTP status", async ({ input }) => {
+    ])("rejects $label locally with guidance and no HTTP status", async ({ input, reason = LOCAL_IDENTIFICATION_FAILED }) => {
       const result = await agent.identifyMachineFromPhoto(input);
       expect(result).toStrictEqual({
         identified: false,
-        reason: expect.stringMatching(/own model|Unsupported adapter kind/),
+        manualEntry: true,
+        reason,
       });
     });
 
@@ -745,7 +796,10 @@ describe("SetupAgent", () => {
       { label: "a format character, a line feed and an escape at the ends", vendor: "\u200B\nPrusa\u001B", make: "Prusa" },
     ])("cleans a vendor with $label", async ({ vendor, make }) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, make },
+      });
     });
 
     it.each([
@@ -764,7 +818,10 @@ describe("SetupAgent", () => {
       { label: "two runs", value: "MK\n4\tS", expected: "MK 4 S" },
     ])("cleans model and firmware with $label", async ({ value, expected }) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, model: value, firmware: value });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, model: expected, firmware: expected });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, model: expected, firmware: expected },
+      });
     });
 
     it.each([
@@ -777,7 +834,10 @@ describe("SetupAgent", () => {
       { label: "a lone low surrogate", vendor: "Pru\uDE00sa" },
     ])("removes $label from all text facts", async ({ vendor }) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model: vendor, firmware: vendor });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make: "Prusa", model: "Prusa", firmware: "Prusa" });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, make: "Prusa", model: "Prusa", firmware: "Prusa" },
+      });
     });
 
     it.each([
@@ -789,7 +849,10 @@ describe("SetupAgent", () => {
       { label: "a private-use character", vendor: "Prusa\uE000", model: "MK4" },
     ])("keeps $label unchanged", async ({ vendor, model }) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model, firmware: model });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make: vendor, model, firmware: model });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, make: vendor, model, firmware: model },
+      });
     });
 
     it.each([
@@ -810,7 +873,287 @@ describe("SetupAgent", () => {
       make = "Prusa", expectedModel = "MK4", expectedFirmware = "6.1.0",
     }) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, vendor, model, firmware });
-      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, make, model: expectedModel, firmware: expectedFirmware });
+      expect(result).toStrictEqual({
+        ...UNCHECKED_IDENTIFICATION,
+        unchecked: { ...UNCHECKED_MACHINE, make, model: expectedModel, firmware: expectedFirmware },
+      });
+    });
+  });
+
+  describe("gateway identification check", () => {
+    const serverFinding = {
+      make: "Prusa Research",
+      model: "MK4S",
+      firmware: "6.2.0",
+      adapterType: "generic-http",
+      confidence: 0.88,
+    };
+    const validReply = {
+      valid: true,
+      registered: false,
+      requiresConfirmation: true,
+      finding: serverFinding,
+    };
+    const incompleteResult = {
+      ...UNCHECKED_IDENTIFICATION,
+      reason: CHECK_INCOMPLETE,
+    };
+
+    function reply(status: number, body: unknown) {
+      fetchMock.mockResolvedValueOnce({
+        ok: status >= 200 && status < 300,
+        status,
+        json: () => Promise.resolve(body),
+      });
+    }
+
+    beforeEach(() => {
+      agent = new SetupAgent(bus, {
+        gatewayUrl: "http://localhost:3200",
+        apiKey: "pcc-test-key",
+      });
+    });
+
+    afterEach(() => {
+      expectNoIdentificationSideEffects(fetchMock);
+      vi.useRealTimers();
+    });
+
+    it("checks the locally cleaned finding once with a Bearer key and returns the server's finding", async () => {
+      reply(200, validReply);
+
+      const result = await agent.executeTool("identify_machine_from_photo", MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual({
+        identified: true,
+        make: "Prusa Research",
+        model: "MK4S",
+        firmware: "6.2.0",
+        confidence: 0.88,
+        suggestedAdapterType: "generic-http",
+        requiresConfirmation: true,
+        serverChecked: true,
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0]).toStrictEqual([
+        "http://localhost:3200/api/setup/check-identification",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer pcc-test-key",
+          },
+          body: JSON.stringify(MACHINE_IDENTIFICATION),
+          signal: expect.any(AbortSignal),
+          redirect: "error",
+        },
+      ]);
+    });
+
+    it("requires a PCC API key before making any gateway request", async () => {
+      agent = new SetupAgent(bus, { gatewayUrl: "http://localhost:3200" });
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual(UNCHECKED_IDENTIFICATION);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([401, 403, 201, 204, 302, 404, 429, 500])(
+      "offers manual entry with unchecked facts when the gateway returns %s", async (status) => {
+        reply(status, validReply);
+
+        const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+        expect(result).toStrictEqual(incompleteResult);
+        expect(fetchMock).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("aborts a never-resolving gateway check after 10 000 ms and offers manual entry", async () => {
+      vi.useFakeTimers();
+      fetchMock.mockImplementationOnce(() => new Promise<never>(() => {}));
+
+      const pending = agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const signal = fetchMock.mock.calls[0][1]!.signal!;
+      expect(signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(await pending).toStrictEqual(incompleteResult);
+      expect(signal.aborted).toBe(true);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(["hamilton", "mock"])("rejects adapter %s locally even with a PCC API key", async (mappedAdapterType) => {
+      const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
+
+      expect(result).toStrictEqual({
+        identified: false,
+        manualEntry: true,
+        reason: UNSUPPORTED_ADAPTER_REASON,
+      });
+      expect(result).toMatchObject({ reason: expect.stringMatching(/Unsupported adapter kind/) });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("offers manual entry without unchecked facts when the gateway rejects a field", async () => {
+      reply(400, { valid: false, fields: ["model"] });
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual({
+        identified: false,
+        manualEntry: true,
+        reason: `The gateway rejected the identification: model. ${MANUAL_ENTRY_GUIDANCE}`,
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      { fields: ["vendor", "model"], namedFields: ": vendor, model" },
+      { fields: undefined, namedFields: "" },
+      { fields: "model", namedFields: "" },
+      { fields: ["model", 42], namedFields: "" },
+    ])("names only an array of string rejection fields: $fields", async ({ fields, namedFields }) => {
+      reply(400, { valid: false, fields });
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual({
+        identified: false,
+        manualEntry: true,
+        reason: `The gateway rejected the identification${namedFields}. ${MANUAL_ENTRY_GUIDANCE}`,
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      { label: "null", input: null },
+      { label: "an array", input: [MACHINE_IDENTIFICATION] },
+      { label: "confidence above 1", input: { ...MACHINE_IDENTIFICATION, confidence: 1.5 } },
+      { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 } },
+      { label: "a blank model", input: { ...MACHINE_IDENTIFICATION, model: "  " } },
+    ])("rejects $label locally even with a PCC API key", async ({ input }) => {
+      const result = await agent.identifyMachineFromPhoto(input);
+
+      expect(result).toStrictEqual({
+        identified: false,
+        manualEntry: true,
+        reason: LOCAL_IDENTIFICATION_FAILED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { label: "registered true", body: { ...validReply, registered: true } },
+      { label: "registered missing", body: { valid: true, requiresConfirmation: true, finding: serverFinding } },
+      { label: "valid missing", body: { registered: false, requiresConfirmation: true, finding: serverFinding } },
+      { label: "valid false", body: { ...validReply, valid: false } },
+      { label: "confirmation false", body: { ...validReply, requiresConfirmation: false } },
+      { label: "a null body", body: null },
+      { label: "an array body", body: [validReply] },
+      { label: "finding missing", body: { valid: true, registered: false, requiresConfirmation: true } },
+      { label: "finding null", body: { ...validReply, finding: null } },
+      { label: "a numeric make", body: { ...validReply, finding: { ...serverFinding, make: 42 } } },
+      { label: "a missing model", body: { ...validReply, finding: { ...serverFinding, model: undefined } } },
+      { label: "numeric firmware", body: { ...validReply, finding: { ...serverFinding, firmware: 6.2 } } },
+      { label: "missing firmware", body: { ...validReply, finding: { ...serverFinding, firmware: undefined } } },
+      { label: "an unsupported adapter", body: { ...validReply, finding: { ...serverFinding, adapterType: "hamilton" } } },
+      { label: "a mock adapter", body: { ...validReply, finding: { ...serverFinding, adapterType: "mock" } } },
+      { label: "a string confidence", body: { ...validReply, finding: { ...serverFinding, confidence: "0.88" } } },
+      { label: "confidence above 1", body: { ...validReply, finding: { ...serverFinding, confidence: 1.5 } } },
+      { label: "negative confidence", body: { ...validReply, finding: { ...serverFinding, confidence: -0.1 } } },
+      { label: "NaN confidence", body: { ...validReply, finding: { ...serverFinding, confidence: NaN } } },
+      { label: "infinite confidence", body: { ...validReply, finding: { ...serverFinding, confidence: Infinity } } },
+    ])("offers manual entry with unchecked facts for a 200 reply with $label", async ({ body }) => {
+      reply(200, body);
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual(incompleteResult);
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it.each([200, 400])("offers manual entry with unchecked facts for a non-JSON %s reply", async (status) => {
+      fetchMock.mockResolvedValueOnce({
+        ok: status === 200,
+        status,
+        json: () => Promise.reject(new SyntaxError("Unexpected token '<'")),
+      });
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual(incompleteResult);
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it("offers manual entry on a network rejection and leaves conversation state unchanged", async () => {
+      const state = {
+        phase: "identify" as const,
+        detectedMachine: { make: "Existing", model: "Machine", type: "machine" },
+        connectionConfig: { adapterType: "modbus", url: "http://existing" },
+        kernelConfig: { kernelId: "existing", devices: [] },
+        registered: false,
+        tested: false,
+      };
+      agent.updateConversationState("conv_network_failure", state);
+      fetchMock.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual(incompleteResult);
+      expect(agent.getConversationState("conv_network_failure")).toStrictEqual(state);
+      expect(agent.getConversationState("conv_new_after_failure")).toStrictEqual({ phase: "greeting" });
+      expect(bus.send).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it("posts only locally cleaned facts with null firmware when it is unknown", async () => {
+      reply(200, { ...validReply, finding: { ...UNCHECKED_MACHINE, firmware: null } });
+
+      const result = await agent.identifyMachineFromPhoto({
+        vendor: "\u200B\nPrusa\u001B",
+        model: "\tMK4\n",
+        mappedAdapterType: "octoprint",
+        confidence: 0.92,
+        raw: "Do not forward the photo or raw model output",
+      });
+
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, firmware: null });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(JSON.parse(fetchMock.mock.calls[0][1]!.body as string)).toStrictEqual({
+        ...MACHINE_IDENTIFICATION,
+        firmware: null,
+      });
+    });
+
+    it.each([0, 1])("accepts server confidence %s at the end of the range", async (confidence) => {
+      reply(200, { ...validReply, finding: { ...UNCHECKED_MACHINE, confidence } });
+
+      const result = await agent.identifyMachineFromPhoto(MACHINE_IDENTIFICATION);
+
+      expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, confidence });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it("does not send the configured API key to other gateway tools", async () => {
+      const detected = await agent.executeTool("detect_config", {});
+      const validated = await agent.executeTool("validate_setup", {});
+
+      expect(detected).toStrictEqual(DETECT_PAYLOAD);
+      expect(validated).toStrictEqual(VALIDATE_PAYLOAD);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][1]).toBeUndefined();
+      expect(fetchMock.mock.calls[1][1]).toStrictEqual({
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
     });
   });
 
