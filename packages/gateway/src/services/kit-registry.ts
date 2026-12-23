@@ -15,6 +15,8 @@
  *     writer of the same digest must carry identical bytes.
  *   - `<root>/publications/<shard>/<hex>.json`: one publication record per
  *     digest, so the first publisher of a digest wins, across processes too.
+ *   - `<root>/retirements/<shard>/<hex>.json`: an optional publisher-owned
+ *     retirement; it prevents new bindings without changing a manifest.
  *   - `<root>/quota/<sha256(publisher)>/<n>.json`: the publisher's n-th claim.
  *     Claim n needs claim n - dailyLimit to be at least 24 hours old, so the
  *     rolling quota is exact across processes without a lock (astra k1-511).
@@ -67,6 +69,7 @@ export const DEFAULT_KIT_PUBLISH_DAILY_LIMIT = 20;
 export const DEFAULT_KIT_BIND_DAILY_LIMIT = 50;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PUBLICATION_SCHEMA = "pcc.kit-publication.v1" as const;
+const RETIREMENT_SCHEMA = "pcc.kit-retirement.v1" as const;
 const BINDING_SCHEMA = "pcc.kit-binding.v0" as const;
 const WITHDRAWAL_SCHEMA = "pcc.kit-binding-withdrawal.v0" as const;
 const BINDING_ID = /^kb_[0-9a-f]{32}$/;
@@ -87,6 +90,25 @@ const PublicationRecordSchema = z
     publishedAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)) && new Date(s).toISOString() === s),
   })
   .strict();
+
+const RetirementRecordSchema = z.object({
+  schema: z.literal(RETIREMENT_SCHEMA),
+  kitDigest: z.string().refine(isValidRegistryDigest),
+  successorKitDigest: z.string().refine(isValidRegistryDigest).nullable(),
+  retiredBy: z.string().regex(/^[0-9a-f]{64}$/),
+  retiredAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)) && new Date(s).toISOString() === s),
+}).strict();
+
+const RetireOptionsSchema = z.object({ successorKitDigest: z.string().optional() }).strict();
+type KitRetirementRecord = z.infer<typeof RetirementRecordSchema>;
+
+/** The retirement projection omits the principal and its hash. */
+export type KitRetirementView = Pick<KitRetirementRecord, "retiredAt" | "successorKitDigest">;
+
+export interface RetireResult extends KitRetirementView {
+  kitDigest: string;
+  created: boolean;
+}
 
 const BindingRecordSchema = z.object({
   schema: z.literal(BINDING_SCHEMA),
@@ -313,7 +335,17 @@ export class KitRegistry {
       throw new KitRegistryError("invalid_digest", 400, "a kit digest is sha256: followed by 64 lowercase hex digits");
     }
     const entry = await this.readVerified(kitDigest);
+    await this.readRetirement(kitDigest);
     return entry ? { kitDigest, manifest: entry.manifest, publishedAt: entry.record.publishedAt } : null;
+  }
+
+  /** The current retirement, read afresh; no server-side identity leaves the registry. */
+  async retirement(kitDigest: string): Promise<KitRetirementView | null> {
+    if (!isValidRegistryDigest(kitDigest)) {
+      throw new KitRegistryError("invalid_digest", 400, "a kit digest is sha256: followed by 64 lowercase hex digits");
+    }
+    const record = await this.readRetirement(kitDigest);
+    return record ? { retiredAt: record.retiredAt, successorKitDigest: record.successorKitDigest } : null;
   }
 
   /** Published kits matching every given filter, newest first (then by digest), read from the files now. */
@@ -368,6 +400,9 @@ export class KitRegistry {
   /** Check the active tuple, claim quota and create on one write queue entry. */
   createBindingIfAbsent(input: CreateBindingInput, principal: string, now: Date): Promise<{ binding: KitBindingRecord; created: boolean }> {
     const run = this.queue.then(async () => {
+      if (await this.readRetirement(input.kitDigest)) {
+        throw new KitRegistryError("kit_retired", 409, "a retired kit cannot accept new bindings");
+      }
       const existing = (await this.listBindings({ kitDigest: input.kitDigest, kernelIds: [input.target.kernelId] }))
         .filter(({ binding, withdrawal }) => withdrawal === null && binding.csdUrl === input.csdUrl
           && binding.target.capabilityId === input.target.capabilityId && binding.boundBy === input.boundBy)
@@ -430,6 +465,71 @@ export class KitRegistry {
       throw new KitRegistryError("registry_not_durable", 503, "the kit registry has no durable storage in this environment");
     }
     await this.ensureLinksSupported();
+  }
+
+  /** The recorded publisher may retire a version once; the first successor is immutable. */
+  retire(kitDigest: string, principal: string, options: { successorKitDigest?: string } = {}): Promise<RetireResult> {
+    const run = this.queue.then(async () => {
+      if (!isValidRegistryDigest(kitDigest)) {
+        throw new KitRegistryError("invalid_digest", 400, "a kit digest is sha256: followed by 64 lowercase hex digits");
+      }
+      if (typeof principal !== "string" || principal.trim() === "") {
+        throw new KitRegistryError("missing_identity", 401, "retiring a kit needs an authenticated principal");
+      }
+      if (!this.durable()) {
+        throw new KitRegistryError("registry_not_durable", 503, "the kit registry has no durable storage in this environment");
+      }
+      const parsed = RetireOptionsSchema.safeParse(options);
+      if (!parsed.success) throw new KitRegistryError("invalid_body", 400, "retirement accepts only an optional successorKitDigest string");
+      const kit = await this.readVerified(kitDigest);
+      if (!kit) throw new KitRegistryError("not_found", 404, "no published kit has that digest");
+      if (kit.record.publisher !== principal) {
+        throw new KitRegistryError("not_kit_publisher", 403, "only this kit's recorded publisher may retire it");
+      }
+      const successorKitDigest = parsed.data.successorKitDigest ?? null;
+      const result = (record: KitRetirementRecord, created: boolean): RetireResult => {
+        if (record.successorKitDigest !== successorKitDigest) {
+          throw new KitRegistryError("already_retired", 409, "the kit was already retired with a different successor");
+        }
+        return { kitDigest, successorKitDigest: record.successorKitDigest, retiredAt: record.retiredAt, created };
+      };
+      const existing = await this.readRetirement(kitDigest);
+      if (existing) return result(existing, false);
+      if (successorKitDigest !== null) {
+        if (successorKitDigest === kitDigest) {
+          throw new KitRegistryError("successor_not_a_fork", 422, "a kit cannot be its own successor");
+        }
+        const successor = isValidRegistryDigest(successorKitDigest) ? await this.readVerified(successorKitDigest) : null;
+        if (!successor) throw new KitRegistryError("unknown_successor", 422, "successorKitDigest names no published kit");
+        if (successor.manifest.parentKitDigest !== kitDigest) {
+          throw new KitRegistryError("successor_not_a_fork", 422, "the successor must be a fork of the retiring kit");
+        }
+        if (successor.record.publisher !== principal) {
+          throw new KitRegistryError("not_kit_publisher", 403, "the successor must have the same recorded publisher");
+        }
+      }
+      await this.ensureLinksSupported();
+      const record: KitRetirementRecord = {
+        schema: RETIREMENT_SCHEMA, kitDigest, successorKitDigest,
+        retiredBy: createHash("sha256").update(principal, "utf8").digest("hex"),
+        retiredAt: this.now().toISOString(),
+      };
+      const { shard, name } = KitRegistry.nameOf(kitDigest);
+      const dir = (await this.dirFor("retirements", shard, true))!;
+      const created = await this.createOnce(dir, name, canonicalize(record));
+      const winner = await this.readRetirement(kitDigest);
+      if (!winner) throw new KitIntegrityError(kitDigest, "the retirement record vanished after it was written");
+      const response = result(winner, created);
+      if (created) {
+        this.audit({
+          eventType: "kit.retired", actor: principal, resourceType: "capability-kit", resourceId: kitDigest,
+          action: "retire", metadata: { successorKitDigest },
+        });
+      }
+      return response;
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
   }
 
   // ── Publish ────────────────────────────────────────────────────────
@@ -754,6 +854,27 @@ export class KitRegistry {
     return parsed;
   }
 
+  /** Every retirement read validates fresh bytes and file identity, including absent-record checks. */
+  private async readRetirement(kitDigest: string): Promise<KitRetirementRecord | null> {
+    const { shard, name } = KitRegistry.nameOf(kitDigest);
+    const dir = await this.dirFor("retirements", shard, false);
+    if (!dir) return null;
+    const raw = await this.readNoFollow(dir, name, kitDigest);
+    if (!raw) return null;
+    let text: string;
+    let record: KitRetirementRecord;
+    try {
+      text = strictUtf8.decode(raw);
+      record = RetirementRecordSchema.parse(JSON.parse(text));
+    } catch {
+      throw new KitIntegrityError(kitDigest, "the retirement record is malformed");
+    }
+    if (record.kitDigest !== kitDigest || canonicalize(record) !== text || record.successorKitDigest === kitDigest) {
+      throw new KitIntegrityError(kitDigest, "the retirement record does not match its digest or canonical form");
+    }
+    return record;
+  }
+
   /** Read and verify one published kit; null when it is not published. */
   private async readVerified(kitDigest: string): Promise<IndexEntry | null> {
     const record = await this.readPublication(kitDigest);
@@ -833,6 +954,9 @@ export class KitRegistry {
         const match = /^([0-9a-f]{64})\.json$/.exec(name);
         if (!match || !match[1]!.startsWith(shard)) continue;
         const kitDigest = `sha256:${match[1]}`;
+        // Retirement is never cached, and a bad record is an integrity failure,
+        // rather than one of the malformed publications the listing skips.
+        if (await this.readRetirement(kitDigest)) continue;
         try {
           const fingerprint = await this.fingerprint(kitDigest);
           const previous = this.listed.get(kitDigest);
