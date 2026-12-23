@@ -60,6 +60,7 @@ import {
   revalidatePlanSnapshots,
   type LiveCapability,
   type LiveKernel,
+  type LiveKitBinding,
   type NodeVerdict,
   type ResolvedNodeTerms,
   type RevalidationDeps,
@@ -291,6 +292,7 @@ export type ExecJsonSnapshot =
   | { readonly kind: "invalid"; readonly reason: PlanJsonRefusal };
 
 export type SubmissionNodeSnapshot = Readonly<Record<(typeof NODE_FIELDS)[number], unknown>> & {
+  readonly kitDigest?: unknown;
   readonly inputs: ExecJsonSnapshot;
   readonly constraints: ExecJsonSnapshot;
 };
@@ -332,8 +334,9 @@ export function snapshotSubmission(sub: unknown): SubmissionSnapshot | null {
     const nodes = nodesRaw.map((n) => {
       if (typeof n !== "object" || n === null) return null;
       const o = n as Record<string, unknown>;
-      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
+      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { kitDigest: unknown; inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
       for (const f of NODE_FIELDS) out[f] = leaf(o[f]);
+      out.kitDigest = leaf(o.kitDigest);
       out.inputs = execSnapshot(o.inputs);
       out.constraints = execSnapshot(o.constraints);
       return Object.freeze(out);
@@ -374,7 +377,12 @@ export function submissionDigest(snap: SubmissionSnapshot): `0x${string}` {
     "PCC:external-plan-submission:v2",
     tag(snap.requestId),
     tag(snap.reservationId),
-    snap.nodes.map((n) => (n === null ? ["null-node"] : [...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints)])),
+    snap.nodes.map((n) => {
+      if (n === null) return ["null-node"];
+      const fields = [...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints)];
+      if (n.kitDigest !== undefined) fields.push(["k", ...tag(n.kitDigest)]);
+      return fields;
+    }),
     snap.edges.map((e) => (e === null ? ["null-edge"] : [tag(e.from), tag(e.to)])),
   ]);
   return `0x${createHash("sha256").update(pre, "utf8").digest("hex")}`;
@@ -463,6 +471,7 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
   let econSplitFn: unknown;
   let loadCapabilitiesFn: unknown;
   let loadKernelsFn: unknown;
+  let loadKitBindingsFn: unknown;
   let csdForTypeFn: unknown;
   try {
     revalidation = deps.revalidation;
@@ -473,6 +482,7 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
       const rv = revalidation as Record<string, unknown>;
       loadCapabilitiesFn = rv.loadCapabilities;
       loadKernelsFn = rv.loadKernels;
+      loadKitBindingsFn = rv.loadKitBindings;
       csdForTypeFn = rv.csdForType;
     }
     resolveProgramFn = deps.resolveProgram;
@@ -504,6 +514,7 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     revalidation === null ||
     typeof loadCapabilitiesFn !== "function" ||
     typeof loadKernelsFn !== "function" ||
+    (loadKitBindingsFn !== undefined && typeof loadKitBindingsFn !== "function") ||
     typeof csdForTypeFn !== "function" ||
     typeof resolveProgram !== "function" ||
     typeof assertProgramForTier !== "function" ||
@@ -524,6 +535,9 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
   const pinnedRevalidation: RevalidationDeps = Object.freeze({
     loadCapabilities: (ids: string[]) => Reflect.apply(loadCapabilitiesFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveCapability[],
     loadKernels: (ids: string[]) => Reflect.apply(loadKernelsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKernel[],
+    ...(loadKitBindingsFn === undefined ? {} : {
+      loadKitBindings: (ids: string[]) => Reflect.apply(loadKitBindingsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKitBinding[],
+    }),
     csdForType: (type: string) => Reflect.apply(csdForTypeFn as (...a: unknown[]) => unknown, rvReceiver, [type]) as string | null,
   });
 
