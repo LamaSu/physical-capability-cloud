@@ -37,6 +37,8 @@ const IDENTIFY_FAILED =
 const UNSUPPORTED_ADAPTER =
   `Unsupported adapter kind. Choose an adapter accepted by registration: ${IDENTIFY_ADAPTER_TYPES.join(", ")}. ` +
   "The mock test adapter cannot identify a live machine.";
+const MANUAL_IDENTIFICATION =
+  "You can enter or correct make, model and adapter by hand and must confirm before applying configuration or registering the device.";
 
 function cleanMachineName(name: string, maxUnits: number): string {
   return name.slice(0, maxUnits)
@@ -50,6 +52,8 @@ function cleanMachineName(name: string, maxUnits: number): string {
 export interface SetupAgentConfig {
   /** Gateway base URL, default: http://localhost:3200 */
   gatewayUrl?: string;
+  /** PCC API key used only to check machine identification with the gateway. */
+  apiKey?: string;
 }
 
 // ── Tool definitions ────────────────────────────────────────────
@@ -83,10 +87,19 @@ export type MachineIdentificationResult =
       confidence: number;
       suggestedAdapterType: AdapterType;
       requiresConfirmation: true;
+      serverChecked: true;
     }
   | {
       identified: false;
+      manualEntry: true;
       reason: string;
+      unchecked?: {
+        make: string;
+        model: string;
+        firmware: string | null;
+        adapterType: AdapterType;
+        confidence: number;
+      };
     };
 
 // ── Discovered device ───────────────────────────────────────────
@@ -113,7 +126,7 @@ export class SetupAgent {
   readonly id = "agent_setup_001";
 
   private bus: MessageBus;
-  private config: Required<SetupAgentConfig>;
+  private config: SetupAgentConfig & { gatewayUrl: string };
   private toolMap: Map<string, SetupAgentTool> = new Map();
   private running = false;
 
@@ -124,6 +137,7 @@ export class SetupAgent {
     this.bus = bus;
     this.config = {
       gatewayUrl: config?.gatewayUrl ?? "http://localhost:3200",
+      apiKey: config?.apiKey,
     };
     this.registerTools();
   }
@@ -312,15 +326,16 @@ export class SetupAgent {
   /**
    * Validates facts the user's agent read using its own model. The candidate
    * uses the paid route's vendor/model/mappedAdapterType/confidence names,
-   * plus intake's firmware. No photo upload, model call, or state change is
-   * made here; the returned suggestion still requires the person's approval.
+   * plus intake's firmware. With a PCC API key, locally valid facts are checked
+   * by the gateway. No photo upload, model call, registration, or state change
+   * is made here; the returned suggestion still requires the person's approval.
    * Vendor/model keep the route's 80/120 UTF-16-unit caps. Firmware uses
    * registration's 64-unit cap and stays null when unknown. Text is cleaned
    * for display.
    */
   async identifyMachineFromPhoto(identification: unknown): Promise<MachineIdentificationResult> {
     if (identification === null || typeof identification !== "object" || Array.isArray(identification)) {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return { identified: false, manualEntry: true, reason: IDENTIFY_FAILED };
     }
     const c = identification as Record<string, unknown>;
     if (
@@ -330,31 +345,119 @@ export class SetupAgent {
       typeof c.confidence !== "number" || !Number.isFinite(c.confidence) ||
       c.confidence < 0 || c.confidence > 1
     ) {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return { identified: false, manualEntry: true, reason: IDENTIFY_FAILED };
     }
     if (!IDENTIFY_ADAPTER_TYPES.includes(c.mappedAdapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number])) {
       const registrationReason = DEVICE_ADAPTER_TYPE_VALUES.includes(c.mappedAdapterType as (typeof DEVICE_ADAPTER_TYPE_VALUES)[number])
         ? "PCC registration does not accept this adapter yet. "
         : "";
-      return { identified: false, reason: registrationReason + UNSUPPORTED_ADAPTER };
+      return { identified: false, manualEntry: true, reason: registrationReason + UNSUPPORTED_ADAPTER };
     }
 
     const make = cleanMachineName(c.vendor, 80);
     const model = cleanMachineName(c.model, 120);
     const firmware = typeof c.firmware === "string" ? cleanMachineName(c.firmware, 64) : null;
     if (make === "" || model === "" || firmware === "") {
-      return { identified: false, reason: IDENTIFY_FAILED };
+      return { identified: false, manualEntry: true, reason: IDENTIFY_FAILED };
     }
 
-    return {
-      identified: true,
+    const unchecked = {
       make,
       model,
       firmware,
+      adapterType: c.mappedAdapterType as AdapterType,
       confidence: c.confidence,
-      suggestedAdapterType: c.mappedAdapterType as AdapterType,
-      requiresConfirmation: true,
     };
+    if (!this.config.apiKey) {
+      return {
+        identified: false,
+        manualEntry: true,
+        reason: `The gateway check needs a PCC API key. ${MANUAL_IDENTIFICATION}`,
+        unchecked,
+      };
+    }
+
+    const incomplete = {
+      identified: false,
+      manualEntry: true,
+      reason: `The gateway check did not complete. ${MANUAL_IDENTIFICATION}`,
+      unchecked,
+    } as const;
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        (async (): Promise<MachineIdentificationResult> => {
+          const response = await fetch(`${this.config.gatewayUrl}/api/setup/check-identification`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${this.config.apiKey}`,
+            },
+            body: JSON.stringify({
+              vendor: make,
+              model,
+              firmware,
+              mappedAdapterType: unchecked.adapterType,
+              confidence: unchecked.confidence,
+            }),
+            signal: controller.signal,
+            redirect: "error",
+          });
+          if (response.status !== 200 && response.status !== 400) return incomplete;
+
+          const data: unknown = await response.json();
+          if (response.status === 400) {
+            const fields = data !== null && typeof data === "object" && !Array.isArray(data)
+              ? (data as Record<string, unknown>).fields
+              : undefined;
+            const fieldNames = Array.isArray(fields) && fields.every((field) => typeof field === "string")
+              ? `: ${fields.join(", ")}`
+              : "";
+            return {
+              identified: false,
+              manualEntry: true,
+              reason: `The gateway rejected the identification${fieldNames}. ${MANUAL_IDENTIFICATION}`,
+            };
+          }
+
+          if (data === null || typeof data !== "object" || Array.isArray(data)) return incomplete;
+          const result = data as Record<string, unknown>;
+          if (result.valid !== true || result.registered !== false || result.requiresConfirmation !== true ||
+            result.finding === null || typeof result.finding !== "object" || Array.isArray(result.finding)) {
+            return incomplete;
+          }
+          const finding = result.finding as Record<string, unknown>;
+          if (typeof finding.make !== "string" || typeof finding.model !== "string" ||
+            (finding.firmware !== null && typeof finding.firmware !== "string") ||
+            !IDENTIFY_ADAPTER_TYPES.includes(finding.adapterType as (typeof IDENTIFY_ADAPTER_TYPES)[number]) ||
+            typeof finding.confidence !== "number" || !Number.isFinite(finding.confidence) ||
+            finding.confidence < 0 || finding.confidence > 1) {
+            return incomplete;
+          }
+          return {
+            identified: true,
+            make: finding.make,
+            model: finding.model,
+            firmware: finding.firmware,
+            confidence: finding.confidence,
+            suggestedAdapterType: finding.adapterType as AdapterType,
+            requiresConfirmation: true,
+            serverChecked: true,
+          };
+        })(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            controller.abort();
+            reject(new Error("Gateway identification check timed out"));
+          }, 10_000);
+        }),
+      ]);
+    } catch {
+      return incomplete;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   // ── Network scanning ───────────────────────────────────────────
@@ -463,8 +566,8 @@ export class SetupAgent {
         name: "identify_machine_from_photo",
         description:
           "Use your own model, at the user's cost, to read the machine photo or nameplate, then submit the typed facts here. " +
-          "This tool only validates those facts locally; it makes no model or HTTP calls. " +
-          "Returns make, model, firmware, confidence and suggestedAdapterType with requiresConfirmation: true. " +
+          "This tool checks those facts locally first and calls no model. With a PCC API key it asks the gateway check, which calls no model and registers nothing; manual entry stays available on every failure. " +
+          "A successful gateway check returns make, model, firmware, confidence and suggestedAdapterType with requiresConfirmation: true and serverChecked: true. " +
           "Show the findings and uncertainty to the person and get explicit confirmation before applying configuration or registering the device. " +
           "Only adapter kinds accepted by registration are offered; unknown kinds and the mock test adapter are refused. If firmware is unreadable, check the device's status screen or use a read-only probe; leave it null or omit it when unknown, and never invent it. " +
           "People without an agent can use manual entry on PCC's pages.",
