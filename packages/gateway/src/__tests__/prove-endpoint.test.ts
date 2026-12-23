@@ -139,7 +139,7 @@ describe("Prove Endpoint", () => {
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(body.autoApproved).toBe(true);
+      expect(body.autoApproved).toBe(false);
     });
 
     it("rejects a bundleHash that does not start with 'sha256:'", async () => {
@@ -438,7 +438,10 @@ describe("Prove Endpoint", () => {
 
     it("includes assuranceTier in audit metadata", async () => {
       const { auditService } = await import("../services/audit-service.js");
+      const { pipelineTelemetry } = await import("../telemetry.js");
+      const { trackServerEvent } = await import("../services/posthog-service.js");
       const regId = await registerMachine(app);
+      vi.clearAllMocks();
 
       await app.inject({
         method: "POST",
@@ -454,13 +457,23 @@ describe("Prove Endpoint", () => {
         },
       });
 
-      expect(auditService.log).toHaveBeenCalledWith(
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+      expect.soft(auditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
           metadata: expect.objectContaining({
-            assuranceTier: expect.any(Number),
-            autoApproved: true,
+            assuranceTier: 1,
+            autoApproved: false,
           }),
         }),
+      );
+      expect(pipelineTelemetry.emit).toHaveBeenCalledTimes(1);
+      expect.soft(pipelineTelemetry.emit).toHaveBeenCalledWith(
+        regId, "operator_verify", "completed",
+        { metadata: { proofCount: 1, assuranceTier: 1, autoApproved: false } },
+      );
+      expect(trackServerEvent).toHaveBeenCalledTimes(1);
+      expect.soft(trackServerEvent).toHaveBeenCalledWith(
+        "operator_proved", { proofCount: 1, assuranceTier: 1, autoApproved: false },
       );
     });
   });
@@ -497,17 +510,9 @@ describe("Prove Endpoint", () => {
     it("returns 400 for an already 'active' registration", async () => {
       const regId = await registerMachine(app);
 
-      // Prove it first to make it active
-      await app.inject({
-        method: "POST",
-        url: `/api/onboard/registrations/${regId}/prove`,
-        headers: { "x-admin-key": ADMIN_SECRET },
-        payload: {
-          evidence: { deviceHealth: VALID_DEVICE_HEALTH },
-        },
-      });
+      getRepos().registrations.updateStatus(regId, "active");
 
-      // Try to prove again
+      // Try to prove an active registration
       const res = await app.inject({
         method: "POST",
         url: `/api/onboard/registrations/${regId}/prove`,
@@ -574,7 +579,7 @@ describe("Prove Endpoint", () => {
       expect(body.error).toBe("insufficient_evidence");
     });
 
-    it("activates the registration on successful prove", async () => {
+    it("records evidence without activating", async () => {
       const regId = await registerMachine(app);
 
       const res = await app.inject({
@@ -590,9 +595,64 @@ describe("Prove Endpoint", () => {
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(body.registration.status).toBe("active");
-      expect(body.activated).toBe(true);
-      expect(body.autoApproved).toBe(true);
+      expect.soft(body.registration.status).toBe("submitted");
+      expect.soft(body.activated).toBe(false);
+      expect.soft(body.autoApproved).toBe(false);
+      expect.soft(body.verified).toBe(false);
+      expect.soft(body.evidenceRecorded).toBe(true);
+      expect.soft(body.message).toBe("Evidence recorded. It does not activate or verify the registration: an admin approves and activates it, and readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.");
+
+      const stored = getRepos().registrations.findById(regId)!;
+      expect.soft(stored.status).toBe("submitted");
+      expect.soft(stored.approvedAt).toBeNull();
+      expect.soft(body.registration).toEqual(stored);
+      expect(stored.description).toMatch(/^PROVED: /);
+      const metadata = JSON.parse(stored.description!.slice("PROVED: ".length));
+      expect.soft(metadata).toEqual({
+        provedAt: expect.any(String),
+        autoApproved: false,
+        proofs: body.proofs,
+        evidenceBundleHash: null,
+        evidenceIpfsCid: null,
+        assuranceTier: 0,
+      });
+    });
+
+    it("keeps an approved registration and its approvedAt unchanged", async () => {
+      const regId = await registerMachine(app);
+      const approvedAt = "2025-01-01T00:00:00.000Z";
+      getRepos().registrations.updateStatus(regId, "approved", { approvedAt });
+
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/onboard/registrations/${regId}/prove`,
+        headers: { "x-admin-key": ADMIN_SECRET },
+        payload: { evidence: { deviceHealth: VALID_DEVICE_HEALTH } },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect.soft(res.json().registration.status).toBe("approved");
+      expect.soft(res.json().registration.approvedAt).toBe(approvedAt);
+      const stored = getRepos().registrations.findById(regId)!;
+      expect.soft(stored.status).toBe("approved");
+      expect.soft(stored.approvedAt).toBe(approvedAt);
+    });
+
+    it("records evidence twice while keeping a submitted registration submitted", async () => {
+      const regId = await registerMachine(app);
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await app.inject({
+          method: "POST",
+          url: `/api/onboard/registrations/${regId}/prove`,
+          headers: { "x-admin-key": ADMIN_SECRET },
+          payload: { evidence: { deviceHealth: VALID_DEVICE_HEALTH } },
+        });
+
+        expect.soft(res.statusCode).toBe(200);
+        expect.soft(res.json().registration?.status).toBe("submitted");
+        expect.soft(getRepos().registrations.findById(regId)!.status).toBe("submitted");
+      }
     });
   });
 });

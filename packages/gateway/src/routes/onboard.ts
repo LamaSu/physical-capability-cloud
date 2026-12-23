@@ -388,10 +388,9 @@ export async function onboardRoutes(app: FastifyInstance) {
     return { registration: { ...reg, status: "active" }, activated: true };
   });
 
-  // ── Prove capability and auto-approve ──
+  // ── Record capability evidence for review ──
   // Operator submits evidence of a test job (photo, sensor data, device health).
-  // If evidence meets minimum requirements, registration is auto-approved + activated.
-  // Fast-track: no manual review needed if the machine can prove it works.
+  // Recording caller-supplied evidence does not approve, activate or verify the registration.
   app.post<{ Params: { id: string } }>("/api/onboard/registrations/:id/prove", async (req, reply) => {
     return Sentry.startSpan(
       { name: "onboard.prove", op: "onboard", attributes: { "registration.id": req.params.id } },
@@ -569,32 +568,34 @@ export async function onboardRoutes(app: FastifyInstance) {
           tierWarning = "Self-attested only — no independent verification";
         }
 
-        // Evidence passes — auto-approve and activate (PERSISTENT — survives deploys)
+        // Persist evidence for review while preserving the registration's status.
         const now = new Date().toISOString();
-        const proveMetadata = JSON.stringify({ provedAt: now, autoApproved: true, proofs, evidenceBundleHash: evidence.bundleHash ?? null, evidenceIpfsCid: evidence.ipfsCid ?? null, assuranceTier });
-        repos.registrations.updateStatus(req.params.id, "active", { approvedAt: now, description: `PROVED: ${proveMetadata}` });
+        const proveMetadata = JSON.stringify({ provedAt: now, autoApproved: false, proofs, evidenceBundleHash: evidence.bundleHash ?? null, evidenceIpfsCid: evidence.ipfsCid ?? null, assuranceTier });
+        const stored = repos.registrations.updateStatus(req.params.id, reg.status, { description: `PROVED: ${proveMetadata}` })!;
 
-        pipelineTelemetry.emit(reg.id, "operator_verify", "completed", { metadata: { proofCount: proofs.length, autoApproved: true, assuranceTier } });
-        trackServerEvent("operator_proved", { proofCount: proofs.length, assuranceTier });
+        pipelineTelemetry.emit(reg.id, "operator_verify", "completed", { metadata: { proofCount: proofs.length, autoApproved: false, assuranceTier } });
+        trackServerEvent("operator_proved", { proofCount: proofs.length, assuranceTier, autoApproved: false });
         auditService.log({
           eventType: "operator.proved",
           actor: (req as any).operatorId ?? (req as any).apiKeyId ?? reg.operator?.walletAddress,
           resourceType: "registration",
           resourceId: reg.id,
           action: "prove",
-          metadata: { proofCount: proofs.length, assuranceTier, autoApproved: true, proofs },
+          metadata: { proofCount: proofs.length, assuranceTier, autoApproved: false, proofs },
           ip: req.ip,
           userAgent: req.headers["user-agent"],
         });
         return {
-          registration: registrationReplyFor(req, { ...reg, status: "active", approvedAt: now }),
-          autoApproved: true,
-          activated: true,
+          registration: registrationReplyFor(req, stored),
+          evidenceRecorded: true,
+          autoApproved: false,
+          activated: false,
+          verified: false,
           proofs,
           assuranceTier,
           warning: tierWarning,
           warnings: warnings.length > 0 ? warnings : undefined,
-          message: "Evidence accepted — registration auto-approved and activated.",
+          message: "Evidence recorded. It does not activate or verify the registration: an admin approves and activates it, and readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.",
         };
       },
     );

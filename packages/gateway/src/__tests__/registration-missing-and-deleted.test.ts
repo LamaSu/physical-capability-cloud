@@ -80,9 +80,10 @@ function writeRequest(write: Write, id: string, headers: Headers, payload: Recor
   });
 }
 async function pass(write: "DELETE" | "prove", row: Row, headers: Headers) {
+  const before = stored(row.id);
   const res = await writeRequest(write, row.id, headers);
   expect(res.statusCode, `${write}: ${res.body}`).toBe(200);
-  expect(stored(row.id).status).toBe(write === "DELETE" ? "deleted" : "active");
+  expect(stored(row.id).status).toBe(write === "DELETE" ? "deleted" : before.status);
   return res;
 }
 async function deleted(row = seed()): Promise<Row> {
