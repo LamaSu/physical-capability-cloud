@@ -47,7 +47,7 @@ const validFinding = {
   mappedAdapterType: "octoprint",
   confidence: 0.92,
 };
-const allFields = ["confidence", "firmware", "mappedAdapterType", "model", "vendor"];
+const allFields = ["confidence", "mappedAdapterType", "model", "vendor"];
 
 function invalidResult(fields: string[]) {
   return {
@@ -115,6 +115,65 @@ describe("POST /api/setup/check-identification", () => {
       requiresConfirmation: true,
       registered: false,
     });
+  });
+
+  it("F1 accepts a finding without firmware", async () => {
+    const { firmware: _firmware, ...finding } = validFinding;
+    const res = await post(finding);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toStrictEqual({
+      valid: true,
+      finding: {
+        make: "Prusa",
+        model: "MK4",
+        firmware: null,
+        adapterType: "octoprint",
+        confidence: 0.92,
+      },
+      requiresConfirmation: true,
+      registered: false,
+    });
+  });
+
+  it("F2 accepts null firmware", async () => {
+    const res = await post({ ...validFinding, firmware: null });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toStrictEqual({
+      valid: true,
+      finding: {
+        make: "Prusa",
+        model: "MK4",
+        firmware: null,
+        adapterType: "octoprint",
+        confidence: 0.92,
+      },
+      requiresConfirmation: true,
+      registered: false,
+    });
+  });
+
+  it("F3 trims firmware", async () => {
+    const res = await post({ ...validFinding, firmware: " 6.1.0 " });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().finding.firmware).toBe("6.1.0");
+  });
+
+  it("F4 rejects empty firmware", async () => {
+    const res = await post({ ...validFinding, firmware: "" });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toStrictEqual(invalidResult(["firmware"]));
+  });
+
+  it("F5 reports only missing model when firmware is absent", async () => {
+    const { firmware: _firmware, model: _model, ...finding } = validFinding;
+    const res = await post(finding);
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toStrictEqual(invalidResult(["model"]));
   });
 
   it.each(["octoprint", "modbus", "opcua", "sila", "ipp", "generic-http"])(
