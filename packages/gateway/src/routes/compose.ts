@@ -42,12 +42,13 @@ import {
   type StepOutcomeStatus,
 } from "@pcc/spec";
 import { schema, eq } from "@pcc/store";
-import { getStore, initStore } from "../db.js";
+import { getRepos, getStore, initStore } from "../db.js";
 import { searchGraph } from "./graph-search.js";
 import { recordStepOutcome, finalizeReputation } from "./reputation.js";
 import { openSqliteStore, WorkflowEngine, Workflow } from "@pcc/workflow";
 import type { WorkflowContext } from "@pcc/workflow";
 import { getJobFacade, getCapabilityFacade, getKernelFacade } from "../facades/index.js";
+import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
 import type { SubmitJobInput, JobSubmitResult, CapabilityDTO } from "../facades/index.js";
 import type { Result } from "@pcc/spec";
 import { demoSurfacesEnabled } from "../config/demo-surfaces.js";
@@ -176,6 +177,8 @@ function saveExecution(r: ExecuteCompositionResponse): void {
  * capabilities from CapabilityFacade.listByType(). Implementations may resolve
  * synchronously (in-memory pool) or asynchronously (facade layer), so callers
  * MUST await the result.
+ * Outside demo mode, the in-memory pool returns only capabilities on the live
+ * public listing.
  */
 export interface CapabilityProvider {
   findByType(
@@ -190,7 +193,13 @@ export interface CapabilityProvider {
 const inMemoryProvider: CapabilityProvider = {
   findByType: (capabilityType, constraints) => {
     const all = listCandidates();
+    const listedIds = demoSurfacesEnabled()
+      ? null
+      : new Set(
+          filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
+        );
     return all.filter((c) => {
+      if (listedIds && !listedIds.has(c.capabilityId)) return false;
       if (c.capabilityType !== capabilityType) return false;
       if (!c.available) return false;
       if (c.assuranceTier < constraints.minAssuranceTier) return false;
