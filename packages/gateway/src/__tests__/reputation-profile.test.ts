@@ -203,6 +203,71 @@ describe("read-only reputation profile", () => {
     });
   });
 
+  it("withholds shared placeholder scores from unowned kernels without writing across repeated reads", async () => {
+    const zeroAddress = `0x${"0".repeat(40)}`;
+    const record = reputation(zeroAddress, { kind: "operator-kernel" });
+    const subjects = [kernel({ operatorAddress: "" }), kernel({ operatorAddress: zeroAddress })];
+    // Closing the in-memory store would discard these fixtures, so repeat the reads.
+    const before = rowCounts();
+    for (const subject of subjects) {
+      const url = `/api/reputation/${subject.id}/profile`;
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode).toBe(200);
+      const profile = response.json();
+      expect(profile.subject).toEqual({ id: subject.id, kind: "kernel" });
+      expect(profile.compositionScore).toEqual(unavailable("no_operator"));
+      expect(response.body).not.toContain(`"score":${record.score}`);
+      expect(profile.assuranceTier).toMatchObject({ state: "declared", tier: 3, basis: "kernel_record" });
+      expect(profile.evidenceTiers).toEqual(unavailable("insufficient_sample"));
+      expect(profile.evidenceCompleteness).toEqual(unavailable("insufficient_sample"));
+      expect(profile.uptime).toMatchObject({
+        reason: "no_heartbeat_history", current: { state: "measured", status: "online", isStale: false },
+      });
+      expect(rowCounts()).toEqual(before);
+      const repeated = await app.inject({ method: "GET", url });
+      expect(repeated.statusCode).toBe(200);
+      expect(repeated.json()).toEqual(profile);
+      expect(rowCounts()).toEqual(before);
+    }
+    // Only the seeded zero-address record exists; no empty placeholder was created.
+    expect(getStore().db.select().from(schema.agentReputations).all()).toEqual([record]);
+  });
+
+  it.each([`0X${"0".repeat(40)}`, " "])("withholds composition records keyed by unowned operator %j", async (operatorAddress) => {
+    const record = reputation(operatorAddress, { kind: "operator-kernel" });
+    const subject = kernel({ operatorAddress });
+    const before = rowCounts();
+    const response = await app.inject({ method: "GET", url: `/api/reputation/${subject.id}/profile` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().compositionScore).toEqual(unavailable("no_operator"));
+    expect(response.body).not.toContain(`"score":${record.score}`);
+    expect(rowCounts()).toEqual(before);
+  });
+
+  it.each(["positiveContributions", "negativeContributions"] as const)(
+    "keeps a zero stored score measured when deltas and %s establish history", async (counter) => {
+      const subject = kernel();
+      reputation(subject.operatorAddress, {
+        kind: "operator-kernel", score: 0, positiveContributions: 0,
+        negativeContributions: 0, disputesUpheld: 0, disputesRejected: 0, [counter]: 1,
+      });
+      const response = await app.inject({ method: "GET", url: `/api/reputation/${subject.id}/profile` });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().compositionScore).toMatchObject({
+        state: "measured", agentId: subject.operatorAddress, score: 0, [counter]: 1,
+      });
+    },
+  );
+
+  it("uses a real operator's stored key without trimming or lowercasing it", () => {
+    const operatorAddress = ` 0x${randomBytes(20).toString("hex").toUpperCase()} `;
+    const subject = kernel({ operatorAddress });
+    const record = reputation(operatorAddress, { kind: "operator-kernel" });
+    expect(readReputationProfile(subject.id, NOW)!.compositionScore).toMatchObject({
+      state: "measured", agentId: operatorAddress, score: record.score,
+    });
+  });
+
   it.each([0, 4, 5])("uses the five-sample threshold for %i stored bundles and completed jobs", (count) => {
     const { subject } = samples(count);
     const profile = readReputationProfile(subject.id, NOW)!;
