@@ -1,9 +1,10 @@
 /**
  * The ONE gate for reads of a job's records (readmodels F3; gateway #2831 asked for one
  * shared helper, not copies). Every route that returns a job, its status, evidence, drift
- * alerts or money runs it first:
+ * alerts or money runs it first (N82 includes parameters and results):
  *
  *   GET /api/jobs/:jobId              GET /api/jobs/:jobId/execution
+ *   GET /api/jobs/:jobId/parameters   GET /api/jobs/:jobId/results
  *   GET /api/jobs/:jobId/status       GET /api/jobs/:jobId/settlement
  *   GET /api/jobs/:jobId/evidence     GET /api/jobs/:jobId/drift-alerts
  *   GET /api/settlement/:jobId        GET /api/evidence/:jobId (the job-id form)
@@ -11,6 +12,9 @@
  *   GET /api/telemetry/logs?jobId=    GET /api/sensors/readings/:channel?jobId=
  *   GET /sse/stream/job/:jobId        GET /api/jobs/:jobId/funding
  *   GET /api/compliance/evidence/:bundleId and its /tier-compliance, on the bundle's job
+ *
+ * /parameters admits only the recorded buyer and admins (gateJobBuyerRead).
+ * /a2a pcc-verify uses gateJobReadAs with the caller resolved by that route.
  *
  * (GET /api/print-and-mail/:jobId names a courier job, not a PCC job: it runs the same
  * identity precheck, then only an admin reads; see that route.)
@@ -56,6 +60,7 @@ import {
   jobsReadableBy,
   operatedKernelsOf,
   precheckJobRead,
+  type JobReadCaller,
   type JobReader,
   type JobRow,
 } from "./job-execution.js";
@@ -64,8 +69,31 @@ export type JobReadGate =
   | { ok: true; job: JobRow; as: "admin" | "kernel_operator" | "buyer" }
   | { ok: false; kind: "unavailable" | "unauthenticated" | "identity_unverified" | "not_found" };
 
+export type JobBuyerReadGate =
+  | { ok: true; job: JobRow; as: "admin" | "buyer" }
+  | Extract<JobReadGate, { ok: false }>;
+
 export function gateJobRead(req: FastifyRequest, jobId: string): JobReadGate {
-  const pre = precheckJobRead(jobReadCallerOf(req as unknown as { headers: Record<string, unknown> }));
+  return gateJobReadAs(req, jobId, jobReadCallerOf(req));
+}
+
+export function gateJobReadAs(req: FastifyRequest, jobId: string, caller: JobReadCaller): JobReadGate {
+  return gateJobReadCore(req, jobId, caller, decideJobRead);
+}
+
+export function gateJobBuyerRead(req: FastifyRequest, jobId: string): JobBuyerReadGate {
+  return gateJobReadCore<"buyer">(req, jobId, jobReadCallerOf(req), (job, reader) =>
+    reader.buyerJobs.has(job.id) ? { allow: true, as: "buyer" } : { allow: false },
+  );
+}
+
+function gateJobReadCore<As extends "buyer" | "kernel_operator">(
+  req: FastifyRequest,
+  jobId: string,
+  caller: JobReadCaller,
+  decide: (job: JobRow, reader: JobReader) => { allow: true; as: As } | { allow: false },
+): { ok: true; job: JobRow; as: "admin" | As } | Extract<JobReadGate, { ok: false }> {
+  const pre = precheckJobRead(caller);
   if (!pre.proceed) return { ok: false, kind: pre.reason };
 
   let store: ReturnType<typeof getStore>;
@@ -85,7 +113,7 @@ export function gateJobRead(req: FastifyRequest, jobId: string): JobReadGate {
     // The caller's reader is built for every request, whether or not the job exists or is in
     // the caller's tenant, from reads keyed by the wallet alone (review r2 of #403, MEDIUM).
     const reader = jobReaderOf(pre.wallet, store.repos, store.db);
-    const decision = job ? decideJobRead(job, reader) : undefined;
+    const decision = job ? decide(job, reader) : undefined;
     if (job && decision?.allow) return { ok: true, job, as: decision.as };
     return { ok: false, kind: "not_found" };
   } catch (error) {
