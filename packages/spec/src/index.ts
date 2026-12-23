@@ -24,6 +24,7 @@ export * from "./onboarding/index.js";
 export * from "./payouts.js";
 // Device intake (R2) — field registry, records, milestone validation, JSON Schema
 export * from "./onboarding/intake/index.js";
+export * from "./onboarding/intake/contract-draft.js";
 // Research prompt library (R5) — ready-to-fire research prompts + coaching
 export * from "./onboarding/research/index.js";
 
