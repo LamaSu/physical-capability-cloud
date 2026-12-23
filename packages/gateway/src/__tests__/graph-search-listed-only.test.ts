@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { GraphSearchRequest, GraphSearchResponse, RegisterGraphNodeInput } from "@pcc/spec";
-import { closeStore, getRepos, initStore } from "../db.js";
+import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import {
   _clearGraphSearchForTests,
   _seedGraphSearchForTests,
@@ -42,7 +42,7 @@ function seedStatsGraph(): void {
   });
 }
 
-describe("graph search uses the public capability listing outside demo mode", () => {
+describe("graph search is retired outside demo mode", () => {
   let app: FastifyInstance | undefined;
 
   async function buildApp(): Promise<FastifyInstance> {
@@ -99,18 +99,62 @@ describe("graph search uses the public capability listing outside demo mode", ()
     await app?.close();
     app = undefined;
     closeStore();
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
-  it("keeps a graph node with a live listed capability in production", () => {
+  it("returns an empty proposal for a live listed capability in production without reading the graph", async () => {
     seedNodes(["cap-live"]);
 
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("PCC_DEMOS_ENABLED", "false");
-    const result = searchGraph(request);
+    const server = await buildApp();
+    const select = vi.spyOn(getStore().db, "select");
+    const created = await server.inject({
+      method: "POST",
+      url: "/api/capabilities/graph-search",
+      payload: request,
+    });
+    expect(created.statusCode).toBe(201);
+    const result = created.json<GraphSearchResponse>();
 
-    expect(result.options).toHaveLength(1);
-    expect(result.options[0].steps[0].capabilityId).toBe("cap-live");
+    expect(result.options).toEqual([]);
+    expect(result.searchStats).toEqual({
+      nodesExplored: 0,
+      edgesExplored: 0,
+      durationMs: expect.any(Number),
+      cappedAtMaxDepth: false,
+      cappedAtBudget: false,
+    });
+    const direct = searchGraph(request);
+    expect(direct.options).toEqual([]);
+    expect(direct.searchStats).toEqual({ ...result.searchStats, durationMs: expect.any(Number) });
+    expect(select).not.toHaveBeenCalled();
+    select.mockRestore();
+
+    for (const proposal of [result, direct]) {
+      const retrieved = await server.inject({
+        method: "GET",
+        url: `/api/capabilities/graph-search/${proposal.searchId}`,
+      });
+      expect(retrieved.statusCode).toBe(200);
+      expect(retrieved.json()).toEqual(proposal);
+    }
+  });
+
+  it("still rejects an invalid production search request with 400", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
+    const server = await buildApp();
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/api/capabilities/graph-search",
+      payload: {},
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toBe("invalid_body");
   });
 
   it("excludes a graph node with an expired capability in production", () => {
@@ -126,7 +170,7 @@ describe("graph search uses the public capability listing outside demo mode", ()
     ).toEqual([]);
   });
 
-  it("excludes unlisted nodes and keeps only the live id in a mixed production graph", () => {
+  it("excludes every node in unlisted and mixed production graphs", () => {
     seedNodes(["cap-dev-only"]);
 
     vi.stubEnv("NODE_ENV", "production");
@@ -144,9 +188,7 @@ describe("graph search uses the public capability listing outside demo mode", ()
     vi.stubEnv("PCC_DEMOS_ENABLED", "false");
     const mixed = searchGraph(request);
 
-    expect(
-      mixed.options.flatMap((option) => option.steps.map((step) => step.capabilityId)),
-    ).toEqual(["cap-live"]);
+    expect(mixed.options).toEqual([]);
   });
 
   it("preserves all three single-step options in dev mode", () => {
@@ -161,9 +203,8 @@ describe("graph search uses the public capability listing outside demo mode", ()
     ).toEqual([...capabilityIds].sort());
   });
 
-  it("rechecks the listing on retrieval after the only capability expires in production", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
+  it("hides stored demo options in production and preserves them when demo mode returns", async () => {
+    vi.stubEnv("NODE_ENV", "test");
     seedNodes(["cap-live"]);
     const server = await buildApp();
 
@@ -176,23 +217,22 @@ describe("graph search uses the public capability listing outside demo mode", ()
     const proposal = created.json<GraphSearchResponse>();
     expect(proposal.options).toHaveLength(1);
 
-    getRepos().capabilities.update("cap-live", { validUntil: "2000-01-01T00:00:00.000Z" });
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
 
     const url = `/api/capabilities/graph-search/${proposal.searchId}`;
     const retrieved = await server.inject({ method: "GET", url });
     expect(retrieved.statusCode).toBe(200);
     expect(retrieved.json()).toEqual({ ...proposal, options: [] });
 
-    // Filtering the response leaves the stored proposal intact.
-    vi.stubEnv("PCC_DEMOS_ENABLED", "true");
+    vi.stubEnv("NODE_ENV", "test");
     const stored = await server.inject({ method: "GET", url });
     expect(stored.statusCode).toBe(200);
     expect(stored.json()).toEqual(proposal);
   });
 
-  it("keeps the still-listed option when another capability expires in production", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
+  it("hides all stored options when only one capability expires in production", async () => {
+    vi.stubEnv("NODE_ENV", "test");
     const repos = getRepos();
     repos.capabilities.insert({
       ...repos.capabilities.findById("cap-live")!,
@@ -212,6 +252,8 @@ describe("graph search uses the public capability listing outside demo mode", ()
     expect(proposal.options).toHaveLength(2);
 
     repos.capabilities.update("cap-live-2", { validUntil: "2000-01-01T00:00:00.000Z" });
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
 
     const retrieved = await server.inject({
       method: "GET",
@@ -219,12 +261,24 @@ describe("graph search uses the public capability listing outside demo mode", ()
     });
     expect(retrieved.statusCode).toBe(200);
     const result = retrieved.json<GraphSearchResponse>();
-    expect(result.options).toHaveLength(1);
-    expect(result.options[0].steps.map((step) => step.capabilityId)).toEqual(["cap-live"]);
-    expect(result).toEqual({
-      ...proposal,
-      options: [proposal.options.find((option) => option.steps[0].capabilityId === "cap-live")],
-    });
+    expect(result).toEqual({ ...proposal, options: [] });
+  });
+
+  it("preserves missing and expired proposal status codes in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_DEMOS_ENABLED", "false");
+    const server = await buildApp();
+    const proposal = searchGraph(request);
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(proposal.expiresAt));
+
+    const url = `/api/capabilities/graph-search/${proposal.searchId}`;
+    const expired = await server.inject({ method: "GET", url });
+    expect(expired.statusCode).toBe(410);
+    expect(expired.json().error).toBe("search_expired");
+
+    const missing = await server.inject({ method: "GET", url });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error).toBe("search_not_found");
   });
 
   it("returns the stored option after its capability expires in demo mode", async () => {
@@ -251,26 +305,35 @@ describe("graph search uses the public capability listing outside demo mode", ()
     expect(retrieved.json()).toEqual(proposal);
   });
 
-  it("counts only listed graph nodes, edges and types in production stats", async () => {
+  it("returns empty production stats without reading listed or unlisted graph data", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("PCC_DEMOS_ENABLED", "false");
     seedStatsGraph();
     const server = await buildApp();
+    const select = vi.spyOn(getStore().db, "select");
 
     const response = await server.inject({ method: "GET", url: "/api/capabilities/graph-stats" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      nodeCount: 1,
+      nodeCount: 0,
       edgeCount: 0,
-      capabilityTypes: ["widget"],
-      capabilityTypeCount: 1,
-      lastRebuiltAt: expect.any(String),
+      capabilityTypes: [],
+      capabilityTypeCount: 0,
+      lastRebuiltAt: null,
     });
+    expect(select).not.toHaveBeenCalled();
+    select.mockRestore();
 
     vi.stubEnv("PCC_DEMOS_ENABLED", "true");
     const unfiltered = await server.inject({ method: "GET", url: "/api/capabilities/graph-stats" });
     expect(unfiltered.statusCode).toBe(200);
-    expect(response.json().lastRebuiltAt).toBe(unfiltered.json().lastRebuiltAt);
+    expect(unfiltered.json()).toEqual({
+      nodeCount: 3,
+      edgeCount: 2,
+      capabilityTypes: ["hidden-type", "widget"],
+      capabilityTypeCount: 2,
+      lastRebuiltAt: expect.any(String),
+    });
   });
 
   it("counts every graph node, edge and type in demo stats", async () => {

@@ -1,11 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ComposeRequest } from "@pcc/spec";
+import Fastify, { type FastifyInstance } from "fastify";
+import type { ComposeRequest, ComposeResponse } from "@pcc/spec";
 import { closeStore, getRepos, initStore } from "../db.js";
+import { getCapabilityFacade } from "../facades/index.js";
+import type { CapabilityDTO, PaginatedResult } from "../facades/types.js";
+import { capabilityRoutes } from "../routes/capabilities.js";
 import {
   _clearComposeForTests,
   _registerCandidateForTests,
+  composeRoutes,
   planComposition,
 } from "../routes/compose.js";
+import {
+  _clearGraphSearchForTests,
+  _seedGraphSearchForTests,
+} from "../routes/graph-search.js";
 
 const request: ComposeRequest = {
   outcomeType: "widget",
@@ -34,6 +43,16 @@ function enableProduction(): void {
 }
 
 describe("compose direct planner uses the public capability listing outside demo mode", () => {
+  let app: FastifyInstance | undefined;
+
+  async function buildApp(): Promise<FastifyInstance> {
+    app = Fastify({ logger: false });
+    await app.register(capabilityRoutes);
+    await app.register(composeRoutes);
+    await app.ready();
+    return app;
+  }
+
   beforeEach(() => {
     vi.stubEnv("PCC_DB_PATH", ":memory:");
     vi.stubEnv("DATABASE_URL", ":memory:");
@@ -58,6 +77,7 @@ describe("compose direct planner uses the public capability listing outside demo
       version: "1.0.0",
     });
     _clearComposeForTests();
+    _clearGraphSearchForTests();
 
     for (const row of [
       { id: "cap-live", validUntil: future },
@@ -78,7 +98,9 @@ describe("compose direct planner uses the public capability listing outside demo
     }
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await app?.close();
+    app = undefined;
     closeStore();
     vi.unstubAllEnvs();
   });
@@ -143,6 +165,72 @@ describe("compose direct planner uses the public capability listing outside demo
 
     expect(result.status).not.toBe("proposed");
     expect(result.steps.map((step) => step.capabilityId)).not.toContain("cap-live");
+  });
+
+  it("returns no_path_found for a graph-only live listed capability in production", async () => {
+    enableProduction();
+    _seedGraphSearchForTests({
+      nodes: [{
+        capabilityId: "cap-live",
+        capabilityType: "widget",
+        kernelId: "kernel-compose-listed",
+        estimatedPriceUSD: 10,
+        estimatedDurationMs: 100,
+        assuranceTier: 0,
+        inputTypes: [],
+        outputTypes: ["widget"],
+      }],
+    });
+    const server = await buildApp();
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/api/compose",
+      payload: { ...request, outcomeChain: ["widget"] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const result = response.json<ComposeResponse>();
+    expect(result.status).toBe("no_path_found");
+    expect(result.steps).toEqual([]);
+  });
+
+  it("proposes a facade-created capability from the public listing without graph data in production", async () => {
+    enableProduction();
+    vi.stubEnv("PCC_COMPOSE_USE_FACADE", "true");
+    const created = await getCapabilityFacade().create({
+      id: "cap-facade-listed",
+      kernelId: "kernel-compose-listed",
+      type: "facade-widget",
+      name: "facade widget",
+      assuranceTiers: [0],
+      pricing: { currency: "USDC", baseCost: "10", minimum: "10" },
+    });
+    expect(created.success).toBe(true);
+    if (!created.success) throw new Error(created.error.message);
+    expect(created.data.created).toBe(true);
+    const capability = created.data.capability;
+    const server = await buildApp();
+
+    const listed = await server.inject({
+      method: "GET",
+      url: "/api/capabilities?offset=0&limit=50",
+    });
+    expect(listed.statusCode).toBe(200);
+    const page = listed.json<PaginatedResult<CapabilityDTO>>();
+    expect(page.offset).toBe(0);
+    expect(page.items.map((item) => item.id)).toContain(capability.id);
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/api/compose",
+      payload: { ...request, outcomeType: capability.type },
+    });
+
+    expect(response.statusCode).toBe(201);
+    const result = response.json<ComposeResponse>();
+    expect(result.status).toBe("proposed");
+    expect(result.steps.map((step) => step.capabilityId)).toEqual([capability.id]);
   });
 
   it("preserves an unlisted pool candidate in production demo mode", async () => {
