@@ -363,7 +363,6 @@ async function identify() {
   identifyBtn.disabled = photoPreparing || identifyInFlight;
   identifyBtn.textContent = 'Identifying…';
 
-  let data;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), IDENTIFY_WAIT_MS);
   try {
@@ -380,16 +379,25 @@ async function identify() {
       const body = await res.json().catch(() => ({}));
       if (res.status === 409 && body && typeof body === 'object' && !Array.isArray(body) &&
           body.error === 'feature_paused' && typeof body.message === 'string' && body.message.length > 0) {
-        resultsEl.innerHTML = '';
-        showErr(body.message);
+        showIdentificationFailure(body.message);
         return;
       }
-      throw new Error(body.error || ('HTTP ' + res.status));
+      throw new Error((body && body.error) || ('HTTP ' + res.status));
     }
-    data = await res.json();
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      throw new Error('the reply could not be read.');
+    }
+    if (!isPlainObject(data) ||
+        ('candidates' in data && (!Array.isArray(data.candidates) || !data.candidates.every(isPlainObject)))) {
+      throw new Error('the reply could not be read.');
+    }
+    if (data.candidates) data.candidates.forEach((c, i) => { c._idx = i; });
+    renderResults(data);
   } catch (err) {
-    resultsEl.innerHTML = '';
-    showErr(controller.signal.aborted
+    showIdentificationFailure(controller.signal.aborted
       ? 'Identification failed: the page stopped waiting after 90 seconds. Try again.'
       : 'Identification failed: ' + (err.message || err));
     return;
@@ -399,9 +407,18 @@ async function identify() {
     identifyBtn.disabled = photoPreparing || identifyInFlight;
     identifyBtn.textContent = 'Identify →';
   }
+}
 
-  if (data.candidates) data.candidates.forEach((c, i) => { c._idx = i; });
-  renderResults(data);
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function showIdentificationFailure(message) {
+  resultsEl.innerHTML = '';
+  cmdBlock.style.display = 'none';
+  showErr(message + (/[.!?]$/.test(message) ? '' : '.') + ' You can choose the adapter below and continue by hand.');
 }
 
 function renderResults(data) {
