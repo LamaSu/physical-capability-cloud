@@ -527,7 +527,7 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
     const effectiveLimit = limit ?? 20;
     const effectiveOffset = offset ?? 0;
 
-    let agents = loadAllReputations();
+    let agents = loadAllReputations().filter((a) => ownerOf(a.agentId) !== null);
     if (kind) agents = agents.filter((a) => a.kind === kind);
     agents.sort((a, b) => b.score - a.score);
 
@@ -597,6 +597,21 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
     "/api/reputation/:agentId",
     async (req) => {
       const { agentId } = req.params;
+      if (ownerOf(agentId) === null) {
+        return {
+          reputation: {
+            agentId,
+            kind: DEFAULT_AGENT_KIND,
+            score: STARTING_SCORE,
+            positiveContributions: 0,
+            negativeContributions: 0,
+            disputesUpheld: 0,
+            disputesRejected: 0,
+            lastUpdatedAt: now(),
+          },
+          recentDeltas: [],
+        };
+      }
       // Lazy-init at 500 so a never-seen agent reads as a neutral participant
       // rather than a 404 — composers query reputation before assigning work.
       const reputation = getOrInitReputation(agentId);
