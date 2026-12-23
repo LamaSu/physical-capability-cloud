@@ -114,6 +114,14 @@ function loadEdges(): CapabilityGraphEdge[] {
   return rows.map((r) => r.data as CapabilityGraphEdge);
 }
 
+/** Match the current public listing, unless demo graph data is enabled. */
+function getListedCapabilityIds(): Set<string> | null {
+  if (demoSurfacesEnabled()) return null;
+  return new Set(
+    filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
+  );
+}
+
 /**
  * Upsert a node by capabilityId — re-registering replaces it. `created_at`
  * is bumped on every write so graph-stats' `lastRebuiltAt` (MAX(created_at))
@@ -504,11 +512,9 @@ function runGraphSearch(req: GraphSearchRequest): GraphSearchResponse {
 
   // Load the graph snapshot from SQLite for this traversal.
   let all = loadNodes();
-  if (!demoSurfacesEnabled()) {
+  const listedIds = getListedCapabilityIds();
+  if (listedIds !== null) {
     // Match the public listing before selecting endpoints or intermediate nodes.
-    const listedIds = new Set(
-      filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
-    );
     all = all.filter((n) => listedIds.has(n.capabilityId));
   }
   const edgeList = loadEdges();
@@ -637,8 +643,15 @@ function upsertEdge(input: RegisterGraphEdgeInput): CapabilityGraphEdge {
 }
 
 function buildStats(): GraphStatsResponse {
-  const nodes = loadNodes();
-  const edges = loadEdges();
+  let nodes = loadNodes();
+  let edges = loadEdges();
+  const listedIds = getListedCapabilityIds();
+  if (listedIds !== null) {
+    nodes = nodes.filter((n) => listedIds.has(n.capabilityId));
+    edges = edges.filter(
+      (e) => listedIds.has(e.fromCapabilityId) && listedIds.has(e.toCapabilityId),
+    );
+  }
   const typeSet = new Set<string>();
   for (const n of nodes) typeSet.add(n.capabilityType);
   const capabilityTypes = [...typeSet].sort();
@@ -689,6 +702,15 @@ export async function graphSearchRoutes(app: FastifyInstance): Promise<void> {
           message: `Search ${searchId} has expired`,
           searchId,
         });
+      }
+      const listedIds = getListedCapabilityIds();
+      if (listedIds !== null) {
+        return {
+          ...s,
+          options: s.options.filter((option) =>
+            option.steps.every((step) => listedIds.has(step.capabilityId)),
+          ),
+        };
       }
       return s;
     },
