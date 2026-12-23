@@ -20,7 +20,7 @@
  */
 
 import { getRepos } from "../db.js";
-import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 
 /** A capability listing a buyer request can be routed to (and funded against). */
 export interface RoutedListing {
@@ -63,6 +63,7 @@ interface CapabilityRowLike {
   pricing: { currency?: string; baseCost?: string | number } | null;
   queueDepth?: number;
   validUntil?: string | null;
+  tenantId?: string | null;
 }
 
 /** Project a capability row onto a routed listing, pricing from its own model. */
@@ -98,7 +99,7 @@ export function matchListings(capabilityType: string, opts: MatchOptions = {}): 
     const repos = getRepos();
     if (opts.capabilityId) {
       const row = repos.capabilities.findById(opts.capabilityId) as CapabilityRowLike | undefined;
-      if (!row) {
+      if (!row || row.tenantId != null) {
         return { matches: [], reason: `No capability ${opts.capabilityId} found` };
       }
       // A pinned capabilityId must actually be of the requested type, otherwise
@@ -109,12 +110,12 @@ export function matchListings(capabilityType: string, opts: MatchOptions = {}): 
           reason: `Capability ${opts.capabilityId} is type "${row.type}", not "${type}"`,
         };
       }
-      rows = filterCapabilitiesByTtl([row]);
+      rows = filterListedCapabilities([row]);
       if (rows.length === 0) {
         return { matches: [], reason: `Capability ${opts.capabilityId} listing has expired` };
       }
     } else {
-      rows = filterCapabilitiesByTtl(repos.capabilities.findByType(type) as CapabilityRowLike[]);
+      rows = filterListedCapabilities(repos.capabilities.findByType(type) as CapabilityRowLike[]);
     }
   } catch {
     // Repos not initialised (isolated test contexts) — surface a clean reason

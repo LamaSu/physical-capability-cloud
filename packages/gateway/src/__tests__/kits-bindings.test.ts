@@ -555,6 +555,14 @@ describe("presence and public summaries", () => {
 });
 
 describe("kit hosts", () => {
+  it("kit host listing omits a tenant-scoped capability", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    expect((await bind(app, f.kitDigest)).statusCode).toBe(201);
+    getRepos().capabilities.update("cap-a", { tenantId: "tenant-a" });
+    const response = await hosts(app, f.kitDigest);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ kitDigest: f.kitDigest, asOf: now.toISOString(), total: 0, hosts: [] });
+  });
   it("omits a host whose capability listing has expired", async () => {
     const f = await fixture(); const app = await appFor(f.registry);
     await bind(app, f.kitDigest);

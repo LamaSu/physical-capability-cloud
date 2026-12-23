@@ -58,7 +58,7 @@ import type {
 import { schema, eq, sql } from "@pcc/store";
 import { getRepos, getStore, initStore } from "../db.js";
 import { demoSurfacesEnabled } from "../config/demo-surfaces.js";
-import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -118,7 +118,7 @@ function loadEdges(): CapabilityGraphEdge[] {
 function getListedCapabilityIds(): Set<string> | null {
   if (demoSurfacesEnabled()) return null;
   return new Set(
-    filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
+    filterListedCapabilities(getRepos().capabilities.findAll()).map((c) => c.id),
   );
 }
 

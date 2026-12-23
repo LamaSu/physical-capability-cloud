@@ -48,7 +48,7 @@ import { recordStepOutcome, finalizeReputation } from "./reputation.js";
 import { openSqliteStore, WorkflowEngine, Workflow } from "@pcc/workflow";
 import type { WorkflowContext } from "@pcc/workflow";
 import { getJobFacade, getCapabilityFacade, getKernelFacade } from "../facades/index.js";
-import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 import type { SubmitJobInput, JobSubmitResult, CapabilityDTO } from "../facades/index.js";
 import type { Result } from "@pcc/spec";
 import { demoSurfacesEnabled } from "../config/demo-surfaces.js";
@@ -196,7 +196,7 @@ const inMemoryProvider: CapabilityProvider = {
     const listedIds = demoSurfacesEnabled()
       ? null
       : new Set(
-          filterCapabilitiesByTtl(getRepos().capabilities.findAll()).map((c) => c.id),
+          filterListedCapabilities(getRepos().capabilities.findAll()).map((c) => c.id),
         );
     return all.filter((c) => {
       if (listedIds && !listedIds.has(c.capabilityId)) return false;

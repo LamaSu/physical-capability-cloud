@@ -352,7 +352,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
       const typeFilter = req.query.type?.trim();
 
       if (!typeFilter) {
-        const result = await facade.list({}, { offset, limit });
+        const result = await facade.list({ tenantId: req.tenantId ?? null }, { offset, limit });
         return sendResult(reply, result);
       }
 
@@ -362,7 +362,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
       // marketplace cardinality is small enough to do this in-memory; if
       // it ever grows past O(thousands), push the filter into the repo as
       // `WHERE type = ? OR type LIKE ? || '.%'`.
-      const allResult = await facade.list({}, { offset: 0, limit: 100000 });
+      const allResult = await facade.list({ tenantId: req.tenantId ?? null }, { offset: 0, limit: 100000 });
       if (!allResult.success) return sendResult(reply, allResult);
       const all = allResult.data.items;
       const filtered = all.filter(
@@ -391,7 +391,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
   app.get<{ Params: { kernelId: string } }>(
     "/api/capabilities/by-kernel/:kernelId",
     async (req, reply) => {
-      const result = await facade.listByKernel(req.params.kernelId);
+      const result = await facade.listByKernel(req.params.kernelId, { tenantId: req.tenantId ?? null });
       if (result.success) return { capabilities: result.data };
       return sendResult(reply, result);
     },
@@ -404,7 +404,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
   app.get<{ Params: { type: string } }>(
     "/api/capabilities/by-type/:type",
     async (req, reply) => {
-      const result = await facade.listByType(req.params.type);
+      const result = await facade.listByType(req.params.type, { tenantId: req.tenantId ?? null });
       if (result.success) return { capabilities: result.data };
       return sendResult(reply, result);
     },
@@ -421,7 +421,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const q = req.query.q ?? "";
       if (!q) return { capabilities: [] };
-      const result = await facade.search({ query: q });
+      const result = await facade.search({ query: q }, { tenantId: req.tenantId ?? null });
       return sendResult(reply, result);
     },
   );
