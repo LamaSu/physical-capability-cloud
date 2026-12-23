@@ -223,6 +223,171 @@ class OperatingLoopStopTests(unittest.TestCase):
         self.assert_stopped(jobs)
         self.assertEqual(len(jobs.claim_calls), 1)
 
+    def test_stop_during_reserve_refuses_and_closes_record(self):
+        stop = self.stop
+
+        class StopDuringReserveLock(FakeLock):
+            def reserve(self, key):
+                stop.set()
+                return super().reserve(key)
+
+        self.lock = StopDuringReserveLock()
+        jobs = FakeJobPort(params_by_job={"a": valid_params()}, claim_queue=[claimed("a")],
+                           stop_event=self.stop)
+
+        run_loop(self.profile, self.runtime, jobs, gate=self.gate, lock=self.lock,
+                 stop_event=self.stop, idle_sleep=0)
+
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "terminal")
+        self.assertEqual(self.lock.calls,
+                         ["acquire", "release", "acquire", "reserve", "start_sent", "terminal", "release"])
+        self.assertFalse(self.lock.held)
+        self.assertEqual(len(jobs.claim_calls), 1)
+
+    def test_stop_during_start_record_refuses(self):
+        stop = self.stop
+
+        class StopDuringStartRecordLock(FakeLock):
+            def mark_start_sent(self, key):
+                stop.set()
+                return super().mark_start_sent(key)
+
+        self.lock = StopDuringStartRecordLock()
+        jobs = FakeJobPort(params_by_job={"a": valid_params()}, claim_queue=[claimed("a")],
+                           stop_event=self.stop)
+
+        run_loop(self.profile, self.runtime, jobs, gate=self.gate, lock=self.lock,
+                 stop_event=self.stop, idle_sleep=0)
+
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "terminal")
+        self.assertEqual(self.lock.calls,
+                         ["acquire", "release", "acquire", "reserve", "start_sent", "terminal", "release"])
+        self.assertFalse(self.lock.held)
+        self.assertEqual(len(jobs.claim_calls), 1)
+
+    def test_stop_after_start_record_unrecordable_terminal_stays_start_sent(self):
+        stop = self.stop
+
+        class StopDuringStartRecordLock(FakeLock):
+            def mark_start_sent(self, key):
+                stop.set()
+                return super().mark_start_sent(key)
+
+        self.lock = StopDuringStartRecordLock(raise_on="terminal")
+        jobs = FakeJobPort(params_by_job={"a": valid_params()})
+
+        outcome = run_once(self.profile, self.runtime, jobs, claimed("a"), gate=self.gate,
+                           lock=self.lock, stop=self.stop)
+
+        self.assertFalse(outcome.ran)
+        self.assertEqual(outcome.reason, "stopped")
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "start_sent")
+        self.assertFalse(self.lock.held)
+
+        repeated = run_once(self.profile, self.runtime, jobs, claimed("a"), gate=self.gate,
+                            lock=self.lock, stop=threading.Event())
+
+        self.assertFalse(repeated.ran)
+        self.assertEqual(repeated.reason, "job_needs_reconciliation")
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "start_sent")
+        self.assertFalse(self.lock.held)
+
+    def test_late_stopped_job_is_not_resumed(self):
+        stop = self.stop
+
+        class StopDuringReserveLock(FakeLock):
+            def reserve(self, key):
+                if key == "job:a":
+                    stop.set()
+                return super().reserve(key)
+
+        self.lock = StopDuringReserveLock()
+        jobs = FakeJobPort(params_by_job={"a": valid_params()}, claim_queue=[claimed("a")],
+                           stop_event=self.stop)
+
+        run_loop(self.profile, self.runtime, jobs, gate=self.gate, lock=self.lock,
+                 stop_event=self.stop, idle_sleep=0)
+
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "terminal")
+        self.assertEqual(len(jobs.claim_calls), 1)
+        fresh_stop = threading.Event()
+        restarted = FakeJobPort(params_by_job={"a": valid_params(), "b": valid_params()},
+                                claim_queue=[claimed("a"), claimed("b")], stop_event=fresh_stop)
+
+        run_loop(self.profile, self.runtime, restarted, gate=self.gate, lock=self.lock,
+                 stop_event=fresh_stop, idle_sleep=0)
+
+        self.assertEqual([call["claim"].job_id for call in self.runtime.run_calls], ["b"])
+        self.assertEqual(restarted.complete_calls,
+                         [("a", False, "job_already_run"), ("b", True, None)])
+        self.assertEqual([job_id for job_id, _ in restarted.report_calls], ["b"])
+        self.assertEqual(self.lock.states, {"job:a": "terminal", "job:b": "terminal"})
+        self.assertFalse(self.lock.held)
+
+    def test_late_stop_does_not_touch_neighbor_record(self):
+        stop = self.stop
+
+        class StopDuringReserveLock(FakeLock):
+            def reserve(self, key):
+                stop.set()
+                return super().reserve(key)
+
+        self.lock = StopDuringReserveLock(states={"job:z": "start_sent", "job:y": "terminal"})
+        jobs = FakeJobPort(params_by_job={"a": valid_params()})
+
+        outcome = run_once(self.profile, self.runtime, jobs, claimed("a"), gate=self.gate,
+                           lock=self.lock, stop=self.stop)
+
+        self.assertFalse(outcome.ran)
+        self.assertEqual(outcome.reason, "stopped")
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states,
+                         {"job:z": "start_sent", "job:y": "terminal", "job:a": "terminal"})
+        self.assertFalse(self.lock.held)
+
+    def test_unreadable_late_stop_refuses(self):
+        class UnreadableLateStop:
+            def __init__(self):
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                if self.calls <= 2:
+                    return False
+                raise RuntimeError("stop unreadable")
+
+        stop = UnreadableLateStop()
+        jobs = FakeJobPort(params_by_job={"a": valid_params()})
+        # Account for the clear loop-top read before entering run_once.
+        self.assertFalse(stop.is_set())
+
+        outcome = run_once(self.profile, self.runtime, jobs, claimed("a"), gate=self.gate,
+                           lock=self.lock, stop=stop)
+
+        self.assertFalse(outcome.ran)
+        self.assertEqual(outcome.reason, "stopped")
+        self.assertEqual(self.runtime.run_calls, [])
+        self.assertEqual(jobs.complete_calls, [("a", False, "stopped")])
+        self.assertEqual(jobs.report_calls, [])
+        self.assertEqual(self.lock.states["job:a"], "terminal")
+        self.assertEqual(stop.calls, 3)
+        self.assertFalse(self.lock.held)
+
     def test_unreadable_stop_refuses(self):
         class UnreadableStop:
             def __init__(self):
