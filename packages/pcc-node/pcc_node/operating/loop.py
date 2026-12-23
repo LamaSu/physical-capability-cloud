@@ -17,7 +17,7 @@ The invariants, in order:
   4a. readiness             -- DeviceRuntime.is_idle()
   4b. emergency stop        -- Gate.allows_jobs(), re-read just before the device call
   4b'. the claim's lease    -- lease_alive(), re-read just before the device call
-  4b''. the loop's stop     -- stop.is_set(), re-read inside the hold before the run record
+  4b''. the loop's stop     -- stop.is_set(), re-read inside the hold before the run record and after the start record, just before the device call
   4c. the run record        -- DeviceLock.reserve(job), then mark_start_sent(job)
   5. run exactly one op     -- DeviceRuntime.run()   <- only step that touches hardware
   5b. the record's end      -- DeviceLock.mark_terminal(job), only for a known outcome
@@ -407,7 +407,7 @@ def run_once(profile: Any, runtime: DeviceRuntime, jobs: JobPort, job: Job, *, g
     Refuses (steps 0-4c) without ever calling runtime.run -- the device is
     untouched on any refusal. Evidence is never fabricated: a run with no
     evidence is passed=False, reason="no_evidence", even though ran=True.
-    Re-reads the loop's stop inside the hold, just before the run record.
+    Re-reads the loop's stop inside the hold before the run record and after the start record, just before the device call.
 
     Whatever escapes it -- an exception from the port, or a KeyboardInterrupt
     or other BaseException from anywhere inside -- first ends the claim's lease
@@ -507,6 +507,9 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
                 refusal = "job_needs_reconciliation"
             elif not _start_sent(lock, key):
                 refusal = "run_record_unavailable"
+            elif _stopped(stop):
+                _terminal(lock, key, "stopped")
+                refusal = "stopped"
             else:
                 # Step 5: run exactly one operation. Only now does the device move.
                 # The job goes to the runtime as the claim it is.
@@ -570,7 +573,7 @@ def run_loop(
     Backs off `idle_sleep` (via stop_event.wait, so a set stop_event
     interrupts the backoff immediately) when claim_next finds no job.
     Stops cleanly as soon as stop_event is set. Re-reads it inside the device
-    hold, just before the run record. Strictly synchronous -- each run_once
+    hold before the run record and after the start record, just before the device call. Strictly synchronous -- each run_once
     call fully completes before the next claim_next. It never
     CLAIMS while the emergency stop is engaged (or its state is unknown), while
     another loop holds the device, or while the device is not idle: after a
