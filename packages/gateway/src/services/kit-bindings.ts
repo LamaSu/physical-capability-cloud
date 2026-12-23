@@ -213,9 +213,14 @@ export class KitBindings {
   }
 
   private async liveBindings(filter: { kitDigest?: string; kernelIds?: string[] }) {
-    const bindings = deduplicateBindings(await this.registry.listBindings(filter));
+    const entries = await this.registry.listBindings(filter);
     const repos = getRepos();
-    const kernels = new Map(repos.kernels.findByIds([...new Set(bindings.map((binding) => binding.target.kernelId))]).map((kernel) => [kernel.id, kernel]));
+    const kernels = new Map(repos.kernels.findByIds([...new Set(entries.map(({ binding }) => binding.target.kernelId))]).map((kernel) => [kernel.id, kernel]));
+    // Filter ownership first so an older owner's binding cannot hide the current owner's binding.
+    const bindings = deduplicateBindings(entries.filter(({ binding }) => {
+      const owner = ownerOf(kernels.get(binding.target.kernelId)?.operatorAddress);
+      return owner !== null && binding.boundBy === principalHash(owner);
+    }));
     const capabilities = new Map(repos.capabilities.findByIds([...new Set(bindings.map((binding) => binding.target.capabilityId))]).map((capability) => [capability.id, capability]));
     return bindings.flatMap((binding) => {
       const kernel = kernels.get(binding.target.kernelId);

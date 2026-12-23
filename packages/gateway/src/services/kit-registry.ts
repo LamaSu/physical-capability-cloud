@@ -370,7 +370,7 @@ export class KitRegistry {
     const run = this.queue.then(async () => {
       const existing = (await this.listBindings({ kitDigest: input.kitDigest, kernelIds: [input.target.kernelId] }))
         .filter(({ binding, withdrawal }) => withdrawal === null && binding.csdUrl === input.csdUrl
-          && binding.target.capabilityId === input.target.capabilityId)
+          && binding.target.capabilityId === input.target.capabilityId && binding.boundBy === input.boundBy)
         .map(({ binding }) => binding)
         .sort((a, b) => Date.parse(a.boundAt) - Date.parse(b.boundAt)
           || (a.bindingId < b.bindingId ? -1 : a.bindingId > b.bindingId ? 1 : 0))[0];
