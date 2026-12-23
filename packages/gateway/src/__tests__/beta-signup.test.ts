@@ -270,7 +270,7 @@ describe("the beta signup", () => {
     }
   });
 
-  it("the write audit keeps no IP or user agent for a beta POST, while the waitlist signup keeps both", async () => {
+  it("the write audit keeps no IP or user agent for beta and waitlist POSTs", async () => {
     await app.close();
     const audit = vi.spyOn(auditService, "log").mockReturnValue(true);
     app = Fastify({ logger: false });
@@ -301,6 +301,6 @@ describe("the beta signup", () => {
     }
     expect(entries[0].metadata).toMatchObject({ method: "POST", url: "/api/beta-apply", statusCode: 200 });
     expect(entries[1].metadata).toMatchObject({ method: "POST", url: "/api/admin/beta-apply/remove", statusCode: 200 });
-    expect(entries[2]).toMatchObject({ ip: "198.51.100.77", userAgent: "beta-ua-marker" });
+    expect(entries[2]).toMatchObject({ ip: undefined, userAgent: undefined });
   });
 });

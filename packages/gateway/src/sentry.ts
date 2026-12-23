@@ -40,14 +40,15 @@ function withoutWalletHeader<T>(value: T, seen = new WeakMap<object, object>()):
   return output as T;
 }
 
-/** Beta signup requests carry a client's IP and user agent, so their events are dropped too. */
-function isBetaSignupRequest(rawUrl: string): boolean {
+/** Signup requests carry contact and client details, so their events are dropped too. */
+function isSignupRequest(rawUrl: string): boolean {
   let path = rawUrl.replace(/^[A-Z]+\s+/, "");
   if (/^https?:\/\//i.test(path)) {
     try { path = new URL(path).pathname; } catch { return false; }
   }
   const canonical = canonicalRequestPath(path);
-  return canonical === "/api/beta-apply" || canonical === "/api/admin/beta-apply" || canonical.startsWith("/api/admin/beta-apply/");
+  return canonical === "/api/waitlist" || canonical === "/api/admin/waitlist"
+    || canonical === "/api/beta-apply" || canonical === "/api/admin/beta-apply" || canonical.startsWith("/api/admin/beta-apply/");
 }
 
 /** Drop ceremony events before Sentry's transport receives request context. */
@@ -58,7 +59,7 @@ export function walletSafeSentryEvent<T extends {
 }>(event: T): T | null {
   if (isOutboundSecretSentryEvent(event)) return null;
   const urls = [event.request?.url, event.extra?.url, event.transaction];
-  return urls.some((url) => typeof url === "string" && (isWalletRequest(url) || isBetaSignupRequest(url))) ? null : withoutWalletHeader(event);
+  return urls.some((url) => typeof url === "string" && (isWalletRequest(url) || isSignupRequest(url))) ? null : withoutWalletHeader(event);
 }
 
 // OTel and Sentry integrations use different request-target attribute names.

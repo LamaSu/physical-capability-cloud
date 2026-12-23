@@ -149,7 +149,7 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   // Low-friction, progressive waitlist signup (PUBLIC). Only requirement: a valid email.
   // Send a stable `leadId` with every step and each call upserts one record (coalesced
   // on read), so partial signups (email only, email+name, ...) are still captured.
-  app.post("/api/waitlist", async (req, reply) => {
+  app.post("/api/waitlist", { logLevel: "silent", config: { auditOmitsClient: true } }, async (req, reply) => {
     const b = (req.body ?? {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot — accept silently, drop
     const leadId = b.leadId ? String(b.leadId).trim().slice(0, 64) : null;
@@ -211,7 +211,7 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Admin review / export (gated by X-Admin-Token).
-  app.get("/api/admin/waitlist", async (req, reply) => {
+  app.get("/api/admin/waitlist", { logLevel: "silent" }, async (req, reply) => {
     if (!adminOk(req, reply)) return reply;
     const items = readCoalesced(WAITLIST_FILE); // one merged record per lead
     return { total: items.length, items };

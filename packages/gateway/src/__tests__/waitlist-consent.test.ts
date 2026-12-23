@@ -3,6 +3,9 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { auditService } from "../services/audit-service.js";
+import { writeAuditHook } from "../services/write-audit-hook.js";
+import { GATEWAY_LOGGER_OPTIONS } from "../services/telemetry-privacy.js";
 
 const ADMIN_TOKEN = "waitlist-admin-token";
 const EMAIL = "ann@example.com";
@@ -156,6 +159,61 @@ describe("waitlist consent", () => {
     const response = await app.inject({ method: "GET", url: "/api/waitlist/count", remoteAddress: "192.0.2.10" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ count: 2, beta: 0 });
+  });
+
+  it("writes no request-log lines for signup or admin read and keeps count logging", async () => {
+    await app.close();
+    const logged: string[] = [];
+    const stream = { write: (line: string) => { logged.push(line); } };
+    app = Fastify({ logger: { ...GATEWAY_LOGGER_OPTIONS, stream } });
+    await app.register(waitlistRoutes);
+    await app.ready();
+    const email = "wl-marker@example.com";
+    const headers = { "user-agent": "wl-ua-marker", "x-admin-token": ADMIN_TOKEN };
+    const response = await app.inject({ method: "POST", url: "/api/waitlist", payload: { email }, headers });
+    expect(response.statusCode).toBe(200);
+    expect(logged).toEqual([]);
+    const admin = await app.inject({ method: "GET", url: "/api/admin/waitlist", headers });
+    expect(admin.statusCode).toBe(200);
+    expect(logged).toEqual([]);
+    const count = await app.inject({ method: "GET", url: "/api/waitlist/count", headers });
+    expect(count.statusCode).toBe(200);
+    expect(logged.length).toBeGreaterThan(0);
+    for (const line of logged) {
+      expect(line).not.toContain(email);
+      expect(line).not.toContain("wl-ua-marker");
+    }
+  });
+
+  it("keeps the write audit method, route and status without contact or client details", async () => {
+    await app.close();
+    const audit = vi.spyOn(auditService, "log").mockReturnValue(true);
+    app = Fastify({ logger: false });
+    app.addHook("onResponse", writeAuditHook);
+    await app.register(waitlistRoutes);
+    await app.ready();
+    const response = await app.inject({
+      method: "POST", url: "/api/waitlist", payload: { email: "wl-marker@example.com" },
+      headers: { "user-agent": "wl-ua-marker" }, remoteAddress: "198.51.100.77",
+    });
+    expect(response.statusCode).toBe(200);
+    expect(audit).toHaveBeenCalledTimes(1);
+    const entry = audit.mock.calls[0][0];
+    expect(entry.ip).toBeUndefined();
+    expect(entry.userAgent).toBeUndefined();
+    expect(entry.metadata).toMatchObject({ method: "POST", url: "/api/waitlist", statusCode: 200 });
+    const serialized = JSON.stringify(entry);
+    expect(serialized).not.toContain("wl-marker@example.com");
+    expect(serialized).not.toContain("198.51.100.77");
+    expect(serialized).not.toContain("wl-ua-marker");
+  });
+
+  it("refuses a bearer token without the admin token without exposing the stored email", async () => {
+    expect((await signup()).statusCode).toBe(200);
+    const response = await app.inject({ method: "GET", url: "/api/admin/waitlist",
+      headers: { authorization: "Bearer synthetic-token" } });
+    expect(response.statusCode).toBe(403);
+    expect(response.body).not.toContain(EMAIL);
   });
 
   it.each(["missing", "wrong", "unset"])("refuses admin reads with a %s token configuration without exposing email", async (mode) => {
