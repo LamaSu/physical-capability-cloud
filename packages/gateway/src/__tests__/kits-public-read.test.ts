@@ -136,7 +136,7 @@ describe("K1b public reads through the real gate and scope checker", () => {
   it("P3: anonymous detail verifies a kit, rejects malformed digests and returns 404 for absent ones", async () => {
     const response = await app.inject({ method: "GET", url: `/api/kits/${kitDigest}` });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ kit: await registry.get(kitDigest) });
+    expect(response.json()).toEqual({ kit: await registry.get(kitDigest), retirement: null });
     const absent = await app.inject({ method: "GET", url: `/api/kits/${digest("0")}` });
     expect(absent.statusCode).toBe(404);
     expect(absent.json().error).toBe("not_found");
@@ -207,7 +207,8 @@ describe("K1b public reads through the real gate and scope checker", () => {
     expect(listing.kits).toHaveLength(1);
     for (const kit of listing.kits) expect(Object.keys(kit).filter((key) => !listed.includes(key))).toEqual([]);
     const detail = (await app.inject({ method: "GET", url: `/api/kits/${kitDigest}` })).json();
-    expect(Object.keys(detail)).toEqual(["kit"]);
+    expect(Object.keys(detail)).toEqual(["kit", "retirement"]);
+    expect(detail.retirement).toBeNull();
     expect(Object.keys(detail.kit).sort()).toEqual(["kitDigest", "manifest", "publishedAt"]);
   });
 });

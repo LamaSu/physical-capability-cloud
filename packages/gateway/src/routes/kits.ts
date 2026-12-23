@@ -6,6 +6,7 @@
  *   GET  /api/kits/:digest              one verified kit: its manifest and publication time
  *   POST /api/kits                      publish a complete kit (an API key with a publishing scope; the principal is recorded, never shown)
  *   POST /api/kits/:digest/fork         publish a kit whose parentKitDigest is :digest (same rule)
+ *   POST /api/kits/:digest/retire       the recorded publisher retires a version, optionally naming a successor
  *
  * The publishing role is checked HERE, not left to the scope-checker's
  * defaults (astra k1-511): issued scopes only — template_author, admin or *.
@@ -13,8 +14,8 @@
  * A SIWE session carries no scopes and is refused.
  *
  * There is no update or delete: a published version never changes, and an edit
- * is a new manifest. Deprecation needs publisher ownership under WP-A's identity
- * rules, so it is slice 2. No response carries the publisher.
+ * is a new manifest. Retirement preserves the published bytes and existing
+ * bindings. No response carries the publisher.
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -37,6 +38,8 @@ const ListQuerySchema = z
     offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
   })
   .strict();
+
+const RetireBodySchema = z.object({ successorKitDigest: z.string().optional() }).strict();
 
 /** The authenticated principal, as the gateway's auth layer records it; null when there is none. */
 function principalOf(req: FastifyRequest): string | null {
@@ -101,7 +104,7 @@ export async function kitRoutes(
     try {
       const kit = await registry().get(req.params.digest);
       if (!kit) return reply.status(404).send({ error: "not_found", message: "no published kit has that digest" });
-      return { kit };
+      return { kit, retirement: await registry().retirement(req.params.digest) };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -127,6 +130,23 @@ export async function kitRoutes(
     if (refusal) return reply.status(refusal.status).send({ error: refusal.error, message: refusal.message });
     try {
       const result = await registry().publish(req.body, principal, { forkOf: req.params.digest });
+      return reply.status(result.created ? 201 : 200).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post<{ Params: { digest: string } }>("/api/kits/:digest/retire", async (req, reply) => {
+    const principal = principalOf(req);
+    if (!principal) return reply.status(401).send({ error: "missing_identity", message: "retiring a kit needs an authenticated principal" });
+    const refusal = publishRefusal(req, callerScopes);
+    if (refusal) return reply.status(refusal.status).send({ error: refusal.error, message: refusal.message });
+    const parsed = RetireBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "invalid_body", message: "retirement accepts only an optional successorKitDigest string" });
+    }
+    try {
+      const result = await registry().retire(req.params.digest, principal, parsed.data);
       return reply.status(result.created ? 201 : 200).send(result);
     } catch (err) {
       return sendError(reply, err);
