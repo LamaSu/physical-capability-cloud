@@ -23,6 +23,8 @@ h1{font-size:25px;line-height:1.15;margin:0 0 8px}
 .sub{color:var(--mut);margin:0 0 18px;font-size:15px}
 input,textarea{width:100%;background:#0c1211;border:1px solid var(--line);color:var(--ink);border-radius:11px;padding:13px 14px;font-size:16px;margin-bottom:10px;outline:none;font-family:inherit}
 input:focus,textarea:focus{border-color:var(--grn)}
+.consent{display:flex;align-items:flex-start;gap:8px;margin-bottom:10px;font-size:14px}
+.consent input{width:16px;height:16px;flex-shrink:0;margin:3px 0 0;padding:0;accent-color:var(--grn)}
 button{font:inherit;cursor:pointer;border:none;border-radius:11px}
 .go{width:100%;background:var(--grn);color:#04110c;font-weight:700;padding:14px;font-size:16px}
 .go:disabled{opacity:.6}
@@ -51,6 +53,8 @@ a{color:var(--grn);text-decoration:none}
   <form id="fEmail" autocomplete="on">
     <input id="email" type="email" inputmode="email" autocomplete="email" required placeholder="you@lab.org">
     <input id="hp" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
+    <div class="consent"><input id="notifyConsent" type="checkbox"><label for="notifyConsent">Email me when access opens</label></div>
+    <div class="consent"><input id="contactConsent" type="checkbox"><label for="contactConsent">You may contact me about what I want to run</label></div>
     <button type="submit" class="go">Continue &rarr;</button>
   </form>
 </section>
@@ -123,7 +127,7 @@ a{color:var(--grn);text-decoration:none}
     try{fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data),keepalive:true}).catch(function(){});}catch(e){}
   }
 
-  $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;save();show("1");});
+  $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;data.notifyConsent=$("notifyConsent").checked;data.contactConsent=$("contactConsent").checked;save();show("1");});
   $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim();if(v)data.name=v;save();show("2");});
   $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim();if(v)data.company=v;save();show("3");});
   Array.prototype.forEach.call(document.querySelectorAll(".side"),function(btn){btn.addEventListener("click",function(){role=btn.getAttribute("data-side");data.role=role;Array.prototype.forEach.call(document.querySelectorAll(".side"),function(x){x.classList.remove("sel");});btn.classList.add("sel");save();});});
