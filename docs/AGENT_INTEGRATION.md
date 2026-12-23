@@ -177,7 +177,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 | POST | `/api/onboard/registrations/:id/approve` | Approve a registration (admin). |
 | POST | `/api/onboard/registrations/:id/reject` | Reject a registration. Body: `{reason?}`. |
 | POST | `/api/onboard/registrations/:id/activate` | Activate an approved registration. |
-| POST | `/api/onboard/registrations/:id/prove` | Submit evidence for auto-approval (fast-track). See §2.5. |
+| POST | `/api/onboard/registrations/:id/prove` | Record evidence for review; an admin approves and then activates. See §2.5. |
 | POST | `/api/onboard/redeem` | One-click agent onboarding with invite code. Body: `{inviteCode, email, password}`. |
 | GET | `/api/onboard/check/:code` | Validate invite code before redeeming. |
 | GET | `/api/onboard/status` | Check what the agent has provisioned (requires Bearer token from redeem). |
@@ -356,9 +356,9 @@ This submits a test job and polls for up to 10 seconds. Returns:
 }
 ```
 
-### 2.5 Prove and activate (fast-track)
+### 2.5 Record evidence for review
 
-If you registered via `/api/onboard/register`, you can skip manual approval by proving your device works:
+If you registered via `/api/onboard/register`, record evidence of your device working for admin review:
 
 ```bash
 curl -X POST https://capability.network/api/onboard/registrations/$REG_ID/prove \
@@ -382,7 +382,7 @@ Evidence determines assurance tier:
 - **Tier 1**: Bundle hash + events with completion event.
 - **Tier 2**: Photo + device health + events (full proof).
 
-On success, the registration is auto-approved and activated immediately. No manual review.
+On success, evidence is recorded for review and the registration stays unchanged. An admin approves and then activates it. Caller-supplied evidence does not make it verified; readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.
 
 ### 2.6 Check setup status
 

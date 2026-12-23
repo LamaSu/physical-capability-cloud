@@ -335,9 +335,9 @@ describe("onboard admin gates and registration replies", () => {
     const proved = await app.inject({ method: "POST", url: url(proveRow.id, "prove"), headers, payload: evidence });
     expect(proved.statusCode).toBe(200);
     const body = proved.json();
-    expect(body.registration).toEqual({ ...proveRow, status: "active", approvedAt: expect.any(String) });
-    expect(body.registration.approvedAt).toBe(stored(proveRow.id).approvedAt);
-    expect(body).toMatchObject({ autoApproved: true, activated: true });
+    expect(body.registration).toStrictEqual(proveRow);
+    expect(body.registration).toStrictEqual(stored(proveRow.id));
+    expect(body).toMatchObject({ evidenceRecorded: true, autoApproved: false, activated: false, verified: false });
   });
 
   it("OA12 duplicate admin fields refuse without key fallback, and helper errors refuse", () => {

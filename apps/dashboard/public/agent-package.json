@@ -2577,7 +2577,7 @@
     },
     {
       "name": "prove_registration",
-      "description": "Fast-track: submit evidence that your device works and get auto-approved + activated immediately. No manual review needed. Submit a photo of test output, device health snapshot, or a full evidence bundle with completion events. If evidence meets requirements, registration jumps straight to 'active'.",
+      "description": "Record evidence for review without changing the registration. Submit a photo of test output, device health snapshot, or a full evidence bundle with completion events. An admin approves and then activates the registration. Caller-supplied evidence does not make it verified; readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.",
       "input_schema": {
         "type": "object",
         "properties": {

@@ -82,6 +82,7 @@ async function registerMachine(app: FastifyInstance, overrides: Record<string, u
 const ADMIN_SECRET = "synthetic-n345-prove-admin";
 const VALID_BUNDLE_HASH = "sha256:abc123def456abc123def456abc123def456abc123";
 const VALID_DEVICE_HEALTH = { status: "idle", model: "TestBot 9000", firmware: "1.0" };
+const EVIDENCE_RECORDED_MESSAGE = "Evidence recorded for review. It does not approve, activate or verify the registration: an admin approves and activates it, and readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.";
 // Large enough base64 to exceed 1KB threshold (need >1365 chars of base64 for ~1024 bytes)
 const VALID_PHOTO = "A".repeat(2000);
 
@@ -139,7 +140,7 @@ describe("Prove Endpoint", () => {
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(body.autoApproved).toBe(true);
+      expect(body.autoApproved).toBe(false);
     });
 
     it("rejects a bundleHash that does not start with 'sha256:'", async () => {
@@ -436,17 +437,19 @@ describe("Prove Endpoint", () => {
       );
     });
 
-    it("includes assuranceTier in audit metadata", async () => {
+    it("includes evidence and assurance tier in audit metadata", async () => {
       const { auditService } = await import("../services/audit-service.js");
       const regId = await registerMachine(app);
+      vi.clearAllMocks();
 
-      await app.inject({
+      const res = await app.inject({
         method: "POST",
         url: `/api/onboard/registrations/${regId}/prove`,
         headers: { "x-admin-key": ADMIN_SECRET },
         payload: {
           evidence: {
             bundleHash: VALID_BUNDLE_HASH,
+            ipfsCid: "bafy-test-evidence",
             events: [
               { type: "execution_completed", timestamp: makeRecentTimestamp(), payload: {} },
             ],
@@ -454,12 +457,20 @@ describe("Prove Endpoint", () => {
         },
       });
 
+      expect(res.statusCode).toBe(200);
+      expect(auditService.log).toHaveBeenCalledTimes(1);
       expect(auditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
-          metadata: expect.objectContaining({
-            assuranceTier: expect.any(Number),
-            autoApproved: true,
-          }),
+          eventType: "operator.proved",
+          metadata: {
+            autoApproved: false,
+            assuranceTier: 1,
+            evidenceBundleHash: VALID_BUNDLE_HASH,
+            evidenceIpfsCid: "bafy-test-evidence",
+            proofs: res.json().proofs,
+            proofCount: 2,
+            provedAt: expect.any(String),
+          },
         }),
       );
     });
@@ -497,17 +508,9 @@ describe("Prove Endpoint", () => {
     it("returns 400 for an already 'active' registration", async () => {
       const regId = await registerMachine(app);
 
-      // Prove it first to make it active
-      await app.inject({
-        method: "POST",
-        url: `/api/onboard/registrations/${regId}/prove`,
-        headers: { "x-admin-key": ADMIN_SECRET },
-        payload: {
-          evidence: { deviceHealth: VALID_DEVICE_HEALTH },
-        },
-      });
+      getRepos().registrations.updateStatus(regId, "active");
 
-      // Try to prove again
+      // Active registrations still refuse evidence recording.
       const res = await app.inject({
         method: "POST",
         url: `/api/onboard/registrations/${regId}/prove`,
@@ -572,27 +575,124 @@ describe("Prove Endpoint", () => {
       expect(res.statusCode).toBe(422);
       const body = res.json();
       expect(body.error).toBe("insufficient_evidence");
+      expect(body.message).toBe("Evidence did not meet the minimum requirements to be recorded.");
     });
 
-    it("activates the registration on successful prove", async () => {
-      const regId = await registerMachine(app);
+    it("records evidence without activating", async () => {
+      const { auditService } = await import("../services/audit-service.js");
+      const { pipelineTelemetry } = await import("../telemetry.js");
+      const { trackServerEvent } = await import("../services/posthog-service.js");
+      const regId = await registerMachine(app, { description: "The operator's original description" });
+      getRepos().registrations.updateStatus(regId, "submitted");
+      const before = getRepos().registrations.findById(regId)!;
+      vi.clearAllMocks();
 
       const res = await app.inject({
         method: "POST",
         url: `/api/onboard/registrations/${regId}/prove`,
         headers: { "x-admin-key": ADMIN_SECRET },
-        payload: {
-          evidence: {
-            deviceHealth: VALID_DEVICE_HEALTH,
-          },
-        },
+        payload: { evidence: { deviceHealth: VALID_DEVICE_HEALTH } },
       });
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(body.registration.status).toBe("active");
-      expect(body.activated).toBe(true);
-      expect(body.autoApproved).toBe(true);
+      expect(body.registration.status).toBe("submitted");
+      expect(body).toMatchObject({ evidenceRecorded: true, activated: false, autoApproved: false, verified: false });
+      expect(body.message).toBe(EVIDENCE_RECORDED_MESSAGE);
+      const stored = getRepos().registrations.findById(regId);
+      expect(stored).toStrictEqual(before);
+      expect(stored).toStrictEqual(body.registration);
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+      expect(auditService.log).toHaveBeenCalledWith(expect.objectContaining({
+        eventType: "operator.proved",
+        metadata: {
+          autoApproved: false,
+          assuranceTier: 0,
+          evidenceBundleHash: null,
+          evidenceIpfsCid: null,
+          proofs: body.proofs,
+          proofCount: 1,
+          provedAt: expect.any(String),
+        },
+      }));
+      expect(pipelineTelemetry.emit).not.toHaveBeenCalled();
+      expect(trackServerEvent).toHaveBeenCalledWith("operator_proved", {
+        proofCount: 1, assuranceTier: 0, autoApproved: false,
+      });
+    });
+
+    it("preserves an approved registration and its approval timestamp", async () => {
+      const regId = await registerMachine(app, { description: "Approved machine description" });
+      getRepos().registrations.updateStatus(regId, "approved", { approvedAt: "2025-01-01T00:00:00.000Z" });
+      const before = getRepos().registrations.findById(regId)!;
+
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/onboard/registrations/${regId}/prove`,
+        headers: { "x-admin-key": ADMIN_SECRET },
+        payload: { evidence: { deviceHealth: VALID_DEVICE_HEALTH } },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json().registration).toStrictEqual(before);
+      expect(getRepos().registrations.findById(regId)).toStrictEqual(before);
+      expect(res.json().registration.status).toBe("approved");
+      expect(res.json().registration.approvedAt).toBe("2025-01-01T00:00:00.000Z");
+    });
+
+    it.each(["draft", "reviewing", "suspended"])("preserves a %s registration", async (status) => {
+      const regId = await registerMachine(app, { description: `${status} machine description` });
+      getRepos().registrations.updateStatus(regId, status);
+      const before = getRepos().registrations.findById(regId)!;
+
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/onboard/registrations/${regId}/prove`,
+        headers: { "x-admin-key": ADMIN_SECRET },
+        payload: { evidence: { deviceHealth: VALID_DEVICE_HEALTH } },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json().registration.status).toBe(status);
+      expect(res.json().registration).toStrictEqual(before);
+      expect(getRepos().registrations.findById(regId)).toStrictEqual(before);
+    });
+
+    it("records a separate audit entry for each call without changing the registration", async () => {
+      const { auditService } = await import("../services/audit-service.js");
+      const { pipelineTelemetry } = await import("../telemetry.js");
+      const regId = await registerMachine(app, { description: "Original description for both calls" });
+      getRepos().registrations.updateStatus(regId, "submitted");
+      const before = getRepos().registrations.findById(regId)!;
+      vi.clearAllMocks();
+
+      for (const [index, status] of ["idle", "busy"].entries()) {
+        const res = await app.inject({
+          method: "POST",
+          url: `/api/onboard/registrations/${regId}/prove`,
+          headers: { "x-admin-key": ADMIN_SECRET },
+          payload: { evidence: { deviceHealth: { ...VALID_DEVICE_HEALTH, status } } },
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.json().registration).toStrictEqual(before);
+        expect(getRepos().registrations.findById(regId)).toStrictEqual(before);
+        expect(auditService.log).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({
+          eventType: "operator.proved",
+          resourceId: regId,
+          metadata: {
+            autoApproved: false,
+            assuranceTier: 0,
+            evidenceBundleHash: null,
+            evidenceIpfsCid: null,
+            proofs: res.json().proofs,
+            proofCount: 1,
+            provedAt: expect.any(String),
+          },
+        }));
+      }
+      expect(auditService.log).toHaveBeenCalledTimes(2);
+      expect(pipelineTelemetry.emit).not.toHaveBeenCalled();
     });
   });
 });
