@@ -1,0 +1,56 @@
+{
+  "jobId": "job-evidence-package-v1",
+  "kernelId": "kernel-evidence-package-v1",
+  "bundle": {
+    "claim": "d866b0a217188bbeb03601610eea9647269fb41f5007fa60996caca5f9f63a73",
+    "jobId": "job-evidence-package-v1",
+    "kernelId": "kernel-evidence-package-v1",
+    "logChain": [
+      {
+        "payload": {
+          "capturedAt": "2026-12-23T00:00:00Z",
+          "entryHash": "sha256:01fe5903b99d89a953e467dbf37752a09c3912d050dea7053c339cea7982d102",
+          "entryId": "run-evidence-vector-v1:record",
+          "kernelSignature": {
+            "algorithm": "ed25519",
+            "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+            "value": "8d6f1ea130e633145f032d8b4a7e00ffe9d4460ed37151e69f637cf7f0a6f06b6465cfee4f69ae73e648139422b47aae0fb6f15453e950db2d9492090b8bfc0d"
+          },
+          "previousHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "rawContent": "{\"claim\":\"d866b0a217188bbeb03601610eea9647269fb41f5007fa60996caca5f9f63a73\",\"jobId\":\"job-evidence-package-v1\",\"kernelId\":\"kernel-evidence-package-v1\",\"operation\":\"read_absorbance\",\"record\":{\"error\":null,\"passed\":true,\"readingMilliAu\":412,\"retry\":false,\"sampleId\":\"plate-vector-1\",\"status\":\"succeeded\",\"wavelengthNm\":450},\"runId\":\"run-evidence-vector-v1\"}",
+          "source": "device:run"
+        },
+        "timestamp": "2026-12-23T00:00:00Z",
+        "type": "log_hash_chain_entry"
+      },
+      {
+        "payload": {
+          "capturedAt": "2026-12-23T00:00:01Z",
+          "entryHash": "sha256:05b8202d9dd137c2aec30fd6a4b8fc22e7d45c97dddef62c4ec6f7a75d292411",
+          "entryId": "run-evidence-vector-v1:log",
+          "kernelSignature": {
+            "algorithm": "ed25519",
+            "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+            "value": "79ebd2a5ddfbb3aad16ea77fbf6936c5befd2bc60222f914ace0542d537aa9e6f1217903d501b96e28ad5a2cd35afc2959429702d8bd38c1867745ae660be40e"
+          },
+          "previousHash": "sha256:01fe5903b99d89a953e467dbf37752a09c3912d050dea7053c339cea7982d102",
+          "rawContent": "café complete\n\t\"sample\" C:\\logs/run",
+          "source": "device:stdout"
+        },
+        "timestamp": "2026-12-23T00:00:01Z",
+        "type": "log_hash_chain_entry"
+      }
+    ],
+    "operation": "read_absorbance",
+    "recordCanonical": "{\"error\":null,\"passed\":true,\"readingMilliAu\":412,\"retry\":false,\"sampleId\":\"plate-vector-1\",\"status\":\"succeeded\",\"wavelengthNm\":450}",
+    "runId": "run-evidence-vector-v1",
+    "schema": "pcc-node.job-evidence/1",
+    "signerPublicKey": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "bundleHash": "sha256:3e0763997f5a50d40f845c5b1b9ead4e6f2c8b04d071dbce0c0b2658e8943f87",
+    "kernelSignature": {
+      "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "algorithm": "ed25519",
+      "value": "bbe781b4eb13f024c89ab30c1df53cf5fe780d4b736cf69ac8c4b7cd1efdb5e72ba2e91fc18a0fe44da6d9fb856f5b85f0ad49bbbf363e376e6139da7d42d70c"
+    }
+  }
+}
