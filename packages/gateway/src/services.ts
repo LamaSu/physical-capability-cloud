@@ -208,18 +208,23 @@ let _evidenceStorage: any = null;
 
 export async function getEvidenceStorage() {
   if (!_evidenceStorage) {
-    const { createEvidenceStorage } = await import("@pcc/kernel/evidence-storage-factory");
+    let storage: import("@pcc/kernel/evidence-storage-factory").IEvidenceStorageService | undefined;
     try {
-      _evidenceStorage = await createEvidenceStorage();
-      await _evidenceStorage.init();
+      const { createEvidenceStorage } = await import("@pcc/kernel/evidence-storage-factory");
+      storage = await createEvidenceStorage();
+      await storage.init();
       console.log(`[services] Evidence storage initialized (backend: ${process.env["EVIDENCE_STORAGE"] ?? "helia"})`);
+      _evidenceStorage = storage;
     } catch (err) {
-      // Fall back to mock Storacha (generates valid deterministic CIDs, stored in-memory)
-      console.warn(`[services] Evidence storage init failed, falling back to mock:`, (err as Error).message);
-      const { StorachaStorageService } = await import("@pcc/kernel/storacha-storage");
-      _evidenceStorage = new StorachaStorageService({ mock: true });
-      await _evidenceStorage.init();
-      console.log(`[services] Evidence storage initialized (fallback: mock storacha)`);
+      if (storage) {
+        try {
+          await storage.stop();
+        } catch {
+          // Preserve the original startup error if cleanup also fails.
+        }
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`evidence_storage_unavailable: ${message}`);
     }
   }
   return _evidenceStorage;
