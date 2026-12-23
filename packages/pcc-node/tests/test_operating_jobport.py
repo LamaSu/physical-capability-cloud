@@ -10,7 +10,7 @@ nacl_signing = pytest.importorskip("nacl.signing")
 from pcc_node import log_capture
 from pcc_node.log_capture import LogCapture, LogSigningRefused, canonicalize, sha256_hex
 from pcc_node.operating.commitment import record_commitment
-from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort
+from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort, Lease
 
 KERNEL = "kernel_bench"
 
@@ -88,7 +88,7 @@ class TestClaim:
                 {"id": "j-other-type", "kernelId": KERNEL, "capabilityType": "manufacturing.fdm"},
                 {"id": "j-other-kernel", "kernelId": "kernel_someone_else", "capabilityType": "lab.absorbance"},
                 {"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"},
-            ]}),
+            ], "emergencyStop": "clear"}),
             ("POST", CLAIM_J1): CLAIMED_J1,
         })
         port, _ = _port(gw)
@@ -104,7 +104,7 @@ class TestClaim:
         gw = FakeGateway({("GET", JOBS): (200, {"jobs": [
             {"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"},
             {"id": "j-2", "kernelId": KERNEL, "capabilityType": "manufacturing.fdm"},
-        ]}), ("POST", CLAIM_J1): CLAIMED_J1})
+        ], "emergencyStop": "clear"}), ("POST", CLAIM_J1): CLAIMED_J1})
         port, _ = _port(gw)
         assert port.claim_next(KERNEL).job_id == "j-1"
         assert port.claim_next(KERNEL) is None
@@ -118,7 +118,8 @@ class TestClaim:
         (404, {"error": "not found"}),
     ])
     def test_a_refused_or_malformed_claim_is_not_a_claim(self, answer):
-        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [{"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}]}),
+        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [{"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}],
+                                                 "emergencyStop": "clear"}),
                           ("POST", CLAIM_J1): answer})
         port, _ = _port(gw)
         assert port.claim_next(KERNEL) is None
@@ -133,6 +134,143 @@ class TestClaim:
         for answer in [(500, {"error": "x"}), (200, "not json"), (200, {"jobs": "nope"}), (0, {"error": "down"})]:
             port, _ = _port(FakeGateway({("GET", JOBS): answer}))
             assert port.claim_next(KERNEL) is None
+
+
+J1_LISTED = {"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}
+_MISSING = object()
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class RecordingRequest:
+    """A request function that records each call's keyword arguments and can move a clock while it runs."""
+
+    def __init__(self, routes=None, *, clock=None, step=0.0, raises=None):
+        self.routes = dict(routes or {})
+        self.clock, self.step, self.raises = clock, step, raises
+        self.calls = []
+
+    def __call__(self, method, path, body=None, **kwargs):
+        self.calls.append((method, path, body, kwargs))
+        if self.clock is not None:
+            self.clock.now += self.step  # time passes while the request is out
+        if self.raises is not None:
+            raise self.raises
+        return self.routes.get((method, path), (404, {"error": "not found"}))
+
+    def posted(self, path):
+        return [body for method, p, body, _ in self.calls if method == "POST" and p == path]
+
+
+class TestEmergencyStop:
+    @pytest.mark.parametrize("stop", ["stopped", "unavailable", _MISSING, None, "CLEAR", 1],
+                             ids=["stopped", "unavailable", "missing", "null", "CLEAR", "one"])
+    def test_anything_but_clear_claims_nothing(self, stop):
+        listing = {"jobs": [dict(J1_LISTED)]}
+        if stop is not _MISSING:
+            listing["emergencyStop"] = stop
+        gw = FakeGateway({("GET", JOBS): (200, listing), ("POST", CLAIM_J1): CLAIMED_J1})
+        port, _ = _port(gw)
+        assert port.claim_next(KERNEL) is None
+        assert gw.posted(CLAIM_J1) == []
+
+    def test_clear_claims(self):
+        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [dict(J1_LISTED)], "emergencyStop": "clear"}),
+                          ("POST", CLAIM_J1): CLAIMED_J1})
+        port, _ = _port(gw)
+        job = port.claim_next(KERNEL)
+        assert isinstance(job, ClaimedJob) and job.job_id == "j-1"
+        assert gw.posted(CLAIM_J1) == [{"kernelId": KERNEL}]
+        job.lease.release()
+
+    def test_refresh_stop_reports_the_answer_and_the_clock_before_the_send(self):
+        clock = FakeClock(100.0)
+        answer = (200, {"jobs": [], "emergencyStop": "stopped"})
+        gw = RecordingRequest({("GET", JOBS): answer,
+                               ("GET", "/api/jobs/j-1/settlement"): (200, {"session": None})},
+                              clock=clock, step=7.0)
+        seen = []
+        port, _ = _port(gw, observer=lambda *args: seen.append(args), clock=clock)
+        assert port.refresh_stop() == answer
+        assert seen == [(200, answer[1], 100.0)]
+        assert clock.now == 107.0
+        [(method, path, body, kwargs)] = gw.calls
+        assert (method, path, body, kwargs) == ("GET", JOBS, None,
+                                                {"base_url": "http://gw.test:4310", "api_key": "k-operator",
+                                                 "timeout": 2.5})
+        port.resolve_params(ClaimedJob("j-1", "read_absorbance", "lab.absorbance"))
+        assert gw.calls[1][1] == "/api/jobs/j-1/settlement"
+        assert "timeout" not in gw.calls[1][3]
+
+    def test_a_request_that_raises_is_no_answer(self):
+        clock = FakeClock(5.0)
+        gw = RecordingRequest(clock=clock, step=1.0, raises=ConnectionError("down"))
+        seen = []
+        port, _ = _port(gw, observer=lambda *args: seen.append(args), clock=clock)
+        assert port.refresh_stop() == (0, None)
+        assert seen == [(0, None, 5.0)]
+        assert port.claim_next(KERNEL) is None
+        assert seen[-1] == (0, None, 6.0)
+        assert all(method == "GET" for method, *_ in gw.calls)
+
+    def test_an_observer_that_raises_claims_nothing(self):
+        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [dict(J1_LISTED)], "emergencyStop": "clear"}),
+                          ("POST", CLAIM_J1): CLAIMED_J1})
+
+        def observer(status, body, sent_at):
+            raise RuntimeError("gate broken")
+
+        port, _ = _port(gw, observer=observer)
+        assert port.claim_next(KERNEL) is None
+        assert gw.posted(CLAIM_J1) == []
+
+    @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+    def test_the_stop_poll_timeout_must_be_finite_and_positive(self, timeout):
+        with pytest.raises(ValueError):
+            _port(FakeGateway(), stop_poll_timeout_s=timeout)
+
+
+class TestLeaseRemaining:
+    @staticmethod
+    def _lease(clock, max_hold_s):
+        # 600 s from sent_at 0, ending 5 s early on the node: deadline 595.
+        return Lease("j-1", 600.0, 0.0, lambda: ("error", None, None), clock=clock, max_hold_s=max_hold_s)
+
+    @pytest.mark.parametrize("max_hold_s, expected", [(1000.0, 900.0), (10.0, 495.0)])
+    def test_a_live_lease_has_the_later_of_its_deadline_and_hold_left(self, max_hold_s, expected):
+        clock = FakeClock(0.0)
+        lease = self._lease(clock, max_hold_s)
+        clock.now = 100.0
+        try:
+            assert lease.remaining_s() == expected
+            assert ClaimedJob("j-1", "read_absorbance", "lab.absorbance", lease=lease).lease_remaining_s() == expected
+        finally:
+            lease.release()
+
+    def test_a_released_lease_has_none_left(self):
+        clock = FakeClock(0.0)
+        lease = self._lease(clock, 1000.0)
+        lease.release()
+        assert lease.remaining_s() == 0.0
+
+    def test_a_lease_past_its_deadline_has_none_left_and_is_dead(self):
+        clock = FakeClock(0.0)
+        lease = self._lease(clock, 1000.0)
+        clock.now = 595.0
+        try:
+            assert lease.remaining_s() == 0.0
+            assert lease.alive() is False
+        finally:
+            lease.release()
+
+    def test_a_claim_without_a_lease_has_none_left(self):
+        assert ClaimedJob("j-1", "read_absorbance", "lab.absorbance").lease_remaining_s() == 0.0
 
 
 class TestResolveParams:

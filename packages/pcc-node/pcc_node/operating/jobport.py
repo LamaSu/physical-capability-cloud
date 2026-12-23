@@ -12,7 +12,14 @@ this port. It uses only the node's own routes, with the operator's API key:
   The claim is a compare-and-set from ``queued`` which answers 200 with a
   ``claimToken`` and the lease (``leaseSeconds``) exactly once, and 409 to everyone
   else, so two nodes can never both run one job (verdict 117). Until the gateway
-  serves that route, nothing is claimed.
+  serves that route, nothing is claimed. Nothing is claimed either unless the
+  listing's ``emergencyStop`` is exactly ``"clear"``: ``"stopped"``,
+  ``"unavailable"``, a missing field or anything else claims nothing.
+- ``refresh_stop``: the same listing request, with a short timeout
+  (``stop_poll_timeout_s``), for a run gate to poll. It hands the observer the
+  answer and the port clock's reading taken before the request was sent; a
+  request that fails is ``(0, None)``. ``claim_next`` gets its listing this way,
+  and claims nothing if the observer raises.
 - **The lease** (verdicts 117b and 117c): the gateway's lease ends a claim, and
   at its expiry the job fails (``lease_expired``) rather than going back to the
   queue, since a node that lost its lease may still be driving the device. A
@@ -25,7 +32,8 @@ this port. It uses only the node's own routes, with the operator's API key:
   over a margin early (a quarter of it, at most 5 s), and at once when a
   renewal is refused. A renewal that answers after the lease lapsed is
   discarded: a lapsed lease stays lapsed. ``ClaimedJob.lease_alive()`` is what
-  the runtime checks before and throughout a run. A claim with no usable lease
+  the runtime checks before and throughout a run, and ``lease_remaining_s()``
+  how long the claim may still be held. A claim with no usable lease
   (no ``leaseSeconds``, or too short to run in) is never run. It is failed
   (``claim_lease_unusable``), and until the gateway applies that, the port owes
   it and retries on each ``claim_next`` (``owed_failures()``).
@@ -76,6 +84,8 @@ from pcc_node.operating.evidence_store import EvidenceStore, EvidenceStoreError,
 log = logging.getLogger("pcc-node.operating.jobport")
 
 Request = Callable[..., Tuple[int, Any]]
+# Told each job listing's answer, and the port clock's reading taken before it was sent.
+StopObserver = Callable[[int, Any, float], None]
 
 # The node's lease ends this long before the gateway's: a quarter of the time left, at most 5 s.
 _LEASE_MARGIN_FRACTION = 0.25
@@ -145,6 +155,19 @@ class Lease:
                 self._dead = True  # a lease that lapsed stays lapsed, even if a late renewal succeeds
             return not self._dead
 
+    def remaining_s(self) -> float:
+        """Seconds this lease may still be held: 0.0 once it is dead, released or past its deadline.
+
+        Otherwise the time until the later of its deadline and the renewal hold, never negative.
+        """
+        with self._lock:
+            now = self._clock()
+            if not self._dead and now >= self._deadline:
+                self._dead = True  # a lease that lapsed stays lapsed
+            if self._dead:
+                return 0.0
+            return max(0.0, max(self._deadline, self._hold_until) - now)
+
     def release(self) -> None:
         """End the lease: the job is finished, or abandoned."""
         with self._lock:
@@ -199,6 +222,9 @@ class ClaimedJob:
 
     def lease_alive(self) -> bool:
         return self.lease is not None and self.lease.alive()
+
+    def lease_remaining_s(self) -> float:
+        return self.lease.remaining_s() if self.lease is not None else 0.0
 
 
 @dataclass(frozen=True)
@@ -317,9 +343,15 @@ class GatewayJobPort:
         status: str = "queued",
         request: Request = pcc_request,
         evidence_store: Optional[EvidenceStore] = None,
+        observer: Optional[StopObserver] = None,
+        clock: Callable[[], float] = time.monotonic,
+        stop_poll_timeout_s: float = 2.5,
     ) -> None:
         if evidence_store is not None and not isinstance(evidence_store, EvidenceStore):
             raise TypeError("evidence_store must be an EvidenceStore")
+        if (isinstance(stop_poll_timeout_s, bool) or not isinstance(stop_poll_timeout_s, (int, float))
+                or not math.isfinite(stop_poll_timeout_s) or stop_poll_timeout_s <= 0):
+            raise ValueError("stop_poll_timeout_s must be a finite number of seconds > 0")
         assert_ed25519_available(public_hex, secret_hex)
         self._base = base_url
         self._api_key = api_key
@@ -331,6 +363,9 @@ class GatewayJobPort:
         self._status = status
         self._request = request
         self._evidence_store = evidence_store
+        self._observer = observer
+        self._clock = clock
+        self._stop_poll_timeout_s = float(stop_poll_timeout_s)
         self._seen: Set[str] = set()
         self._stored: Dict[str, bool] = {}
         self._failure: Dict[str, str] = {}
@@ -347,8 +382,30 @@ class GatewayJobPort:
             if accepted or status == 409:  # applied, or the claim is gone (the gateway ended it)
                 del self._owed[job_id]
 
-    def _call(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Any]:
-        return self._request(method, path, body, base_url=self._base, api_key=self._api_key)
+    def _call(self, method: str, path: str, body: Optional[dict] = None, *,
+              timeout: Optional[float] = None) -> Tuple[int, Any]:
+        if timeout is None:
+            return self._request(method, path, body, base_url=self._base, api_key=self._api_key)
+        return self._request(method, path, body, base_url=self._base, api_key=self._api_key, timeout=timeout)
+
+    def refresh_stop(self) -> Tuple[int, Any]:
+        """Read the job listing, which carries the gateway's ``emergencyStop``, and tell the observer.
+
+        ``sent_at`` is the port clock's reading before the request, so a run gate can never
+        count the answer as fresher than it is. Any failure to get an answer is ``(0, None)``.
+        An observer that raises is not caught here.
+        """
+        sent_at = self._clock()
+        path = (f"/api/operator/jobs?kernelId={quote(self._kernel_id, safe='')}"
+                f"&status={quote(self._status, safe='')}")
+        try:
+            status, body = self._call("GET", path, timeout=self._stop_poll_timeout_s)
+        except Exception as why:  # an unreachable gateway is no answer, never a clear stop
+            log.warning("job listing failed (%s)", type(why).__name__)
+            status, body = 0, None
+        if self._observer is not None:
+            self._observer(status, body, sent_at)
+        return status, body
 
     def claim_next(self, kernel_id: str) -> Optional[ClaimedJob]:
         """Atomically claim the next queued job this node can run, with a live lease, or return None."""
@@ -364,8 +421,17 @@ class GatewayJobPort:
             except EvidenceStoreError as why:
                 log.warning("cannot claim: evidence store unreadable (%s)", why)
                 return None
-        status, body = self._call("GET", f"/api/operator/jobs?kernelId={quote(kernel_id, safe='')}&status={quote(self._status, safe='')}")
+        try:
+            status, body = self.refresh_stop()
+        except Exception as why:  # an observer that cannot take the answer: claim nothing
+            log.warning("cannot claim: stop observer failed (%s)", type(why).__name__)
+            return None
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("jobs"), list):
+            return None
+        stop = body.get("emergencyStop")
+        if type(stop) is not str or stop != "clear":
+            # Only an explicit "clear" lets this node claim; stopped, unavailable or anything else does not.
+            log.info("not claiming: gateway emergency stop is %r", body.get("emergencyStop"))
             return None
         for job in body["jobs"]:
             if not isinstance(job, dict):
