@@ -52,6 +52,9 @@ function loadPage() {
     click(selector: string) {
       (document.querySelector(selector) as HTMLElement).click();
     },
+    change(id: string) {
+      document.getElementById(id)!.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    },
     fireHide() {
       dom.window.dispatchEvent(new dom.window.Event("pagehide"));
       Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -98,7 +101,7 @@ describe("summit page", () => {
     for (const call of page.calls) expect(call.body ?? {}).not.toHaveProperty("company");
   });
 
-  it("S2(a): submits only the email and its lead metadata", () => {
+  it("S2(a): submits only the email, consent choices and lead metadata", () => {
     const page = loadPage();
     page.type("email", "  ada@example.org  ");
     page.submit("fEmail");
@@ -111,6 +114,8 @@ describe("summit page", () => {
         email: "ada@example.org",
         leadId: expect.stringMatching(/^lead-/),
         source: "aiscience",
+        notifyConsent: false,
+        contactConsent: false,
       },
     });
   });
@@ -187,5 +192,73 @@ describe("summit page", () => {
 
   it("S4: contains no hide listeners or count endpoint", () => {
     expect(SUMMIT_HTML.match(/pagehide|visibilitychange|\/api\/waitlist\/count/g)).toBeNull();
+  });
+
+  it("C1: submits notification consent without contact consent", () => {
+    const page = loadPage();
+    page.type("email", "ada@example.org");
+    page.click("#notifyConsent");
+    page.submit("fEmail");
+    const posts = page.calls.filter(({ method }) => method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({
+      url: "/api/waitlist",
+      method: "POST",
+      body: { notifyConsent: true, contactConsent: false },
+    });
+  });
+
+  it("C2: submits contact consent without notification consent", () => {
+    const page = loadPage();
+    page.type("email", "ada@example.org");
+    page.click("#contactConsent");
+    page.submit("fEmail");
+    const posts = page.calls.filter(({ method }) => method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({
+      url: "/api/waitlist",
+      method: "POST",
+      body: { notifyConsent: false, contactConsent: true },
+    });
+  });
+
+  it("C3: sends nothing when consent choices change without email submission", () => {
+    const page = loadPage();
+    page.type("email", "ada@example.org");
+    page.click("#notifyConsent");
+    page.click("#contactConsent");
+    page.change("notifyConsent");
+    page.change("contactConsent");
+    page.fireHide();
+    expect(page.calls).toEqual([]);
+  });
+
+  it("C4: carries submitted consent choices through the rest of the flow", () => {
+    const page = loadPage();
+    page.click("#notifyConsent");
+    reachFinal(page);
+    page.click('[data-side="operator"]');
+    page.submit("fRest");
+    const posts = page.calls.filter(({ method }) => method === "POST");
+    expect(posts).toHaveLength(5);
+    for (const post of posts) {
+      expect(post.body).toMatchObject({ notifyConsent: true, contactConsent: false });
+    }
+    expect(posts.at(-1)!.body).toMatchObject({ completed: true });
+  });
+
+  it("C5: starts with two unticked consent checkboxes and visible labels", () => {
+    const page = loadPage();
+    for (const id of ["notifyConsent", "contactConsent"]) {
+      const input = page.document.querySelector(`#fEmail #${id}`) as HTMLInputElement;
+      expect(input).not.toBeNull();
+      expect(input.type).toBe("checkbox");
+      expect(input.checked).toBe(false);
+      expect(input.hasAttribute("checked")).toBe(false);
+      const label = page.document.querySelector(`#fEmail label[for="${id}"]`);
+      expect(label).not.toBeNull();
+      expect(label!.textContent?.trim()).toBeTruthy();
+      expect(label!.closest("[hidden]")).toBeNull();
+    }
   });
 });
