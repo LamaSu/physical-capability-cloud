@@ -562,6 +562,69 @@ describe("servePrepareSignature", () => {
   });
 });
 
+describe("signing window at commit", () => {
+  beforeEach(() => vi.setSystemTime(Number(C) * 1000));
+  for (const offset of [-1, 0]) it(`serves ${offset === 0 ? "at" : "one tick below"} the serve margin edge`, async () => {
+    const j = seedPrepare(); const row = await prepare(j); const edge = (row.expiry - 600) * 1000;
+    const now = vi.fn(() => new Date(edge + offset));
+    const answer = await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature, { now });
+    expect(answer.status).toBe(200);
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(fundingPrepareRow(j.scopeId)).toMatchObject({ state: "served", signatureVerifiedAt: new Date(edge + offset).toISOString(),
+      signedAt: new Date(edge + offset).toISOString(), servedPayload: Buffer.from(JSON.stringify(payload), "utf8") });
+  });
+  it("refuses one tick above the serve margin edge", async () => {
+    const j = seedPrepare(); const row = await prepare(j); const edge = (row.expiry - 600) * 1000;
+    const now = vi.fn(() => new Date(edge + 1));
+    const answer = await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature, { now });
+    expect(answer).toEqual({ status: 410, body: { error: "prepare_expired", message: "The funding prepare has expired." } });
+    expect(fundingPrepareRow(j.scopeId)).toMatchObject({ state: "expired", endedAt: new Date(edge + 1).toISOString(),
+      operatorSignature: null, servedPayload: null, servedPayloadSha256: null, signatureVerifiedAt: null, signedAt: null });
+  });
+  it("refuses a delayed signer when verification crosses the serve margin", async () => {
+    const j = seedPrepare(); const row = await prepare(j); const edge = (row.expiry - 600) * 1000;
+    const now = vi.fn().mockReturnValueOnce(new Date(edge)).mockReturnValueOnce(new Date(edge + 1));
+    const answer = await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature, { now });
+    expect(answer).toEqual({ status: 410, body: { error: "prepare_expired", message: "The funding prepare has expired." } });
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(fundingPrepareRow(j.scopeId)).toMatchObject({ state: "expired", endedAt: new Date(edge + 1).toISOString(),
+      operatorSignature: null, servedPayload: null, servedPayloadSha256: null, signatureVerifiedAt: null, signedAt: null });
+  });
+  for (const field of ["expiresAt", "createdBy", "jobId"]) it(`refuses a changed scope ${field} before signing or serving`, async () => {
+    const j = seedPrepare(); await prepare(j); const before = fundingPrepareRow(j.scopeId)!;
+    updateScope(j.scopeId, field === "expiresAt" ? { expiresAt: new Date(Date.parse(j.expiresAt) - 60_000).toISOString() }
+      : field === "createdBy" ? { createdBy: BUYER } : { jobId: getRepos().jobs.findAll().find(job => job.id !== j.jobId)!.id });
+    const refusal = { status: 409, body: { error: "scope_not_awaiting_funding", message: "The scope is not awaiting funding." } };
+    expect(await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature)).toEqual(refusal);
+    expect(fundingPrepareRow(j.scopeId)).toEqual(before);
+    expect(operatorPrepareView(j.scopeId)).toEqual(refusal);
+    expect(fundingPrepareRow(j.scopeId)).toEqual(before);
+    expect(fundingPrepareRow(j.scopeId)!.signatureRequestedAt).toBeNull();
+  });
+  it("refuses a scope revoked during signature verification", async () => {
+    const j = seedPrepare(); const row = await prepare(j); const edge = (row.expiry - 600) * 1000;
+    const now = vi.fn().mockReturnValueOnce(new Date(edge)).mockImplementationOnce(() => {
+      updateScope(j.scopeId, { status: "revoked" });
+      return new Date(edge);
+    });
+    const answer = await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature, { now });
+    expect(answer).toEqual({ status: 409, body: { error: "scope_not_awaiting_funding", message: "The scope is not awaiting funding." } });
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(fundingPrepareRow(j.scopeId)).toEqual(row);
+    expect(fundingPrepareRow(j.scopeId)).toMatchObject({ state: "pending_signature", operatorSignature: null,
+      servedPayload: null, servedPayloadSha256: null, signatureVerifiedAt: null, signedAt: null });
+  });
+  it("accepts a mixed-case scope payer matching the lowercase frozen payer", async () => {
+    const payer = getAddress(inputs.payer);
+    vi.stubEnv("PCC_VNEXT_TESTNET_BUYERS", payer);
+    const j = seedPrepare({ payer }); const row = await prepare(j);
+    expect(scopeRow(j.scopeId).createdBy).toBe(payer);
+    expect(row.payer).toBe(payer.toLowerCase());
+    expect((await servePrepareSignature(j.scopeId, payload.fund.acceptance.operatorSignature)).status).toBe(200);
+    expect(fundingPrepareRow(j.scopeId)!.state).toBe("served");
+  });
+});
+
 describe("servedPrepareTtlMs", () => {
   beforeEach(() => vi.setSystemTime(Number(C) * 1000));
   it("TTL1: absent, pending and expired prepares supply no TTL", async () => {
