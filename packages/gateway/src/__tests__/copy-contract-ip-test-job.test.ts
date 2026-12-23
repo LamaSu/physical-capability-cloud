@@ -151,7 +151,10 @@ describe("copy contract: build, settlement, IP routes and test job", () => {
 
   it("CC6 source copies carry the corrected sentences and no longer carry the old phrases", () => {
     const onboard = readRepoFile("packages/gateway/src/routes/onboard.ts");
-    expect(onboard).toContain('message: "Evidence accepted \u2014 registration auto-approved and activated.",');
+    expect(onboard).toContain(
+      'message: "Evidence recorded. It does not activate or verify the registration: an admin approves and activates it, and readiness counts as verified only after a completed run whose evidence verifies against the kernel\'s registered signing key.",',
+    );
+    expect(onboard).not.toContain("auto-approved and activated");
     expect(onboard).not.toContain("now live on the network");
 
     const a2a = readRepoFile("packages/gateway/src/routes/a2a-tasks.ts");
@@ -159,6 +162,15 @@ describe("copy contract: build, settlement, IP routes and test job", () => {
       '? "POST /api/setup/test-job { kernelId, deviceId, assuranceTier }: the gateway runs a test job only for a kernel it operates in-process, and a test job activates nothing"',
     );
     expect(a2a).not.toContain("to prove + auto-activate");
+    expect(a2a).toContain(
+      '"POST /api/onboard/registrations/:id/prove { evidence } records evidence for review; it activates nothing"',
+    );
+    expect(a2a).not.toContain("to activate at Tier 1");
+
+    const install = readRepoFile("apps/dashboard/public/install.html");
+    expect(install).toContain(
+      "8. Run POST /api/setup/test-job (it runs only on a kernel the gateway operates in-process), then POST /api/onboard/registrations/:id/prove to record your evidence for review. Neither step activates the registration; an admin approves and activates it.",
+    );
 
     const descriptions = new Map(
       new SetupAgent({} as never).getTools().map((tool) => [tool.name, tool.description]),
