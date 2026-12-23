@@ -14,16 +14,9 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
+import { onboardingProgress, registerHighlight, testJobHighlight, type ToolCallTrace } from "../lib/onboard-chat-progress.js";
 
 const API = (import.meta as any).env?.VITE_PCC_URL ?? "";
-
-interface ToolCallTrace {
-  name: string;
-  args: Record<string, unknown>;
-  status: number;
-  result: unknown;
-  durationMs: number;
-}
 
 interface ChatResponse {
   conversationId: string;
@@ -170,22 +163,22 @@ export function OnboardChatPage() {
         return <span className="ml-2 text-amber-400/80">⚠ identity mint deferred</span>;
       }
     }
-    if (call.name.includes("register-device") || call.name.includes("register_device")) {
-      const action = r.action as string | undefined;
-      if (action === "created") return <span className="ml-2 text-emerald-300/80">✨ device created</span>;
-      if (action === "updated") return <span className="ml-2 text-blue-300/80">↻ device updated (idempotent)</span>;
-    }
-    if (call.name.includes("test-job") || call.name.includes("test_job")) {
-      const status = r.status as string | undefined;
-      const bundle = r.evidenceBundleId as string | undefined;
-      if (status === "completed" && bundle) {
-        return (
-          <span className="ml-2 text-emerald-300/80">
-            ✓ verified · evidence: <span className="font-mono">{bundle.slice(0, 12)}…</span>
-          </span>
-        );
-      }
-      if (status) return <span className="ml-2 text-white/40">status: {status}</span>;
+    const registration = registerHighlight(call);
+    if (registration === "created") return <span className="ml-2 text-emerald-300/80">✨ device created</span>;
+    if (registration === "moved") return <span className="ml-2 text-blue-300/80">↻ device moved to this kernel · health will be rechecked</span>;
+    if (registration === "same-kernel") return <span className="ml-2 text-blue-300/80">↻ device updated on the same kernel</span>;
+    const testJob = testJobHighlight(call);
+    if (testJob) {
+      return (
+        <span className="ml-2 text-white/40">
+          {[
+            testJob.status !== null ? `test job: ${testJob.status}` : null,
+            testJob.ran === true ? "ran" : null,
+            testJob.passed === true ? "passed" : null,
+            "not verified yet",
+          ].filter((part) => part !== null).join(" · ")}
+        </span>
+      );
     }
     return null;
   };
@@ -219,27 +212,17 @@ export function OnboardChatPage() {
   // assistant message.
   const stepStatus = (() => {
     const flat = messages.flatMap((m) => m.toolCalls ?? []);
+    const progress = onboardingProgress(flat);
     const done = {
       describe: messages.some((m) => m.role === "user"),
-      register: flat.some(
-        (c) =>
-          (c.name.includes("register-device") ||
-            c.name.includes("register_device") ||
-            c.name.includes("/api/kernels")) &&
-          c.status >= 200 &&
-          c.status < 300,
-      ),
+      register: progress.register,
       identity: flat.some((c) => {
         if (!c.name.includes("auth/provision") && !c.name.includes("auth_provision"))
           return false;
         const r = c.result as { onchain_identity?: { status?: string } } | null | undefined;
         return r?.onchain_identity?.status === "minted";
       }),
-      verified: flat.some((c) => {
-        if (!c.name.includes("test-job") && !c.name.includes("test_job")) return false;
-        const r = c.result as { status?: string } | null | undefined;
-        return r?.status === "completed";
-      }),
+      verified: progress.verifiedRun,
     };
     return done;
   })();
@@ -247,7 +230,7 @@ export function OnboardChatPage() {
     { key: "describe", label: "Describe" },
     { key: "register", label: "Register" },
     { key: "identity", label: "On-chain identity" },
-    { key: "verified", label: "Test job" },
+    { key: "verified", label: "Verified run" },
   ];
 
   return (
@@ -305,7 +288,7 @@ export function OnboardChatPage() {
               (i === 0 || stepStatus[steps[i - 1]!.key]);
             return (
               <React.Fragment key={s.key}>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5" data-done={done}>
                   <span
                     className={`h-2 w-2 rounded-full ${
                       done
