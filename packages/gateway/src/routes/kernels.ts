@@ -262,6 +262,7 @@ export async function kernelRoutes(app: FastifyInstance) {
     Params: { capId: string };
     Body: { signature?: string };
   }>("/api/capabilities/:capId/heartbeat", async (req, reply) => {
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { getRepos } = await import("../db.js");
     const { computeValidUntilIso, emitKernelLifecycleEvent } = await import(
       "../facades/kernel.facade.js"
@@ -271,6 +272,8 @@ export async function kernelRoutes(app: FastifyInstance) {
     if (!cap) {
       return reply.status(404).send({ error: "capability_not_found" });
     }
+    const refusal = refuseOperate(req, cap.kernelId);
+    if (refusal) return reply.code(refusal.status).send(refusal.body);
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
     const validUntil = computeValidUntilIso(nowDate);
