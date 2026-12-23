@@ -503,9 +503,18 @@ export class JobOffersStore {
 
   size(): number { return this.offers.size; }
 
+  /** Effective status for reads; TTL expiry is persisted only by the sweeper. */
+  readStatus(offer: JobOffer): JobOfferStatus {
+    if (offer.status === "open") {
+      const validUntilMs = isoToMs(offer.validUntil);
+      if (validUntilMs != null && validUntilMs < this.nowMs()) return "expired";
+    }
+    return offer.status;
+  }
+
   countByStatus(status: JobOfferStatus): number {
     let n = 0;
-    for (const o of this.offers.values()) if (o.status === status) n++;
+    for (const o of this.offers.values()) if (this.readStatus(o) === status) n++;
     return n;
   }
 
@@ -616,7 +625,7 @@ export class JobOffersStore {
     tier?: 0 | 1 | 2 | 3 | null;
     within?: { lat: number; lng: number; miles: number } | null;
   } = {}): JobOffer[] {
-    let open = Array.from(this.offers.values()).filter((o) => o.status === "open");
+    let open = Array.from(this.offers.values()).filter((o) => this.readStatus(o) === "open");
     if (filters.capabilityType) {
       open = open.filter((o) => o.capabilityType === filters.capabilityType);
     }
