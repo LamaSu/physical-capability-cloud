@@ -88,8 +88,8 @@ const PURPOSES: readonly Purpose[] = [
   "verification", "challenge", "demonstration", "training", "portable_history",
 ];
 
-function isPurpose(purpose: string): purpose is Purpose {
-  return PURPOSES.some((known) => known === purpose);
+export function isPerformanceRecordPurpose(p: string): p is Purpose {
+  return PURPOSES.some((known) => known === p);
 }
 
 /** Project supplied records only; the caller supplies authentication, grants and time. */
@@ -98,7 +98,7 @@ export function projectPerformanceRecords(
 ): ExportResult | ExportRefusal {
   const { subject, request, now } = input;
   const { purpose } = request;
-  if (!isPurpose(purpose)) return { refused: "unknown_purpose" };
+  if (!isPerformanceRecordPurpose(purpose)) return { refused: "unknown_purpose" };
 
   const from = request.from === undefined ? -Infinity : Date.parse(request.from);
   const to = request.to === undefined ? Infinity : Date.parse(request.to);
