@@ -175,13 +175,16 @@ export class CapabilityFacade extends BaseFacade {
    */
   async getById(
     capabilityId: string,
-    ctx?: Partial<PopulationContext>,
+    ctx?: Partial<PopulationContext> & { listedFor?: { tenantId?: string | null } },
   ): Promise<Result<CapabilityDTO>> {
     return this.execute("getById", async () => {
       const context = this.defaultContext({ includeReputation: true, ...ctx });
 
       const capability = this.repos.capabilities.findById(capabilityId);
-      if (!capability) {
+      if (
+        !capability ||
+        (ctx?.listedFor && filterListedCapabilities([capability], ctx.listedFor).length === 0)
+      ) {
         throw new NotFoundError("capability", capabilityId);
       }
 

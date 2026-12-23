@@ -433,7 +433,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
   app.get<{ Params: { capId: string } }>(
     "/api/capabilities/:capId",
     async (req, reply) => {
-      const result = await facade.getById(req.params.capId);
+      const result = await facade.getById(req.params.capId, { listedFor: { tenantId: req.tenantId ?? null } });
       return sendResult(reply, result);
     },
   );
@@ -463,7 +463,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
   }>(
     "/api/capabilities/:id/button",
     async (req, reply) => {
-      const result = await facade.getById(req.params.id);
+      const result = await facade.getById(req.params.id, { listedFor: { tenantId: req.tenantId ?? null } });
       if (!result.success) return sendResult(reply, result);
 
       const cap = result.data;
@@ -559,7 +559,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
   app.get<{ Params: { id: string } }>(
     "/api/capabilities/:id/td",
     async (req, reply) => {
-      const result = await facade.getById(req.params.id);
+      const result = await facade.getById(req.params.id, { listedFor: { tenantId: req.tenantId ?? null } });
       if (!result.success) return sendResult(reply, result);
       const cap = result.data;
 

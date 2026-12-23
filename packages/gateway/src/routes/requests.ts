@@ -53,6 +53,7 @@ import {
   type DecomposerLLM,
 } from "../services/agentic-decomposer.js";
 import { getRepos, getStore } from "../db.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 import { getEventBus } from "../services/event-bus.js";
 import {
   captureUnmetThenEmit,
@@ -74,10 +75,10 @@ import { shouldSeedDemoData } from "../config/seed-policy.js";
  * an empty array if the repo is unavailable -- decomposeRequest() then
  * falls back to its hardcoded vocabulary safely.
  */
-function liveCapabilityTypes(): string[] {
+export function liveCapabilityTypes(): string[] {
   try {
     const repos = getRepos();
-    const all = repos.capabilities.findAll();
+    const all = filterListedCapabilities(repos.capabilities.findAll());
     return [...new Set(all.map((c) => c.type))];
   } catch {
     return [];
@@ -120,9 +121,9 @@ function agenticEnabled(): boolean {
  * Build CapabilityLite candidates for the matcher from the live registry.
  * Returns [] if the repo is unreachable — the caller falls back to templates.
  */
-function loadCapabilityCandidates(): CapabilityLite[] {
+export function loadCapabilityCandidates(): CapabilityLite[] {
   try {
-    const rows = getRepos().capabilities.findAll();
+    const rows = filterListedCapabilities(getRepos().capabilities.findAll());
     return rows.map<CapabilityLite>((r) => ({
       id: r.id,
       type: r.type,
