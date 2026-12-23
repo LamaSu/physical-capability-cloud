@@ -409,6 +409,65 @@ describe("kit binding writes", () => {
   });
 });
 
+describe("binding ownership changes", () => {
+  it("a binding made by the previous owner is not served after the kernel changes owner", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    expect((await bind(app, f.kitDigest)).statusCode).toBe(201);
+    getRepos().kernels.update("kernel-a", { operatorAddress: OTHER });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 0, hosts: [] });
+    const other = await appFor(f.registry, proof(OTHER));
+    const projection = await me(other);
+    expect(projection.statusCode).toBe(200);
+    expect(projection.json().bindings).toEqual([]);
+    expect(projection.json().unmappedCapacity).toContainEqual({ kind: "kernel", id: "kernel-a", legacyType: "lab.liquid-handling" });
+    expect((await me(app)).json().bindings).toEqual([]);
+  });
+
+  it("the new owner rebinds with a fresh id and the same asset ids", async () => {
+    const f = await fixture({ bindDailyLimit: 1 }); const app = await appFor(f.registry);
+    const first = await bind(app, f.kitDigest);
+    expect(first.statusCode).toBe(201);
+    const oldId = first.json().binding.bindingId;
+    const oldEntry = await f.registry.readBinding(oldId);
+    getRepos().kernels.update("kernel-a", { operatorAddress: OTHER });
+    now = new Date(now.getTime() + 1000);
+    const other = await appFor(f.registry, proof(OTHER));
+    const rebound = await bind(other, f.kitDigest);
+    expect(rebound.statusCode).toBe(201);
+    expect(rebound.json()).toMatchObject({ created: true, binding: { target: { kind: "kernel", kernelId: "kernel-a", capabilityId: "cap-a" } } });
+    const newId = rebound.json().binding.bindingId;
+    expect(newId).not.toBe(oldId);
+    const response = (await hosts(app, f.kitDigest)).json();
+    expect(response.total).toBe(1);
+    expect(response.hosts).toHaveLength(1);
+    expect(response.hosts[0]).toMatchObject({ bindingId: newId, kernelId: "kernel-a", capabilityId: "cap-a" });
+    for (const secret of [OWNER, OTHER, hash(OWNER), hash(OTHER), "boundBy", "operatorAddress"]) expect(JSON.stringify(response)).not.toContain(secret);
+    const projection = await me(other);
+    expect(projection.statusCode).toBe(200);
+    expect(projection.json().bindings).toHaveLength(1);
+    expect(projection.json().bindings[0]).toMatchObject({ id: "kernel-a" });
+    const repeat = await bind(other, f.kitDigest);
+    expect(repeat.statusCode).toBe(200);
+    expect(repeat.json()).toEqual({ ...rebound.json(), created: false });
+    expect(await fs.readdir(path.join(f.rootDir, "binding-quota", hash(OTHER)))).toEqual(["0.json"]);
+    expect(await f.registry.readBinding(oldId)).toEqual(oldEntry);
+  });
+
+  it("a kernel with no recorded owner serves no bindings", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await seedBinding(f.registry, record(f.kitDigest));
+    getRepos().kernels.update("kernel-a", { operatorAddress: "0x0000000000000000000000000000000000000000" });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 0, hosts: [] });
+  });
+
+  it("case does not matter in the owner check", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    const bindingId = (await bind(app, f.kitDigest)).json().binding.bindingId;
+    getRepos().kernels.update("kernel-a", { operatorAddress: "0x" + OWNER.slice(2).toUpperCase() });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 1, hosts: [{ bindingId }] });
+  });
+});
+
 describe("withdrawal", () => {
   it("requires identity and the current owner, and is idempotent", async () => {
     const f = await fixture(); const app = await appFor(f.registry);
