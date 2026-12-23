@@ -249,7 +249,30 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
         // One transaction (cross-family review E4, finding 2): the bundle and its events
         // commit together or not at all, so a failed event insert never leaves a stored
         // bundle whose hash its missing events cannot reproduce.
-        getStore().db.transaction(() => {
+        const receipt = getStore().db.transaction(() => {
+          if (captured) {
+            // A restart may redeliver the original package; each signer gets one
+            // package per job. Keep the lookup and insert atomic with its events.
+            const stored = repos.evidence.findByJob(jobId);
+            const existing = stored.find((row) => row.bundleHash === bundleHash);
+            if (existing) {
+              return {
+                stored: true,
+                jobId,
+                bundleId: existing.id,
+                contentHash: existing.bundleHash,
+                hashModel,
+                eventsStored: hashModel === "device_signed_document" ? 0 : repos.evidence.findEventsByBundle(existing.id).length,
+                deviceSigned: true,
+                signatureVerified: false,
+                timestamp: existing.createdAt,
+                alreadyStored: true,
+              };
+            }
+            if (stored.some((row) => row.kernelSignature.algorithm === "ed25519" && row.kernelSignature.signer === captured.kernelSignature.signer)) {
+              return { error: "evidence_substituted", stored: false, jobId };
+            }
+          }
           repos.evidence.insert({
             id: bundleId,
             jobId,
@@ -275,6 +298,10 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
             );
           }
         });
+        if (receipt) {
+          if (!receipt.stored) return reply.code(409).send(receipt);
+          return receipt;
+        }
       } catch (insertErr) {
         // Evidence insert failed — still acknowledge receipt
         app.log.error(`operator-relay: evidence insert failed: ${insertErr}`);
