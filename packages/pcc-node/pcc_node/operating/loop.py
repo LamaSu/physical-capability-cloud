@@ -17,6 +17,7 @@ The invariants, in order:
   4a. readiness             -- DeviceRuntime.is_idle()
   4b. emergency stop        -- Gate.allows_jobs(), re-read just before the device call
   4b'. the claim's lease    -- lease_alive(), re-read just before the device call
+  4b''. the loop's stop     -- stop.is_set(), re-read inside the hold before the run record
   4c. the run record        -- DeviceLock.reserve(job), then mark_start_sent(job)
   5. run exactly one op     -- DeviceRuntime.run()   <- only step that touches hardware
   5b. the record's end      -- DeviceLock.mark_terminal(job), only for a known outcome
@@ -253,6 +254,16 @@ def _gate_open(gate: Any) -> bool:
         return False
 
 
+def _stopped(stop: Any) -> bool:
+    """Only exactly False means keep going; an unreadable stop is set."""
+    if stop is None:
+        return False
+    try:
+        return stop.is_set() is not False
+    except Exception:
+        return True
+
+
 def _idle(runtime: Any) -> bool:
     """A device that can't answer, or answers anything but True, is busy."""
     try:
@@ -390,12 +401,13 @@ class JobPort(Protocol):
 
 
 def run_once(profile: Any, runtime: DeviceRuntime, jobs: JobPort, job: Job, *, gate: Gate,
-             lock: DeviceLock) -> Outcome:
+             lock: DeviceLock, stop: Any = None) -> Outcome:
     """Run the job contract exactly once, in order, for one job.
 
     Refuses (steps 0-4c) without ever calling runtime.run -- the device is
     untouched on any refusal. Evidence is never fabricated: a run with no
     evidence is passed=False, reason="no_evidence", even though ran=True.
+    Re-reads the loop's stop inside the hold, just before the run record.
 
     Whatever escapes it -- an exception from the port, or a KeyboardInterrupt
     or other BaseException from anywhere inside -- first ends the claim's lease
@@ -403,13 +415,14 @@ def run_once(profile: Any, runtime: DeviceRuntime, jobs: JobPort, job: Job, *, g
     (astra 565 F3).
     """
     try:
-        return _run_once(profile, runtime, jobs, job, gate=gate, lock=lock)
+        return _run_once(profile, runtime, jobs, job, gate=gate, lock=lock, stop=stop)
     except BaseException:
         _end_lease(job)
         raise
 
 
-def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, lock: Any) -> Outcome:
+def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, lock: Any,
+              stop: Any = None) -> Outcome:
 
     def fail(reason: str, *, ran: bool = False, evidence: Optional[dict] = None, unknown: bool = False) -> Outcome:
         ack = _complete(jobs, job, passed=False, reason=reason)
@@ -478,6 +491,9 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
             # Step 4b': the claim's lease, read again just before the device call: a claim
             # lost while the params were resolved is no longer this node's to run.
             refusal = "lease_lost"
+        elif _stopped(stop):
+            # Step 4b'': the loop's stop, re-read inside the hold before the run record.
+            refusal = "stopped"
         else:
             # Step 4c: the run record, made durable before the device moves (steward #5981).
             state = _reserve(lock, key)
@@ -553,8 +569,9 @@ def run_loop(
 
     Backs off `idle_sleep` (via stop_event.wait, so a set stop_event
     interrupts the backoff immediately) when claim_next finds no job.
-    Stops cleanly as soon as stop_event is set. Strictly synchronous --
-    each run_once call fully completes before the next claim_next. It never
+    Stops cleanly as soon as stop_event is set. Re-reads it inside the device
+    hold, just before the run record. Strictly synchronous -- each run_once
+    call fully completes before the next claim_next. It never
     CLAIMS while the emergency stop is engaged (or its state is unknown), while
     another loop holds the device, or while the device is not idle: after a
     "*:device_state_unknown" run the device may still be running (adk #4813),
@@ -574,6 +591,6 @@ def run_loop(
         if job is None:
             stop_event.wait(idle_sleep)
             continue
-        outcome = run_once(profile, runtime, jobs, job, gate=gate, lock=lock)
+        outcome = run_once(profile, runtime, jobs, job, gate=gate, lock=lock, stop=stop_event)
         if not outcome.completion_accepted:
             raise CompletionNotAccepted(outcome)
