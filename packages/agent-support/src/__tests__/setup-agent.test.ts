@@ -78,6 +78,14 @@ const IDENTIFIED_MACHINE = {
   requiresConfirmation: true,
 };
 
+const MACHINE_PREFILL = {
+  make: "Prusa",
+  model: "MK4",
+  firmware: "6.1.0",
+  mappedAdapterType: "octoprint",
+  confidence: 0.92,
+};
+
 function makeFetchMock(overrides?: Record<string, unknown>) {
   return vi.fn((url: string | URL) => {
     const urlStr = String(url);
@@ -452,17 +460,29 @@ describe("SetupAgent", () => {
       expect(String(fetchMock.mock.calls[0][0])).toContain("/api/setup/register-device");
     });
 
-    it("executes identify_machine_from_photo locally with the agent's structured answer", async () => {
-      const result = await agent.executeTool("identify_machine_from_photo", MACHINE_IDENTIFICATION);
-      expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+    it.each([
+      { label: "accepted", input: MACHINE_IDENTIFICATION, identified: true },
+      { label: "unsupported", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: "mock" }, identified: false },
+      { label: "malformed", input: { vendor: 42 }, identified: false },
+    ])("executes $label identification findings without fetching or sending a bus message", async ({ input, identified }) => {
+      const result = await agent.executeTool("identify_machine_from_photo", input);
+      if (identified) expect(result).toStrictEqual(IDENTIFIED_MACHINE);
+      else expect(result).toMatchObject({ identified: false, manualEntry: true, registered: false });
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(bus.send).not.toHaveBeenCalled();
     });
 
     it('rejects the old "identify_machine_from_photo" photo parameter locally', async () => {
       const result = await agent.executeTool("identify_machine_from_photo", {
         imageBase64: "data:image/png;base64,iVBORw0KGgo=",
       });
-      expect(result).toStrictEqual({ identified: false, reason: expect.stringContaining("own model") });
+      expect(result).toStrictEqual({
+        identified: false,
+        reason: expect.stringContaining("own model"),
+        manualEntry: true,
+        registered: false,
+        prefill: {},
+      });
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
@@ -483,6 +503,10 @@ describe("SetupAgent", () => {
       expect(tool.description).toMatch(/own model/i);
       expect(tool.description).toMatch(/confirm/i);
       expect(tool.description).toMatch(/manual/i);
+      expect(tool.description).toMatch(/refusal returns identified: false with reason, manualEntry: true and prefill/i);
+      expect(tool.description).toMatch(/prefill to start manual entry/i);
+      expect(tool.description).toMatch(/show the reason/i);
+      expect(tool.description).toMatch(/never register without the person's confirmation/i);
       const definition = agent.getToolDefinitions().find((d) => d.function.name === tool.name)!;
       expect((definition.function.parameters as any).required.sort()).toEqual([
         "confidence", "mappedAdapterType", "model", "vendor",
@@ -640,6 +664,7 @@ describe("SetupAgent", () => {
   describe("identifyMachineFromPhoto()", () => {
     afterEach(() => {
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(bus.send).not.toHaveBeenCalled();
     });
 
     it("accepts only the agent's typed facts and requires the person to confirm", async () => {
@@ -676,11 +701,14 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({ ...IDENTIFIED_MACHINE, confidence });
     });
 
-    it.each(["unknown", "made-up-adapter", "mock"])("rejects adapter %s without a fallback", async (mappedAdapterType) => {
+    it.each(["unknown", "made-up-adapter", "mock", "ipp", "laser"])("offers manual entry for unsupported adapter %s", async (mappedAdapterType) => {
       const result = await agent.identifyMachineFromPhoto({ ...MACHINE_IDENTIFICATION, mappedAdapterType });
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringMatching(/Unsupported adapter kind.*octoprint.*generic-http.*mock test adapter/i),
+        manualEntry: true,
+        registered: false,
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", confidence: 0.92 },
       });
     });
 
@@ -689,6 +717,9 @@ describe("SetupAgent", () => {
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringContaining("registration does not accept this adapter yet"),
+        manualEntry: true,
+        registered: false,
+        prefill: { make: "Prusa", model: "MK4", firmware: "6.1.0", confidence: 0.92 },
       });
     });
 
@@ -701,41 +732,91 @@ describe("SetupAgent", () => {
     });
 
     it.each([
-      { label: "null", input: null },
-      { label: "undefined", input: undefined },
-      { label: "an array", input: [MACHINE_IDENTIFICATION] },
-      { label: "a raw base64 photo", input: "/9j/4AAQ==" },
-      { label: "a photo data URI", input: "data:image/png;base64,iVBORw0KGgo=" },
-      { label: "the old photo object", input: { imageBase64: "/9j/4AAQ==" } },
-      { label: "the old route response", input: { candidates: [MACHINE_IDENTIFICATION] } },
-      { label: "an empty object", input: {} },
-      { label: "a missing vendor", input: { ...MACHINE_IDENTIFICATION, vendor: undefined } },
-      { label: "a missing model", input: { ...MACHINE_IDENTIFICATION, model: undefined } },
-      { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined } },
-      { label: "missing confidence", input: { ...MACHINE_IDENTIFICATION, confidence: undefined } },
-      { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 } },
-      { label: "an object model", input: { ...MACHINE_IDENTIFICATION, model: {} } },
-      { label: "numeric firmware", input: { ...MACHINE_IDENTIFICATION, firmware: 6.1 } },
-      { label: "an array adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: ["octoprint"] } },
-      { label: "a string confidence", input: { ...MACHINE_IDENTIFICATION, confidence: "0.92" } },
-      { label: "an empty vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "" } },
-      { label: "a blank vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "  " } },
-      { label: "a blank model", input: { ...MACHINE_IDENTIFICATION, model: "  " } },
-      { label: "blank firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "  " } },
-      { label: "a control-only vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "\n\u200B\t" } },
-      { label: "a control-only model", input: { ...MACHINE_IDENTIFICATION, model: "\u2028\u00AD\r" } },
-      { label: "a lone-surrogate model", input: { ...MACHINE_IDENTIFICATION, model: "\uD800" } },
-      { label: "control-only firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "\n\u200B\t" } },
-      { label: "negative confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -0.1 } },
-      { label: "confidence above 1", input: { ...MACHINE_IDENTIFICATION, confidence: 1.5 } },
-      { label: "NaN confidence", input: { ...MACHINE_IDENTIFICATION, confidence: NaN } },
-      { label: "infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: Infinity } },
-      { label: "negative infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -Infinity } },
-    ])("rejects $label locally with guidance and no HTTP status", async ({ input }) => {
+      { label: "null", input: null, omittedField: null },
+      { label: "undefined", input: undefined, omittedField: null },
+      { label: "an array", input: [MACHINE_IDENTIFICATION], omittedField: null },
+      { label: "a raw base64 photo", input: "/9j/4AAQ==", omittedField: null },
+      { label: "a photo data URI", input: "data:image/png;base64,iVBORw0KGgo=", omittedField: null },
+      { label: "the old photo object", input: { imageBase64: "/9j/4AAQ==" }, omittedField: null },
+      { label: "the old route response", input: { candidates: [MACHINE_IDENTIFICATION] }, omittedField: null },
+      { label: "an empty object", input: {}, omittedField: null },
+      { label: "a missing vendor", input: { ...MACHINE_IDENTIFICATION, vendor: undefined }, omittedField: "make" },
+      { label: "a missing model", input: { ...MACHINE_IDENTIFICATION, model: undefined }, omittedField: "model" },
+      { label: "a missing adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: undefined }, omittedField: "mappedAdapterType" },
+      { label: "missing confidence", input: { ...MACHINE_IDENTIFICATION, confidence: undefined }, omittedField: "confidence" },
+      { label: "a numeric vendor", input: { ...MACHINE_IDENTIFICATION, vendor: 42 }, omittedField: "make" },
+      { label: "an object model", input: { ...MACHINE_IDENTIFICATION, model: {} }, omittedField: "model" },
+      { label: "numeric firmware", input: { ...MACHINE_IDENTIFICATION, firmware: 6.1 }, omittedField: "firmware" },
+      { label: "an array adapter kind", input: { ...MACHINE_IDENTIFICATION, mappedAdapterType: ["octoprint"] }, omittedField: "mappedAdapterType" },
+      { label: "a string confidence", input: { ...MACHINE_IDENTIFICATION, confidence: "0.92" }, omittedField: "confidence" },
+      { label: "an empty vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "" }, omittedField: "make" },
+      { label: "a blank vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "  " }, omittedField: "make" },
+      { label: "a blank model", input: { ...MACHINE_IDENTIFICATION, model: "  " }, omittedField: "model" },
+      { label: "blank firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "  " }, omittedField: "firmware" },
+      { label: "a control-only vendor", input: { ...MACHINE_IDENTIFICATION, vendor: "\n\u200B\t" }, omittedField: "make" },
+      { label: "a control-only model", input: { ...MACHINE_IDENTIFICATION, model: "\u2028\u00AD\r" }, omittedField: "model" },
+      { label: "a lone-surrogate model", input: { ...MACHINE_IDENTIFICATION, model: "\uD800" }, omittedField: "model" },
+      { label: "control-only firmware", input: { ...MACHINE_IDENTIFICATION, firmware: "\n\u200B\t" }, omittedField: "firmware" },
+      { label: "negative confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -0.1 }, omittedField: "confidence" },
+      { label: "confidence above 1", input: { ...MACHINE_IDENTIFICATION, confidence: 2 }, omittedField: "confidence" },
+      { label: "NaN confidence", input: { ...MACHINE_IDENTIFICATION, confidence: NaN }, omittedField: "confidence" },
+      { label: "infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: Infinity }, omittedField: "confidence" },
+      { label: "negative infinite confidence", input: { ...MACHINE_IDENTIFICATION, confidence: -Infinity }, omittedField: "confidence" },
+    ])("offers manual entry for $label, preserving only independently valid fields", async ({ input, omittedField }) => {
       const result = await agent.identifyMachineFromPhoto(input);
       expect(result).toStrictEqual({
         identified: false,
         reason: expect.stringMatching(/own model|Unsupported adapter kind/),
+        manualEntry: true,
+        registered: false,
+        prefill: omittedField === null ? {} : Object.fromEntries(
+          Object.entries(MACHINE_PREFILL).filter(([field]) => field !== omittedField),
+        ),
+      });
+    });
+
+    it.each([
+      {
+        label: "control and format characters",
+        vendor: "\u200BPrusa\nResearch\u001B",
+        model: "MK\r\n\u2028\t\u001B4",
+        firmware: "\t6.1\u0000\u200B0\n",
+        make: "Prusa Research", expectedModel: "MK 4", expectedFirmware: "6.1 0",
+      },
+      {
+        label: "text above every cap",
+        vendor: "A".repeat(81), model: "B".repeat(121), firmware: "C".repeat(65),
+        make: "A".repeat(80), expectedModel: "B".repeat(120), expectedFirmware: "C".repeat(64),
+      },
+      {
+        label: "caps before removing format characters",
+        vendor: "\u200B".repeat(10) + "A".repeat(80),
+        model: "\u200B".repeat(10) + "B".repeat(120),
+        firmware: "\u200B".repeat(10) + "C".repeat(64),
+        make: "A".repeat(70), expectedModel: "B".repeat(110), expectedFirmware: "C".repeat(54),
+      },
+      {
+        label: "caps inside surrogate pairs",
+        vendor: "A".repeat(79) + "\u{20BB7}",
+        model: "B".repeat(119) + "\u{20BB7}",
+        firmware: "C".repeat(63) + "\u{20BB7}",
+        make: "A".repeat(79), expectedModel: "B".repeat(119), expectedFirmware: "C".repeat(63),
+      },
+    ])("cleans prefill with $label exactly as on success", async ({
+      vendor, model, firmware, make, expectedModel, expectedFirmware,
+    }) => {
+      const input = { ...MACHINE_IDENTIFICATION, vendor, model, firmware };
+      const success = await agent.identifyMachineFromPhoto(input);
+      expect(success).toStrictEqual({
+        ...IDENTIFIED_MACHINE, make, model: expectedModel, firmware: expectedFirmware,
+      });
+      const refusal = await agent.identifyMachineFromPhoto({ ...input, mappedAdapterType: "mock" });
+      expect(refusal).toStrictEqual({
+        identified: false,
+        reason: expect.stringMatching(/Unsupported adapter kind/),
+        manualEntry: true,
+        registered: false,
+        prefill: { make, model: expectedModel, firmware: expectedFirmware, confidence: 0.92 },
       });
     });
 

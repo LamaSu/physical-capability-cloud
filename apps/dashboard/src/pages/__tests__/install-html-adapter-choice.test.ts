@@ -133,17 +133,17 @@ describe("/install.html adapter choice and confirmation", () => {
         status: outcome === "503 reply" ? 503 : 502,
         json: async () => ({ error }),
       });
-      expectedError = "Identification failed: " + error;
+      expectedError = "Identification failed: " + error + ". You can choose the adapter below and continue by hand.";
     } else if (outcome === "network failure") {
       fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
-      expectedError = "Identification failed: Failed to fetch";
+      expectedError = "Identification failed: Failed to fetch. You can choose the adapter below and continue by hand.";
     } else if (outcome === "90-second timeout") {
       fetchMock.mockImplementationOnce((_url, options) => new Promise((_resolve, reject) => {
         options?.signal?.addEventListener("abort", () => {
           reject(new DOMException("The operation was aborted.", "AbortError"));
         });
       }));
-      expectedError = "Identification failed: the page stopped waiting after 90 seconds. Try again.";
+      expectedError = "Identification failed: the page stopped waiting after 90 seconds. Try again. You can choose the adapter below and continue by hand.";
     } else if (outcome === "unknown adapter") {
       fetchMock.mockResolvedValueOnce({
         ok: true,
