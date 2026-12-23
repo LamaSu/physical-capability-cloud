@@ -5,6 +5,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * GET  /api/setup/detect          — auto-detect current config state
  * POST /api/setup/generate-config — generate KERNEL_CONFIG JSON from device descriptions
  * POST /api/setup/validate        — validate a kernel config
+ * POST /api/setup/check-identification — check an agent's machine finding for human confirmation
  * POST /api/setup/register-device — register a device via the DB
  * POST /api/setup/test-job        — submit a test job to verify the pipeline
  * GET  /api/setup/status          — comprehensive setup status
@@ -561,6 +562,44 @@ export async function setupRoutes(app: FastifyInstance) {
 
     const valid = errors.length === 0;
     return { valid, checks, errors, warnings };
+  });
+
+  // ── POST /api/setup/check-identification ─────────────────────────────────
+
+  const identificationAdapterTypes = VALID_ADAPTER_TYPES.filter((type) => type !== "mock");
+  const identificationSchema = z.object({
+    vendor: z.string().trim().min(1).max(200),
+    model: z.string().trim().min(1).max(200),
+    firmware: z.string().trim().min(1).max(64),
+    mappedAdapterType: z.string().refine((value) =>
+      identificationAdapterTypes.some((type) => type === value),
+    ),
+    confidence: z.number().finite().min(0).max(1),
+  });
+
+  app.post<{ Body: unknown }>("/api/setup/check-identification", async (req, reply) => {
+    const parsed = identificationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const errors = parsed.error.flatten();
+      const fields = (errors.formErrors.length > 0
+        ? Object.keys(identificationSchema.shape)
+        : Object.keys(errors.fieldErrors)).sort();
+      return reply.code(400).send({
+        valid: false,
+        error: "invalid_identification",
+        fields,
+        manualEntry: true,
+        registered: false,
+      });
+    }
+
+    const { vendor, model, firmware, mappedAdapterType, confidence } = parsed.data;
+    return {
+      valid: true,
+      finding: { make: vendor, model, firmware, adapterType: mappedAdapterType, confidence },
+      requiresConfirmation: true,
+      registered: false,
+    };
   });
 
   // ── POST /api/setup/register-device ──────────────────────────────────────
