@@ -39,7 +39,7 @@ export function readReputationProfile(agentId: string, now = Date.now()) {
   const compositionAgentId = row ? row.operatorAddress : agentId;
   // Do not call getOrInitReputation: a profile read must never create a row.
   const reputation = read(() => {
-    if (noOperator) return undefined;
+    if (ownerOf(compositionAgentId) === null) return undefined;
     const db = getStore().db;
     const record = db.select().from(schema.agentReputations)
       .where(eq(schema.agentReputations.agentId, compositionAgentId)).get();
