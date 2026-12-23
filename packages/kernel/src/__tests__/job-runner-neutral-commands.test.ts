@@ -1,7 +1,7 @@
 import { testGate, testGrant } from "./helpers/run-gate.js";
 import { createHash } from "node:crypto";
 import * as Sentry from "@sentry/node";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi, type MockInstance } from "vitest";
 import nacl from "tweetnacl";
 import {
   compileTierLadder, sha256, verifyBundleHash, verifyEventHash,
@@ -12,6 +12,7 @@ import type { MachineAdapter, MachineCommand, MachineCommandResult } from "../ad
 import { EvidenceEmitter } from "../evidence-emitter.js";
 import { JobRunner, type JobConfig } from "../job-runner.js";
 import { makeKernelEd25519Signer } from "../printer-job.js";
+import { RUN_REFUSAL_REASONS } from "../safety/run-gate.js";
 
 vi.mock("@sentry/node", () => ({
   startSpan: vi.fn().mockImplementation((_opts: unknown, fn: () => unknown) => fn()),
@@ -103,13 +104,16 @@ function setup(machine: LegacyStub = new NeutralStub(), signer?: ReturnType<type
   const onPhase = vi.fn();
   const config: Config = { jobId: `job-${machine.id}`, stepId: "step", inputHash: H, inputData: INPUT,
     assuranceTier: 0, tierLadder: ladder, onPhase };
+  const plans: MockInstance[] = [];
   const run = (overrides: Partial<Config> = {}) => {
     const job = { ...config, ...overrides } as JobConfig;
     const inputHash = job.inputHash ?? job.gcodeHash;
     job.grant = testGrant(machine, job.jobId, typeof inputHash === "string" && /^sha256:[0-9a-f]{64}$/.test(inputHash) ? inputHash : H);
-    return new JobRunner(machine, [], null, emitter, { gate: testGate() }).run(job);
+    const gate = testGate();
+    plans.push(vi.spyOn(gate, "plan"));
+    return new JobRunner(machine, [], null, emitter, { gate }).run(job);
   };
-  return { machine, emitter, bundles, register, add, onPhase, config, run };
+  return { machine, emitter, bundles, register, add, onPhase, config, run, plans };
 }
 function legacy() {
   const f = setup(new LegacyStub());
@@ -131,8 +135,44 @@ async function refusal(overrides: Record<string, unknown>, error: string, accept
   expect(f.register).not.toHaveBeenCalled();
   expect(f.onPhase).not.toHaveBeenCalled();
   expect(f.bundles).toEqual([]);
+  for (const plan of f.plans) expect(plan).not.toHaveBeenCalled();
+  return result;
 }
 function method(bundle: EvidenceBundle) { return bundle.events.filter((e) => e.type === "method_loaded"); }
+
+describe("unsupported assurance tiers", () => {
+  const error = "the run's assurance tier must be 0, 1, 2 or 3";
+  const unsupported = [
+    ["4", 4], ["5", 5], ["-1", -1], ["1.5", 1.5],
+    ["NaN", NaN], ["string 2", "2"], ["null", null], ["undefined", undefined],
+  ] as const;
+  it.each(unsupported)("T1 neutral path with ladder refuses %s", async (_name, assuranceTier) => {
+    const result = await refusal({ assuranceTier }, error);
+    expect(result.refused).toEqual({ reason: "tier_unsupported" });
+  });
+  it.each(unsupported)("T2 legacy path without ladder refuses %s", async (_name, assuranceTier) => {
+    const f = legacy();
+    const { inputHash, inputData, gcodeHash, tierLadder } = f.config;
+    const result = await refusal({ inputHash, inputData, gcodeHash, tierLadder, assuranceTier }, error, undefined, f.machine);
+    expect(result.refused?.reason).toBe("tier_unsupported");
+  });
+  it("T3 refuses an object without converting it", async () => {
+    const valueOf = vi.fn(() => { throw new Error("valueOf must not be called"); });
+    const toString = vi.fn(() => { throw new Error("toString must not be called"); });
+    const result = await refusal({ assuranceTier: { valueOf, toString } }, error);
+    expect(result.refused).toEqual({ reason: "tier_unsupported" });
+    expect(valueOf).not.toHaveBeenCalled();
+    expect(toString).not.toHaveBeenCalled();
+  });
+  it("T4 tier 0 still runs legacy commands without a ladder", async () => {
+    const f = legacy();
+    expect((await f.run({ assuranceTier: 0 })).success).toBe(true);
+    expect(f.machine.commands.map((command) => command.type)).toEqual(["load_gcode", "start"]);
+  });
+  it("T5 publishes tier_unsupported as a run refusal reason", () => {
+    expect(RUN_REFUSAL_REASONS).toContain("tier_unsupported");
+  });
+});
 
 describe("A legacy commands", () => {
   it("A1 preserves command payload bytes and key order", async () => {

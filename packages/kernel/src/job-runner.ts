@@ -112,6 +112,7 @@ export class JobRunner {
     const gate = this.options.gate;
     // Refuse the test-only signer before any session, step, device command or phase callback.
     if (refusesTestSigner(this.evidenceEmitter)) return refuse(KERNEL_SIGNER_REQUIRED_MESSAGE, "kernel_signer_required");
+    if (assuranceTier !== 0 && assuranceTier !== 1 && assuranceTier !== 2 && assuranceTier !== 3) return refuse("the run's assurance tier must be 0, 1, 2 or 3", "tier_unsupported");
 
     // Synchronous preflight: no session, step registration, command or phase callback.
     if ((inputHash !== undefined) === (legacyGcodeHash !== undefined)) {

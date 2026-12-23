@@ -189,14 +189,24 @@ class HeldAdapter implements MachineAdapter {
   async dispose(): Promise<void> {}
 }
 
+/** Records commands and finishes immediately, without holding the device. */
+class RecordingAdapter extends HeldAdapter {
+  async getStatus(): ReturnType<MachineAdapter["getStatus"]> {
+    return "idle";
+  }
+  async quiesceEvidence(): Promise<void> {}
+}
+
 const HASH = `sha256:${"ab".repeat(32)}`;
 
 const FAIL_TYPE = "test-fail-load-ks-safety";
 const OFFLINE_TYPE = "test-offline-ks-safety";
 const HELD_TYPE = "test-held-ks-safety";
+const RECORDING_TYPE = "test-recording-ks-safety";
 const DIFFERENT_ID_TYPE = "test-different-id-ks-safety";
 const SLOW_TYPE = "test-slow-ks-safety";
 let heldAdapter: HeldAdapter | undefined;
+let recordingAdapter: RecordingAdapter | undefined;
 
 async function waitFor(pred: () => boolean, timeoutMs = 2_000): Promise<void> {
   const start = Date.now();
@@ -216,6 +226,8 @@ beforeAll(() => {
   registerMachineAdapter(OFFLINE_TYPE, (device, _cfg, kernelId) => new OfflineAdapter(device.id, kernelId));
   try { unregisterMachineAdapter(HELD_TYPE); } catch { /* not registered */ }
   registerMachineAdapter(HELD_TYPE, (device, _cfg, kernelId) => (heldAdapter = new HeldAdapter(device.id, kernelId)));
+  try { unregisterMachineAdapter(RECORDING_TYPE); } catch { /* not registered */ }
+  registerMachineAdapter(RECORDING_TYPE, (device, _cfg, kernelId) => (recordingAdapter = new RecordingAdapter(device.id, kernelId)));
   registerMachineAdapter(DIFFERENT_ID_TYPE, (_device, _cfg, kernelId) => new OfflineAdapter("runtime-device-id", kernelId));
   registerMachineAdapter(SLOW_TYPE, (device, _cfg, kernelId) => {
     const adapter = new OfflineAdapter(device.id, kernelId);
@@ -228,6 +240,7 @@ afterAll(() => {
   try { unregisterMachineAdapter(FAIL_TYPE); } catch { /* already gone */ }
   try { unregisterMachineAdapter(OFFLINE_TYPE); } catch { /* already gone */ }
   try { unregisterMachineAdapter(HELD_TYPE); } catch { /* already gone */ }
+  try { unregisterMachineAdapter(RECORDING_TYPE); } catch { /* already gone */ }
   try { unregisterMachineAdapter(DIFFERENT_ID_TYPE); } catch { /* already gone */ }
   try { unregisterMachineAdapter(SLOW_TYPE); } catch { /* already gone */ }
 });
@@ -425,6 +438,66 @@ function dispatchService(config: Partial<KernelConfig> = {}) {
     ...config,
   });
 }
+
+describe.each([
+  ["Sentry span", false],
+  ["Sentry fallback", true],
+] as const)("KernelService.submitJob — assurance tiers through %s", (_path, withoutSentry) => {
+  let svc: KernelService;
+
+  beforeEach(() => {
+    seedDispatchKernel();
+    getRepos().capabilities.insert({
+      id: "cap-ks-tier", kernelId: DISPATCH_KERNEL, type: "fdm", name: "Assurance tier test",
+      materials: [], assuranceTiers: [0], pricing: { currency: "USDC", baseCost: "0", minimum: "0" },
+      availability: {}, location: { lat: 0, lng: 0 },
+    });
+    svc = dispatchService({
+      mockMode: false,
+      devices: [{ id: "dev-tier", type: "machine", adapterType: RECORDING_TYPE, config: {} }],
+    });
+    if (withoutSentry) {
+      vi.mocked(Sentry.startSpanManual).mockImplementationOnce(() => {
+        throw new Error("Sentry unavailable");
+      });
+    }
+  });
+
+  function seedJob(jobId: string): void {
+    getRepos().jobs.insert({
+      id: jobId, stepId: "s", cwmId: "cwm-ks-tier", capabilityId: "cap-ks-tier",
+      kernelId: DISPATCH_KERNEL, status: "queued", assignedDevices: [], progress: 0,
+    });
+  }
+
+  it.each([5, -1])("accepts tier %s, then fails it without sending any device command", async (assuranceTier) => {
+    const jobId = "ks-tier-unsupported";
+    seedJob(jobId);
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", kernelId: DISPATCH_KERNEL, jobId, gcodeHash: HASH,
+      stepId: "s", assuranceTier, deviceId: "dev-tier",
+    })).resolves.toMatchObject({ status: "accepted" });
+
+    await vi.waitFor(() => expect(getRepos().jobs.findById(jobId)?.status).toBe("failed"));
+    expect(await svc.getJobStatus(jobId)).toMatchObject({ status: "failed" });
+    expect(recordingAdapter?.commands).toEqual([]);
+    expect(Sentry.startSpanManual).toHaveBeenCalledTimes(1);
+  });
+
+  it("still runs tier 0 on the same recording adapter", async () => {
+    const jobId = "ks-tier-zero";
+    seedJob(jobId);
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", kernelId: DISPATCH_KERNEL, jobId, gcodeHash: HASH,
+      stepId: "s", assuranceTier: 0, deviceId: "dev-tier",
+    })).resolves.toMatchObject({ status: "accepted" });
+
+    await vi.waitFor(() => expect(getRepos().jobs.findById(jobId)?.status).toBe("completed"));
+    expect(await svc.getJobStatus(jobId)).toMatchObject({ status: "completed" });
+    expect(recordingAdapter?.commands).toEqual(["load_gcode", "start"]);
+    expect(Sentry.startSpanManual).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe.each(["Sentry span", "Sentry fallback"])("N104 local dispatch final defense — %s", (path) => {
   beforeEach(() => {
