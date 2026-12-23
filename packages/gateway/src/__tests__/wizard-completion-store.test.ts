@@ -68,6 +68,9 @@ describe("Wizard completion with a real store (Z3)", () => {
     initStore({ seed: false });
 
     app = Fastify({ logger: false });
+    app.addHook("onRequest", async (req) => {
+      (req as any).operatorId = "op@example.com";
+    });
     await app.register(wizardRoutes);
     await app.ready();
   });

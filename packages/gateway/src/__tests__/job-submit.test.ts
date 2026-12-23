@@ -8,6 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { jobSubmitRoutes } from "../routes/job-submit.js";
 import { kernelRoutes } from "../routes/kernels.js";
@@ -53,6 +54,9 @@ const mockConfig: KernelConfig = {
 // ---------------------------------------------------------------------------
 
 async function buildApp(): Promise<FastifyInstance> {
+  const savedAdminKey = process.env.PCC_ADMIN_KEY;
+  const adminKey = randomUUID();
+  process.env.PCC_ADMIN_KEY = adminKey;
   process.env.PCC_DB_PATH = ":memory:";
   initStore({ seed: true });
 
@@ -61,6 +65,13 @@ async function buildApp(): Promise<FastifyInstance> {
   initKernelService(mockConfig);
 
   const app = Fastify({ logger: false });
+  app.addHook("onRequest", async (req) => {
+    req.headers["x-admin-key"] = adminKey;
+  });
+  app.addHook("onClose", async () => {
+    if (savedAdminKey === undefined) delete process.env.PCC_ADMIN_KEY;
+    else process.env.PCC_ADMIN_KEY = savedAdminKey;
+  });
 
   actAsJobParty(app); // job reads are object-authorized (F3)
   await app.register(jobSubmitRoutes);

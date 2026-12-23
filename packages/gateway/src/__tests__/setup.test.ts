@@ -545,6 +545,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId,
@@ -567,6 +568,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId,
@@ -586,6 +588,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: { kernelId: "kernel-nyc" },
       });
       expect(res.statusCode).toBe(400);
@@ -596,6 +599,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           type: "machine",
@@ -614,6 +618,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: { kernelId: "kernel-nyc" },
       });
       expect(res.statusCode).toBe(400);
@@ -629,6 +634,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId,
@@ -646,6 +652,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId,
@@ -661,6 +668,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-does-not-exist",
           deviceId: "dev-orphan",
@@ -676,6 +684,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId: "dev-bad-adapter",
@@ -699,6 +708,7 @@ describe("Setup API", () => {
       const first = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload,
       });
       expect(first.statusCode).toBe(201);
@@ -707,6 +717,7 @@ describe("Setup API", () => {
       const second = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload,
       });
       expect(second.statusCode).toBe(200);
@@ -719,6 +730,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId,
@@ -746,6 +758,7 @@ describe("Setup API", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/setup/register-device",
+        headers: { "x-test-key": OWNER },
         payload: {
           kernelId: "kernel-nyc",
           deviceId: `dev-bad-emits-${Date.now()}`,
@@ -998,7 +1011,7 @@ describe("pack 111 MEDIUM 5: register-device with no body gets the missing-field
   it("an absent body lists all four required fields", async () => {
     const app = await buildApp();
     try {
-      const res = await app.inject({ method: "POST", url: "/api/setup/register-device" });
+      const res = await app.inject({ method: "POST", url: "/api/setup/register-device", headers: { "x-test-key": OWNER } });
       expect(res.statusCode).toBe(400);
       expect(res.json().missing).toEqual(["kernelId", "deviceId", "type", "adapterType"]);
     } finally {

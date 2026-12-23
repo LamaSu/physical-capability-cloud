@@ -18,6 +18,7 @@ import { getKernelFacade, getJobFacade } from "../facades/index.js";
 import { getKernelService, type LocalRunQueueReason } from "../services/kernel-service.js";
 import { jobSubmitQueueOnly, localJobDispatchDecision } from "../services/local-job-dispatch.js";
 import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
+import { refuseDeviceBinding } from "../services/device-binding-authority.js";
 import { emergencyStopState } from "./device-relay.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
@@ -650,6 +651,9 @@ export async function setupRoutes(app: FastifyInstance) {
         validatedEmits = parsed.data;
       }
 
+      const refusal = refuseDeviceBinding(req, kernelId, deviceId);
+      if (refusal) return reply.code(refusal.status).send(refusal.body);
+
       try {
         const repos = getRepos();
 
@@ -777,7 +781,7 @@ export async function setupRoutes(app: FastifyInstance) {
           /* funnel tracking must never break device registration */
         }
 
-        return reply.code(action === "created" ? 201 : 200).send({
+        return reply.code(!existing || existing.kernelId !== kernelId ? 201 : 200).send({
           device,
           registered: true,
           action,
