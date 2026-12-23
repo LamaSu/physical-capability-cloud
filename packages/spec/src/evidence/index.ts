@@ -95,6 +95,7 @@ export * from "./principal-id.js";
 // compileTierLadder — a CSD's own per-tier event requirements, the ladder the
 // oracle's /settle tier recompute reads (N19/N33).
 export * from "./tier-ladder.js";
+export * from "./requirement-map.js";
 export * from "./verifier-interface.js";
 export * from "./verifiers/index.js";
 export * from "./emitter-manifest.js";
