@@ -31,7 +31,12 @@
  *                         requires it to equal the signed digest (canonical tagged form,
  *                         `sha256:` + 64 lowercase hex). The document must name THIS job
  *                         (`jobId`) and the job's kernel (`kernelId`): a document signed for
- *                         another job or kernel is refused. Nothing verifies the signature here.
+ *                         another job or kernel is refused. A document with its own schema
+ *                         `pcc-node.job-evidence/1` must also be a complete node package: its
+ *                         shape, signer metadata, log hashes and chain links must agree, and
+ *                         its first entry must commit the recordCanonical text exactly as
+ *                         received. The record is parsed only to reject invalid JSON or null;
+ *                         it is never re-rendered. Nothing verifies the signature here.
  *
  * Anything else is refused:
  *   - a device-signed digest with no document and no events: it names no job, so job A's
@@ -42,6 +47,8 @@
  */
 import {
   canonicalize,
+  computeLogEntryHash,
+  GENESIS_HASH,
   hashBundle,
   hashEvent,
   hashKernelWrittenEvent,
@@ -80,6 +87,7 @@ export type RelayEvidenceRefusal =
   | { error: "evidence_not_lo_ev" }
   | { error: "evidence_not_canonical" }
   | { error: "evidence_not_bound" }
+  | { error: "evidence_incomplete"; reason: NodePackageIncompleteReason }
   | { error: "job_mismatch"; eventIndex?: number }
   | { error: "kernel_mismatch"; eventIndex?: number };
 
@@ -91,7 +99,19 @@ export interface RelayJobContext {
 
 type Result = { ok: true; commitment: RelayEvidenceCommitment } | { ok: false; refusal: RelayEvidenceRefusal };
 
+type NodePackageIncompleteReason =
+  | "document_malformed"
+  | "signer_mismatch"
+  | "chain_empty"
+  | "chain_broken"
+  | "entry_hash_mismatch"
+  | "record_not_committed";
+
 const TAGGED_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+const NODE_DOCUMENT_KEYS = ["schema", "jobId", "kernelId", "claim", "operation", "runId", "recordCanonical", "logChain", "signerPublicKey"];
+const NODE_ENTRY_KEYS = ["type", "timestamp", "payload"];
+const NODE_PAYLOAD_KEYS = ["rawContent", "source", "capturedAt", "entryId", "previousHash", "entryHash", "kernelSignature"];
 
 /** Envelope keys that carry the signature and its metadata, not signed content. An envelope with
  *  nothing else is a bare digest. */
@@ -107,6 +127,65 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 /** An own property of a parsed snapshot, never one inherited. */
 function own(o: Record<string, unknown>, k: string): unknown {
   return Object.getOwnPropertyDescriptor(o, k)?.value;
+}
+
+function hasExactlyKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return isPlainObject(value) && Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+function hasNodeSigner(signature: unknown, signerPublicKey: unknown): boolean {
+  return isPlainObject(signature) && signature.signer === signerPublicKey && signature.algorithm === "ed25519";
+}
+
+/** Check the node's text as received, including the record spliced into its first entry. */
+async function nodePackageIncompleteReason(
+  document: Record<string, unknown>,
+  kernelSignature: unknown,
+): Promise<NodePackageIncompleteReason | null> {
+  try {
+    if (own(document, "schema") !== "pcc-node.job-evidence/1") return null;
+    const { claim, jobId, kernelId, operation, runId, recordCanonical, logChain, signerPublicKey } = document;
+    if (
+      !hasExactlyKeys(document, NODE_DOCUMENT_KEYS) ||
+      typeof claim !== "string" || claim.length !== 64 || !/^[0-9a-f]{64}$/.test(claim) ||
+      typeof operation !== "string" || operation.length === 0 ||
+      typeof runId !== "string" || runId.length === 0 || [...runId].length > 256 ||
+      typeof recordCanonical !== "string"
+    ) return "document_malformed";
+    if (!hasNodeSigner(kernelSignature, signerPublicKey)) return "signer_mismatch";
+    if (JSON.parse(recordCanonical) === null) return "document_malformed";
+    if (!Array.isArray(logChain)) return "document_malformed";
+    if (logChain.length === 0) return "chain_empty";
+    if (logChain.length > 2) return "document_malformed";
+
+    // Only the surrounding strings are rendered here. The node's record text stays intact.
+    const recordCommitment = '{"claim":' + JSON.stringify(claim) +
+      ',"jobId":' + JSON.stringify(jobId) + ',"kernelId":' + JSON.stringify(kernelId) +
+      ',"operation":' + JSON.stringify(operation) + ',"record":' + recordCanonical +
+      ',"runId":' + JSON.stringify(runId) + '}';
+    let previousHash = GENESIS_HASH;
+    for (let i = 0; i < logChain.length; i++) {
+      const entry: unknown = logChain[i];
+      if (!hasExactlyKeys(entry, NODE_ENTRY_KEYS) || entry.type !== "log_hash_chain_entry") return "document_malformed";
+      const payload = entry.payload;
+      if (
+        !hasExactlyKeys(payload, NODE_PAYLOAD_KEYS) ||
+        typeof payload.rawContent !== "string" ||
+        typeof payload.source !== "string" ||
+        typeof payload.capturedAt !== "string" || entry.timestamp !== payload.capturedAt
+      ) return "document_malformed";
+      if (!hasNodeSigner(payload.kernelSignature, signerPublicKey)) return "signer_mismatch";
+      if (payload.entryId !== `${runId}:${i === 0 ? "record" : "log"}` || payload.previousHash !== previousHash) return "chain_broken";
+      const entryHash = await computeLogEntryHash(payload.rawContent, payload.source, payload.capturedAt);
+      if (payload.entryHash !== entryHash) return "entry_hash_mismatch";
+      if (i === 0 && payload.rawContent !== recordCommitment) return "record_not_committed";
+      previousHash = entryHash;
+    }
+    return null;
+  } catch {
+    return "document_malformed";
+  }
 }
 
 function isLoEvEvent(e: unknown): e is Record<string, unknown> & RelayStoredEvent {
@@ -201,6 +280,8 @@ export async function commitRelayEvidence(
       return { ok: false, refusal: { error: "evidence_not_canonical" } };
     }
     if (recomputed !== captured.bundleHash) return { ok: false, refusal: { error: "bundle_hash_mismatch" } };
+    const reason = await nodePackageIncompleteReason(document, _signature);
+    if (reason !== null) return { ok: false, refusal: { error: "evidence_incomplete", reason } };
     return { ok: true, commitment: { bundleHash: recomputed, hashModel: "device_signed_document", events: [] } };
   }
 
