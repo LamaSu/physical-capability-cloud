@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { describe, it, expect } from "vitest";
-import { acceptedDealDigest, computeSubjectBlockHash, computeAcceptedPolicyDigest, type SubjectBlockFields, type CompiledAcceptedPlan, type EvidenceRequirement } from "@pcc/spec";
+import { acceptedDealDigest, computeSubjectBlockHash, computeAcceptedPolicyDigest, MAX_UNITS_PER_JOB, MAX_PAYOUT_LEGS_PER_UNIT, type SubjectBlockFields, type CompiledAcceptedPlan, type EvidenceRequirement } from "@pcc/spec";
 import { agentPlanRoutes, authenticatedPrincipal, type AgentPlanRouteDeps, type ConsumeReservation } from "../routes/agent-plans.js";
 import { bindDeal, MAX_UNITS_PER_DEAL, type DealEncoder } from "../services/agent-plan-deal.js";
 import { acceptExternalPlan, planIdForReservation, type ExternalPlanSubmission, type ReservationRecord, type SeamDeps } from "../services/external-plan-seam.js";
@@ -132,6 +132,7 @@ interface WorldOpts {
   caps?: LiveCapability[];
   kernels?: LiveKernel[];
   reservation?: Partial<ReservationRecord>;
+  economics?: SeamDeps["economics"];
   encoder?: DealEncoder;
   consume?: ConsumeReservation;
   now?: () => number;
@@ -154,6 +155,7 @@ function world(o: WorldOpts = {}) {
     evidenceFor: (csd, tierKey) => EVIDENCE[`${csd}|${tierKey}`] ?? null,
     loadReservation: store.load,
     policy: { feeBps: 235, feeRecipient: FEE, reclaimAfterSec: 7 * 24 * 3600 },
+    economics: o.economics,
     now: o.now ?? (() => NOW),
   };
   const encoder = o.encoder ?? standInEncoder;
@@ -219,6 +221,44 @@ function wide(n: number) {
     nodes.push({ nodeId: `n${String(i).padStart(3, "0")}`, capabilityId: `cap-${i}`, price: "3.25", currency: "USDC", tierKey: "tier0", kernelId, operator });
   }
   return { caps, kernels, submission: dag({ nodes, edges: [] }) };
+}
+
+/** n mail nodes on one kernel and operator: the compiler must keep them in one job. */
+function sameOperator(n: number) {
+  const { caps, submission } = wide(n);
+  const kernelId = "k-mail";
+  const kernels: LiveKernel[] = [{ id: kernelId, operatorAddress: OP_MAIL, status: "online" }];
+  return {
+    caps: caps.map((c) => ({ ...c, kernelId })),
+    kernels,
+    submission: { ...submission, nodes: submission.nodes.map((node) => ({ ...node, kernelId, operator: OP_MAIL })) },
+  };
+}
+
+/** Economics stand-in: split each DAG unit's whole net into k legs to its own payout address. */
+function legSplit(k: number): NonNullable<SeamDeps["economics"]> {
+  return {
+    unitGross: () => ({
+      ok: true,
+      gross: Object.fromEntries(dag().nodes.map((node) => [node.nodeId, node.capabilityId === "cap-print" ? 6_500_000n : 3_250_000n])),
+    }),
+    splitNet: (units) => ({
+      ok: true,
+      agreementHash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      economicTermsHash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      rightsTermsHash: "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      units: units.map((u) => ({
+        unitRef: u.nodeId,
+        gross: u.g.toString(),
+        fee: u.f.toString(),
+        net: u.n.toString(),
+        payouts: Array.from({ length: k }, (_, i) => ({
+          recipient: u.payoutAddress,
+          amount: (u.n / BigInt(k) + (i === 0 ? u.n % BigInt(k) : 0n)).toString(),
+        })),
+      })),
+    }),
+  };
 }
 
 describe("POST /api/agent-plans/validate: a read-only R10 pre-check", () => {
@@ -517,6 +557,93 @@ describe("POST /api/settlement/agent-plans/accept: seam -> deal binding -> ONE a
     const res = await accept(await appWith(deps), dag());
     expect(res.statusCode).toBe(200);
     expect(base.store.state("resv-1")).toBe("consumed");
+  });
+});
+
+describe("POST /api/settlement/agent-plans/accept: settlement escrow limits", () => {
+  it(`one operator: ${MAX_UNITS_PER_JOB} units seal as one job; ${MAX_UNITS_PER_JOB + 1} are refused before the encoder and consume nothing`, async () => {
+    const at = sameOperator(MAX_UNITS_PER_JOB);
+    const ok = world({ caps: at.caps, kernels: at.kernels, reservation: { maxAmountBaseUnits: 10n ** 12n } });
+    const res = await accept(await appWith(ok.deps), at.submission);
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.plan.jobs).toHaveLength(1);
+    expect(body.plan.jobs[0].units).toHaveLength(MAX_UNITS_PER_JOB);
+    expect(body.sealed).toEqual({ reservationId: "resv-1", acceptedDealDigest: body.plan.acceptedDealDigest });
+    expect(ok.store.sealed("resv-1")).toBe(body.plan.acceptedDealDigest);
+    expect(ok.store.state("resv-1")).toBe("consumed");
+    expect(ok.encoderCalls).toEqual([MAX_UNITS_PER_JOB]);
+
+    const over = sameOperator(MAX_UNITS_PER_JOB + 1);
+    const refused = world({ caps: over.caps, kernels: over.kernels, reservation: { maxAmountBaseUnits: 10n ** 12n } });
+    const r = await accept(await appWith(refused.deps), over.submission);
+    expect(r.statusCode).toBe(422);
+    expect(r.json().refusal).toMatchObject({
+      stage: "compile",
+      violations: expect.arrayContaining([{ code: "too-many-units-for-operator", operator: OP_MAIL, count: MAX_UNITS_PER_JOB + 1 }]),
+    });
+    expect(refused.encoderCalls).toEqual([]);
+    expect(refused.store.state("resv-1")).toBe("issued");
+  });
+
+  it(`payout legs: ${MAX_PAYOUT_LEGS_PER_UNIT} legs per unit seal; ${MAX_PAYOUT_LEGS_PER_UNIT + 1} are refused before the encoder and consume nothing`, async () => {
+    const ok = world({ economics: legSplit(MAX_PAYOUT_LEGS_PER_UNIT) });
+    const res = await accept(await appWith(ok.deps), dag());
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const units: Array<{ n: string; payouts: Array<{ amount: string }> }> = body.plan.jobs.flatMap((j: { units: unknown[] }) => j.units);
+    expect(units).toHaveLength(dag().nodes.length);
+    for (const unit of units) {
+      expect(unit.payouts).toHaveLength(MAX_PAYOUT_LEGS_PER_UNIT);
+      expect(unit.payouts.reduce((sum, p) => sum + BigInt(p.amount), 0n)).toBe(BigInt(unit.n));
+    }
+    expect(body.sealed).toEqual({ reservationId: "resv-1", acceptedDealDigest: body.plan.acceptedDealDigest });
+    expect(ok.store.sealed("resv-1")).toBe(body.plan.acceptedDealDigest);
+    expect(ok.store.state("resv-1")).toBe("consumed");
+    expect(ok.encoderCalls).toEqual([dag().nodes.length]);
+
+    const refused = world({ economics: legSplit(MAX_PAYOUT_LEGS_PER_UNIT + 1) });
+    const r = await accept(await appWith(refused.deps), dag());
+    expect(r.statusCode).toBe(422);
+    const refusal = r.json().refusal;
+    expect(refusal.stage).toBe("compile");
+    expect(refusal.violations).toHaveLength(dag().nodes.length);
+    expect(refusal.violations).toEqual(expect.arrayContaining(dag().nodes.map(({ nodeId }) => ({
+      code: "too-many-payout-legs", nodeId, count: MAX_PAYOUT_LEGS_PER_UNIT + 1,
+    }))));
+    expect(refused.encoderCalls).toEqual([]);
+    expect(refused.store.state("resv-1")).toBe("issued");
+  });
+
+  it("a refused accept can be retried with a valid deal", async () => {
+    const over = sameOperator(MAX_UNITS_PER_JOB + 1);
+    const { store, deps, encoderCalls } = world({ caps: over.caps, kernels: over.kernels, reservation: { maxAmountBaseUnits: 10n ** 12n } });
+    const app = await appWith(deps);
+    const refused = await accept(app, over.submission);
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().refusal).toMatchObject({
+      stage: "compile",
+      violations: expect.arrayContaining([{ code: "too-many-units-for-operator", count: MAX_UNITS_PER_JOB + 1, operator: OP_MAIL }]),
+    });
+    expect(encoderCalls).toEqual([]);
+    expect(store.state("resv-1")).toBe("issued");
+
+    const valid = sameOperator(MAX_UNITS_PER_JOB).submission;
+    const res = await accept(app, valid);
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.plan.jobs).toHaveLength(1);
+    expect(body.plan.jobs[0].units).toHaveLength(MAX_UNITS_PER_JOB);
+    expect(store.sealed("resv-1")).toBe(body.plan.acceptedDealDigest);
+    expect(store.state("resv-1")).toBe("consumed");
+    expect(encoderCalls).toEqual([MAX_UNITS_PER_JOB]);
+
+    const again = await accept(app, valid);
+    expect(again.statusCode).toBe(409);
+    expect(again.json().refusal).toEqual({ stage: "reservation", reason: "not-issued" });
+    expect(store.state("resv-1")).toBe("consumed");
+    expect(store.sealed("resv-1")).toBe(body.plan.acceptedDealDigest);
+    expect(encoderCalls).toEqual([MAX_UNITS_PER_JOB]);
   });
 });
 
