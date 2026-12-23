@@ -41,7 +41,7 @@ import type {
 } from "@pcc/spec";
 import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
-import { matchListings } from "../services/request-matcher.js";
+import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
@@ -67,6 +67,28 @@ import { shouldSeedDemoData } from "../config/seed-policy.js";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** Bound parsed JSON before the selector copies or evaluates any request. */
+function exactRequestTooLarge(request: unknown): boolean {
+  if (request && typeof request === "object") {
+    const fields = request as { predicates?: unknown; requiredEvidence?: unknown };
+    // Inspect lengths directly, before walking either array.
+    if (Array.isArray(fields.predicates) && fields.predicates.length > 32) return true;
+    if (Array.isArray(fields.requiredEvidence) && fields.requiredEvidence.length > 16) return true;
+  }
+  const pending = [request];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (typeof value === "string" && value.length > 256) return true;
+    if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) {
+        if (key.length > 256) return true;
+        pending.push((value as Record<string, unknown>)[key]);
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Snapshot the live capability-registry `type` column. Used by
@@ -498,12 +520,40 @@ export async function requestRoutes(app: FastifyInstance) {
   // + pricing model, so ad-hoc types (rideshare-driver, wood-fired-pizza) resolve
   // to their listing exactly like built-in ones. Lets an agent confirm an operator
   // is reachable (and at what price) before committing to an order.
-  app.post("/api/requests/match", async (req, reply) => {
+  app.post("/api/requests/match", { bodyLimit: 16384 }, async (req, reply) => {
     const body = (req.body ?? {}) as {
       capabilityType?: string;
       capabilityId?: string;
       kernelId?: string;
+      request?: unknown;
     };
+
+    if (Object.hasOwn(body, "request")) {
+      for (const field of ["capabilityType", "capabilityId", "kernelId"] as const) {
+        if (Object.hasOwn(body, field) && (typeof body[field] !== "string" || body[field]!.length > 256)) {
+          return reply.status(400).send({
+            error: "bad_request",
+            message: `${field} must be a string of at most 256 characters`,
+          });
+        }
+      }
+      if (!body.capabilityType) {
+        return reply.status(400).send({ error: "bad_request", message: "capabilityType is required" });
+      }
+      if (exactRequestTooLarge(body.request)) {
+        return reply.status(400).send({ error: "request_too_large" });
+      }
+      const selection = selectListingsForExactRequest(body.capabilityType, body.request, {
+        capabilityId: body.capabilityId,
+        kernelId: body.kernelId,
+      });
+      if ("error" in selection) {
+        const status = selection.error === "listing_store_unavailable" ? 503
+          : selection.error === "no_matching_listing" ? 404 : 400;
+        return reply.status(status).send(selection);
+      }
+      return selection;
+    }
 
     if (!body.capabilityType) {
       return reply.status(400).send({

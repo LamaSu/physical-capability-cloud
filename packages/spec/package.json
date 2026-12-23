@@ -16,6 +16,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./csd/offer-selection": {
+      "types": "./dist/csd/offer-selection.d.ts",
+      "import": "./dist/csd/offer-selection.js",
+      "default": "./dist/csd/offer-selection.js"
+    },
     "./schemas": {
       "types": "./dist/schemas/index.d.ts",
       "import": "./dist/schemas/index.js",

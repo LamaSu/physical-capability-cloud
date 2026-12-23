@@ -1,4 +1,5 @@
 /** Pure, conjunctive offer selection with no commercial preference. */
+// Pre-1.0 preview entry point: result shape may change in a minor release; only selectEligibleOffers is exported.
 import { z } from "zod";
 import { PredicateSchema } from "./composition.js";
 import { evaluateEligibility, type PredicateEligibilityResult } from "./predicate-eligibility.js";
