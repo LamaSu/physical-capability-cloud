@@ -11,6 +11,7 @@ export const RUN_REFUSAL_REASONS = Object.freeze([
   "hash_fields", "data_fields", "accepts_malformed", "accepts_no_input", "accepts_no_start",
   "input_missing", "input_type", "input_text", "input_unreadable", "input_mismatch",
   "ladder_malformed", "ladder_no_tier", "ladder_missing",
+  "tier_unsupported",
 ] as const);
 export type RunRefusalReason = typeof RUN_REFUSAL_REASONS[number];
 export type StopState = "clear" | "stopped" | "unavailable";
