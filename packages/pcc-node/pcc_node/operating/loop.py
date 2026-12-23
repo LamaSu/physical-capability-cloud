@@ -15,8 +15,8 @@ The invariants, in order:
   3. envelope-check         -- envelope.check_envelope (fails closed)
   4. the device, held       -- DeviceLock.acquire(): this host's exclusive hold
   4a. readiness             -- DeviceRuntime.is_idle()
-  4b. emergency stop        -- Gate.allows_jobs(), re-read just before the device call
-  4b'. the claim's lease    -- lease_alive(), re-read just before the device call
+  4b. emergency stop        -- Gate.allows_jobs(), read before the claim (run_loop), inside the hold before the run record, and after the start record
+  4b'. the claim's lease    -- lease_alive(), re-read inside the hold before the run record only
   4b''. the loop's stop     -- stop.is_set(), re-read inside the hold before the run record and after the start record, just before the device call
   4c. the run record        -- DeviceLock.reserve(job), then mark_start_sent(job)
   5. run exactly one op     -- DeviceRuntime.run()   <- only step that touches hardware
@@ -45,8 +45,10 @@ Two HOSTS pointed at one device are outside what a host can enforce; see
 devicelock.py for that boundary.
 
 The Gate is the emergency stop as the loop sees it (adk #4227): run_loop reads
-it before every claim and run_once reads it again just before the device call,
-because a stop can arrive while a claimed job's params are being resolved.
+it before every claim; run_once reads it inside the hold before the run record
+and after the start record, just before the device call. A stop can arrive while
+a claimed job's params are resolved or its run and start records are written.
+The claim's lease is re-read inside the hold before the run record only.
 Only an answer of exactly True opens it; False, any other value or an
 exception keeps it shut. pcc-node's stop guard implements it (wired in once
 #454 is certified); stopping a run already in progress is the runtime's job
@@ -407,6 +409,9 @@ def run_once(profile: Any, runtime: DeviceRuntime, jobs: JobPort, job: Job, *, g
     Refuses (steps 0-4c) without ever calling runtime.run -- the device is
     untouched on any refusal. Evidence is never fabricated: a run with no
     evidence is passed=False, reason="no_evidence", even though ran=True.
+    run_loop reads the gate before every claim; run_once reads it inside the hold
+    before the run record and after the start record, just before the device call.
+    The claim's lease is re-read inside the hold before the run record only.
     Re-reads the loop's stop inside the hold before the run record and after the start record, just before the device call.
 
     Whatever escapes it -- an exception from the port, or a KeyboardInterrupt
@@ -507,6 +512,9 @@ def _run_once(profile: Any, runtime: Any, jobs: Any, job: Any, *, gate: Any, loc
                 refusal = "job_needs_reconciliation"
             elif not _start_sent(lock, key):
                 refusal = "run_record_unavailable"
+            elif not _gate_open(gate):
+                _terminal(lock, key, "emergency_stop")
+                refusal = "emergency_stop"
             elif _stopped(stop):
                 _terminal(lock, key, "stopped")
                 refusal = "stopped"
