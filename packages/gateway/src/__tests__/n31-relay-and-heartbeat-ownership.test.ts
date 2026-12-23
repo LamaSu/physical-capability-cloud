@@ -439,3 +439,102 @@ describe("N31 kernel heartbeat and capability announce: only the kernel's operat
     expect((await app.inject({ method: "POST", url: "/api/kernels/kernel-n31-hb-missing/heartbeat", headers: asOperator(), payload: {} })).statusCode).toBe(404);
   });
 });
+
+describe("capability heartbeat: only the capability's kernel operator or the admin", () => {
+  const CAP = "cap-n31-hb";
+  const ORPHAN_CAP = "cap-n31-hb-orphan";
+  const VALID_UNTIL = "2020-01-02T00:00:00.000Z";
+  const LAST_HEARTBEAT_AT = "2020-01-01T00:00:00.000Z";
+  const capRow = (id = CAP) => getStore().db.select().from(schema.capabilities).where(eq(schema.capabilities.id, id)).get()!;
+  const expectRefused = async (id: string, headers: Record<string, string>, status: number, suffix = "", payload = {}) => {
+    const before = capRow(id);
+    const { vi } = await import("vitest");
+    const lifecycle = vi.spyOn(await import("../facades/kernel.facade.js"), "emitKernelLifecycleEvent");
+    try {
+      const res = await app.inject({ method: "POST", url: `/api/capabilities/${id}/heartbeat${suffix}`, headers, payload });
+      expect(res.statusCode).toBe(status);
+      expect(capRow(id)).toEqual(before);
+      expect(lifecycle).not.toHaveBeenCalled();
+      return res;
+    } finally {
+      lifecycle.mockRestore();
+    }
+  };
+
+  beforeAll(() => {
+    for (const [id, kernelId] of [[CAP, KERNEL], [ORPHAN_CAP, "kernel-n31-hb-unregistered"]]) {
+      getStore().db.insert(schema.capabilities).values({
+        id, kernelId, type: "n31-heartbeat", name: "N31 expired heartbeat capability",
+        materials: [], assuranceTiers: [0],
+        pricing: { currency: "USD", baseCost: "0", minimum: "0" },
+        availability: {}, location: { lat: 1, lng: 1 },
+        validUntil: VALID_UNTIL, lastHeartbeatAt: LAST_HEARTBEAT_AT,
+      }).run();
+    }
+  });
+
+  it("anonymous is 401 before any capability lookup and leaves the expired row unchanged", async () => {
+    const { vi } = await import("vitest");
+    const { getRepos } = await import("../db.js");
+    const lookup = vi.spyOn(getRepos().capabilities, "findById");
+    try {
+      for (const id of [CAP, "cap-n31-hb-missing"]) {
+        await expectRefused(id, ANON, 401);
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(capRow()).toMatchObject({ validUntil: VALID_UNTIL, lastHeartbeatAt: LAST_HEARTBEAT_AT });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it("a stranger cannot resurrect an expired capability on another operator's kernel", async () => {
+    const res = await expectRefused(CAP, asStranger(), 403);
+    expect(res.json()).toEqual({
+      error: "forbidden", reason: "not_kernel_operator",
+      message: "Only this kernel's operator or the gateway admin may do this.",
+    });
+    expect(capRow()).toMatchObject({ validUntil: VALID_UNTIL, lastHeartbeatAt: LAST_HEARTBEAT_AT });
+  });
+
+  it("a stranger's key on an unregistered kernel gets the guard's 404 and leaves the row unchanged", async () => {
+    const res = await expectRefused(ORPHAN_CAP, asStranger(), 404);
+    expect(res.json()).toEqual({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+    expect(capRow(ORPHAN_CAP)).toMatchObject({ validUntil: VALID_UNTIL, lastHeartbeatAt: LAST_HEARTBEAT_AT });
+  });
+
+  it("body and query fields cannot replace the stored capability's kernel id", async () => {
+    const res = await expectRefused(ORPHAN_CAP, asOperator(), 404, `?kernelId=${KERNEL}`, { kernelId: KERNEL });
+    expect(res.json().error).toBe("kernel_not_found");
+  });
+
+  it("an unknown capability with the operator's key keeps capability_not_found", async () => {
+    const res = await expectRefused("cap-n31-hb-missing", asOperator(), 404);
+    expect(res.json()).toEqual({ error: "capability_not_found" });
+  });
+
+  it("the kernel's own key resurrects its expired capability with the same response fields", async () => {
+    const res = await app.inject({ method: "POST", url: `/api/capabilities/${CAP}/heartbeat`, headers: asOperator(), payload: {} });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      acknowledged: true, capabilityId: CAP, kernelId: KERNEL, resurrected: true,
+      validUntil: expect.any(String), timestamp: expect.any(String),
+    });
+    expect(Date.parse(capRow().validUntil!)).toBeGreaterThan(Date.now());
+    expect(capRow()).toMatchObject({ validUntil: res.json().validUntil, lastHeartbeatAt: res.json().timestamp });
+  });
+
+  it("the admin may refresh the capability heartbeat", async () => {
+    const res = await app.inject({ method: "POST", url: `/api/capabilities/${CAP}/heartbeat`, headers: asAdmin(), payload: {} });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ acknowledged: true, capabilityId: CAP, kernelId: KERNEL });
+    expect(Date.parse(capRow().validUntil!)).toBeGreaterThan(Date.now());
+  });
+
+  it("the proven operator wallet may refresh the capability heartbeat", async () => {
+    const res = await app.inject({ method: "POST", url: `/api/capabilities/${CAP}/heartbeat`, headers: asProvenOperator(), payload: {} });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ acknowledged: true, capabilityId: CAP, kernelId: KERNEL });
+    expect(Date.parse(capRow().validUntil!)).toBeGreaterThan(Date.now());
+  });
+});
