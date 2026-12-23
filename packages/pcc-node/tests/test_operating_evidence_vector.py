@@ -15,6 +15,7 @@ from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort
 
 
 VECTOR_PATH = Path(__file__).parent / "fixtures" / "job-evidence-package-v1.json"
+DECIMAL_VECTOR_PATH = Path(__file__).parent / "fixtures" / "job-evidence-package-decimal-v1.json"
 KERNEL = "kernel-evidence-package-v1"
 OPERATION = "read_absorbance"
 CLAIM_TOKEN = "claim-job-evidence-vector-v1"
@@ -57,11 +58,12 @@ def _port(keys, gateway, store):
                           request=gateway, evidence_store=store)
 
 
-def _evidence(keys):
-    record = {
-        "status": "succeeded", "sampleId": "plate-vector-1", "wavelengthNm": 450,
-        "readingMilliAu": 412, "passed": True, "retry": False, "error": None,
-    }
+def _evidence(keys, record=None):
+    if record is None:
+        record = {
+            "status": "succeeded", "sampleId": "plate-vector-1", "wavelengthNm": 450,
+            "readingMilliAu": 412, "passed": True, "retry": False, "error": None,
+        }
     capture = LogCapture(*keys)
     chain = [capture.capture(
         record_commitment(CLAIM_TOKEN, JOB.job_id, KERNEL, OPERATION, record, RUN_ID),
@@ -156,3 +158,23 @@ def test_shared_package_hashes_the_canonical_utf8_document(vector):
     document = {key: value for key, value in bundle.items() if key not in {"bundleHash", "kernelSignature"}}
     digest = hashlib.sha256(canonicalize(document).encode("utf-8")).hexdigest()
     assert "sha256:" + digest == bundle["bundleHash"]
+
+
+def test_shared_decimal_package_keeps_the_node_record_text(tmp_path, keys):
+    vector = json.loads(DECIMAL_VECTOR_PATH.read_text(encoding="utf-8"))
+    assert vector["jobId"] == JOB.job_id
+    assert vector["kernelId"] == KERNEL
+    bundle = vector["bundle"]
+    record = {"A1": 1.5e-07, "drift": 5e-05, "count": 2**52, "\ue000": 1, "\U0001F600": 2}
+    store = EvidenceStore(tmp_path / "evidence", public_hex=keys[0])
+    gateway = FakeGateway((200, _receipt(bundle)))
+    port = _port(keys, gateway, store)
+
+    assert port.report(JOB, _evidence(keys, record)).stored is True
+    [posted] = gateway.posted()
+    _assert_bundle(posted, bundle)
+    record_canonical = posted["evidence"]["bundle"]["recordCanonical"]
+    assert "1.5e-07" in record_canonical
+    assert "5e-05" in record_canonical
+    assert store.load(JOB.job_id)["state"] == "delivered"
+    store.close()

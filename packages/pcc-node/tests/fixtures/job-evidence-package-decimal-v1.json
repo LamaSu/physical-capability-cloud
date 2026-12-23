@@ -1,0 +1,56 @@
+{
+  "jobId": "job-evidence-package-v1",
+  "kernelId": "kernel-evidence-package-v1",
+  "bundle": {
+    "claim": "d866b0a217188bbeb03601610eea9647269fb41f5007fa60996caca5f9f63a73",
+    "jobId": "job-evidence-package-v1",
+    "kernelId": "kernel-evidence-package-v1",
+    "logChain": [
+      {
+        "payload": {
+          "capturedAt": "2026-12-23T00:00:00Z",
+          "entryHash": "sha256:75e01657e40703fd099bb0fde6252b3e60827d7b6e9d40fd8e965d08a0aeb777",
+          "entryId": "run-evidence-vector-v1:record",
+          "kernelSignature": {
+            "algorithm": "ed25519",
+            "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+            "value": "1ee7962278be71b06961e2af36f2e4488d93ac4730e37a66e2b7af145fb1f17d9ced7c95c78934d9e23eb86b70168ebbee474b5b1bb3420cc6dfcd8dea3cd40e"
+          },
+          "previousHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "rawContent": "{\"claim\":\"d866b0a217188bbeb03601610eea9647269fb41f5007fa60996caca5f9f63a73\",\"jobId\":\"job-evidence-package-v1\",\"kernelId\":\"kernel-evidence-package-v1\",\"operation\":\"read_absorbance\",\"record\":{\"A1\":1.5e-07,\"count\":4503599627370496,\"drift\":5e-05,\"\":1,\"😀\":2},\"runId\":\"run-evidence-vector-v1\"}",
+          "source": "device:run"
+        },
+        "timestamp": "2026-12-23T00:00:00Z",
+        "type": "log_hash_chain_entry"
+      },
+      {
+        "payload": {
+          "capturedAt": "2026-12-23T00:00:01Z",
+          "entryHash": "sha256:05b8202d9dd137c2aec30fd6a4b8fc22e7d45c97dddef62c4ec6f7a75d292411",
+          "entryId": "run-evidence-vector-v1:log",
+          "kernelSignature": {
+            "algorithm": "ed25519",
+            "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+            "value": "79ebd2a5ddfbb3aad16ea77fbf6936c5befd2bc60222f914ace0542d537aa9e6f1217903d501b96e28ad5a2cd35afc2959429702d8bd38c1867745ae660be40e"
+          },
+          "previousHash": "sha256:75e01657e40703fd099bb0fde6252b3e60827d7b6e9d40fd8e965d08a0aeb777",
+          "rawContent": "café complete\n\t\"sample\" C:\\logs/run",
+          "source": "device:stdout"
+        },
+        "timestamp": "2026-12-23T00:00:01Z",
+        "type": "log_hash_chain_entry"
+      }
+    ],
+    "operation": "read_absorbance",
+    "recordCanonical": "{\"A1\":1.5e-07,\"count\":4503599627370496,\"drift\":5e-05,\"\":1,\"😀\":2}",
+    "runId": "run-evidence-vector-v1",
+    "schema": "pcc-node.job-evidence/1",
+    "signerPublicKey": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "bundleHash": "sha256:9962c27935b1cb8f1a22d37df5233624421b7e3cae33d17596fbddfb59fc7804",
+    "kernelSignature": {
+      "signer": "0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "algorithm": "ed25519",
+      "value": "c894882c10426eb5cbac0502b0c2a0d68d0f471b0839b00fecf1c660a23bb015f3e2134b4f05f7f601699a1ec9b89f254f7c9adc746a0f82506f3340fde13a07"
+    }
+  }
+}
