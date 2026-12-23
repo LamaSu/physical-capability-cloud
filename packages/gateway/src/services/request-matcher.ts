@@ -20,6 +20,7 @@
  */
 
 import { getRepos } from "../db.js";
+import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
 
 /** A capability listing a buyer request can be routed to (and funded against). */
 export interface RoutedListing {
@@ -61,6 +62,7 @@ interface CapabilityRowLike {
   name: string;
   pricing: { currency?: string; baseCost?: string | number } | null;
   queueDepth?: number;
+  validUntil?: string | null;
 }
 
 /** Project a capability row onto a routed listing, pricing from its own model. */
@@ -107,9 +109,12 @@ export function matchListings(capabilityType: string, opts: MatchOptions = {}): 
           reason: `Capability ${opts.capabilityId} is type "${row.type}", not "${type}"`,
         };
       }
-      rows = [row];
+      rows = filterCapabilitiesByTtl([row]);
+      if (rows.length === 0) {
+        return { matches: [], reason: `Capability ${opts.capabilityId} listing has expired` };
+      }
     } else {
-      rows = repos.capabilities.findByType(type) as CapabilityRowLike[];
+      rows = filterCapabilitiesByTtl(repos.capabilities.findByType(type) as CapabilityRowLike[]);
     }
   } catch {
     // Repos not initialised (isolated test contexts) — surface a clean reason
