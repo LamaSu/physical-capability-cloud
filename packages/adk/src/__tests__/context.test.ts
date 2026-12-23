@@ -249,6 +249,18 @@ describe("the pinned onboarding context", () => {
 });
 
 describe("ADK guide references", () => {
+  it("states in the HTTP example paragraph that idle needs a live observation first", () => {
+    const paragraph = readFileSync(join(guides, "adapters.md"), "utf8")
+      .split(/\r?\n\s*\r?\n/)
+      .find(text => text.startsWith("The HTTP example reads status on every poll"));
+    expect(paragraph).toBeDefined();
+    expect(paragraph).not.toContain("idle completes the run only if its last reported progress reached 100");
+    expect(paragraph).toContain("seen busy");
+    expect(paragraph).toContain("previous job");
+    expect(paragraph).toContain("error");
+    expect(paragraph).toContain("accepted stop");
+  });
+
   it("requires a fresh live observation before idle completes an adapter run", () => {
     const adapters = contextFile("context/adapters.md").text;
     const index = contextFile("context/index.md").text;
