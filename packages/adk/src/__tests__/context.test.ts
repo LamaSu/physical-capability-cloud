@@ -249,6 +249,15 @@ describe("the pinned onboarding context", () => {
 });
 
 describe("ADK guide references", () => {
+  it("requires a fresh live observation before idle completes an adapter run", () => {
+    const adapters = contextFile("context/adapters.md").text;
+    const index = contextFile("context/index.md").text;
+    expect(adapters).toContain("seen busy");
+    expect(adapters).toContain("previous job");
+    expect(index).not.toContain("seen busy");
+    expect(index).not.toContain("previous job");
+  });
+
   it("carries all four guides and resolves their tools, public exports and repository paths", () => {
     expect(readdirSync(guides).filter(path => path.endsWith(".md")).sort()).toEqual(guideNames);
     for (const name of guideNames) {
