@@ -179,10 +179,87 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       expect(result.reason).toMatch(/no registered listing/i);
     });
 
+    it("returns no match when the listing has expired", () => {
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches).toHaveLength(0);
+      expect(result.reason).toBe('No registered listing offers capability type "rideshare-driver"');
+    });
+
+    it("keeps a listing whose expiry is one minute ahead", () => {
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() + 60_000).toISOString(),
+      });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches).toHaveLength(1);
+      expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
+    });
+
+    it.each([null, "", "not-a-date"])("keeps a listing with validUntil = %j", (validUntil) => {
+      getRepos().capabilities.update(RIDESHARE_CAP, { validUntil });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches).toHaveLength(1);
+      expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
+    });
+
+    it("returns only the live listing when another listing of the same type has expired", () => {
+      const secondCapId = "cap-pizza-kernel-rideshare-driver";
+      getRepos().capabilities.insert({
+        ...getRepos().capabilities.findById(RIDESHARE_CAP)!,
+        id: secondCapId,
+        kernelId: PIZZA_KERNEL,
+      });
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((match) => match.capabilityId)).toEqual([secondCapId]);
+    });
+
+    it("rejects a pinned capabilityId whose listing has expired", () => {
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const result = matchListings("rideshare-driver", { capabilityId: RIDESHARE_CAP });
+      expect(result.matches).toHaveLength(0);
+      expect(result.reason).toBe(`Capability ${RIDESHARE_CAP} listing has expired`);
+    });
+
     it("rejects a pinned capabilityId whose type does not match", () => {
       const result = matchListings("rideshare-driver", { capabilityId: PIZZA_CAP });
       expect(result.matches).toHaveLength(0);
       expect(result.reason).toMatch(/type/i);
+    });
+
+    it("rejects a pinned capabilityId with the wrong type before checking its expiry", () => {
+      getRepos().capabilities.update(PIZZA_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const result = matchListings("rideshare-driver", { capabilityId: PIZZA_CAP });
+      expect(result.matches).toHaveLength(0);
+      expect(result.reason).toMatch(/type/i);
+    });
+
+    it("matches a republished listing after its expiry is extended", () => {
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+      expect(matchListings("rideshare-driver").matches).toHaveLength(0);
+
+      getRepos().capabilities.update(RIDESHARE_CAP, {
+        validUntil: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const result = matchListings("rideshare-driver");
+      expect(result.matches).toHaveLength(1);
+      expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
     });
   });
 
@@ -213,6 +290,21 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       });
       expect(res.statusCode).toBe(404);
       expect(res.json().error).toBe("no_matching_listing");
+    });
+
+    it("returns 404 when the only listing of the type has expired", async () => {
+      getRepos().capabilities.update(PIZZA_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/requests/match",
+        payload: { capabilityType: "wood-fired-pizza" },
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error).toBe("no_matching_listing");
+      expect(res.json().count).toBe(0);
     });
 
     it("returns 400 when capabilityType is missing", async () => {
@@ -290,6 +382,27 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       const node = res.json().request.capabilityDag[0];
       expect(node.capabilityType).toBe("wood-fired-pizza");
       expect(node.estimatedCost).toBe(36);
+    });
+
+    it("returns 404 when the requested listing has expired", async () => {
+      getRepos().capabilities.update(PIZZA_CAP, {
+        validUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/requests",
+        payload: {
+          title: "Party order",
+          description: "Three margheritas for the team",
+          capabilityType: "wood-fired-pizza",
+          capabilityId: PIZZA_CAP,
+          quantity: 3,
+          requesterEmail: "host@example.com",
+        },
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error).toBe("no_matching_listing");
     });
 
     it("returns 404 (not 500) when the named type has no listing", async () => {
