@@ -248,7 +248,14 @@ export class CourierJobsStore {
     return eventsToCourier(getJobOffersStore().getEvents(id));
   }
 
-  size(): number { return getJobOffersStore().size(); }
+  size(): number {
+    const store = getJobOffersStore();
+    let n = 0;
+    for (const o of (store as unknown as { offers: Map<string, JobOffer> }).offers?.values() ?? []) {
+      if (o.capabilityType === COURIER_CAPABILITY_TYPE) n++;
+    }
+    return n;
+  }
 
   countByStatus(status: CourierJobStatus): number {
     const store = getJobOffersStore();
@@ -256,17 +263,9 @@ export class CourierJobsStore {
     let n = 0;
     for (const o of (store as unknown as { offers: Map<string, JobOffer> }).offers?.values() ?? []) {
       if (o.capabilityType !== COURIER_CAPABILITY_TYPE) continue;
-      const mapped = offerToCourierJob(o).status;
+      const mapped = genericStatusToCourier(store.readStatus(o));
       if (mapped === status) n++;
     }
-    // Defensive fallback if private offers map isn't exposed (shouldn't
-    // happen in same-process use, but covers future internal refactor).
-    if (n === 0 && status === "open") n = store.countByStatus("open");
-    if (n === 0 && status === "expired") n = store.countByStatus("expired");
-    if (n === 0 && status === "claimed") n = store.countByStatus("claimed");
-    if (n === 0 && status === "in_transit") n = store.countByStatus("in_progress");
-    if (n === 0 && status === "delivered") n = store.countByStatus("delivered");
-    if (n === 0 && status === "cancelled") n = store.countByStatus("cancelled");
     return n;
   }
 
