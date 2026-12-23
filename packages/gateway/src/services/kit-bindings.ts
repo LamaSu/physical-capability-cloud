@@ -13,7 +13,7 @@ import {
 import { getRepos } from "../db.js";
 import { authorityOf, ownerOf, refuseKernelAction, type Refusal } from "../auth/kernel-authority.js";
 import { resolveChainConfig } from "../contracts/escrow-client.js";
-import { filterCapabilitiesByTtl } from "../facades/capability.facade.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 import { STALE_HEARTBEAT_MS } from "../facades/populators/staleness.js";
 import { KitRegistryError, type BindingRead, type KitBindingRecord, type KitRegistry } from "./kit-registry.js";
 import { resolvePayoutBinding } from "./payout/repository.js";
@@ -237,7 +237,7 @@ export class KitBindings {
     const now = this.now();
     const ranks = { online: 0, unknown: 1, offline: 2 };
     const hosts = (await this.liveBindings({ kitDigest: digest }))
-      .filter(({ capability }) => filterCapabilitiesByTtl([capability], now).length > 0)
+      .filter(({ capability }) => filterListedCapabilities([capability], { now }).length > 0)
       .map(({ binding, kernel, capability }) => ({
       bindingId: binding.bindingId,
       csdUrl: binding.csdUrl,

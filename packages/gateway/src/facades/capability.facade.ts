@@ -6,7 +6,7 @@
  * standardized populator-based DTOs.
  */
 
-import { type Result, ok, Errors } from "@pcc/spec";
+import { type Result, ok, Errors, ID_PATTERN } from "@pcc/spec";
 import type { ShopKernel } from "@pcc/spec";
 import { BaseFacade } from "./base.facade.js";
 import type {
@@ -42,6 +42,29 @@ export function filterCapabilitiesByTtl<
     if (!Number.isFinite(parsed)) return true;
     return parsed > nowMs;
   });
+}
+
+/** Public rows are visible to all; scoped rows only to their well-formed tenant. */
+function filterVisibleCapabilities<
+  T extends { tenantId?: string | null; tenant_id?: string | null },
+>(rows: T[], tenantId?: string | null): T[] {
+  return rows.filter((row) => {
+    const tenant = row.tenantId ?? row.tenant_id;
+    if (tenant == null) return true;
+    return typeof tenant === "string" && ID_PATTERN.test(tenant) && tenant === tenantId;
+  });
+}
+
+/** Live capabilities visible to the caller; omitting a tenant lists public rows only. */
+export function filterListedCapabilities<
+  T extends {
+    validUntil?: string | null;
+    valid_until?: string | null;
+    tenantId?: string | null;
+    tenant_id?: string | null;
+  },
+>(rows: T[], opts?: { now?: Date; tenantId?: string | null }): T[] {
+  return filterVisibleCapabilities(filterCapabilitiesByTtl(rows, opts?.now), opts?.tenantId);
 }
 
 /** Input shape for creating a new capability instance */
@@ -91,11 +114,11 @@ export class CapabilityFacade extends BaseFacade {
    * List all capabilities with enrichment.
    * Replaces: GET /api/capabilities (inline enrichment)
    *
-   * Filters expired rows by default (feat/ed25519-keys-and-kernel-ttl).
-   * Pass `includeExpired: true` via ctx for debug / sweeper queries.
+   * Filters by tenant visibility and excludes expired rows by default.
+   * Pass `includeExpired: true` for debug / sweeper queries; visibility still applies.
    */
   async list(
-    ctx?: Partial<PopulationContext> & { includeExpired?: boolean },
+    ctx?: Partial<PopulationContext> & { includeExpired?: boolean; tenantId?: string | null },
     pagination?: PaginationParams,
   ): Promise<Result<PaginatedResult<CapabilityDTO>>> {
     return this.execute("list", async () => {
@@ -103,17 +126,10 @@ export class CapabilityFacade extends BaseFacade {
       const offset = pagination?.offset ?? 0;
       const limit = pagination?.limit ?? 50;
 
-      // TODO(wave-4 / T1.9 follow-up): swap to
-      // `this.repos.capabilities.findAll({ where: { tenantId: ctx.tenantId } })`
-      // once the schema migration adds `tenant_id` columns. Capability LISTING
-      // is intentionally cross-tenant (buyer marketplace surfacing) — confirm
-      // that opt-out is still desired vs scope to ctx.tenantId at that time.
       const allCapabilitiesRaw = this.repos.capabilities.findAll();
-      // Drop expired rows from the default response. Caller can opt back
-      // in (debug / sweeper / migration scripts) via includeExpired:true.
       const allCapabilities = ctx?.includeExpired
-        ? allCapabilitiesRaw
-        : filterCapabilitiesByTtl(allCapabilitiesRaw as any);
+        ? filterVisibleCapabilities(allCapabilitiesRaw, ctx.tenantId)
+        : filterListedCapabilities(allCapabilitiesRaw, { tenantId: ctx?.tenantId });
       const total = allCapabilities.length;
       const page = allCapabilities.slice(offset, offset + limit);
 
@@ -184,7 +200,7 @@ export class CapabilityFacade extends BaseFacade {
    */
   async search(
     criteria: CapabilitySearchCriteria,
-    ctx?: Partial<PopulationContext> & { includeExpired?: boolean },
+    ctx?: Partial<PopulationContext> & { includeExpired?: boolean; tenantId?: string | null },
     pagination?: PaginationParams,
   ): Promise<Result<PaginatedResult<CapabilityDTO>>> {
     return this.execute("search", async () => {
@@ -193,9 +209,10 @@ export class CapabilityFacade extends BaseFacade {
       const limit = pagination?.limit ?? 20;
 
       // Start with full set, apply filters
+      const capabilitiesRaw = this.repos.capabilities.findAll();
       let candidates = ctx?.includeExpired
-        ? this.repos.capabilities.findAll()
-        : filterCapabilitiesByTtl(this.repos.capabilities.findAll());
+        ? filterVisibleCapabilities(capabilitiesRaw, ctx.tenantId)
+        : filterListedCapabilities(capabilitiesRaw, { tenantId: ctx?.tenantId });
 
       if (criteria.type) {
         candidates = candidates.filter((c) => c.type === criteria.type);
@@ -260,18 +277,18 @@ export class CapabilityFacade extends BaseFacade {
    * Get capabilities for a specific kernel.
    * Replaces: GET /api/capabilities/by-kernel/:kernelId
    *
-   * Honors the same TTL filter as `list()`.
+   * Honors the same visibility and TTL filters as `list()`.
    */
   async listByKernel(
     kernelId: string,
-    ctx?: Partial<PopulationContext> & { includeExpired?: boolean },
+    ctx?: Partial<PopulationContext> & { includeExpired?: boolean; tenantId?: string | null },
   ): Promise<Result<CapabilityDTO[]>> {
     return this.execute("listByKernel", async () => {
       const context = this.defaultContext(ctx);
       const capabilitiesRaw = this.repos.capabilities.findByKernel(kernelId);
       const capabilities = ctx?.includeExpired
-        ? capabilitiesRaw
-        : filterCapabilitiesByTtl(capabilitiesRaw as any);
+        ? filterVisibleCapabilities(capabilitiesRaw, ctx.tenantId)
+        : filterListedCapabilities(capabilitiesRaw, { tenantId: ctx?.tenantId });
       const kernel = this.repos.kernels.findById(kernelId);
       const kernelMap = new Map<string, any>();
       if (kernel) kernelMap.set(kernelId, kernel);
@@ -283,18 +300,18 @@ export class CapabilityFacade extends BaseFacade {
    * Get capabilities by type.
    * Replaces: GET /api/capabilities/by-type/:type
    *
-   * Honors the same TTL filter as `list()`.
+   * Honors the same visibility and TTL filters as `list()`.
    */
   async listByType(
     type: string,
-    ctx?: Partial<PopulationContext> & { includeExpired?: boolean },
+    ctx?: Partial<PopulationContext> & { includeExpired?: boolean; tenantId?: string | null },
   ): Promise<Result<CapabilityDTO[]>> {
     return this.execute("listByType", async () => {
       const context = this.defaultContext(ctx);
       const capabilitiesRaw = this.repos.capabilities.findByType(type);
       const capabilities = ctx?.includeExpired
-        ? capabilitiesRaw
-        : filterCapabilitiesByTtl(capabilitiesRaw as any);
+        ? filterVisibleCapabilities(capabilitiesRaw, ctx.tenantId)
+        : filterListedCapabilities(capabilitiesRaw, { tenantId: ctx?.tenantId });
       const kernelIds = [...new Set(capabilities.map((c: any) => c.kernelId))];
       const kernelMap = this.loadKernelMap(kernelIds);
       return populateCapabilityList(capabilities as any, kernelMap as any, context);

@@ -103,6 +103,17 @@ describe("compose direct planner uses the public capability listing outside demo
     expect(result.steps.map((step) => step.capabilityId)).not.toContain("cap-expired");
   });
 
+  it("excludes a tenant-scoped pool candidate in production", async () => {
+    enableProduction();
+    getRepos().capabilities.update("cap-live", { tenantId: "tenant-a" });
+    registerCandidates(["cap-live"]);
+
+    const result = await planComposition(request);
+
+    expect(result.status).not.toBe("proposed");
+    expect(result.steps.map((step) => step.capabilityId)).not.toContain("cap-live");
+  });
+
   it("excludes an unlisted pool candidate in production", async () => {
     enableProduction();
     registerCandidates(["cap-dev-only"]);
