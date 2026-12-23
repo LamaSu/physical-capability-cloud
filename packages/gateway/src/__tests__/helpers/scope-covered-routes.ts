@@ -71,8 +71,12 @@ export const SCOPE_COVERED_ROUTES: readonly ScopeCoveredRoute[] = [
   { method: "POST", path: "/api/templates/verification", url: "/api/templates/verification", class: "other-write", requirement: ["template_author", "operator", "admin"] },
 ];
 
-// apiGate leaves this route without a principal; its own handler supplies its authentication gate.
-export const PUBLIC_SCOPED_URL = "/api/admin/feedback";
+// apiGate leaves these routes without a principal; their own handlers supply authentication gates.
+export const PUBLIC_SCOPED_URLS: readonly string[] = [
+  "/api/admin/feedback",
+  "/api/admin/waitlist",
+  "/api/admin/beta-apply",
+];
 
 export const UNSCOPED_ROUTES: readonly Pick<ScopeCoveredRoute, "method" | "path" | "url">[] = [
   { method: "GET", path: "/api/escrow", url: "/api/escrow" },

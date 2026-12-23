@@ -254,6 +254,8 @@ const EXPECTED_DECLARATIONS = [
   [["GET"],"follow-get","prefix","/api/auth/validate",null,null,"key validation checks the presented key itself"],
   [["GET"],"follow-get","prefix","/api/waitlist",null,null,"public beta waitlist count (GET /api/waitlist/count)"],
   [["GET"],"follow-get","prefix","/api/admin/feedback",null,null,"admin feedback export, authenticated by X-Admin-Token in the route"],
+  [["GET"],"follow-get","exact","/api/admin/waitlist",null,null,"admin waitlist export, authenticated by X-Admin-Token in the route"],
+  [["GET"],"follow-get","exact","/api/admin/beta-apply",null,null,"admin beta application export, authenticated by X-Admin-Token in the route"],
   [["GET"],"follow-get","prefix","/api/onboard/check/",null,null,"invite-code validation"],
   [["GET"],"follow-get","exact","/api/onboard/chat/health",null,null,"onboarding chat health"],
   [["GET"],"follow-get","prefix","/api/dht/",null,null,"DHT discovery (distributed capability queries)"],
@@ -402,7 +404,9 @@ const EXPECTED_STATIC_API_INVENTORY = [
 // Artifact-detail HEAD remains authenticated so SIWE owners retain private-artifact access.
 // ─────────────────────────────────────────────────────────────────────────────
 const EXPECTED_PUBLIC_API_SURFACE: string[] = [
+  "GET /api/admin/beta-apply",
   "GET /api/admin/feedback",
+  "GET /api/admin/waitlist",
   "GET /api/agents/status",
   "GET /api/artifacts",
   "GET /api/artifacts/:idOrSlug",
@@ -450,7 +454,9 @@ const EXPECTED_PUBLIC_API_SURFACE: string[] = [
   "GET /api/orchestrator/templates",
   "GET /api/waitlist/count",
   "GET /api/wallets/link-requests/:id",
+  "HEAD /api/admin/beta-apply",
   "HEAD /api/admin/feedback",
+  "HEAD /api/admin/waitlist",
   "HEAD /api/agents/status",
   "HEAD /api/artifacts",
   "HEAD /api/auth/nonce",

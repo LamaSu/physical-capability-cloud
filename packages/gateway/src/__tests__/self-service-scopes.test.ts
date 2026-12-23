@@ -6,7 +6,7 @@ import { apiGate } from "../middleware/api-gate.js";
 import * as sc from "../middleware/scope-checker.js";
 import { provisionRoutes } from "../routes/provision.js";
 import { isIdentityWriteEnabled } from "../services/erc8004-identity-write.js";
-import { SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES } from "./helpers/scope-covered-routes.js";
+import { PUBLIC_SCOPED_URLS, SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES } from "./helpers/scope-covered-routes.js";
 
 interface ScopeRule {
   readonly method: string;
@@ -71,8 +71,8 @@ describe("self-service keys hold only the basic operator scope", () => {
     expect(admin).toHaveLength(13);
     for (const route of [...moneyWrites, ...admin]) {
       const response = await app.inject({ method: route.method, url: route.url, headers: { authorization: `Bearer ${rawKey}` } });
-      // The public feedback route's separate token gate receives no principal from apiGate.
-      if (route.url === "/api/admin/feedback") {
+      // The public admin exports' separate token gates receive no principal from apiGate.
+      if (PUBLIC_SCOPED_URLS.includes(route.url)) {
         expect(response.statusCode).toBe(200);
         expect(response.json()).toEqual({ reached: true });
       } else {
@@ -81,7 +81,7 @@ describe("self-service keys hold only the basic operator scope", () => {
         expect(response.json().reached).toBeUndefined();
       }
     }
-    expect(admin.filter((route) => route.url !== "/api/admin/feedback")).toHaveLength(12);
+    expect(admin.filter((route) => !PUBLIC_SCOPED_URLS.includes(route.url))).toHaveLength(10);
   });
 
   it("basic operator keys reach every non-money operator pair and every unscoped pair", async () => {

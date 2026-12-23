@@ -11,7 +11,7 @@ import { generateApiKey } from "../auth/api-key-auth.js";
 import { siweAuthPlugin } from "../auth/siwe-auth.js";
 import { fiatRampRoutes } from "../routes/fiat-ramp.js";
 import {
-  SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES, PUBLIC_SCOPED_URL,
+  SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES, PUBLIC_SCOPED_URLS,
   type ScopeCoveredRoute,
 } from "./helpers/scope-covered-routes.js";
 
@@ -89,17 +89,17 @@ function requiredScopes(route: ScopeCoveredRoute) {
 describe("a wallet session holds no scopes", () => {
   it("the scope-covered table contains all 61 registrations", () => {
     expect(SCOPE_COVERED_ROUTES).toHaveLength(61);
-    expect(SCOPE_COVERED_ROUTES.filter((route) => route.url !== PUBLIC_SCOPED_URL)).toHaveLength(60);
+    expect(SCOPE_COVERED_ROUTES.filter((route) => !PUBLIC_SCOPED_URLS.includes(route.url))).toHaveLength(58);
   });
 
-  // apiGate deliberately leaves public feedback without a principal, even when credentials are sent.
+  // apiGate deliberately leaves public admin exports without a principal, even when credentials are sent.
   it.each(SCOPE_COVERED_ROUTES)("$method $path judges a resolved session with no scopes", async (route) => {
     const app = await buildApp();
     const response = await app.inject({
       method: route.method, url: route.url,
       headers: { authorization: `Bearer ${issueSession()}` },
     });
-    if (route.url === PUBLIC_SCOPED_URL) {
+    if (PUBLIC_SCOPED_URLS.includes(route.url)) {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ reached: true });
       return;
@@ -121,13 +121,15 @@ describe("a wallet session holds no scopes", () => {
     expect(response.json()).toEqual({ reached: true });
   });
 
-  it.each(["none", "bearer", "cookie"] as const)("public feedback has no principal with %s credentials", async (credentials) => {
+  it.each(PUBLIC_SCOPED_URLS.flatMap((url) =>
+    (["none", "bearer", "cookie"] as const).map((credentials) => ({ url, credentials })),
+  ))("$url has no principal with $credentials credentials", async ({ url, credentials }) => {
     const app = await buildApp();
     const token = issueSession();
     const headers = credentials === "bearer"
       ? { authorization: `Bearer ${token}` }
       : credentials === "cookie" ? { cookie: `pcc_session=${app.signCookie(token)}` } : {};
-    const response = await app.inject({ method: "GET", url: PUBLIC_SCOPED_URL, headers });
+    const response = await app.inject({ method: "GET", url, headers });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ reached: true });
   });
