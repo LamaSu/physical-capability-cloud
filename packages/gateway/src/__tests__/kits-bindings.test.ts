@@ -496,6 +496,59 @@ describe("presence and public summaries", () => {
 });
 
 describe("kit hosts", () => {
+  it("omits a host whose capability listing has expired", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await bind(app, f.kitDigest);
+    getRepos().capabilities.update("cap-a", { validUntil: new Date(now.getTime() - 1).toISOString() });
+    const response = await hosts(app, f.kitDigest);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ kitDigest: f.kitDigest, asOf: now.toISOString(), total: 0, hosts: [] });
+    expect((await me(app)).json().bindings).toMatchObject([{ kitDigest: f.kitDigest, presence: "offline" }]);
+  });
+  it("omits a host whose capability listing expires at the read time", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await bind(app, f.kitDigest);
+    getRepos().capabilities.update("cap-a", { validUntil: now.toISOString() });
+    expect((await hosts(app, f.kitDigest)).json()).toEqual({ kitDigest: f.kitDigest, asOf: now.toISOString(), total: 0, hosts: [] });
+  });
+  it("keeps a host whose capability is still listed", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await bind(app, f.kitDigest);
+    getRepos().capabilities.update("cap-a", { validUntil: new Date(now.getTime() + 60_000).toISOString() });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 1, hosts: [{ capabilityId: "cap-a", presence: "online" }] });
+  });
+  it.each([null, "", "unparseable"])("keeps a host whose capability validUntil is %j", async (validUntil) => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await bind(app, f.kitDigest);
+    getRepos().capabilities.update("cap-a", { validUntil });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 1, hosts: [{ capabilityId: "cap-a", presence: "online" }] });
+  });
+  it("pages only live hosts", async () => {
+    const f = await fixture(); const app = await appFor(f.registry, {});
+    const ids = ["kb_" + "1".repeat(32), "kb_" + "2".repeat(32), "kb_" + "3".repeat(32), "kb_" + "4".repeat(32)];
+    for (const [i, status, heartbeat] of [[0, "online", now.toISOString()], [1, "online", new Date(now.getTime() - STALE_HEARTBEAT_MS - 1).toISOString()], [2, "online", ""], [3, "offline", now.toISOString()]] as const) {
+      kernel(`host-${i}`, OWNER, { status, lastHeartbeat: heartbeat });
+      capability(`host-cap-${i}`, `host-${i}`);
+      await seedBinding(f.registry, record(f.kitDigest, { bindingId: ids[i], target: { kind: "kernel", kernelId: `host-${i}`, capabilityId: `host-cap-${i}` } }));
+    }
+    getRepos().capabilities.update("host-cap-1", { validUntil: new Date(now.getTime() - 1).toISOString() });
+    const response = (await hosts(app, f.kitDigest)).json();
+    expect(response.total).toBe(3);
+    expect(response.hosts.map((h: { bindingId: string }) => h.bindingId)).toEqual([ids[0], ids[2], ids[3]]);
+    const page = (await hosts(app, f.kitDigest, "?limit=1&offset=1")).json();
+    expect(page.total).toBe(3);
+    expect(page.hosts.map((h: { bindingId: string }) => h.bindingId)).toEqual([ids[2]]);
+  });
+  it("a republished capability reappears", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    const bindingId = (await bind(app, f.kitDigest)).json().binding.bindingId;
+    getRepos().capabilities.update("cap-a", { validUntil: new Date(now.getTime() - 1).toISOString() });
+    expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 0, hosts: [] });
+    getRepos().capabilities.update("cap-a", { validUntil: new Date(now.getTime() + 60_000).toISOString() });
+    const response = (await hosts(app, f.kitDigest)).json();
+    expect(response.total).toBe(1);
+    expect(response.hosts.map((h: { bindingId: string }) => h.bindingId)).toEqual([bindingId]);
+  });
   it("returns safe hosts, filters, deduplicates, sorts and pages", async () => {
     const f = await fixture(); const app = await appFor(f.registry, {});
     const ids = ["kb_" + "1".repeat(32), "kb_" + "2".repeat(32), "kb_" + "3".repeat(32), "kb_" + "4".repeat(32)];
