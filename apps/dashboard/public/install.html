@@ -64,43 +64,21 @@
   .meta a { color: #93c5fd; text-decoration: none; }
   .meta a:hover { text-decoration: underline; }
   .ok { color: #10b981; }
-  .resolver input.device-text {
-    width: 100%; padding: 14px 16px; background: #0a0c10; color: #e6e9ef;
-    border: 1px solid #2a3038; border-radius: 10px; font-size: 16px;
-    font-family: inherit;
+  .resolver textarea.agent-finding {
+    width: 100%; min-height: 120px; padding: 12px 14px; background: #0a0c10; color: #e6e9ef;
+    border: 1px solid #2a3038; border-radius: 10px; font-size: 13px; line-height: 1.5;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; resize: vertical;
   }
-  .resolver input.device-text:focus { outline: 2px solid #2563eb; outline-offset: -1px; }
+  .resolver textarea.agent-finding:focus { outline: 2px solid #2563eb; outline-offset: -1px; }
   .resolver .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
   .resolver .row button { padding: 11px 16px; }
-  .resolver button.secondary { background: #232830; color: #e6e9ef; }
-  .resolver button.secondary:hover { background: #2f3540; }
-  .resolver button:disabled { background: #2a3038; color: #8a93a3; cursor: wait; }
-  .resolver .photo-status { color: #8a93a3; font-size: 13px; }
-  .resolver .photo-status.ok { color: #10b981; }
-  .resolver .examples { color: #5b6470; font-size: 12px; margin-top: 8px; }
-  .resolver .examples b { color: #8a93a3; font-weight: 500; }
+  .resolver .examples { color: #8a93a3; font-size: 13px; margin: 0 0 8px; }
   .results { margin-top: 16px; }
-  .candidate { border: 1px solid #2a3038; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; background: #0f1217; }
-  .candidate.top { border-color: #2563eb; }
-  .candidate .top-row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  .candidate { border: 1px solid #2563eb; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; background: #0f1217; }
   .candidate .name { font-size: 15px; font-weight: 600; color: #e6e9ef; }
-  .candidate .conf { font-size: 12px; color: #8a93a3; }
   .candidate .reason { color: #c5cbd5; font-size: 13px; margin: 6px 0 10px; line-height: 1.5; }
   .candidate .adapter-tag { display: inline-block; font-size: 11px; color: #9aa3b2; background: #1a1f27; padding: 3px 8px; border-radius: 999px; letter-spacing: 0.04em; text-transform: uppercase; }
-  .candidate .adapter-tag.unknown { color: #fbbf24; background: #2a210a; }
-  .candidate .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-  .candidate .actions button { font-size: 13px; padding: 7px 12px; }
-  .clarify { background: #1a1f27; border: 1px solid #2a3038; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
-  .clarify h4 { margin: 0 0 8px; font-size: 14px; color: #fbbf24; font-weight: 600; }
-  .clarify ul { margin: 0; padding-left: 18px; color: #c5cbd5; font-size: 13px; }
-  .clarify li { margin: 3px 0; }
-  .handoff { background: #1a1f27; border: 1px solid #2563eb; border-radius: 10px; padding: 16px; margin-top: 12px; }
-  .handoff h4 { margin: 0 0 8px; font-size: 14px; color: #93c5fd; font-weight: 600; }
-  .handoff p { color: #c5cbd5; font-size: 13px; margin: 0 0 10px; line-height: 1.5; }
-  .handoff pre { margin: 0; font-size: 12px; max-height: 200px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
   .err { color: #f87171; font-size: 13px; margin-top: 8px; }
-  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #2a3038; border-top-color: #2563eb; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: middle; margin-right: 6px; }
-  @keyframes spin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -111,17 +89,13 @@
   <div class="grid">
     <div>
       <div class="card resolver">
-        <label for="device-text">What's the device?</label>
-        <input type="text" id="device-text" class="device-text"
-          placeholder="e.g. Hamilton Microlab Prep, Prusa MK4, ThermoFisher iQ200…"
-          autocomplete="off" autocapitalize="off" spellcheck="false">
-        <p class="examples">Type the make/model, paste a description, or <b>add a photo</b> of the device label/screen. Works on every instrument — known adapters are suggested for you to confirm, unknowns hand off to your LLM.</p>
+        <label for="agent-finding">Your agent's finding</label>
+        <p class="examples">Ask your own agent for a JSON object with the fields vendor, model, firmware (optional), mappedAdapterType and confidence, and paste it here.</p>
+        <textarea id="agent-finding" class="agent-finding"
+          placeholder='{"vendor": "Prusa", "model": "MK4", "firmware": null, "mappedAdapterType": "octoprint", "confidence": 0.9}'
+          autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
         <div class="row">
-          <input type="file" id="device-photo" accept="image/*" capture="environment" style="display:none">
-          <button type="button" class="secondary" id="photo-btn">📷 Photo of device</button>
-          <span class="photo-status" id="photo-status"></span>
-          <span style="flex:1"></span>
-          <button type="button" id="identify-btn">Identify →</button>
+          <button type="button" id="agent-finding-check">Check the finding</button>
         </div>
         <div class="err" id="resolver-err" style="display:none"></div>
         <div class="results" id="results"></div>
@@ -205,132 +179,23 @@
   </div>
 </div>
 <script>
-// Smart device resolver: free-text + optional photo → /api/onboard/identify-device
-// (Claude vision). Known adapters auto-fill the curl command. Unknown devices
-// get a prompt-handoff card pointing the user's LLM at the SDK + agent-package.
+// Machine identification: this page sends nothing to identify a machine. The
+// operator pastes the structured finding from their own agent, which the page
+// checks here with no request, or picks the adapter by hand. Either way the
+// install command shows only after the operator clicks 'Use this adapter'.
 const KNOWN_ADAPTERS = new Set(['hamilton','opentrons','octoprint','sila','mock']);
-const deviceTextEl = document.getElementById('device-text');
-const photoFileEl  = document.getElementById('device-photo');
-const photoBtn     = document.getElementById('photo-btn');
-const photoStatus  = document.getElementById('photo-status');
-const identifyBtn  = document.getElementById('identify-btn');
+// Adapters a pasted agent finding may name: only those this page offers that
+// POST /api/setup/check-identification also accepts. That route takes octoprint,
+// modbus, opcua, sila, ipp and generic-http, and refuses mock; this page offers
+// hamilton, opentrons, octoprint, sila and mock. Hamilton, opentrons and mock
+// stay available by hand only.
+const AGENT_FINDING_ADAPTERS = ['octoprint', 'sila'];
+const agentFindingEl = document.getElementById('agent-finding');
 const resolverErr  = document.getElementById('resolver-err');
 const resultsEl    = document.getElementById('results');
 const manualAdapterEl = document.getElementById('manual-adapter');
 const cmdBlock     = document.getElementById('cmd-block');
 const cmdEl        = document.getElementById('cmd');
-
-let photoDataUrl = null;
-let photoPick = 0;
-let photoPreparing = false;
-let identifyInFlight = false;
-const PHOTO_MAX_EDGE = 1568;
-const PHOTO_MAX_AREA = 1150000;
-const PHOTO_JPEG_QUALITY = 0.85;
-const PHOTO_MAX_CHARS = 1000000;
-const IDENTIFY_WAIT_MS = 90000;
-
-async function scalePhoto(file) {
-  let bitmap;
-  let image;
-  try {
-    if (typeof createImageBitmap === 'function') {
-      try {
-        bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-      } catch {
-        bitmap = await createImageBitmap(file);
-      }
-    } else {
-      image = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = reject;
-        reader.onload = () => {
-          const decoded = new Image();
-          decoded.onload = () => resolve(decoded);
-          decoded.onerror = reject;
-          decoded.src = reader.result;
-        };
-        reader.readAsDataURL(file);
-      });
-    }
-  } catch {
-    return { ok: false, reason: 'unreadable' };
-  }
-  try {
-    let canvas;
-    try {
-      const w = bitmap ? bitmap.width : image.naturalWidth;
-      const h = bitmap ? bitmap.height : image.naturalHeight;
-      const sEdge = PHOTO_MAX_EDGE / Math.max(w, h);
-      const sArea = Math.sqrt(PHOTO_MAX_AREA / (w * h));
-      let width = w;
-      let height = h;
-      if (sEdge < 1 || sArea < 1) {
-        if (sEdge <= sArea) {
-          if (w >= h) {
-            width = PHOTO_MAX_EDGE;
-            height = Math.floor(h * PHOTO_MAX_EDGE / w);
-          } else {
-            width = Math.floor(w * PHOTO_MAX_EDGE / h);
-            height = PHOTO_MAX_EDGE;
-          }
-        } else {
-          width = Math.floor(w * sArea);
-          height = Math.floor(h * sArea);
-        }
-      }
-      width = Math.max(1, width);
-      height = Math.max(1, height);
-      canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return { ok: false, reason: 'unreadable' };
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(bitmap || image, 0, 0, width, height);
-    } finally {
-      if (bitmap) bitmap.close();
-    }
-    const dataUrl = canvas.toDataURL('image/jpeg', PHOTO_JPEG_QUALITY);
-    return dataUrl.length > PHOTO_MAX_CHARS
-      ? { ok: false, reason: 'too_large' }
-      : { ok: true, dataUrl };
-  } catch {
-    return { ok: false, reason: 'unreadable' };
-  }
-}
-
-photoBtn.addEventListener('click', () => photoFileEl.click());
-photoFileEl.addEventListener('change', async () => {
-  const f = photoFileEl.files && photoFileEl.files[0];
-  if (!f) return;
-  const pick = ++photoPick;
-  photoDataUrl = null;
-  photoPreparing = true;
-  photoStatus.textContent = 'Preparing the photo…';
-  photoStatus.classList.remove('ok');
-  identifyBtn.disabled = photoPreparing || identifyInFlight;
-  const scaled = await scalePhoto(f);
-  if (pick !== photoPick) return;
-  photoPreparing = false;
-  identifyBtn.disabled = photoPreparing || identifyInFlight;
-  if (!scaled.ok) {
-    photoStatus.textContent = scaled.reason === 'too_large'
-      ? 'This photo is too large to send, even after scaling it down. Try another photo.'
-      : "This page couldn't read that file as a photo. Try a JPEG, PNG or WebP.";
-    photoStatus.classList.remove('ok');
-    photoDataUrl = null;
-    photoFileEl.value = '';
-    return;
-  }
-  photoDataUrl = scaled.dataUrl;
-  const base64 = photoDataUrl.slice(photoDataUrl.indexOf(',') + 1);
-  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
-  const bytes = base64.length * 3 / 4 - padding;
-  photoStatus.textContent = '✓ photo attached (' + Math.round(bytes / 1024) + ' KB)';
-  photoStatus.classList.add('ok');
-});
 
 document.getElementById('manual-adapter-use').addEventListener('click', () => {
   const adapterType = manualAdapterEl.value;
@@ -342,71 +207,15 @@ document.getElementById('manual-adapter-use').addEventListener('click', () => {
   selectAdapter(adapterType);
 });
 
-identifyBtn.addEventListener('click', identify);
-deviceTextEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && (deviceTextEl.value.trim() || photoDataUrl)) {
-    e.preventDefault();
-    identify();
-  }
-});
+document.getElementById('agent-finding-check').addEventListener('click', checkAgentFinding);
 
-async function identify() {
-  if (photoPreparing || identifyInFlight) return;
-  const text = deviceTextEl.value.trim();
-  if (!text && !photoDataUrl) {
-    showErr('Type a device name or attach a photo first.');
+function checkAgentFinding() {
+  const result = readAgentFinding(agentFindingEl.value);
+  if (!result.ok) {
+    showFindingFailure(result.message);
     return;
   }
-  resolverErr.style.display = 'none';
-  resultsEl.innerHTML = '<div class="candidate"><span class="spinner"></span> Identifying…</div>';
-  identifyInFlight = true;
-  identifyBtn.disabled = photoPreparing || identifyInFlight;
-  identifyBtn.textContent = 'Identifying…';
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), IDENTIFY_WAIT_MS);
-  try {
-    const res = await fetch('/api/onboard/identify-device', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        text: text || undefined,
-        photoBase64: photoDataUrl || undefined,
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      if (res.status === 409 && body && typeof body === 'object' && !Array.isArray(body) &&
-          body.error === 'feature_paused' && typeof body.message === 'string' && body.message.length > 0) {
-        showIdentificationFailure(body.message);
-        return;
-      }
-      throw new Error((body && body.error) || ('HTTP ' + res.status));
-    }
-    let data;
-    try {
-      data = await res.json();
-    } catch {
-      throw new Error('the reply could not be read.');
-    }
-    if (!isPlainObject(data) ||
-        ('candidates' in data && (!Array.isArray(data.candidates) || !data.candidates.every(isPlainObject)))) {
-      throw new Error('the reply could not be read.');
-    }
-    if (data.candidates) data.candidates.forEach((c, i) => { c._idx = i; });
-    renderResults(data);
-  } catch (err) {
-    showIdentificationFailure(controller.signal.aborted
-      ? 'Identification failed: the page stopped waiting after 90 seconds. Try again.'
-      : 'Identification failed: ' + (err.message || err));
-    return;
-  } finally {
-    clearTimeout(timer);
-    identifyInFlight = false;
-    identifyBtn.disabled = photoPreparing || identifyInFlight;
-    identifyBtn.textContent = 'Identify →';
-  }
+  showFinding(result.finding);
 }
 
 function isPlainObject(value) {
@@ -415,75 +224,78 @@ function isPlainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
-function showIdentificationFailure(message) {
-  resultsEl.innerHTML = '';
+function trimmedText(value, max) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text.length >= 1 && text.length <= max ? text : null;
+}
+
+// Mirrors the checks of POST /api/setup/check-identification, without calling it.
+function readAgentFinding(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: false, message: "Paste your agent's finding first." };
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { ok: false, message: 'The finding is not valid JSON.' };
+  }
+  if (!isPlainObject(data)) return { ok: false, message: 'The finding must be one JSON object.' };
+  if ('error' in data) return { ok: false, message: 'Your agent reported an error instead of a finding.' };
+  const vendor = trimmedText(data.vendor, 200);
+  if (vendor === null) return { ok: false, message: 'The vendor must be text of 1 to 200 characters.' };
+  const model = trimmedText(data.model, 200);
+  if (model === null) return { ok: false, message: 'The model must be text of 1 to 200 characters.' };
+  let firmware = null;
+  if (data.firmware !== undefined && data.firmware !== null) {
+    firmware = trimmedText(data.firmware, 64);
+    if (firmware === null) return { ok: false, message: 'The firmware must be left out, null, or text of 1 to 64 characters.' };
+  }
+  if (typeof data.confidence !== 'number' || !Number.isFinite(data.confidence) ||
+      data.confidence < 0 || data.confidence > 1) {
+    return { ok: false, message: 'The confidence must be a number from 0 to 1.' };
+  }
+  if (typeof data.mappedAdapterType !== 'string' || !AGENT_FINDING_ADAPTERS.includes(data.mappedAdapterType)) {
+    return { ok: false, message: "This page takes only octoprint or sila from an agent's finding." };
+  }
+  return {
+    ok: true,
+    finding: { vendor, model, firmware, adapterType: data.mappedAdapterType, confidence: data.confidence },
+  };
+}
+
+function showFindingFailure(message) {
+  resultsEl.replaceChildren();
   cmdBlock.style.display = 'none';
-  showErr(message + (/[.!?]$/.test(message) ? '' : '.') + ' You can choose the adapter below and continue by hand.');
+  showErr(message + ' You can choose the adapter below and continue by hand.');
 }
 
-function renderResults(data) {
-  const parts = [];
-  const candidates = data.candidates || [];
-  if (candidates.length === 0 && (!data.clarifyingQuestions || data.clarifyingQuestions.length === 0)) {
-    parts.push('<div class="candidate">No matches. Try adding more detail (manufacturer, model number) or attach a photo of the device label.</div>');
-  }
-  if (data.clarifyingQuestions && data.clarifyingQuestions.length) {
-    parts.push('<div class="clarify"><h4>A few questions to narrow it down</h4><ul>' +
-      data.clarifyingQuestions.map(q => '<li>' + escapeHtml(q) + '</li>').join('') +
-      '</ul></div>');
-  }
-  candidates.forEach((c, i) => {
-    parts.push(renderCandidate(c, i === 0));
-  });
-  resultsEl.innerHTML = parts.join('');
-
-  // Suggest a known top adapter without showing the command until confirmed.
+// Suggest the finding's adapter without showing the command until confirmed.
+function showFinding(finding) {
+  resolverErr.style.display = 'none';
   cmdBlock.style.display = 'none';
-  const top = candidates[0];
-  if (top && KNOWN_ADAPTERS.has(top.mappedAdapterType)) {
-    manualAdapterEl.value = top.mappedAdapterType;
-  }
+  manualAdapterEl.value = finding.adapterType;
 
-  // Wire candidate buttons
-  resultsEl.querySelectorAll('button[data-action]').forEach(b => {
-    b.addEventListener('click', () => handleCandidateAction(b, candidates));
-  });
-}
-
-function renderCandidate(c, isTop) {
-  const known = KNOWN_ADAPTERS.has(c.mappedAdapterType);
-  const conf = Math.round((c.confidence || 0) * 100);
-  return [
-    '<div class="candidate' + (isTop ? ' top' : '') + '">',
-    '  <div class="top-row">',
-    '    <span class="name">' + escapeHtml((c.vendor || '') + (c.model ? ' ' + c.model : '')) + '</span>',
-    '    <span class="conf">' + conf + '% match</span>',
-    '  </div>',
-    '  <div class="reason">' + escapeHtml(c.reasoning || '') + '</div>',
-    '  <span class="adapter-tag' + (known ? '' : ' unknown') + '">',
-    known ? c.mappedAdapterType : 'no first-class adapter yet',
-    '  </span>',
-    '  <div class="actions">',
-    known
-      ? '<button data-action="use" data-idx="' + (c._idx || 0) + '">Use ' + escapeHtml(c.mappedAdapterType) + ' adapter →</button>'
-      : '<button data-action="handoff" data-idx="' + (c._idx || 0) + '">Generate adapter via your LLM →</button>',
-    c.apiDocsUrl ? '<a href="' + escapeAttr(c.apiDocsUrl) + '" target="_blank" rel="noopener" style="align-self:center;color:#93c5fd;font-size:13px">API docs ↗</a>' : '',
-    '  </div>',
-    '</div>',
-  ].join('');
-}
-
-function handleCandidateAction(btn, candidates) {
-  const idx = parseInt(btn.getAttribute('data-idx') || '0', 10);
-  const c = candidates[idx];
-  if (!c) return;
-  const action = btn.getAttribute('data-action');
-  if (action === 'use') {
-    selectAdapter(c.mappedAdapterType);
-    cmdBlock.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } else if (action === 'handoff') {
-    showHandoff(c);
-  }
+  const card = document.createElement('div');
+  card.className = 'candidate';
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = finding.vendor + ' ' + finding.model;
+  const details = document.createElement('div');
+  details.className = 'reason';
+  const firmwareLine = document.createElement('div');
+  firmwareLine.textContent = 'Firmware: ' + (finding.firmware === null ? 'not given' : finding.firmware);
+  const confidenceLine = document.createElement('div');
+  confidenceLine.textContent = "Your agent's confidence: " + Math.round(finding.confidence * 100) + '%';
+  details.append(firmwareLine, confidenceLine);
+  const tag = document.createElement('span');
+  tag.className = 'adapter-tag';
+  tag.textContent = finding.adapterType;
+  const confirm = document.createElement('p');
+  confirm.className = 'reason';
+  confirm.textContent = "If this is your machine, click 'Use this adapter' below to show the install command.";
+  card.append(name, details, tag, confirm);
+  resultsEl.replaceChildren(card);
 }
 
 function selectAdapter(adapterType) {
@@ -494,70 +306,10 @@ function selectAdapter(adapterType) {
   cmdBlock.style.display = '';
 }
 
-function showHandoff(c) {
-  const deviceName = (c.vendor || '') + (c.model ? ' ' + c.model : '');
-  const docsLine = c.apiDocsUrl ? '\n- API docs: ' + c.apiDocsUrl : '';
-  const prompt =
-'I want to bring a ' + deviceName + ' online on Physical Capability Cloud (https://capability.network).\n' +
-'It does not have a first-class adapter yet. Please scaffold one for me.\n' +
-'\n' +
-'Steps:\n' +
-'1. Fetch the agent package and read the OPERATOR-role section:\n' +
-'   curl https://capability.network/agent-package.json\n' +
-'2. Read the generic-http adapter template as a starting point:\n' +
-'   curl https://capability.network/api/sdk/adapter-template/generic-http\n' +
-'3. Locate the device API documentation:' + docsLine + '\n' +
-'4. In a new directory, scaffold a TypeScript package implementing the MachineAdapter interface from @pcc/kernel:\n' +
-'   - connect(), disconnect(), getHealth(), executeJob(jobSpec), getEvidence(jobId)\n' +
-'   - Map the device endpoints onto each method.\n' +
-'   - Add a vitest suite with at least one happy-path test (mock the HTTP layer).\n' +
-'5. Provision a PCC API key via POST /api/auth/provision (or POST /api/onboard/redeem if you have an invite code).\n' +
-'6. Use POST /api/setup/generate-config and POST /api/setup/validate to build a working KERNEL_CONFIG that points at the new adapter.\n' +
-'7. Register the kernel and device via POST /api/kernels and POST /api/setup/register-device.\n' +
-'8. Run POST /api/setup/test-job (it runs only on a kernel the gateway operates in-process), then POST /api/onboard/registrations/:id/prove to record your evidence for review. Neither step activates the registration; an admin approves and activates it.\n' +
-'\n' +
-'Start by fetching the agent package. Walk each step. Ask me for credentials, IP, and any device-specific knobs as you need them.';
-
-  const html = [
-    '<div class="handoff">',
-    '  <h4>Hand this off to your LLM</h4>',
-    '  <p>This device is not on a first-class adapter yet. Paste this prompt + the agent-package.json into Claude / ChatGPT / Cursor (with shell access) and it will scaffold the adapter, register the kernel, and run a test job.</p>',
-    '  <div class="pre-wrap">',
-    '    <pre><code id="handoff-prompt"></code></pre>',
-    '    <button class="copy" id="handoff-copy">Copy prompt</button>',
-    '  </div>',
-    '  <button class="big-copy" id="handoff-copy-pkg" style="margin-top:10px">📋 Also copy agent-package.json</button>',
-    '</div>',
-  ].join('');
-  // Append handoff inline below the candidate that triggered it
-  const wrapper = document.createElement('div');
-  wrapper.innerHTML = html;
-  resultsEl.appendChild(wrapper.firstElementChild);
-  document.getElementById('handoff-prompt').textContent = prompt;
-
-  document.getElementById('handoff-copy').addEventListener('click', async (e) => {
-    try {
-      await navigator.clipboard.writeText(prompt);
-      e.currentTarget.textContent = '✓ Copied';
-      setTimeout(() => { e.currentTarget.textContent = 'Copy prompt'; }, 1500);
-    } catch { /* user can select manually */ }
-  });
-  document.getElementById('handoff-copy-pkg').addEventListener('click', () => {
-    copyAgentPackage(document.getElementById('handoff-copy-pkg'));
-  });
-
-  cmdBlock.style.display = 'none';
-}
-
 function showErr(msg) {
   resolverErr.textContent = msg;
   resolverErr.style.display = '';
 }
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-}
-function escapeAttr(s) { return escapeHtml(s); }
 
 // Copy-button for curl command (lives inside the hidden cmd-block; wire once on load)
 document.addEventListener('click', (e) => {
