@@ -117,6 +117,10 @@ export async function onboardRoutes(app: FastifyInstance) {
   app.post("/api/onboard/register", async (req, reply) => {
     if (!isFeatureEnabled("signups")) return reply.code(409).send(featurePaused("signups"));
     const body = req.body as Partial<MachineRegistration>;
+    const authority = { ...authorityOf(req), admin: false };
+    const operatorWallet = authority.provenWallet !== null && mayWriteKernelAsOwner(authority, authority.provenWallet)
+      ? authority.provenWallet
+      : "0x0000000000000000000000000000000000000000";
     const registration: MachineRegistration = {
       id: `reg-${Date.now()}`,
       name: body.name ?? "Unknown",
@@ -138,11 +142,12 @@ export async function onboardRoutes(app: FastifyInstance) {
         vibrationIsolation: false,
       },
       pricing: body.pricing ?? { baseCost: "0", minimum: "0", currency: "USDC" },
-      operator: body.operator ?? {
-        walletAddress: "0x0000000000000000000000000000000000000000",
-        displayName: "Unknown",
-        certifications: [],
-        trainingAcknowledgments: {},
+      operator: {
+        ...body.operator,
+        walletAddress: operatorWallet,
+        displayName: body.operator?.displayName ?? "Unknown",
+        certifications: body.operator?.certifications ?? [],
+        trainingAcknowledgments: body.operator?.trainingAcknowledgments ?? {},
       },
       // T2.3 — persist compliance regulations the operator claims to meet
       complianceRegulations: Array.isArray(body.complianceRegulations)
