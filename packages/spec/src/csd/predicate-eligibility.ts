@@ -46,6 +46,7 @@ export interface NormalizedOperand {
 export interface PredicateEligibilityResult {
   status: EligibilityStatus;
   reason: ReasonCode;
+  factKeys: string[];
   remedy?: "repeat-measurement";
   missingEvidence?: string[];
   snapshot: { predicate: unknown; operands: NormalizedOperand[] };
@@ -177,6 +178,33 @@ type QuantityExpression = Extract<Predicate, { kind: "comparison" }>["left"];
 type ValueExpression = Extract<Predicate, { kind: "equals" }>["left"];
 type Issue = { reason: ReasonCode; missingEvidence?: string[] };
 
+function factKeysForPredicate(predicate: Predicate): string[] {
+  let refs: StateRef[];
+  switch (predicate.kind) {
+    case "exists": refs = [predicate.subject]; break;
+    case "equals":
+    case "comparison":
+      refs = [predicate.left, predicate.right].flatMap((operand) => operand.kind === "ref" ? [operand.ref] : []);
+      break;
+    case "within-range":
+      refs = [predicate.value, predicate.minimum, predicate.maximum]
+        .flatMap((operand) => operand.kind === "ref" ? [operand.ref] : []);
+      break;
+    default: return [];
+  }
+  return [...new Set(refs.map((ref) => `${ref.kind}:${ref.id}`))];
+}
+
+/** Referenced fact keys in evaluation order, from plain predicate data only. Never throws. */
+export function predicateFactKeys(predicate: unknown): string[] {
+  try {
+    const parsed = PredicateSchema.safeParse(copyData(predicate));
+    return parsed.success ? factKeysForPredicate(parsed.data) : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Evaluate one predicate against known facts, with no I/O or input mutation.
  * Invalid options (including an absent repeatAllowed) are invalid-predicate.
@@ -186,17 +214,20 @@ export function evaluatePredicate(
   predicate: unknown, facts: unknown, options: EligibilityOptions,
 ): PredicateEligibilityResult {
   let predicateCopy: unknown = null;
+  let factKeys: string[] = [];
   const operands: ExactOperand[] = [];
   const result = (
     status: EligibilityStatus, reason: ReasonCode,
     extra: { remedy?: "repeat-measurement"; missingEvidence?: string[] } = {},
   ): PredicateEligibilityResult => ({
-    status, reason, ...extra, snapshot: { predicate: predicateCopy, operands: snapshotOperands(operands) },
+    status, reason, factKeys: [...factKeys], ...extra,
+    snapshot: { predicate: predicateCopy, operands: snapshotOperands(operands) },
   });
 
   try {
     predicateCopy = copyData(predicate);
     const parsed = PredicateSchema.safeParse(predicateCopy);
+    if (parsed.success) factKeys = factKeysForPredicate(parsed.data);
     const parsedOptions = OptionsSchema.safeParse(copyData(options));
     if (!parsed.success || !parsedOptions.success) return result("unresolved", "invalid-predicate");
     const input = parsed.data;

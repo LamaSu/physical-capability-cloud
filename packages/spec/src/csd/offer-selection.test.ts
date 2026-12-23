@@ -47,11 +47,11 @@ describe("offer selection", () => {
     expect(output.eligible.map(({ offerId }) => offerId)).toEqual(["boundary", "inside"]);
     expect(output.unresolved).toEqual([{
       offerId: "overlap",
-      gaps: [{ predicateIndex: 0, reason: "uncertainty-overlaps-bound", remedy: "repeat-measurement" }],
+      gaps: [{ predicateIndex: 0, factKeys: ["fact:bore"], reason: "uncertainty-overlaps-bound", remedy: "repeat-measurement" }],
     }]);
     expect(output.excludedCount).toBe(1);
     expect(output.eligible[0].results).toEqual([{
-      status: "satisfied", reason: "within-bounds",
+      status: "satisfied", reason: "within-bounds", factKeys: ["fact:bore"],
       snapshot: {
         predicate: range(),
         operands: [
@@ -76,7 +76,7 @@ describe("offer selection", () => {
     ], asOf });
     expect(output.eligible.map(({ offerId }) => offerId)).toEqual(["metres"]);
     expect(output.unresolved).toEqual([{
-      offerId: "mass", gaps: [{ predicateIndex: 0, reason: "unit-incompatible" }],
+      offerId: "mass", gaps: [{ predicateIndex: 0, factKeys: ["fact:bore"], reason: "unit-incompatible" }],
     }]);
     expect(output.excludedCount).toBe(0);
   });
@@ -92,7 +92,7 @@ describe("offer selection", () => {
     expect(output.eligible.map(({ offerId }) => offerId)).toEqual(["inspected"]);
     expect(output.unresolved).toEqual([{
       offerId: "missing-inspection", gaps: [{
-        predicateIndex: 0, reason: "evidence-missing", missingEvidence: ["independent-inspection"],
+        predicateIndex: 0, factKeys: ["fact:bore"], reason: "evidence-missing", missingEvidence: ["independent-inspection"],
       }],
     }]);
     expect(output.excludedCount).toBe(0);
@@ -106,7 +106,7 @@ describe("offer selection", () => {
     const output = success({ request: updated, offers, asOf });
     expect(output.eligible).toEqual([]);
     expect(output.unresolved).toEqual([{
-      offerId: "formerly-eligible", gaps: [{ predicateIndex: 1, reason: "fact-missing" }],
+      offerId: "formerly-eligible", gaps: [{ predicateIndex: 1, factKeys: ["fact:clearance"], reason: "fact-missing" }],
     }]);
     expect(output.request).toEqual(updated);
     expect(output.request.version).toBe(2);
@@ -121,6 +121,7 @@ describe("offer selection", () => {
     ], asOf });
     expect(output.eligible.map(({ offerId }) => offerId)).toEqual(["complete"]);
     expect(output.eligible[0].results.map(({ status }) => status)).toEqual(["satisfied", "satisfied"]);
+    expect(output.eligible[0].results.map(({ factKeys }) => factKeys)).toEqual([["fact:bore"], ["fact:clearance"]]);
     expect(output.eligible[0].results.map(({ snapshot }) => snapshot.predicate)).toEqual(predicates);
     expect(output.unresolved).toEqual([]);
     expect(output.excludedCount).toBe(1);
@@ -145,9 +146,9 @@ describe("offer selection", () => {
     expect(output.eligible).toEqual([]);
     expect(output.unresolved).toEqual([{
       offerId: "several-gaps", gaps: [
-        { predicateIndex: 0, reason: "uncertainty-overlaps-bound", remedy: "repeat-measurement" },
-        { predicateIndex: 1, reason: "fact-missing" },
-        { predicateIndex: 3, reason: "unit-incompatible" },
+        { predicateIndex: 0, factKeys: ["fact:bore"], reason: "uncertainty-overlaps-bound", remedy: "repeat-measurement" },
+        { predicateIndex: 1, factKeys: ["fact:clearance"], reason: "fact-missing" },
+        { predicateIndex: 3, factKeys: ["fact:bore"], reason: "unit-incompatible" },
       ],
     }]);
   });
@@ -163,7 +164,7 @@ describe("offer selection", () => {
     expect(output.eligible).toEqual([]);
     expect(output.unresolved).toEqual([{
       offerId: "partly-inspected",
-      gaps: [{ predicateIndex: 1, reason: "evidence-missing", missingEvidence: ["inspection"] }],
+      gaps: [{ predicateIndex: 1, factKeys: ["fact:clearance"], reason: "evidence-missing", missingEvidence: ["inspection"] }],
     }]);
   });
 
@@ -243,7 +244,7 @@ describe("offer selection", () => {
   it("discloses neither contradicted identities nor offer values in gaps", () => {
     const output = success({ request: request(), offers: boreOffers(), asOf });
     expect(JSON.stringify(output)).not.toContain("outside-private-id");
-    const allowedGapKeys = ["predicateIndex", "reason", "missingEvidence", "remedy"];
+    const allowedGapKeys = ["predicateIndex", "factKeys", "reason", "missingEvidence", "remedy"];
     for (const entry of output.unresolved) {
       expect(Object.keys(entry).sort()).toEqual(["gaps", "offerId"]);
       for (const gap of entry.gaps) {
@@ -252,6 +253,59 @@ describe("offer selection", () => {
         expect(gap).not.toHaveProperty("value");
       }
     }
+  });
+
+  it("names every referenced fact in an unresolved predicate's gap", () => {
+    const predicate: Predicate = {
+      kind: "comparison", operator: "gte", left: ref("a"), right: ref("b"),
+    };
+    const output = success({
+      request: { ...request(), predicates: [predicate] },
+      offers: [{ offerId: "missing-right", facts: { "fact:a": { quantity: { value: 1, unit: "mm" } } } }], asOf,
+    });
+    expect(output.unresolved).toEqual([{
+      offerId: "missing-right",
+      gaps: [{ predicateIndex: 0, factKeys: ["fact:a", "fact:b"], reason: "fact-missing" }],
+    }]);
+  });
+
+  it("keeps contradicted offer data private beside an unresolved offer", () => {
+    const predicate: Predicate = {
+      kind: "equals", left: ref("material"), right: { kind: "literal", value: "paper-A4" },
+    };
+    const output = success({
+      request: { ...request(), predicates: [predicate] },
+      offers: [
+        { offerId: "contradicted-private-id", facts: {
+          "fact:material": { value: "polyester-film" },
+          "fact:private-key": { value: "private-offer-value" },
+        } },
+        { offerId: "unresolved", facts: {} },
+      ], asOf,
+    });
+    expect(output.eligible).toEqual([]);
+    expect(output.unresolved).toEqual([{
+      offerId: "unresolved",
+      gaps: [{ predicateIndex: 0, factKeys: ["fact:material"], reason: "fact-missing" }],
+    }]);
+    expect(output.excludedCount).toBe(1);
+    const serialized = JSON.stringify(output);
+    for (const privateDetail of [
+      "contradicted-private-id", "polyester-film", "fact:private-key", "private-offer-value", "value-mismatch",
+    ]) expect(serialized).not.toContain(privateDetail);
+  });
+
+  it("gives every gap its own mutable fact key array", () => {
+    const input = {
+      request: request(), offers: [{ offerId: "a", facts: {} }, { offerId: "b", facts: {} }], asOf,
+    };
+    const output = success(input);
+    const firstKeys = output.unresolved[0].gaps[0].factKeys;
+    const secondKeys = output.unresolved[1].gaps[0].factKeys;
+    expect(firstKeys).not.toBe(secondKeys);
+    firstKeys.push("fact:changed");
+    expect(secondKeys).toEqual(["fact:bore"]);
+    expect(success(input).unresolved[0].gaps[0].factKeys).toEqual(["fact:bore"]);
   });
 
   it("accepts deeply frozen input without changing any input data", () => {
