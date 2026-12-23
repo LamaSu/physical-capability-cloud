@@ -174,6 +174,8 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
       referral: b.referral ?? null,
       source: (b.source ?? b.ref) ? String(b.source ?? b.ref).trim() : null,
       completed: b.completed === true ? true : null,
+      notifyConsent: typeof b.notifyConsent === "boolean" ? b.notifyConsent : null,
+      contactConsent: typeof b.contactConsent === "boolean" ? b.contactConsent : null,
       status: "new",
       createdAt: new Date().toISOString(),
       ip: req.ip,
