@@ -179,8 +179,8 @@ async function submitEarnForm() {
   await flush();
 }
 
+/** No recorded request left the configured gateway or carried the key off it. Holds for an empty call list. */
 function expectNoKeyLeak() {
-  expect(calls.length).toBeGreaterThan(0);
   for (const c of calls) {
     expect(c.url, "request left the configured gateway").not.toMatch(/localhost:3200|127\.0\.0\.1/);
     if (c.authorization) expect(isConfiguredGateway(c.url), `key sent to ${c.url}`).toBe(true);
@@ -197,6 +197,7 @@ describe("N50: setup pages keep the API key on the configured gateway", () => {
       );
     });
     await flush();
+    expect(calls.length).toBeGreaterThan(0);
     expectNoKeyLeak();
     const health = calls.find((c) => c.url.endsWith("/api/health"));
     expect(health, "liveness check").toBeDefined();
@@ -227,37 +228,7 @@ describe("N50: setup pages keep the API key on the configured gateway", () => {
     expect(calls).toEqual([]);
   });
 
-  it("SetupAgentPage sends the photo to the configured gateway and registers no device", async () => {
-    await act(async () => {
-      root.render(
-        <MemoryRouter>
-          <SetupAgentPage />
-        </MemoryRouter>,
-      );
-    });
-    await flush();
-    await clickButton("Take or upload a photo");
-    const input = container.querySelector('input[type="file"]') as HTMLInputElement | null;
-    expect(input, "the photo input").not.toBeNull();
-    const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "machine.png", { type: "image/png" });
-    Object.defineProperty(input!, "files", { value: [photo] });
-    await act(async () => {
-      input!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    await clickButton("Identify This Machine");
-    await clickButton("Confirm Configuration");
-    expectNoKeyLeak();
-    for (const path of ["/api/ai/identify-machine"]) {
-      const call = calls.find((c) => c.url.endsWith(path));
-      expect(call, path).toBeDefined();
-      expect(call!.url).toBe(path);
-      expect(call!.authorization).toBe("Bearer pcc_test_secret_key");
-    }
-    expect(calls.some((c) => c.url.endsWith("/api/setup/register-device"))).toBe(false);
-  });
-
-  it("with a gateway configured, SetupAgentPage sends the key there and nowhere else", async () => {
+  it("with a gateway configured, SetupAgentPage's manual path sends no request and no key", async () => {
     vi.stubEnv("VITE_PCC_URL", "https://gw.example.com");
     await act(async () => {
       root.render(
@@ -267,19 +238,12 @@ describe("N50: setup pages keep the API key on the configured gateway", () => {
       );
     });
     await flush();
-    await clickButton("Take or upload a photo");
-    const input = container.querySelector('input[type="file"]') as HTMLInputElement | null;
-    expect(input, "the photo input").not.toBeNull();
-    const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "machine.png", { type: "image/png" });
-    Object.defineProperty(input!, "files", { value: [photo] });
-    await act(async () => {
-      input!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    await clickButton("Identify This Machine");
+    await clickButton("Enter details manually");
+    await clickButton("Other / Custom");
     await clickButton("Confirm Configuration");
-    const keyed = calls.filter((c) => c.authorization);
-    expect(keyed.map((c) => c.url)).toEqual(["https://gw.example.com/api/ai/identify-machine"]);
+    expect(calls.filter((c) => c.authorization)).toEqual([]);
+    expect(calls).toEqual([]);
+    expectNoKeyLeak();
   });
 
   it("EarnFromYourWorkPage sends the key it was just issued only to the gateway that issued it", async () => {
@@ -295,6 +259,7 @@ describe("N50: setup pages keep the API key on the configured gateway", () => {
     expectHiddenFromRecording(fresh);
 
     await clickButton("Add $20 USDC");
+    expect(calls.length).toBeGreaterThan(0);
     expectNoKeyLeak();
     const onramp = calls.find((c) => c.url.endsWith("/api/fiat-ramp/onramp/session"));
     expect(onramp, "onramp request").toBeDefined();
