@@ -306,6 +306,43 @@ describe("Device binding authority", () => {
     expect(runtime.refreshDeviceFromDb).not.toHaveBeenCalled();
   });
 
+  it("clears the previous site's health and audits the previous kernel when a device moves", async () => {
+    seedDevice();
+    getRepos().kernels.updateDevice("D", { healthStatus: "healthy", lastHealthCheck: 456 });
+
+    const res = await app.inject({
+      method: "POST", url: "/api/setup/register-device", headers: ADMIN,
+      payload: registrations[0].payload("D", "K2"),
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(getRepos().kernels.findDeviceById("D")).toMatchObject({
+      id: "D", kernelId: "K2", healthStatus: "unknown", lastHealthCheck: null,
+    });
+    const audit = auditService.query({ eventType: "device.updated", resourceId: "D" });
+    expect(audit).toHaveLength(1);
+    expect(audit[0].metadata).toMatchObject({ kernelId: "K2", previousKernelId: "K1" });
+  });
+
+  it("preserves health and omits the previous kernel when re-registering on the same host", async () => {
+    seedDevice();
+    getRepos().kernels.updateDevice("D", { healthStatus: "healthy", lastHealthCheck: 456 });
+
+    const res = await app.inject({
+      method: "POST", url: "/api/setup/register-device", headers: CALLER("op-one"),
+      payload: registrations[0].payload("D", "K1"),
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(getRepos().kernels.findDeviceById("D")).toMatchObject({
+      id: "D", kernelId: "K1", healthStatus: "healthy", lastHealthCheck: 456,
+    });
+    const audit = auditService.query({ eventType: "device.updated", resourceId: "D" });
+    expect(audit).toHaveLength(1);
+    expect(audit[0].metadata).toMatchObject({ kernelId: "K1" });
+    expect(audit[0].metadata).not.toHaveProperty("previousKernelId");
+  });
+
   it.each(["op-two", undefined])("refuses health checks from %s without changing device health or funnel stages", async (operator) => {
     seedDevice();
     const before = snapshot();

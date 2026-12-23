@@ -413,10 +413,10 @@ describe("KernelService.listDevices — real health, not hardcoded", () => {
 
 const DISPATCH_KERNEL = "kernel-ks-n104";
 
-function seedDispatchKernel() {
+function seedDispatchKernel(kernelId = DISPATCH_KERNEL) {
   const now = new Date().toISOString();
   getRepos().kernels.insert({
-    id: DISPATCH_KERNEL, name: DISPATCH_KERNEL, operatorAddress: "operator-n104",
+    id: kernelId, name: kernelId, operatorAddress: "operator-n104",
     location: { lat: 0, lng: 0 }, physicalAddress: "1 Bench Row", maxAssuranceTier: 2,
     publicKey: "pk", reputation: 0, totalJobsCompleted: 0, status: "online",
     registeredAt: now, lastHeartbeat: now, version: "1",
@@ -438,6 +438,148 @@ function dispatchService(config: Partial<KernelConfig> = {}) {
     ...config,
   });
 }
+
+describe("moved device leaves the previous host", () => {
+  const deviceId = "dev-n104-moved";
+  const nextKernelId = "kernel-ks-next";
+
+  beforeEach(() => {
+    seedDispatchKernel();
+    seedDispatchKernel(nextKernelId);
+    getRepos().kernels.insertDevice({
+      id: deviceId, kernelId: DISPATCH_KERNEL, type: "machine", model: "BENCH",
+      firmware: "1.0", status: "idle", contributesToCapabilities: [],
+      lastUpdated: new Date().toISOString(), adapterType: "mock",
+    } as never);
+  });
+
+  function moveDevice() {
+    getRepos().kernels.updateDevice(deviceId, { kernelId: nextKernelId });
+  }
+
+  it("removes the old runner when refresh discovers the move", async () => {
+    const svc = dispatchService();
+    expect(svc.hasRunner(deviceId)).toBe(true);
+    moveDevice();
+
+    expect(svc.refreshDeviceFromDb(deviceId)).toEqual({ installed: false, reason: "foreign_kernel" });
+    expect(svc.hasRunner(deviceId)).toBe(false);
+    expect(await svc.listDevices()).not.toContainEqual(expect.objectContaining({ id: deviceId }));
+  });
+
+  it("refuses an explicitly selected moved device without needing a refresh", async () => {
+    const svc = dispatchService();
+    expect(svc.hasRunner(deviceId)).toBe(true);
+    moveDevice();
+    const run = vi.spyOn(JobRunner.prototype, "run");
+    const preflight = vi.spyOn(getSafetyGateway(), "validateOnly");
+    const jobId = "moved-device-explicit";
+
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", jobId, gcodeHash: HASH, kernelId: DISPATCH_KERNEL, deviceId, stepId: "s",
+    })).resolves.toEqual({ jobId, deviceId: null, status: "refused", reason: "device_not_runnable_here" });
+    expect(run).not.toHaveBeenCalled();
+    expect(preflight).not.toHaveBeenCalled();
+    expect(svc.hasRunner(deviceId)).toBe(false);
+    expect(await svc.listDevices()).not.toContainEqual(expect.objectContaining({ id: deviceId }));
+    expect(await svc.getJobStatus(jobId)).toMatchObject({ status: "unknown" });
+  });
+
+  it("queues when the moved device was the only runner and no device was named", async () => {
+    const svc = dispatchService({ devices: [] });
+    expect(svc.hasRunner(deviceId)).toBe(true);
+    moveDevice();
+    const run = vi.spyOn(JobRunner.prototype, "run");
+    const preflight = vi.spyOn(getSafetyGateway(), "validateOnly");
+    const jobId = "moved-device-implicit";
+
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", jobId, gcodeHash: HASH, kernelId: DISPATCH_KERNEL, stepId: "s",
+    })).resolves.toEqual({ jobId, deviceId: null, status: "queued", reason: "no_device_selected" });
+    expect(run).not.toHaveBeenCalled();
+    expect(preflight).not.toHaveBeenCalled();
+    expect(svc.hasRunner(deviceId)).toBe(false);
+    expect(await svc.listDevices()).toEqual([]);
+  });
+
+  it("still accepts a configured device that has no DB row", async () => {
+    const svc = dispatchService();
+    expect(getRepos().kernels.findDeviceById("dev-n104")).toBeUndefined();
+    const run = vi.spyOn(JobRunner.prototype, "run").mockResolvedValue({ success: true, durationMs: 0 });
+    const jobId = "config-only-device";
+
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", jobId, gcodeHash: HASH, kernelId: DISPATCH_KERNEL, deviceId: "dev-n104", stepId: "s",
+    })).resolves.toEqual({ jobId, deviceId: "dev-n104", status: "accepted" });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([deviceId, undefined])("fails closed when the device row cannot be read (deviceId=%s)", async (selectedDeviceId) => {
+    const svc = dispatchService({ devices: [] });
+    expect(svc.hasRunner(deviceId)).toBe(true);
+    const read = vi.spyOn(getRepos().kernels, "findDeviceById").mockImplementation(() => {
+      throw new Error("device lookup unavailable");
+    });
+    const run = vi.spyOn(JobRunner.prototype, "run");
+    const preflight = vi.spyOn(getSafetyGateway(), "validateOnly");
+    const jobId = "unreadable-device";
+
+    await expect(svc.submitJob({
+      localRunAuthority: "decide", jobId, gcodeHash: HASH, kernelId: DISPATCH_KERNEL, deviceId: selectedDeviceId, stepId: "s",
+    })).resolves.toEqual({ jobId, deviceId: null, status: "refused", reason: "device_not_runnable_here" });
+    expect(read).toHaveBeenCalledWith(deviceId);
+    expect(run).not.toHaveBeenCalled();
+    expect(preflight).not.toHaveBeenCalled();
+    expect(await svc.getJobStatus(jobId)).toMatchObject({ status: "unknown" });
+  });
+
+  it.each(["refresh", "submit"] as const)("keeps an already running job when %s discovers the move", async (discovery) => {
+    getRepos().kernels.updateDevice(deviceId, { adapterType: HELD_TYPE });
+    held = new Promise<void>((resolve) => { releaseHeld = resolve; });
+    const svc = dispatchService({ devices: [] });
+    const run = vi.spyOn(JobRunner.prototype, "run");
+    const dispose = vi.spyOn(heldAdapter!, "dispose");
+    const jobId = "running-device-moved";
+    getRepos().capabilities.insert({
+      id: "cap-moved-device", kernelId: DISPATCH_KERNEL, type: "fdm", name: "Moved device test",
+      materials: [], assuranceTiers: [0], pricing: { currency: "USDC", baseCost: "0", minimum: "0" },
+      availability: {}, location: { lat: 0, lng: 0 },
+    });
+    getRepos().jobs.insert({
+      id: jobId, stepId: "s", cwmId: "cwm-moved-device", capabilityId: "cap-moved-device",
+      kernelId: DISPATCH_KERNEL, status: "queued", assignedDevices: [deviceId], progress: 0,
+    });
+
+    try {
+      await expect(svc.submitJob({
+        localRunAuthority: "decide", jobId, gcodeHash: HASH, kernelId: DISPATCH_KERNEL, deviceId, stepId: "s",
+      })).resolves.toEqual({ jobId, deviceId, status: "accepted" });
+      await vi.waitFor(() => expect(heldAdapter?.commands).toEqual(["load_gcode", "start"]));
+      moveDevice();
+
+      if (discovery === "refresh") {
+        expect(svc.refreshDeviceFromDb(deviceId)).toEqual({ installed: false, reason: "foreign_kernel" });
+      } else {
+        await expect(svc.submitJob({
+          localRunAuthority: "decide", jobId: "new-use-after-move", gcodeHash: HASH,
+          kernelId: DISPATCH_KERNEL, deviceId, stepId: "s",
+        })).resolves.toMatchObject({ status: "refused", reason: "device_not_runnable_here" });
+      }
+
+      expect(svc.hasRunner(deviceId)).toBe(false);
+      expect(await svc.getJobStatus(jobId)).toMatchObject({ status: "executing", deviceId });
+      expect(dispose).not.toHaveBeenCalled();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      releaseHeld();
+      await vi.waitFor(() => expect(getRepos().jobs.findById(jobId)?.status).toBe("completed"));
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(heldAdapter?.commands).toEqual(["load_gcode", "start"]);
+    } finally {
+      releaseHeld();
+    }
+  });
+});
 
 describe.each([
   ["Sentry span", false],

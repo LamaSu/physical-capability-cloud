@@ -682,7 +682,8 @@ export async function setupRoutes(app: FastifyInstance) {
               ? JSON.stringify(adapterConfig)
               : existing.adapterConfig,
             capabilities: capabilities ?? existing.capabilities ?? [],
-            healthStatus: existing.healthStatus ?? "healthy",
+            healthStatus: existing.kernelId !== kernelId ? "unknown" : existing.healthStatus ?? "healthy",
+            ...(existing.kernelId !== kernelId ? { lastHealthCheck: null } : {}),
             // Supply-side emitter manifest — update when provided, else preserve.
             emits: validatedEmits ?? existing.emits ?? undefined,
             // Firmware — update when provided, else preserve the existing value.
@@ -763,7 +764,10 @@ export async function setupRoutes(app: FastifyInstance) {
           resourceType: "device",
           resourceId: deviceId,
           action: action === "created" ? "create" : "update",
-          metadata: { kernelId, type, adapterType, model },
+          metadata: {
+            kernelId, type, adapterType, model,
+            ...(existing && existing.kernelId !== kernelId ? { previousKernelId: existing.kernelId } : {}),
+          },
           ip: req.ip,
           userAgent: req.headers["user-agent"],
         });

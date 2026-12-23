@@ -290,6 +290,13 @@ export class KernelService {
     return { installed: true };
   }
 
+  private removeDeviceFromRuntime(deviceId: string): void {
+    // Stop future use without disturbing jobs already holding this runner.
+    this.runners.delete(deviceId);
+    this.machines.delete(deviceId);
+    this.runnerDevices.delete(deviceId);
+  }
+
   /**
    * Public: re-read a single DB device row and install it into the running
    * runtime. Called by setup/register-device after a successful upsert so
@@ -306,6 +313,7 @@ export class KernelService {
     // adapters here belong to THIS kernel; loading a foreign row would let a
     // device-id collision actuate the wrong kernel's hardware.
     if (row.kernelId !== this.config.kernelId) {
+      this.removeDeviceFromRuntime(deviceId);
       return { installed: false, reason: "foreign_kernel" };
     }
     return this.installMachineFromDbRow(row);
@@ -370,6 +378,21 @@ export class KernelService {
         return { jobId, deviceId: null, status: "refused", reason: "device_not_runnable_here" };
       }
       return { jobId, deviceId: null, status: "queued", reason: "no_device_selected" };
+    }
+
+    // A DB-registered device may have moved since its runner was installed.
+    // Config-only devices have no row and retain their configured authority.
+    try {
+      const row = getRepos().kernels.findDeviceById(deviceId);
+      if (row && row.kernelId !== this.config.kernelId) {
+        this.removeDeviceFromRuntime(deviceId);
+        if (params.deviceId !== undefined && params.deviceId !== null) {
+          return { jobId, deviceId: null, status: "refused", reason: "device_not_runnable_here" };
+        }
+        return { jobId, deviceId: null, status: "queued", reason: "no_device_selected" };
+      }
+    } catch {
+      return { jobId, deviceId: null, status: "refused", reason: "device_not_runnable_here" };
     }
 
     if (typeof gcodeHash !== "string" || !/^sha256:[0-9a-f]{64}$/.test(gcodeHash)) {
