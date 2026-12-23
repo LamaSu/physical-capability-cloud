@@ -1,8 +1,10 @@
 """Durable copies of the exact evidence documents signed by one node key.
 
-The directory is explicit and private. Only completed job files are read; a
-crash during a write can leave a temporary file, never a partial replacement.
-The public key comes from the caller, never from the package being recovered.
+The directory is explicit and private. Only atomically written job files are
+recovered; a crash during a write can leave a temporary file, never a partial
+replacement. Any job file, including a damaged file or symlink, holds that job
+against being claimed again. The public key comes from the caller, never from
+the package being recovered.
 """
 
 import errno
@@ -171,6 +173,17 @@ class EvidenceStore:
     def load(self, job_id):
         """Recover a package only after checking its bytes, key, bindings and chain."""
         return self._load_file(_name(job_id))
+
+    def holds(self, job_id: str) -> bool:
+        """Whether a job file exists, without validating it or following symlinks."""
+        name = _name(job_id)
+        try:
+            os.lstat(name, dir_fd=self._directory())
+        except FileNotFoundError:
+            return False
+        except OSError as why:
+            raise EvidenceStoreError(f"entry_unreadable:{why}") from why
+        return True
 
     def _write(self, entry):
         name = _name(entry["jobId"])

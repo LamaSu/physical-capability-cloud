@@ -3,12 +3,16 @@
 The operating loop takes work from, and reports work to, the PCC gateway through
 this port. It uses only the node's own routes, with the operator's API key:
 
-- ``claim_next``: ``GET /api/operator/jobs?kernelId=…&status=queued``, then the
-  gateway's atomic claim, ``POST /api/operator/jobs/:id/claim``. That is a
-  compare-and-set from ``queued`` which answers 200 with a ``claimToken`` and the
-  lease (``leaseSeconds``) exactly once, and 409 to everyone else, so two nodes can
-  never both run one job (verdict 117). Until the gateway serves that route,
-  nothing is claimed.
+- ``claim_next``: after settling owed failures, redelivers pending kept evidence
+  when a store is configured, then ``GET /api/operator/jobs?kernelId=…&status=queued``
+  and the gateway's atomic claim, ``POST /api/operator/jobs/:id/claim``. A job
+  whose evidence file is held is never claimed again, even if damaged or already
+  delivered. An unreadable store prevents polling; recovery only delivers evidence,
+  never posts job status or grants this port a stored-evidence acknowledgement.
+  The claim is a compare-and-set from ``queued`` which answers 200 with a
+  ``claimToken`` and the lease (``leaseSeconds``) exactly once, and 409 to everyone
+  else, so two nodes can never both run one job (verdict 117). Until the gateway
+  serves that route, nothing is claimed.
 - **The lease** (verdicts 117b and 117c): the gateway's lease ends a claim, and
   at its expiry the job fails (``lease_expired``) rather than going back to the
   queue, since a node that lost its lease may still be driving the device. A
@@ -352,6 +356,14 @@ class GatewayJobPort:
             log.warning("asked to claim for kernel %s, but this port serves %s", kernel_id, self._kernel_id)
             return None
         self._settle_owed()
+        if self._evidence_store is not None:
+            try:
+                for job_id, outcome in self.redeliver_pending().items():
+                    if outcome != "delivered":
+                        log.warning("job %s: kept evidence redelivery %s", job_id, outcome)
+            except EvidenceStoreError as why:
+                log.warning("cannot claim: evidence store unreadable (%s)", why)
+                return None
         status, body = self._call("GET", f"/api/operator/jobs?kernelId={quote(kernel_id, safe='')}&status={quote(self._status, safe='')}")
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("jobs"), list):
             return None
@@ -361,6 +373,13 @@ class GatewayJobPort:
             job_id, cap_type = job.get("id"), job.get("capabilityType")
             if not isinstance(job_id, str) or not job_id or job_id in self._seen:
                 continue
+            if self._evidence_store is not None:
+                try:
+                    if self._evidence_store.holds(job_id):
+                        continue
+                except EvidenceStoreError as why:
+                    log.warning("job %s: cannot check kept evidence (%s); leaving it", job_id, why)
+                    continue
             if job.get("kernelId") not in (None, self._kernel_id):
                 continue
             operation = self._ops.get(cap_type) if isinstance(cap_type, str) else None
