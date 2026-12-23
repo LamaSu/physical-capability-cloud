@@ -525,6 +525,42 @@ def test_evidence_is_checked_exactly(where):
     port.complete(job, passed=False, reason="test")
 
 
+def test_a_cancel_after_the_last_stop_check_stops_only_the_next_run(monkeypatch):
+    import pcc_node.operating.runtime as runtime_mod
+
+    requests = []
+
+    def request(method, url, body=None, **kwargs):
+        requests.append(method)
+        if method == "POST":
+            return runtime_mod._Answer(201, {"id": "run-1"}, True)
+        assert method == "GET"
+        return runtime_mod._Answer(200, {"id": "run-1", "status": "succeeded"}, True)
+
+    monkeypatch.setattr(runtime_mod, "_request", request)
+    runtime = AdapterRuntime.from_profile(_profile("http://device.test:4310"), *_keys())
+    original_run = runtime._run
+    cancelled = False
+
+    def cancel_after_first_run(*args, **kwargs):
+        nonlocal cancelled
+        result = original_run(*args, **kwargs)
+        if not cancelled:
+            cancelled = True
+            runtime.cancel()
+        return result
+
+    monkeypatch.setattr(runtime, "_run", cancel_after_first_run)
+    first = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
+    second = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
+    third = _run(runtime, "read_absorbance", {"wavelengthNm": 450})
+
+    assert first.ok is True
+    assert second.error == "cancelled:not_started"
+    assert third.ok is True
+    assert requests == ["POST", "GET", "POST", "GET"]
+
+
 def test_a_cancel_as_a_run_finishes_is_never_lost():
     # The cancel lands while the device answers the poll that ends the run: either this run
     # reports it, or the next run refuses. It is never silently dropped.

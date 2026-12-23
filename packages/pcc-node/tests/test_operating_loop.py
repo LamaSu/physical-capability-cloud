@@ -159,6 +159,9 @@ class FakeLock:
         self.states = dict(states or {})  # job key -> "reserved" | "start_sent" | "terminal"
         self.calls = []
 
+    def stop_state(self):
+        return "clear"
+
     def acquire(self):
         self.calls.append("acquire")
         if self.raise_on == "acquire":
