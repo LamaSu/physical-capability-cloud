@@ -103,6 +103,70 @@ function refused(input: unknown, code: RefusalCode) {
 }
 
 describe("resolveContributionRights", () => {
+  it("refuses a noncommercial dependency even when it grants commercial use", () => {
+    const input = graph(["A", "B"]);
+    addEdge(input, "A", "B");
+    input.licenses[1] = { ...license("B"), class: "noncommercial" };
+    const result = refused(input, "CONTRIBUTION_LICENSE_INCOMPATIBLE");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "0", "dependsOn", "0", "license"]);
+    expect(result.refusals[0]!.message).toContain("B");
+  });
+
+  it("refuses an open dependency that does not grant commercial use", () => {
+    const input = graph(["A", "B"]);
+    addEdge(input, "A", "B");
+    input.licenses[1]!.grants.commercialUse = false;
+    const result = refused(input, "CONTRIBUTION_LICENSE_INCOMPATIBLE");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "0", "dependsOn", "0", "license"]);
+    expect(result.refusals[0]!.message).toContain("B");
+  });
+
+  it("refuses a noncommercial root with no dependencies", () => {
+    const input = graph();
+    input.licenses[0]!.class = "noncommercial";
+    const result = refused(input, "CONTRIBUTION_LICENSE_INCOMPATIBLE");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "0", "license"]);
+    expect(result.refusals[0]!.message).toContain("A");
+  });
+
+  it("refuses a diamond with a noncommercial shared dependency", () => {
+    const input = diamond();
+    input.licenses.find(({ subject }) => subject === "D")!.class = "noncommercial";
+    const result = refused(input, "CONTRIBUTION_LICENSE_INCOMPATIBLE");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "1", "dependsOn", "0", "license"]);
+    expect(result.refusals[0]!.message).toContain("D");
+  });
+
+  it("refuses identical dependency edges from the same parent", () => {
+    const input = graph(["A", "B"]);
+    addEdge(input, "A", "B");
+    addEdge(input, "A", "B");
+    const result = refused(input, "CONTRIBUTION_INPUT_INVALID");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "0", "dependsOn", "1", "ref"]);
+  });
+
+  it("refuses repeated dependency refs with different derivatives and invocations", () => {
+    const input = graph(["A", "B"]);
+    addEdge(input, "A", "B", ["ev-1"], "compose");
+    addEdge(input, "A", "B", ["ev-2"], "modify");
+    const result = refused(input, "CONTRIBUTION_INPUT_INVALID");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "0", "dependsOn", "1", "ref"]);
+  });
+
+  it("refuses repeated dependency refs on an unreachable contribution", () => {
+    const input = graph(["A", "B", "X"]);
+    addEdge(input, "X", "B");
+    addEdge(input, "X", "B");
+    const result = refused(input, "CONTRIBUTION_INPUT_INVALID");
+    expect(result.refusals[0]!.path).toEqual(["contributions", "2", "dependsOn", "1", "ref"]);
+  });
+
+  it("allows distinct diamond parents to each name the shared dependency once", () => {
+    const d = resolved(diamond()).contributions.find(({ ref }) => ref === "D")!;
+    expect(d.incoming).toHaveLength(2);
+    expect(d.incoming.map(({ from }) => from)).toEqual(["B", "C"]);
+  });
+
   it("binds a diamond once per contribution and records both evidenced parents", () => {
     const result = resolved(diamond());
     expect(result.contributions.map(({ ref }) => ref)).toEqual(["A", "B", "C", "D"]);
