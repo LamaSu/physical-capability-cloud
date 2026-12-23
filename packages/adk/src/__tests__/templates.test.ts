@@ -460,6 +460,148 @@ function unreadableProgress(problem: UnreadableProgress): Response | Promise<Res
 }
 
 describe("HTTP terminal states need a fresh attempt", () => {
+  it("does not count a failed status read as live before stale idle full progress", async () => {
+    let observation = { state: "ready", percent: 100 };
+    let failedStatus = false;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/status") && !failedStatus) {
+        failedStatus = true;
+        throw new Error("connection lost");
+      }
+      return respond(observation);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-failed-status-before-idle", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(failedStatus).toBe(true);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/status"))).toHaveLength(10);
+
+    observation = { state: "running", percent: 40 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("does not count an unmapped status with idle default as live", async () => {
+    let observation = { state: "unknown", percent: 100 };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: "device-1" } : observation)));
+    const config = boundedHttpConfig();
+    config.statusMapping.default = "idle";
+    const http = new GenericHttpAdapter("http-unmapped-before-idle", config);
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+
+    observation = { state: "running", percent: 40 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("requires its own mapped live observation for a second job after stale idle and a failed read", async () => {
+    let observation = { state: "running", percent: 40 };
+    let failStatus = false;
+    let jobs = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: `device-${++jobs}` });
+      if (url.endsWith("/status") && failStatus) {
+        failStatus = false;
+        throw new Error("connection lost");
+      }
+      return respond(observation);
+    }));
+    const http = new GenericHttpAdapter("http-second-job-stale-progress", boundedHttpConfig());
+    const firstEvents = record(http);
+    await start(http);
+    await vi.advanceTimersByTimeAsync(1_000);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(firstEvents)).toMatchObject([{
+      type: "execution_completed", payload: { deviceJobId: "device-1", progress: 100 },
+    }]);
+    await expectIdle(http);
+
+    const events = record(http);
+    expect(await http.execute({ type: "prepare", payload: payload("job-two") })).toMatchObject({
+      success: true, data: { jobId: "job-two", deviceJobId: "device-2" },
+    });
+    expect((await http.execute({ type: "start", payload: { jobId: "job-two", inputHash } })).success).toBe(true);
+    const hook = ask(http, events);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+
+    failStatus = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(failStatus).toBe(false);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    observation = { state: "running", percent: 40 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_completed", payload: { deviceJobId: "device-2", progress: 100 },
+    }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("confirms an accepted stop after a failed status read with unreadable progress", async () => {
+    let failedStatus = false;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+      if (url.endsWith("/progress")) return unreadableProgress("404");
+      if (url.endsWith("/status") && !failedStatus) {
+        failedStatus = true;
+        throw new Error("connection lost");
+      }
+      return respond({ state: "ready" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-stop-after-failed-status", boundedHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(failedStatus).toBe(true);
+    expect(terminals(events)).toEqual([]);
+    expect((await http.execute({ type: "stop" })).success).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/stop"))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_failed", payload: { cancelled: true, origin: "device" },
+    }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
   it("ignores stale full progress until this run is observed live", async () => {
     let observation = { state: "ready", percent: 100 };
     const fetchMock = vi.fn(async (url: string) => respond(url.endsWith("/load")
@@ -648,13 +790,18 @@ describe("HTTP uncertain observations and commands", () => {
   it.each([
     [0, false, "execution_failed"],
     [40, false, "execution_failed"], [100, false, "execution_completed"],
+    [0, true, "execution_failed"],
     [40, true, "execution_failed"], [100, true, "execution_completed"],
   ] as const)("uses last progress %s when idle has no progress, including after failed status (%s)", async (progress, failedStatus, terminal) => {
     let idle = false;
+    let failStatus = failedStatus;
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
       if (url.endsWith("/progress")) return idle || progress === 0 ? unreadableProgress("404") : respond({ percent: progress });
-      if (url.endsWith("/status") && !idle && failedStatus) throw new Error("connection lost");
+      if (url.endsWith("/status") && failStatus) {
+        failStatus = false;
+        throw new Error("connection lost");
+      }
       return respond({ state: idle ? "ready" : "running" });
     }));
     const http = new GenericHttpAdapter("http-idle-without-progress", boundedHttpConfig());
@@ -664,6 +811,11 @@ describe("HTTP uncertain observations and commands", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(terminals(events)).toEqual([]);
     expect(hook.resolved).toBe(false);
+    if (failedStatus) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(terminals(events)).toEqual([]);
+      expect(hook.resolved).toBe(false);
+    }
     idle = true;
     await vi.advanceTimersByTimeAsync(1_000);
     expect(terminals(events)).toMatchObject([{ type: terminal, payload: { deviceJobId, progress } }]);
@@ -739,6 +891,10 @@ describe("HTTP uncertain observations and commands", () => {
       expect(terminals(events)).toEqual([]);
       expect(hook.resolved).toBe(false);
     }
+    state = "running";
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
     state = "ready";
     await vi.advanceTimersByTimeAsync(1_000);
     expect(terminals(events)).toHaveLength(1);

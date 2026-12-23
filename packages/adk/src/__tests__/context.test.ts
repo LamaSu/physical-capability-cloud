@@ -257,6 +257,7 @@ describe("ADK guide references", () => {
     expect(paragraph).not.toContain("idle completes the run only if its last reported progress reached 100");
     expect(paragraph).toContain("seen busy");
     expect(paragraph).toContain("previous job");
+    expect(paragraph).toMatch(/failed or unmapped status read is not a live observation/i);
     expect(paragraph).toContain("error");
     expect(paragraph).toContain("accepted stop");
   });
