@@ -66,6 +66,25 @@ export type PlrBackend =
   | "liconic-stx"
   | (string & {});
 
+/**
+ * R39 CRIT1: the sidecar's declared backend NAME never proves physical
+ * execution — only an exact "hardware" `executionMode` does, and Phase 1's
+ * sidecar never asserts it (see `backend_loader.EXECUTION_MODES`). Every
+ * other value — "simulated", "unverified", "stub", or any string this
+ * adapter doesn't recognize yet (a future sidecar, a typo, a stale client) —
+ * is simulation-or-unverified and normalizes to "unverified" for reporting.
+ * `mock: true` is the single marker this adapter uses for "not proven
+ * physical" (chosen over a second `unverified: true` flag — one marker, one
+ * meaning, see `handleStart` below).
+ */
+const KNOWN_NON_HARDWARE_EXECUTION_MODES = new Set(["simulated", "simulator", "stub", "unverified"]);
+
+function normalizeExecutionMode(mode: string | undefined): string {
+  if (mode === "hardware") return "hardware";
+  if (mode && KNOWN_NON_HARDWARE_EXECUTION_MODES.has(mode)) return mode;
+  return "unverified";
+}
+
 export interface PyLabRobotConfig {
   /** Unique device id on this kernel */
   deviceId: string;
@@ -443,10 +462,17 @@ export class PyLabRobotAdapter extends EventEmitter implements MachineAdapter {
           requireWindow: true,
         });
       }
+      // Only a run the sidecar says ran on hardware may read as physical evidence;
+      // a simulator, a stub, an unverified hardware-capable backend, or an older/
+      // unrecognized sidecar reply is normalized to "unverified" and marked mock (R39 CRIT1).
+      const executionMode = normalizeExecutionMode(result.executionMode);
+      const onHardware = executionMode === "hardware";
       const bufferedEvents = collector.stopRecording(jobId, {
         opCount: result.opCount,
         durationMs: result.durationMs,
         summary: result.summary,
+        executionMode,
+        ...(onHardware ? {} : { mock: true }),
       });
       this.currentCollector = null;
       this.currentJobId = null;
@@ -463,6 +489,7 @@ export class PyLabRobotAdapter extends EventEmitter implements MachineAdapter {
           jobId,
           opCount: result.opCount,
           durationMs: result.durationMs,
+          executionMode,
           bufferedEvents: bufferedEvents.length,
         },
       };
