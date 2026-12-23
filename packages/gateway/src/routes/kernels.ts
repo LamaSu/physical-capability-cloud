@@ -93,7 +93,7 @@ export async function kernelRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { status?: string } }>(
     "/api/kernels",
     async (req, reply) => {
-      const result = await facade.list({ status: req.query.status });
+      const result = await facade.list({ status: req.query.status }, { tenantId: req.tenantId ?? null });
       if (result.success) return { kernels: result.data };
       return sendResult(reply, result);
     },
@@ -107,7 +107,7 @@ export async function kernelRoutes(app: FastifyInstance) {
    * Returns 404 when not found.
    */
   app.get<{ Params: { kernelId: string } }>("/api/kernels/:kernelId", async (req, reply) => {
-    const result = await facade.getById(req.params.kernelId);
+    const result = await facade.getById(req.params.kernelId, { tenantId: req.tenantId ?? null });
     if (!result.success) return sendResult(reply, result);
     const snapshot = result.data;
     const capabilityCount = snapshot.capabilityCount ?? 0;

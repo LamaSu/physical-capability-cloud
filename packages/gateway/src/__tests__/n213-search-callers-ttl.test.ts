@@ -9,7 +9,7 @@ vi.mock("../telemetry.js", () => ({
   pipelineTelemetry: { emit: vi.fn() },
 }));
 
-const visibleIds = ["cap-n213-garbled", "cap-n213-live", "cap-n213-null"];
+const visibleIds = ["cap-n213-live", "cap-n213-null"];
 
 describe("N213 search()'s other callers drop expired rows", () => {
   let app: FastifyInstance;
@@ -72,7 +72,7 @@ describe("N213 search()'s other callers drop expired rows", () => {
     vi.clearAllMocks();
   });
 
-  it("C1: POST /ask returns live, null and garbled, and not expired", async () => {
+  it("C1: POST /ask returns live and null, and not expired or garbled", async () => {
     const response = await app.inject({ method: "POST", url: "/ask", payload: { query: "n213ttl" } });
 
     expect(response.statusCode).toBe(200);
@@ -80,7 +80,7 @@ describe("N213 search()'s other callers drop expired rows", () => {
     expect(urls.map((u) => u.slice(u.lastIndexOf("/") + 1)).sort()).toEqual(visibleIds);
   });
 
-  it("C2: anonymous A2A pcc-discover with a query returns the same three, and not expired", async () => {
+  it("C2: anonymous A2A pcc-discover with a query returns the same two, and not expired or garbled", async () => {
     const response = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -99,5 +99,6 @@ describe("N213 search()'s other callers drop expired rows", () => {
     const text = JSON.stringify(body.result);
     for (const id of visibleIds) expect(text).toContain(id);
     expect(text).not.toContain("cap-n213-expired");
+    expect(text).not.toContain("cap-n213-garbled");
   });
 });

@@ -584,11 +584,17 @@ describe("kit hosts", () => {
     getRepos().capabilities.update("cap-a", { validUntil: new Date(now.getTime() + 60_000).toISOString() });
     expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 1, hosts: [{ capabilityId: "cap-a", presence: "online" }] });
   });
-  it.each([null, "", "unparseable"])("keeps a host whose capability validUntil is %j", async (validUntil) => {
+  it.each([null, ""])("keeps a host whose capability validUntil is %j", async (validUntil) => {
     const f = await fixture(); const app = await appFor(f.registry);
     await bind(app, f.kitDigest);
     getRepos().capabilities.update("cap-a", { validUntil });
     expect((await hosts(app, f.kitDigest)).json()).toMatchObject({ total: 1, hosts: [{ capabilityId: "cap-a", presence: "online" }] });
+  });
+  it("omits a host whose capability listing expiry is unparseable", async () => {
+    const f = await fixture(); const app = await appFor(f.registry);
+    await bind(app, f.kitDigest);
+    getRepos().capabilities.update("cap-a", { validUntil: "unparseable" });
+    expect((await hosts(app, f.kitDigest)).json()).toEqual({ kitDigest: f.kitDigest, asOf: now.toISOString(), total: 0, hosts: [] });
   });
   it("pages only live hosts", async () => {
     const f = await fixture(); const app = await appFor(f.registry, {});

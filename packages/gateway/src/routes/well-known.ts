@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { getStore } from "../db.js";
+import { filterListedCapabilities } from "../facades/capability.facade.js";
 import { schema, eq } from "@pcc/store";
 import { signAgentCard, type AgentCard } from "@pcc/a2a-signing";
 import { getActiveSigningKey } from "../signing-key.js";
@@ -477,11 +478,15 @@ export async function wellKnownRoutes(app: FastifyInstance) {
           return reply.status(404).send({ error: "kernel_not_found" });
         }
         const caps = db
-          .select({ type: capabilities.type })
+          .select({
+            type: capabilities.type,
+            tenantId: capabilities.tenantId,
+            validUntil: capabilities.validUntil,
+          })
           .from(capabilities)
           .where(eq(capabilities.kernelId, kernelId))
           .all();
-        capTypes = [...new Set(caps.map((c) => c.type as string))];
+        capTypes = [...new Set(filterListedCapabilities(caps).map((c) => c.type as string))];
       } catch {
         return reply.status(500).send({ error: "kernel_lookup_failed" });
       }

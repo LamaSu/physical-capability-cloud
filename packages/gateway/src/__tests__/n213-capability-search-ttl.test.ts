@@ -8,8 +8,8 @@ vi.mock("../telemetry.js", () => ({
   pipelineTelemetry: { emit: vi.fn() },
 }));
 
-const visibleIds = ["cap-n213-garbled", "cap-n213-live", "cap-n213-null"];
-const allIds = ["cap-n213-expired", ...visibleIds];
+const visibleIds = ["cap-n213-live", "cap-n213-null"];
+const allIds = ["cap-n213-expired", "cap-n213-garbled", ...visibleIds];
 
 describe("N213 capability search TTL", () => {
   let app: FastifyInstance;
@@ -69,7 +69,7 @@ describe("N213 capability search TTL", () => {
     vi.clearAllMocks();
   });
 
-  it("S1: GET search keeps live, null and garbled rows and excludes expired rows", async () => {
+  it("S1: GET search keeps live and null rows and excludes expired and garbled rows", async () => {
     const response = await app.inject({
       method: "GET",
       url: "/api/capabilities/search?q=n213ttl",
@@ -78,10 +78,10 @@ describe("N213 capability search TTL", () => {
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.items.map((item: { id: string }) => item.id).sort()).toEqual(visibleIds);
-    expect(body.total).toBe(3);
+    expect(body.total).toBe(2);
   });
 
-  it("S2: GET list by type keeps the same three rows and excludes expired rows", async () => {
+  it("S2: GET list by type keeps the same two rows and excludes expired and garbled rows", async () => {
     const response = await app.inject({
       method: "GET",
       url: "/api/capabilities?type=n213ttl",
@@ -90,7 +90,7 @@ describe("N213 capability search TTL", () => {
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.items.map((item: { id: string }) => item.id).sort()).toEqual(visibleIds);
-    expect(body.total).toBe(3);
+    expect(body.total).toBe(2);
   });
 
   it("S3: facade search filters by default and returns all four with includeExpired", async () => {
@@ -98,7 +98,7 @@ describe("N213 capability search TTL", () => {
     const result = await facade.search({ query: "n213ttl" });
     assert(result.success);
     expect(result.data.items.map((item) => item.id).sort()).toEqual(visibleIds);
-    expect(result.data.total).toBe(3);
+    expect(result.data.total).toBe(2);
 
     const includingExpired = await facade.search(
       { query: "n213ttl" },
