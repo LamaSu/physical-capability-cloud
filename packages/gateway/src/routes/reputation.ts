@@ -47,6 +47,7 @@ import {
 } from "@pcc/spec";
 import { z } from "zod";
 import { schema, eq, and, desc } from "@pcc/store";
+import { ownerOf } from "../auth/kernel-authority.js";
 import { getStore, initStore } from "../db.js";
 import { readReputationProfile, ReputationProfileSourceError } from "../readmodels/reputation-profile.js";
 
@@ -427,6 +428,16 @@ export function finalizeReputation(
   for (const outcome of compOutcomes) {
     if (outcome.finalReputationApplied) continue;
 
+    if (
+      (outcome.status === "success" || outcome.status === "failed") &&
+      ownerOf(outcome.agentId) === null
+    ) {
+      outcome.finalReputationApplied = true;
+      outcome.reputationDelta = undefined;
+      saveOutcome(outcome);
+      continue;
+    }
+
     if (outcome.status === "success") {
       deltasApplied.push(
         applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
@@ -457,7 +468,7 @@ export function finalizeReputation(
   }
 
   // Bonus: when EVERY step succeeded (and the bonus has not already been paid
-  // for this composition), credit every participant once.
+  // for this composition), credit every owned participant once.
   if (
     compOutcomes.length > 0 &&
     compOutcomes.every((o) => o.status === "success") &&
@@ -465,6 +476,7 @@ export function finalizeReputation(
   ) {
     const participants = [...new Set(compOutcomes.map((o) => o.agentId))];
     for (const agentId of participants) {
+      if (ownerOf(agentId) === null) continue;
       deltasApplied.push(
         applyDelta(
           agentId,
