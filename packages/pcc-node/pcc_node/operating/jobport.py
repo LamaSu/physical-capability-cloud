@@ -53,6 +53,7 @@ the gateway rather than the request. The port signs only bundles; only it knows
 the job id the bundle must bind.
 """
 
+import json
 import logging
 import math
 import threading
@@ -66,6 +67,7 @@ from pcc_node.log_capture import (
     GENESIS, assert_ed25519_available, canonicalize, compute_entry_hash, sha256_hex, sign_ed25519_utf8,
 )
 from pcc_node.operating.commitment import EVIDENCE_SCHEMA, claim_digest, portable, record_commitment
+from pcc_node.operating.evidence_store import EvidenceStore, EvidenceStoreError, EvidenceSubstituted
 
 log = logging.getLogger("pcc-node.operating.jobport")
 
@@ -227,6 +229,69 @@ def _signature_ok(message: str, signature_hex: Any, public_hex: str) -> bool:
         return False
 
 
+def _check_log_chain(chain: Any, run_id: str, signer: str, public_hex: str) -> None:
+    """The runtime's complete chain, shared by live signing and disk recovery."""
+    if not isinstance(chain, list) or not chain:
+        raise EvidenceInvalid("empty_chain")
+    if len(chain) > 2:
+        raise EvidenceInvalid("chain_too_long")  # the runtime writes the record, then at most a log
+    previous = GENESIS
+    for i, event in enumerate(chain):
+        if not isinstance(event, dict) or set(event) != _EVENT_KEYS or event["type"] != "log_hash_chain_entry":
+            raise EvidenceInvalid(f"entry_{i}_malformed")
+        payload = event["payload"]
+        if not isinstance(payload, dict) or set(payload) != _PAYLOAD_KEYS:
+            raise EvidenceInvalid(f"entry_{i}_malformed")
+        raw, source, captured_at = payload["rawContent"], payload["source"], payload["capturedAt"]
+        if not all(isinstance(v, str) for v in (raw, source, captured_at)):
+            raise EvidenceInvalid(f"entry_{i}_malformed")
+        if event["timestamp"] != captured_at or payload["entryId"] != f"{run_id}:{'record' if i == 0 else 'log'}":
+            raise EvidenceInvalid(f"entry_{i}_malformed")
+        if payload["previousHash"] != previous:
+            raise EvidenceInvalid(f"entry_{i}_broken_link")
+        entry_hash = compute_entry_hash(raw, source, captured_at)
+        if payload["entryHash"] != entry_hash:
+            raise EvidenceInvalid(f"entry_{i}_hash_mismatch")
+        signature = payload["kernelSignature"]
+        if (not isinstance(signature, dict) or set(signature) != _SIGNATURE_KEYS
+                or signature["signer"] != signer or signature["algorithm"] != "ed25519"
+                or not _signature_ok(entry_hash, signature["value"], public_hex)):
+            raise EvidenceInvalid(f"entry_{i}_bad_signature")
+        previous = entry_hash
+
+
+def _check_stored_bundle(bundle: dict, bundle_hash: str, signature: Any, public_hex: str) -> None:
+    """Verify a recovered document without re-rendering its signed preimage."""
+    signer = "0x" + public_hex
+    if set(bundle) != {"schema", "jobId", "kernelId", "claim", "operation", "runId", "recordCanonical",
+                       "logChain", "signerPublicKey"} or bundle["schema"] != EVIDENCE_SCHEMA:
+        raise EvidenceInvalid("document_malformed")
+    if bundle["signerPublicKey"] != signer:
+        raise EvidenceInvalid("foreign_signer")
+    try:
+        if (not isinstance(signature, dict) or set(signature) != _SIGNATURE_KEYS
+                or signature["signer"] != signer or signature["algorithm"] != "ed25519"
+                or not _signature_ok(bundle_hash, signature["value"], public_hex)):
+            raise EvidenceInvalid("bundle_bad_signature")
+        _check_log_chain(bundle["logChain"], bundle["runId"], signer, public_hex)
+    except ImportError as why:
+        raise EvidenceInvalid("ed25519_unavailable") from why
+    if len(bundle["runId"]) > 256:
+        raise EvidenceInvalid("no_run_id")
+    claim = bundle["claim"]
+    if len(claim) != 64 or any(c not in "0123456789abcdef" for c in claim):
+        raise EvidenceInvalid("invalid_claim")
+    if not isinstance(bundle["recordCanonical"], str):
+        raise EvidenceInvalid("record_not_portable")
+    record = json.loads(bundle["recordCanonical"])
+    if record is None or not portable(record):
+        raise EvidenceInvalid("record_not_portable")
+    committed = canonicalize({"claim": claim, "jobId": bundle["jobId"], "kernelId": bundle["kernelId"],
+                              "operation": bundle["operation"], "record": record, "runId": bundle["runId"]})
+    if bundle["logChain"][0]["payload"]["rawContent"] != committed:
+        raise EvidenceInvalid("record_not_committed")
+
+
 class GatewayJobPort:
     """The loop's work source and sink, over a PCC gateway.
 
@@ -247,7 +312,10 @@ class GatewayJobPort:
         *,
         status: str = "queued",
         request: Request = pcc_request,
+        evidence_store: Optional[EvidenceStore] = None,
     ) -> None:
+        if evidence_store is not None and not isinstance(evidence_store, EvidenceStore):
+            raise TypeError("evidence_store must be an EvidenceStore")
         assert_ed25519_available(public_hex, secret_hex)
         self._base = base_url
         self._api_key = api_key
@@ -258,6 +326,7 @@ class GatewayJobPort:
         self._secret_hex = secret_hex
         self._status = status
         self._request = request
+        self._evidence_store = evidence_store
         self._seen: Set[str] = set()
         self._stored: Dict[str, bool] = {}
         self._failure: Dict[str, str] = {}
@@ -376,34 +445,7 @@ class GatewayJobPort:
         if not isinstance(job.claim_token, str) or not job.claim_token:
             raise EvidenceInvalid("no_claim")
         chain = evidence["logChain"]
-        if not isinstance(chain, list) or not chain:
-            raise EvidenceInvalid("empty_chain")
-        if len(chain) > 2:
-            raise EvidenceInvalid("chain_too_long")  # the runtime writes the record, then at most a log
-        previous = GENESIS
-        for i, event in enumerate(chain):
-            if not isinstance(event, dict) or set(event) != _EVENT_KEYS or event["type"] != "log_hash_chain_entry":
-                raise EvidenceInvalid(f"entry_{i}_malformed")
-            payload = event["payload"]
-            if not isinstance(payload, dict) or set(payload) != _PAYLOAD_KEYS:
-                raise EvidenceInvalid(f"entry_{i}_malformed")
-            raw, source, captured_at = payload["rawContent"], payload["source"], payload["capturedAt"]
-            if not all(isinstance(v, str) for v in (raw, source, captured_at)):
-                raise EvidenceInvalid(f"entry_{i}_malformed")
-            # The fields no signature covers must be the ones the runtime derives.
-            if event["timestamp"] != captured_at or payload["entryId"] != f"{run_id}:{'record' if i == 0 else 'log'}":
-                raise EvidenceInvalid(f"entry_{i}_malformed")
-            if payload["previousHash"] != previous:
-                raise EvidenceInvalid(f"entry_{i}_broken_link")
-            entry_hash = compute_entry_hash(raw, source, captured_at)
-            if payload["entryHash"] != entry_hash:
-                raise EvidenceInvalid(f"entry_{i}_hash_mismatch")
-            signature = payload["kernelSignature"]
-            if (not isinstance(signature, dict) or set(signature) != _SIGNATURE_KEYS
-                    or signature["signer"] != self._signer or signature["algorithm"] != "ed25519"
-                    or not _signature_ok(entry_hash, signature["value"], self._public_hex)):
-                raise EvidenceInvalid(f"entry_{i}_bad_signature")
-            previous = entry_hash
+        _check_log_chain(chain, run_id, self._signer, self._public_hex)
         committed = record_commitment(job.claim_token, job.job_id, self._kernel_id, job.operation, record, run_id)
         if chain[0]["payload"]["rawContent"] != committed:
             raise EvidenceInvalid("record_not_committed")
@@ -411,6 +453,15 @@ class GatewayJobPort:
     def report(self, job: ClaimedJob, evidence: Dict[str, Any]) -> ReportAck:
         """Check the runtime's evidence, sign a bundle binding it to this job and claim, and post it."""
         self._stored[job.job_id] = False
+        if self._evidence_store is not None:
+            try:
+                entry = self._evidence_store._existing(job.job_id)
+                if entry is not None and entry["state"] == "delivered":
+                    self._failure[job.job_id] = "evidence_replayed"
+                    return ReportAck(stored=False, reason="evidence_replayed")
+            except EvidenceStoreError:
+                self._failure[job.job_id] = "evidence_not_kept"
+                return ReportAck(stored=False, reason="evidence_not_kept")
         try:
             self._check_evidence(job, evidence)
         except EvidenceInvalid as why:
@@ -429,13 +480,16 @@ class GatewayJobPort:
             "logChain": evidence["logChain"],
             "signerPublicKey": self._signer,
         }
-        bundle_hash = sha256_hex(canonicalize(bundle))
+        document_text = canonicalize(bundle)
+        bundle_hash = sha256_hex(document_text)
         bundle["bundleHash"] = bundle_hash
         bundle["kernelSignature"] = {
             "signer": self._signer,
             "algorithm": "ed25519",
             "value": sign_ed25519_utf8(bundle_hash, self._public_hex, self._secret_hex),
         }
+        if self._evidence_store is not None:
+            return self._keep_and_report(job, document_text, bundle)
         status, stored = self._call("POST", "/api/operator/evidence", {
             "jobId": job.job_id, "kernelId": self._kernel_id, "claimToken": job.claim_token,
             "evidence": {"bundle": bundle},
@@ -448,6 +502,75 @@ class GatewayJobPort:
             log.warning("job %s: evidence not stored (HTTP %s)", job.job_id, status)
             return ReportAck(stored=False, reason="evidence_not_stored")
         return ReportAck(stored=True)
+
+    def _recovered_bundle(self, entry: dict) -> dict:
+        if self._evidence_store.public_hex != self._public_hex:
+            raise EvidenceStoreError("foreign_signer")
+        if entry["kernelId"] != self._kernel_id:
+            raise EvidenceStoreError("foreign_kernel")
+        bundle = json.loads(entry["document"])
+        bundle["bundleHash"] = entry["bundleHash"]
+        bundle["kernelSignature"] = entry["kernelSignature"]
+        return bundle
+
+    def _keep_and_report(self, job: ClaimedJob, document_text: str, bundle: dict) -> ReportAck:
+        store = self._evidence_store
+        try:
+            entry = store.keep(job.job_id, document_text, bundle["bundleHash"], bundle["kernelSignature"])
+            if entry["state"] == "delivered":
+                self._failure[job.job_id] = "evidence_replayed"
+                return ReportAck(stored=False, reason="evidence_replayed")
+            bundle = self._recovered_bundle(entry)
+        except EvidenceSubstituted:
+            # Delivery is terminal even if a caller tries to report another run.
+            try:
+                reason = "evidence_replayed" if store.load(job.job_id)["state"] == "delivered" else "evidence_substituted"
+            except EvidenceStoreError:
+                reason = "evidence_not_kept"
+            self._failure[job.job_id] = reason
+            return ReportAck(stored=False, reason=reason)
+        except EvidenceStoreError as why:
+            self._failure[job.job_id] = "evidence_not_kept"
+            log.warning("job %s: evidence not kept (%s)", job.job_id, why)
+            return ReportAck(stored=False, reason="evidence_not_kept")
+        status, receipt = self._call("POST", "/api/operator/evidence", {
+            "jobId": job.job_id, "kernelId": self._kernel_id, "claimToken": job.claim_token,
+            "evidence": {"bundle": bundle},
+        })
+        if status != 200:
+            self._failure[job.job_id] = "evidence_not_stored"
+            return ReportAck(stored=False, reason="evidence_not_stored")
+        try:
+            store.mark_delivered(job.job_id, receipt)
+        except EvidenceStoreError:
+            self._failure[job.job_id] = "receipt_unbound"
+            return ReportAck(stored=False, reason="receipt_unbound")
+        self._stored[job.job_id] = True
+        return ReportAck(stored=True)
+
+    def redeliver_pending(self) -> Dict[str, str]:
+        """Deliver recovered packages only; recovery never declares a job passed."""
+        result: Dict[str, str] = {}
+        store = self._evidence_store
+        if store is None:
+            return result
+        for job_id, name in store._pending_files():
+            try:
+                entry = store._load_file(name)
+                if entry["state"] != "captured":
+                    continue
+                bundle = self._recovered_bundle(entry)
+                status, receipt = self._call("POST", "/api/operator/evidence", {
+                    "jobId": entry["jobId"], "kernelId": entry["kernelId"], "evidence": {"bundle": bundle},
+                })
+                if status != 200:
+                    result[job_id] = "not_delivered"
+                    continue
+                store.mark_delivered(entry["jobId"], receipt)
+                result[job_id] = "delivered"
+            except EvidenceStoreError as why:
+                result[job_id] = f"refused:{why}"
+        return result
 
     def _post_status(self, job_id: str, token: str, final: str, reason: Optional[str]) -> Tuple[bool, int]:
         body: Dict[str, Any] = {"jobId": job_id, "kernelId": self._kernel_id, "status": final, "claimToken": token}
