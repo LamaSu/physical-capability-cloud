@@ -95,7 +95,7 @@ async function pass(write: Write, row: Row, headers: Headers) {
   expect(res.statusCode, `${write}: ${res.body}`).toBe(200);
   const after = stored(row.id);
   if (write === "PATCH") expect(after.description).toBe("n345 edit");
-  else expect(after.status).toBe(write === "DELETE" ? "deleted" : "active");
+  else expect(after.status).toBe(write === "DELETE" ? "deleted" : row.status);
   return res;
 }
 async function refuse(write: Write, row: Row | string, headers: Headers, status = 403, body: unknown = forbidden(write), patch = {}) {
@@ -448,7 +448,7 @@ describe("registration owner access", () => {
       const proved = await pass("prove", provedRow, headers);
       expect(Object.keys(proved.json().registration).sort()).toStrictEqual(Object.keys(stored(provedRow.id)).sort());
       expect(proved.json().registration.createdByKeyId).toBe(keyId);
-      expect(proved.json().registration.status).toBe("active");
+      expect(proved.json().registration.status).toBe(provedRow.status);
     }
   });
 

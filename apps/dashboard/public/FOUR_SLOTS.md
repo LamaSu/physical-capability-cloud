@@ -301,7 +301,7 @@ Response:
         "agentCardUrl": "https://capability.network/api/kernels/<id>/agent-card.json",
         "channelsAttached": 1,
         "availability": { "mode": "windows", "..." },
-        "proveNext": "POST /api/onboard/registrations/:id/prove { evidence: photo + GPS } to activate at Tier 1"
+        "proveNext": "POST /api/onboard/registrations/:id/prove { evidence } records evidence for review; it activates nothing"
       }
     }]
   }

@@ -388,10 +388,9 @@ export async function onboardRoutes(app: FastifyInstance) {
     return { registration: { ...reg, status: "active" }, activated: true };
   });
 
-  // ── Prove capability and auto-approve ──
+  // ── Record capability evidence for review only ──
   // Operator submits evidence of a test job (photo, sensor data, device health).
-  // If evidence meets minimum requirements, registration is auto-approved + activated.
-  // Fast-track: no manual review needed if the machine can prove it works.
+  // This step records evidence only; an admin approves and then activates.
   app.post<{ Params: { id: string } }>("/api/onboard/registrations/:id/prove", async (req, reply) => {
     return Sentry.startSpan(
       { name: "onboard.prove", op: "onboard", attributes: { "registration.id": req.params.id } },
@@ -539,7 +538,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         if (proofs.length === 0) {
           return reply.status(422).send({
             error: "insufficient_evidence",
-            message: "Evidence did not meet minimum requirements for auto-approval.",
+            message: "Evidence did not meet the minimum requirements to be recorded.",
             warnings,
             hint: "Provide a bundleHash with completion events, a photo of test output, or a device health snapshot with model and status.",
           });
@@ -569,32 +568,39 @@ export async function onboardRoutes(app: FastifyInstance) {
           tierWarning = "Self-attested only — no independent verification";
         }
 
-        // Evidence passes — auto-approve and activate (PERSISTENT — survives deploys)
-        const now = new Date().toISOString();
-        const proveMetadata = JSON.stringify({ provedAt: now, autoApproved: true, proofs, evidenceBundleHash: evidence.bundleHash ?? null, evidenceIpfsCid: evidence.ipfsCid ?? null, assuranceTier });
-        repos.registrations.updateStatus(req.params.id, "active", { approvedAt: now, description: `PROVED: ${proveMetadata}` });
-
-        pipelineTelemetry.emit(reg.id, "operator_verify", "completed", { metadata: { proofCount: proofs.length, autoApproved: true, assuranceTier } });
-        trackServerEvent("operator_proved", { proofCount: proofs.length, assuranceTier });
+        // Record each evidence submission in the audit log for review.
+        const provedAt = new Date().toISOString();
+        trackServerEvent("operator_proved", { proofCount: proofs.length, assuranceTier, autoApproved: false });
         auditService.log({
           eventType: "operator.proved",
           actor: (req as any).operatorId ?? (req as any).apiKeyId ?? reg.operator?.walletAddress,
           resourceType: "registration",
           resourceId: reg.id,
           action: "prove",
-          metadata: { proofCount: proofs.length, assuranceTier, autoApproved: true, proofs },
+          metadata: {
+            provedAt,
+            proofs,
+            proofCount: proofs.length,
+            assuranceTier,
+            evidenceBundleHash: evidence.bundleHash ?? null,
+            evidenceIpfsCid: evidence.ipfsCid ?? null,
+            autoApproved: false,
+          },
           ip: req.ip,
           userAgent: req.headers["user-agent"],
         });
+        const registration = repos.registrations.findById(req.params.id)!;
         return {
-          registration: registrationReplyFor(req, { ...reg, status: "active", approvedAt: now }),
-          autoApproved: true,
-          activated: true,
+          registration: registrationReplyFor(req, registration),
+          evidenceRecorded: true,
+          autoApproved: false,
+          activated: false,
+          verified: false,
           proofs,
           assuranceTier,
           warning: tierWarning,
           warnings: warnings.length > 0 ? warnings : undefined,
-          message: "Evidence accepted — registration auto-approved and activated.",
+          message: "Evidence recorded for review. It does not approve, activate or verify the registration: an admin approves and activates it, and readiness counts as verified only after a completed run whose evidence verifies against the kernel's registered signing key.",
         };
       },
     );
