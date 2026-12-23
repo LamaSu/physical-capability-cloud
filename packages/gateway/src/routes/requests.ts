@@ -41,7 +41,7 @@ import type {
 } from "@pcc/spec";
 import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
-import { matchListings } from "../services/request-matcher.js";
+import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
@@ -503,6 +503,7 @@ export async function requestRoutes(app: FastifyInstance) {
       capabilityType?: string;
       capabilityId?: string;
       kernelId?: string;
+      request?: unknown;
     };
 
     if (!body.capabilityType) {
@@ -510,6 +511,44 @@ export async function requestRoutes(app: FastifyInstance) {
         error: "bad_request",
         message: "capabilityType is required",
       });
+    }
+
+    if (Object.hasOwn(body, "request")) {
+      const asOf = new Date().toISOString();
+      const selection = selectListingsForExactRequest(body.capabilityType, body.request, {
+        capabilityId: body.capabilityId,
+        kernelId: body.kernelId,
+      }, asOf);
+      if (!selection.ok) {
+        if (selection.reason === "invalid-request") {
+          return reply.status(400).send({ error: "invalid_request" });
+        }
+        if (selection.reason === "listing-store-unavailable") {
+          return reply.status(503).send({ error: "listing_store_unavailable" });
+        }
+        if (selection.reason === "listing-not-found" || selection.reason === "invalid-capability-type") {
+          return reply.status(404).send({
+            error: "no_matching_listing",
+            message: selection.message,
+            matches: [],
+            count: 0,
+          });
+        }
+        return reply.status(500).send({ error: "listing_selection_failed" });
+      }
+      return {
+        request: selection.request,
+        asOf: selection.asOf,
+        scope: {
+          capabilityType: body.capabilityType,
+          capabilityId: body.capabilityId,
+          kernelId: body.kernelId,
+          consideredCount: selection.eligible.length + selection.unresolved.length + selection.excludedCount,
+        },
+        eligible: selection.eligible,
+        unresolved: selection.unresolved,
+        excludedCount: selection.excludedCount,
+      };
     }
 
     const match = matchListings(body.capabilityType, {

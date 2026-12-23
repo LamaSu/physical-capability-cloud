@@ -36,6 +36,11 @@
       "import": "./dist/economics/illustrative.js",
       "default": "./dist/economics/illustrative.js"
     },
+    "./csd/offer-selection": {
+      "types": "./dist/csd/offer-selection.d.ts",
+      "import": "./dist/csd/offer-selection.js",
+      "default": "./dist/csd/offer-selection.js"
+    },
     "./tool-manifests": {
       "types": "./dist/tool-manifests/index.d.ts",
       "import": "./dist/tool-manifests/index.js",

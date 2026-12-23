@@ -19,6 +19,7 @@
  * open-taxonomy by construction.
  */
 
+import { selectEligibleOffers } from "@pcc/spec/csd/offer-selection";
 import { getRepos } from "../db.js";
 import { filterListedCapabilities } from "../facades/capability.facade.js";
 
@@ -60,6 +61,8 @@ interface CapabilityRowLike {
   kernelId: string;
   type: string;
   name: string;
+  materials?: string[] | null;
+  envelope?: { x: number; y: number; z: number; unit: string } | null;
   pricing: { currency?: string; baseCost?: string | number } | null;
   queueDepth?: number;
   validUntil?: string | null;
@@ -81,6 +84,92 @@ function toRoutedListing(row: CapabilityRowLike): RoutedListing {
   };
 }
 
+type ListingRowsResult =
+  | { ok: true; rows: CapabilityRowLike[] }
+  | {
+      ok: false;
+      reason: "invalid-capability-type" | "listing-not-found" | "listing-store-unavailable";
+      message: string;
+    };
+
+/** Load live public listings once for both routing and exact predicate selection. */
+function loadListingRows(capabilityType: string, opts: MatchOptions): ListingRowsResult {
+  const type = (capabilityType ?? "").trim();
+  if (!type) {
+    return { ok: false, reason: "invalid-capability-type", message: "capabilityType is required" };
+  }
+
+  let rows: CapabilityRowLike[];
+  try {
+    const repos = getRepos();
+    if (opts.capabilityId) {
+      const row = repos.capabilities.findById(opts.capabilityId) as CapabilityRowLike | undefined;
+      if (!row || row.tenantId != null) {
+        return { ok: false, reason: "listing-not-found", message: `No capability ${opts.capabilityId} found` };
+      }
+      // A pinned capabilityId must actually be of the requested type, otherwise
+      // we'd price/route against a different capability than the buyer asked for.
+      if (row.type !== type) {
+        return {
+          ok: false,
+          reason: "listing-not-found",
+          message: `Capability ${opts.capabilityId} is type "${row.type}", not "${type}"`,
+        };
+      }
+      rows = filterListedCapabilities([row]);
+      if (rows.length === 0) {
+        return { ok: false, reason: "listing-not-found", message: `Capability ${opts.capabilityId} listing has expired` };
+      }
+    } else {
+      rows = filterListedCapabilities(repos.capabilities.findByType(type) as CapabilityRowLike[]);
+    }
+  } catch {
+    return { ok: false, reason: "listing-store-unavailable", message: "capability store unavailable" };
+  }
+
+  if (opts.kernelId) {
+    rows = rows.filter((r) => r.kernelId === opts.kernelId);
+  }
+
+  return { ok: true, rows };
+}
+
+/** Project only typed listing fields; these facts make no evidence claims. */
+export function listingFacts(row: CapabilityRowLike) {
+  const facts: Record<string, { value: string | boolean } | { quantity: { value: number; unit: "mm" } }> = {
+    "fact:capability-type": { value: row.type },
+  };
+  if (Array.isArray(row.materials)) {
+    for (const material of row.materials) {
+      if (typeof material === "string") facts[`fact:material:${material}`] = { value: true };
+    }
+  }
+  const envelope = row.envelope;
+  const axes = ["x", "y", "z"] as const;
+  if (envelope?.unit === "mm" && axes.every((axis) => Number.isFinite(envelope[axis]))) {
+    for (const axis of axes) {
+      facts[`fact:envelope-${axis}`] = { quantity: { value: envelope[axis], unit: "mm" } };
+    }
+  }
+  return facts;
+}
+
+/** Select exact predicate matches without price, queue, or seller preferences. */
+export function selectListingsForExactRequest(
+  capabilityType: string,
+  exactRequest: unknown,
+  opts: MatchOptions,
+  asOf: string,
+): ReturnType<typeof selectEligibleOffers> | Exclude<ListingRowsResult, { ok: true }> {
+  const loaded = loadListingRows(capabilityType, opts);
+  if (!loaded.ok) return loaded;
+  return selectEligibleOffers({
+    request: exactRequest,
+    offers: loaded.rows.map((row) => ({ offerId: row.id, facts: listingFacts(row) })),
+    asOf,
+  });
+}
+
 /**
  * Resolve the registered capability listings that can fulfil a request for
  * `capabilityType`. Returns best-first matches (most-available, then cheapest,
@@ -91,41 +180,10 @@ function toRoutedListing(row: CapabilityRowLike): RoutedListing {
  * allow-list, so ad-hoc types match exactly the same way built-in ones do.
  */
 export function matchListings(capabilityType: string, opts: MatchOptions = {}): MatchResult {
+  const loaded = loadListingRows(capabilityType, opts);
+  if (!loaded.ok) return { matches: [], reason: loaded.message };
+  const { rows } = loaded;
   const type = (capabilityType ?? "").trim();
-  if (!type) return { matches: [], reason: "capabilityType is required" };
-
-  let rows: CapabilityRowLike[];
-  try {
-    const repos = getRepos();
-    if (opts.capabilityId) {
-      const row = repos.capabilities.findById(opts.capabilityId) as CapabilityRowLike | undefined;
-      if (!row || row.tenantId != null) {
-        return { matches: [], reason: `No capability ${opts.capabilityId} found` };
-      }
-      // A pinned capabilityId must actually be of the requested type, otherwise
-      // we'd price/route against a different capability than the buyer asked for.
-      if (row.type !== type) {
-        return {
-          matches: [],
-          reason: `Capability ${opts.capabilityId} is type "${row.type}", not "${type}"`,
-        };
-      }
-      rows = filterListedCapabilities([row]);
-      if (rows.length === 0) {
-        return { matches: [], reason: `Capability ${opts.capabilityId} listing has expired` };
-      }
-    } else {
-      rows = filterListedCapabilities(repos.capabilities.findByType(type) as CapabilityRowLike[]);
-    }
-  } catch {
-    // Repos not initialised (isolated test contexts) — surface a clean reason
-    // so the caller emits a 4xx instead of a 500.
-    return { matches: [], reason: "capability store unavailable" };
-  }
-
-  if (opts.kernelId) {
-    rows = rows.filter((r) => r.kernelId === opts.kernelId);
-  }
 
   if (!rows || rows.length === 0) {
     return {
