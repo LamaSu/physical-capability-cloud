@@ -738,7 +738,7 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
 
       if (decision === "upheld") {
         // Slash the disputed agent.
-        if (disputedAgentId) {
+        if (disputedAgentId && ownerOf(disputedAgentId) !== null) {
           applied.push(
             applyDelta(disputedAgentId, DISPUTE_UPHELD_DELTA, "dispute_upheld", {
               compositionId: dispute.compositionId,
@@ -776,7 +776,7 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
         }
       } else {
         // Rejected: vindicate the disputed agent, penalize the frivolous filer.
-        if (disputedAgentId) {
+        if (disputedAgentId && ownerOf(disputedAgentId) !== null) {
           applied.push(
             applyDelta(
               disputedAgentId,
