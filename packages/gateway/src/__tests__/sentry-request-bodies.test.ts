@@ -86,6 +86,16 @@ describe("Sentry and incoming request bodies", () => {
     expect(sentry.options?.integrations).toEqual([expect.objectContaining({ name: "Http" })]);
   });
 
+  it("drops waitlist signup and admin events while retaining the counter and summit events", async () => {
+    const { walletSafeSentryEvent } = await import("../sentry.js");
+    expect(walletSafeSentryEvent({ transaction: "POST /api/waitlist" })).toBeNull();
+    expect(walletSafeSentryEvent({ request: { url: "https://x.test/api/admin/waitlist" } })).toBeNull();
+    for (const transaction of ["GET /api/waitlist/count", "GET /summit"]) {
+      const event = { transaction };
+      expect(walletSafeSentryEvent(event)).toBe(event);
+    }
+  });
+
   it("no request body reaches a Sentry envelope, and a server error keeps its method, route and stack", async () => {
     for (const name of ["RequestData", "Http"]) expect(Sentry.getClient()!.getIntegrationByName(name)).toBeDefined();
     await app.listen({ port: 0, host: "127.0.0.1" });
@@ -122,7 +132,7 @@ describe("Sentry and incoming request bodies", () => {
     expect(signup.text).toBe('{"error":"bad_request"}');
   });
 
-  it("no beta signup route sends Sentry an event, while another route keeps its transaction and error event", async () => {
+  it("no beta or waitlist signup route sends Sentry an event, while another route keeps its transaction and error event", async () => {
     const adminToken = "beta-admin-token";
     vi.stubEnv("WAITLIST_ADMIN_TOKEN", adminToken);
     if (!app.server.listening) await app.listen({ port: 0, host: "127.0.0.1" });
@@ -151,7 +161,11 @@ describe("Sentry and incoming request bodies", () => {
       expect((await send("POST", "/api/beta-apply", { name: "Ann", email: "ann@example.com", role: "buyer" }, headers)).status).toBe(200);
       expect((await send("GET", "/api/admin/beta-apply", undefined, { ...headers, "x-admin-token": adminToken })).status).toBe(200);
       expect((await send("POST", "/api/admin/beta-apply/remove", { email: "ann@example.com" }, { ...headers, "x-admin-token": adminToken })).status).toBe(200);
-      expect((await send("GET", "/api/admin/waitlist", undefined, { "x-admin-token": "x" })).status).toBe(403);
+      expect((await send("POST", "/api/waitlist", { email: "wl-marker@example.com" }, headers)).status).toBe(200);
+      const unauthorized = await send("GET", "/api/admin/waitlist", undefined, headers);
+      expect(unauthorized.status).toBe(403);
+      expect(unauthorized.text).not.toContain("wl-marker@example.com");
+      expect((await send("GET", "/api/admin/waitlist", undefined, { ...headers, "x-admin-token": adminToken })).status).toBe(200);
       expect((await send("POST", "/api/ordinary/body-error", { note: "x" })).status).toBe(500);
       for (let i = 0; i < 2; i++) await new Promise<void>(resolve => setImmediate(resolve));
       expect(await Sentry.flush(3000)).toBe(true);
@@ -161,11 +175,16 @@ describe("Sentry and incoming request bodies", () => {
       for (const [header, event] of items) {
         expect(event.transaction ?? "").not.toContain("beta-apply");
         expect(event.request?.url ?? "").not.toContain("beta-apply");
+        for (const path of ["/api/waitlist", "/api/admin/waitlist"]) {
+          expect(event.transaction ?? "").not.toContain(path);
+          expect(event.request?.url ?? "").not.toContain(path);
+        }
         if (header.type === "transaction" || header.type === "event") {
           expect(event.transaction).toBe("POST /api/ordinary/body-error");
         }
       }
       const output = JSON.stringify(sentry.envelopes);
+      expect(output).not.toContain("wl-marker@example.com");
       expect(output).not.toContain("beta-ua-marker");
       expect(output).not.toContain("203.0.113.99");
       expect(items.some(([header, event]) => header.type === "transaction" && event.transaction === "POST /api/ordinary/body-error")).toBe(true);
