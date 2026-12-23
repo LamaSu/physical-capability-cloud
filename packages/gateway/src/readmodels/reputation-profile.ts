@@ -1,5 +1,6 @@
 /** Read-only stored-record profile; unavailable sources never become zeroes. */
 import { eq, schema } from "@pcc/store";
+import { ownerOf } from "../auth/kernel-authority.js";
 import { getRepos, getStore } from "../db.js";
 import { isTenantEnforceOn } from "../config/tenant-enforce.js";
 import { isKernelStale } from "../facades/populators/staleness.js";
@@ -33,10 +34,12 @@ export function readReputationProfile(agentId: string, now = Date.now()) {
   const repos = getRepos();
   const kernel = read(() => repos.kernels.findById(agentId));
   const row = kernel.ok ? kernel.value : undefined;
+  const noOperator = !!row && ownerOf(row.operatorAddress) === null;
   // The composition engine credits the step's operator, shared by its kernels.
   const compositionAgentId = row ? row.operatorAddress : agentId;
   // Do not call getOrInitReputation: a profile read must never create a row.
   const reputation = read(() => {
+    if (noOperator) return undefined;
     const db = getStore().db;
     const record = db.select().from(schema.agentReputations)
       .where(eq(schema.agentReputations.agentId, compositionAgentId)).get();
@@ -59,7 +62,7 @@ export function readReputationProfile(agentId: string, now = Date.now()) {
   const compositionScore = !reputation.ok
     ? unavailable("source_unreadable")
     : !record
-      ? unavailable("no_record")
+      ? unavailable(noOperator ? "no_operator" : "no_record")
       : !reputation.value?.hasHistory
         ? unavailable("no_history")
         : {
