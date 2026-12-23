@@ -53,6 +53,7 @@ import {
   canonicalize,
   CSD_CAPABILITY_URL_PATTERN,
   computeKitDigest,
+  isAllowedLicenseExpression,
   normalizeKitManifest,
   validateKitCompleteness,
   type CapabilityKitManifestV1,
@@ -584,13 +585,26 @@ export class KitRegistry {
         throw new KitRegistryError("parent_mismatch", 400, "a fork's parentKitDigest must name the kit it forks");
       }
     }
-    if (manifest.parentKitDigest !== null && !(await this.readVerified(manifest.parentKitDigest))) {
+    const parent = manifest.parentKitDigest === null ? null : await this.readVerified(manifest.parentKitDigest);
+    if (manifest.parentKitDigest !== null && !parent) {
       throw new KitRegistryError("unknown_parent", 422, "parentKitDigest names no published kit");
     }
 
     // Read from the files, not a cache: another process may have published it.
     const existing = await this.readVerified(kitDigest);
     if (existing) return { kitDigest, created: false, publishedAt: existing.record.publishedAt };
+
+    if (parent && parent.record.publisher !== publisher) {
+      const license = parent.manifest.economics?.spdxLicense;
+      if (!license || !isAllowedLicenseExpression(license)
+        || license.match(/\(|\)|[^\s()]+/g)?.some((token) => token.startsWith("LicenseRef-"))
+        || parent.manifest.economics?.rightsTermsHash !== undefined) {
+        throw new KitRegistryError("fork_not_licensed", 403, "the parent kit does not grant an open license for this fork");
+      }
+      if (manifest.economics?.spdxLicense !== license) {
+        throw new KitRegistryError("fork_license_changed", 422, "a fork must keep the parent kit's license unchanged");
+      }
+    }
 
     await this.ensureLinksSupported();
     const now = this.now();
