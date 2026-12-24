@@ -10,7 +10,7 @@ nacl_signing = pytest.importorskip("nacl.signing")
 from pcc_node import log_capture
 from pcc_node.log_capture import LogCapture, LogSigningRefused, canonicalize, sha256_hex
 from pcc_node.operating.commitment import record_commitment
-from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort
+from pcc_node.operating.jobport import ClaimedJob, GatewayJobPort, Lease
 
 KERNEL = "kernel_bench"
 
@@ -26,9 +26,11 @@ class FakeGateway:
     def __init__(self, routes=None):
         self.routes = dict(routes or {})
         self.calls = []
+        self.kwargs = []  # the extra keyword arguments of each call, in order
 
     def __call__(self, method, path, body=None, *, base_url, api_key, **kwargs):
         self.calls.append((method, path, body, api_key))
+        self.kwargs.append(kwargs)
         answer = self.routes.get((method, path), (404, {"error": "not found"}))
         return answer(body) if callable(answer) else answer
 
@@ -84,7 +86,7 @@ class TestSigningIsMandatory:
 class TestClaim:
     def test_claims_the_first_mappable_job_through_the_atomic_claim(self):
         gw = FakeGateway({
-            ("GET", JOBS): (200, {"jobs": [
+            ("GET", JOBS): (200, {"emergencyStop": "clear", "jobs": [
                 {"id": "j-other-type", "kernelId": KERNEL, "capabilityType": "manufacturing.fdm"},
                 {"id": "j-other-kernel", "kernelId": "kernel_someone_else", "capabilityType": "lab.absorbance"},
                 {"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"},
@@ -101,7 +103,7 @@ class TestClaim:
         assert all(api_key == "k-operator" for *_, api_key in gw.calls)
 
     def test_never_claims_a_job_twice_and_never_fails_one_it_cannot_run(self):
-        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [
+        gw = FakeGateway({("GET", JOBS): (200, {"emergencyStop": "clear", "jobs": [
             {"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"},
             {"id": "j-2", "kernelId": KERNEL, "capabilityType": "manufacturing.fdm"},
         ]}), ("POST", CLAIM_J1): CLAIMED_J1})
@@ -118,7 +120,8 @@ class TestClaim:
         (404, {"error": "not found"}),
     ])
     def test_a_refused_or_malformed_claim_is_not_a_claim(self, answer):
-        gw = FakeGateway({("GET", JOBS): (200, {"jobs": [{"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}]}),
+        gw = FakeGateway({("GET", JOBS): (200, {"emergencyStop": "clear",
+                                                "jobs": [{"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}]}),
                           ("POST", CLAIM_J1): answer})
         port, _ = _port(gw)
         assert port.claim_next(KERNEL) is None
@@ -133,6 +136,139 @@ class TestClaim:
         for answer in [(500, {"error": "x"}), (200, "not json"), (200, {"jobs": "nope"}), (0, {"error": "down"})]:
             port, _ = _port(FakeGateway({("GET", JOBS): answer}))
             assert port.claim_next(KERNEL) is None
+
+
+class Clock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _listing(stop):
+    body = {"jobs": [{"id": "j-1", "kernelId": KERNEL, "capabilityType": "lab.absorbance"}]}
+    if stop is not _MISSING:
+        body["emergencyStop"] = stop
+    return 200, body
+
+
+_MISSING = object()
+
+
+class TestGatewayStop:
+    @pytest.mark.parametrize("stop", ["stopped", "unavailable", _MISSING, None, "CLEAR", 1],
+                             ids=["stopped", "unavailable", "missing", "none", "upper", "one"])
+    def test_only_an_exactly_clear_stop_lets_the_port_claim(self, stop):
+        gw = FakeGateway({("GET", JOBS): _listing(stop), ("POST", CLAIM_J1): CLAIMED_J1})
+        port, _ = _port(gw)
+        assert port.claim_next(KERNEL) is None
+        assert gw.posted(CLAIM_J1) == []
+
+    def test_a_clear_stop_claims(self):
+        gw = FakeGateway({("GET", JOBS): _listing("clear"), ("POST", CLAIM_J1): CLAIMED_J1})
+        port, _ = _port(gw)
+        job = port.claim_next(KERNEL)
+        try:
+            assert job.job_id == "j-1"
+            assert gw.posted(CLAIM_J1) == [{"kernelId": KERNEL}]
+        finally:
+            job.lease.release()
+
+    def test_refresh_stop_reports_the_send_time_and_bounds_only_its_own_request(self):
+        clock = Clock(100.0)
+        gw = FakeGateway({("GET", JOBS): _listing("clear")})
+
+        def request(method, path, body=None, **kwargs):
+            clock.now += 7
+            return gw(method, path, body, **kwargs)
+
+        seen = []
+        port, _ = _port(request, clock=clock, observer=lambda *answer: seen.append(answer))
+        assert port.refresh_stop() == _listing("clear")
+        assert seen == [(200, _listing("clear")[1], 100.0)]
+        assert gw.calls[0][:2] == ("GET", JOBS)
+        assert gw.kwargs[0] == {"timeout": 2.5}
+        port.resolve_params(ClaimedJob("j-1", "read_absorbance", "lab.absorbance"))
+        assert len(gw.kwargs) > 1
+        assert all("timeout" not in kwargs for kwargs in gw.kwargs[1:])
+
+    def test_a_failed_stop_poll_is_unavailable_and_claims_nothing(self):
+        clock = Clock(100.0)
+        claims = []
+
+        def request(method, path, body=None, **kwargs):
+            if method == "POST":
+                claims.append(path)
+            raise OSError("gateway unreachable")
+
+        seen = []
+        port, _ = _port(request, clock=clock, observer=lambda *answer: seen.append(answer))
+        assert port.refresh_stop() == (0, None)
+        assert seen == [(0, None, 100.0)]
+        assert port.claim_next(KERNEL) is None
+        assert seen[-1] == (0, None, 100.0)
+        assert claims == []
+
+    def test_an_observer_that_fails_means_no_claim(self):
+        gw = FakeGateway({("GET", JOBS): _listing("clear"), ("POST", CLAIM_J1): CLAIMED_J1})
+
+        def observer(status, body, sent_at):
+            raise RuntimeError("gate unavailable")
+
+        port, _ = _port(gw, observer=observer)
+        with pytest.raises(RuntimeError):
+            port.refresh_stop()
+        assert port.claim_next(KERNEL) is None
+        assert gw.posted(CLAIM_J1) == []
+
+    @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+    def test_the_stop_poll_timeout_must_be_a_finite_positive_number(self, timeout):
+        with pytest.raises(ValueError):
+            _port(FakeGateway(), stop_poll_timeout_s=timeout)
+
+
+def _no_renewal():
+    return "error", None, None
+
+
+class TestLeaseRemaining:
+    @pytest.mark.parametrize("max_hold_s", [1000.0, 10.0])
+    def test_remaining_time_counts_only_the_lease_already_granted(self, max_hold_s):
+        clock = Clock(0.0)
+        lease = Lease("j-1", 600.0, 0.0, _no_renewal, clock=clock, max_hold_s=max_hold_s)
+        try:
+            clock.now = 100.0
+            assert lease.remaining_s() == 495.0
+        finally:
+            lease.release()
+
+    def test_a_fresh_lease_reports_its_own_length_less_the_margin(self):
+        clock = Clock(0.0)
+        lease = Lease("j-1", 60.0, 0.0, _no_renewal, clock=clock)
+        try:
+            assert lease.remaining_s() == 55.0
+        finally:
+            lease.release()
+
+    def test_a_released_lease_has_no_time_left(self):
+        clock = Clock(0.0)
+        lease = Lease("j-1", 600.0, 0.0, _no_renewal, clock=clock)
+        lease.release()
+        assert lease.remaining_s() == 0.0
+
+    def test_a_lapsed_lease_has_no_time_left_and_is_over(self):
+        clock = Clock(0.0)
+        lease = Lease("j-1", 600.0, 0.0, _no_renewal, clock=clock)
+        try:
+            clock.now = 595.0
+            assert lease.remaining_s() == 0.0
+            assert lease.alive() is False
+        finally:
+            lease.release()
+
+    def test_a_claim_without_a_lease_has_no_time_left(self):
+        assert ClaimedJob("j-1", "read_absorbance", "lab.absorbance").lease_remaining_s() == 0.0
 
 
 class TestResolveParams:
