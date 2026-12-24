@@ -471,9 +471,12 @@ export class GenericHttpAdapter {
         const observation = await this.readStatus().catch(() => ({ status: "offline" as const, mapped: false }));
         status = observation.status;
         mapped = observation.mapped;
-        if (mapped && status !== "idle") run.sawLive = true;
-        // An idle snapshot can still belong to the previous job, including its progress.
-        else if (!run.sawLive && !run.cancelAccepted) return;
+        // Until this run is seen running, a snapshot can still belong to the previous job,
+        // including its full progress. Only a mapped busy status is live; maintenance,
+        // offline, unmapped or failed reads are not. A mapped error still ends the run.
+        const live = mapped && status === "busy";
+        if (live) run.sawLive = true;
+        else if (!(mapped && status === "error") && !run.sawLive && !run.cancelAccepted) return;
         if (progress !== null) run.lastProgress = progress;
       }
       if (this.disposed || this.active !== run) return;
