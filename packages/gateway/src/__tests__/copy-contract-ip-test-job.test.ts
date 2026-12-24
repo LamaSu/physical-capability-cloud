@@ -166,12 +166,11 @@ describe("copy contract: build, settlement, IP routes and test job", () => {
     expect(a2a).not.toContain("to prove + auto-activate");
 
     const install = readRepoFile("apps/dashboard/public/install.html");
-    expect(install).toContain(
-      "8. Run POST /api/setup/test-job (it runs only on a kernel the gateway operates in-process), then POST /api/onboard/registrations/:id/prove to record your evidence for review. Neither step activates the registration; an admin approves and activates it.",
-    );
+    expect(install).not.toContain("POST /api/setup/test-job");
     for (const source of [
       onboard,
       a2a,
+      install,
       readRepoFile("apps/dashboard/public/agent-package.json"),
       readRepoFile("agent-package-test.json"),
     ]) {
