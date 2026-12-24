@@ -41,7 +41,7 @@ import type {
 } from "@pcc/spec";
 import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
-import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
+import { matchListings, selectListingsForExactRequest, type RoutedListing } from "../services/request-matcher.js";
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
@@ -385,6 +385,9 @@ export async function requestRoutes(app: FastifyInstance) {
       kernelId?: string;
       /** Units to order (direct-match pricing = basePrice * quantity). */
       quantity?: number;
+      /** Exact buyer request (same shape /api/requests/match accepts). When
+       *  present, the order goes only to the one listing meeting every requirement. */
+      request?: unknown;
     };
 
     if (!body.title || !body.description) {
@@ -399,6 +402,56 @@ export async function requestRoutes(app: FastifyInstance) {
         error: "bad_request",
         message: "budget must be a positive number",
       });
+    }
+
+    // Exact buyer request: select the one listing that meets every requirement
+    // before anything is stored, produced or emitted. The system never picks
+    // among several eligible sellers; the buyer pins capabilityId instead.
+    let exactListing: RoutedListing | undefined;
+    let exactSelection: Record<string, unknown> | undefined;
+    if (Object.hasOwn(body, "request")) {
+      for (const field of ["capabilityType", "capabilityId", "kernelId"] as const) {
+        if (Object.hasOwn(body, field) && (typeof body[field] !== "string" || body[field]!.length > 256)) {
+          return reply.status(400).send({
+            error: "bad_request",
+            message: `${field} must be a string of at most 256 characters`,
+          });
+        }
+      }
+      if (!body.capabilityType) {
+        // The composite path would drop the exact requirements.
+        return reply.status(400).send({ error: "bad_request", message: "capabilityType is required" });
+      }
+      if (exactRequestTooLarge(body.request)) {
+        return reply.status(400).send({ error: "request_too_large" });
+      }
+      const selection = selectListingsForExactRequest(body.capabilityType, body.request, {
+        capabilityId: body.capabilityId,
+        kernelId: body.kernelId,
+      });
+      if ("error" in selection) {
+        const status = selection.error === "listing_store_unavailable" ? 503
+          : selection.error === "no_matching_listing" ? 404 : 400;
+        return reply.status(status).send(selection);
+      }
+      const { request: exactRequest, asOf, scope, eligible, unresolved, excludedCount } = selection;
+      if (eligible.length === 0) {
+        return reply.status(404).send({
+          error: "no_matching_listing", request: exactRequest, asOf, scope, eligible: [], unresolved, excludedCount,
+        });
+      }
+      if (eligible.length > 1) {
+        return reply.status(409).send({
+          error: "listing_choice_required", request: exactRequest, asOf, scope, eligible, unresolved, excludedCount,
+        });
+      }
+      const chosen = eligible[0]!;
+      const pinned = matchListings(body.capabilityType, { capabilityId: chosen.offerId, kernelId: body.kernelId });
+      if (pinned.matches.length === 0) {
+        return reply.status(409).send({ error: "listing_changed" });
+      }
+      exactListing = pinned.matches[0];
+      exactSelection = { request: exactRequest, asOf, scope, offerId: chosen.offerId, results: chosen.results };
     }
 
     const now = new Date().toISOString();
@@ -428,7 +481,9 @@ export async function requestRoutes(app: FastifyInstance) {
     // food_delivery template).
     let result: DecompositionResult;
     let publishNow = true;
-    if (body.capabilityType) {
+    if (exactListing) {
+      result = decomposeDirectMatch(request, exactListing, body.quantity);
+    } else if (body.capabilityType) {
       const match = matchListings(body.capabilityType, {
         capabilityId: body.capabilityId,
         kernelId: body.kernelId,
@@ -510,7 +565,11 @@ export async function requestRoutes(app: FastifyInstance) {
     // go live).
     const jobOffers = publishNow ? await produceJobOffersForRequest(request) : undefined;
 
-    return reply.status(201).send({ request, decomposition: result, jobOffers });
+    return reply.status(201).send(
+      exactSelection
+        ? { request, decomposition: result, jobOffers, exactSelection }
+        : { request, decomposition: result, jobOffers },
+    );
   });
 
   // ── POST /api/requests/match ──────────────────────────────────────
