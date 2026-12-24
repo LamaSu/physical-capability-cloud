@@ -8,6 +8,7 @@
  * - secret-scan.ts    — scanIntakeStrings() / redactIntakeSecrets(): secrets and sensitive
  *                       values in any string.
  * - confirmation.ts   — CONFIRMATION_REQUIRED_FIELDS + intakeValueHash().
+ * - confirmation-check.ts — internal authenticated subject and confirmation checks.
  * - safety-policy.ts  — safety.limits bound to the selected CSD; estop "none" policy.
  * - tier-readiness.ts — what the tier-intake milestones require (substantive answers; no tier readiness).
  * - walk.ts           — the shared iterative walk (internal).
@@ -38,7 +39,8 @@ import {
 } from "./fields.js";
 import type { CsdRegistry } from "../../csd/registry.js";
 import { contentHashSchema, httpsUrl, nonBlankText } from "../citation-rules.js";
-import { intakeValueHash, isConfirmationRequired } from "./confirmation.js";
+import { isConfirmationRequired } from "./confirmation.js";
+import { authenticatedSubject, confirmationHolds } from "./confirmation-check.js";
 import { plainIntakeCopy } from "./plain-input.js";
 import { joinPath, pathSegment, scanIntakeStrings, type IntakeSecretHit, type KeyReservation } from "./secret-scan.js";
 import {
@@ -56,6 +58,7 @@ export * from "./contract-fields.js";
 export * from "./json-schema.js";
 export * from "./form-html.js";
 export { CONFIRMATION_REQUIRED_FIELDS, intakeValueHash } from "./confirmation.js";
+export { IntakeConfirmationEventSchema, IntakeSubjectSchema } from "./confirmation-check.js";
 export { ESTOP_NONE_APPROVED_CAPABILITIES, REVIEWED_COUNT_PARAMETERS, UNITLESS_LIMIT_UNIT, type SafetyLimit } from "./safety-policy.js";
 export {
   INTAKE_SECRET_KINDS,
@@ -175,26 +178,6 @@ export interface IntakeConfirmationEvent {
   revoked: boolean;
 }
 
-/** What `validateIntake` requires of an event the authority returns. Parsed
- *  before use, so a malformed event never confirms anything. */
-export const IntakeConfirmationEventSchema = z.object({
-  schema: z.literal("pcc.intake-confirmation.v1"),
-  eventId: z.string().min(1),
-  fieldId: z.string().min(1),
-  valueHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  sourceHash: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(),
-  confirmedBy: z.object({
-    principal: z.string().min(1),
-    authMethod: z.enum(["siwe", "api-key", "session"]),
-  }),
-  subject: z.object({ deviceRef: z.string().min(1), projectRef: z.string().min(1).optional() }),
-  sequence: z.number().int().nonnegative(),
-  confirmedAt: z.string().datetime({ offset: true }),
-  challenge: z.string().min(1),
-  supersededBy: z.string().min(1).nullable(),
-  revoked: z.boolean(),
-}) satisfies z.ZodType<IntakeConfirmationEvent>;
-
 /**
  * WHO and WHAT a validation is about, as the server authenticated it, never as
  * the record says: the operator (the authenticated principal), the device and,
@@ -206,14 +189,6 @@ export interface IntakeSubject {
   deviceRef: string;
   projectRef?: string;
 }
-
-export const IntakeSubjectSchema = z
-  .object({
-    operatorRef: z.string().min(1),
-    deviceRef: z.string().min(1),
-    projectRef: z.string().min(1).optional(),
-  })
-  .strict() satisfies z.ZodType<IntakeSubject>;
 
 /** The payout store's answer for one operator; it names the operator it answers for. */
 export interface IntakePayoutAnswer {
@@ -241,17 +216,6 @@ export interface IntakeAuthority {
   payoutDestination(operatorRef: string): IntakePayoutAnswer | null;
   /** CSD lookup for the safety.limits binding; defaults to the built-in CSDs (loadBuiltinCsds()). */
   csdRegistry?: CsdRegistry;
-}
-
-/** The authority's subject, parsed; undefined when it is missing or malformed (then nothing confirms). */
-function authenticatedSubject(authority: IntakeAuthority | undefined): IntakeSubject | undefined {
-  if (!authority) return undefined;
-  try {
-    const parsed = IntakeSubjectSchema.safeParse(authority.subject);
-    return parsed.success ? parsed.data : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 // ── validateIntake — the runtime boundary ───────────────────────────────
@@ -468,45 +432,6 @@ function scanRawInput(input: unknown, report: IntakeValidationReport, reserved: 
   report.forbiddenKeys.push(...forbiddenKeyHits);
   report.unknownFields.push(...unknownFields);
   report.nonAsciiKeys.push(...nonAsciiKeys);
-}
-
-/** Is `answer` (for `fieldId`) backed by a confirmation event that `authority`
- *  resolves and that matches it? Every failure — including an authority that
- *  throws or returns something malformed — is "no". */
-function confirmationHolds(fieldId: string, answer: IntakeAnswer, authority: IntakeAuthority | undefined): boolean {
-  if (answer.provenance !== "human" && answer.provenance !== "confirmed") return false;
-  const subject = authenticatedSubject(authority);
-  if (!answer.confirmation || !authority || !subject) return false;
-
-  let resolved: unknown;
-  try {
-    resolved = authority.resolveConfirmation(answer.confirmation.eventId, { ...subject });
-  } catch {
-    return false;
-  }
-  const parsed = IntakeConfirmationEventSchema.safeParse(resolved);
-  if (!parsed.success) return false;
-
-  const event = parsed.data;
-  if (event.eventId !== answer.confirmation.eventId) return false;
-  if (event.fieldId !== fieldId) return false;
-  // A value with no exact JSON form hashes to null, and a null hash confirms nothing.
-  const valueHash = intakeValueHash(answer.value);
-  if (valueHash === null || event.valueHash !== valueHash) return false;
-  // The source is bound too: an event that carries a source hash confirms THAT
-  // source, so an answer that dropped or changed it is not the confirmed one.
-  let expectedSourceHash: string | undefined;
-  if (answer.source !== undefined) {
-    const sourceHash = intakeValueHash(answer.source);
-    if (sourceHash === null) return false;
-    expectedSourceHash = sourceHash;
-  }
-  if (event.sourceHash !== expectedSourceHash) return false;
-  // Subject binding: the event must be about THIS device (and project, both ways) and confirmed by THIS operator.
-  if (event.subject.deviceRef !== subject.deviceRef) return false;
-  if (event.subject.projectRef !== subject.projectRef) return false;
-  if (event.confirmedBy.principal !== subject.operatorRef) return false;
-  return event.revoked === false && event.supersededBy === null;
 }
 
 /** The payout store's answer for the authenticated operator; it must name that operator. */

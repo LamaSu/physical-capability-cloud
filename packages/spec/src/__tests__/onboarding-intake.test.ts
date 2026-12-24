@@ -1798,6 +1798,22 @@ describe("validateIntake — confirmation and payout resolve from authority (ast
     }
   });
 
+  it("a resolved event with a throwing getter keeps the structural result", () => {
+    const authority = makeAuthority(full, {
+      events: (events) => {
+        const event = events.get("evt-operator.authority")!;
+        Object.defineProperty(event, "schema", {
+          get() {
+            throw new Error("unreadable confirmation event");
+          },
+        });
+      },
+    });
+    const report = validateIntake(full, "publish", authority);
+    expect(report.ok).toBe(false);
+    expect(report.structuralErrors).toEqual(["(root): input could not be read"]);
+  });
+
   describe("an event that does not match the answer confirms nothing", () => {
     const field = "safety.supervision"; // human provenance, no source; required for publish
     const sourcedField = "safety.limits"; // confirmed provenance, with a source; required for accept-jobs

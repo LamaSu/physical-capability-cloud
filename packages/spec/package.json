@@ -65,11 +65,12 @@
   "bin": { "pcc-settlement-recheck": "./dist/recheck/cli.js" },
   "files": [
     "dist",
+    "!dist/internal",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"require('fs').rmSync('dist/internal',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"
