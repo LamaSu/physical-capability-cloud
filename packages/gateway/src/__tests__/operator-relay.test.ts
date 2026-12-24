@@ -15,7 +15,7 @@ import { kernelRoutes } from "../routes/kernels.js";
 import { initStore, closeStore, getRepos } from "../db.js";
 import { provisionApiKey } from "../auth/api-key-auth.js";
 import { apiGate } from "../middleware/api-gate.js";
-import { canonicalize, hashBundle, hashEvent, sha256, type EvidenceEvent } from "@pcc/spec";
+import { canonicalize, computeLogEntryHash, GENESIS_HASH, hashBundle, hashEvent, sha256, type EvidenceEvent } from "@pcc/spec";
 
 /** A real device-signed (#236) evidence bundle in the wire form the node produces (hex Ed25519
  *  sig, truncated EVM-looking signer): LO-EV events, and the bundle hash computed from them and
@@ -375,23 +375,53 @@ describe("Operator Relay Routes", () => {
   });
 
   describe("POST /api/operator/evidence binds a signed document to its job (adk #4322, review 117 on #471)", () => {
-    /** #471's wire form (pcc-node jobport.py report()): bundleHash = sha256(canonicalize(the bundle
-     *  minus bundleHash and kernelSignature)), and the node signs the UTF-8 bytes of that digest. */
+    /** #471's wire form (pcc-node jobport.py report()), as a complete pcc-node.job-evidence/1
+     *  package: bundleHash = sha256(canonicalize(the bundle minus bundleHash and kernelSignature)),
+     *  and the node signs the UTF-8 bytes of that digest. The first log entry commits the record
+     *  text exactly as sent. */
     async function signedDocument(jobId: string, kernelId: string) {
       const kp = nacl.sign.keyPair();
       const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+      const signerPublicKey = `0x${hex(kp.publicKey)}`;
+      const sign = (digest: string) => ({
+        signer: signerPublicKey,
+        algorithm: "ed25519",
+        value: hex(nacl.sign.detached(new TextEncoder().encode(digest), kp.secretKey)),
+      });
+      const claim = "ab".repeat(32);
+      const operation = "plate_read";
+      const runId = "run-000003";
+      const recordCanonical = canonicalize({ state: "completed", result: { wavelengthNm: 450, readings: { A1: 0.412 } } });
+      const recordEntry = '{"claim":' + JSON.stringify(claim) + ',"jobId":' + JSON.stringify(jobId) +
+        ',"kernelId":' + JSON.stringify(kernelId) + ',"operation":' + JSON.stringify(operation) +
+        ',"record":' + recordCanonical + ',"runId":' + JSON.stringify(runId) + '}';
+      const capturedAt = "2026-10-04T01:25:00Z";
+      const entryHash = await computeLogEntryHash(recordEntry, "device:run", capturedAt);
       const doc: Record<string, unknown> = {
+        schema: "pcc-node.job-evidence/1",
         jobId,
         kernelId,
-        operation: "plate_read",
-        runId: "run-000003",
-        record: { state: "completed", result: { wavelengthNm: 450, readings: { A1: 0.412 } } },
-        logChain: [{ seq: 1, entryHash: `sha256:${"cd".repeat(32)}` }],
-        signerPublicKey: `0x${hex(kp.publicKey)}`,
+        claim,
+        operation,
+        runId,
+        recordCanonical,
+        logChain: [{
+          type: "log_hash_chain_entry",
+          timestamp: capturedAt,
+          payload: {
+            rawContent: recordEntry,
+            source: "device:run",
+            capturedAt,
+            entryId: `${runId}:record`,
+            previousHash: GENESIS_HASH,
+            entryHash,
+            kernelSignature: sign(entryHash),
+          },
+        }],
+        signerPublicKey,
       };
       const bundleHash = await sha256(canonicalize(doc));
-      const sig = nacl.sign.detached(new TextEncoder().encode(bundleHash), kp.secretKey);
-      return { ...doc, bundleHash, kernelSignature: { signer: `0x${hex(kp.publicKey)}`, algorithm: "ed25519", value: hex(sig) } };
+      return { ...doc, bundleHash, kernelSignature: sign(bundleHash) };
     }
 
     it("NEGATIVE (claim 2): a signed document naming another job is refused (409), and nothing is stored", async () => {
@@ -418,7 +448,7 @@ describe("Operator Relay Routes", () => {
       const job = seededJob();
       const before = bundlesFor(job.id);
       const bundle = await signedDocument(job.id, job.kernelId!);
-      const edited = { ...bundle, record: { state: "completed", result: { wavelengthNm: 450, readings: { A1: 0.999 } } } };
+      const edited = { ...bundle, recordCanonical: canonicalize({ state: "completed", result: { wavelengthNm: 450, readings: { A1: 0.999 } } }) };
       const res = await app.inject({ method: "POST", url: "/api/operator/evidence", headers: asDecidingOperator(), payload: { jobId: job.id, kernelId: job.kernelId, evidence: { bundle: edited } } });
       expect(res.statusCode).toBe(422);
       expect(res.json()).toMatchObject({ error: "bundle_hash_mismatch", stored: false });

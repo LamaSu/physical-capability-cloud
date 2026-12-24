@@ -3,10 +3,11 @@
  * hash is a hash the stored content reproduces, or a digest a device signed; never `sha256-<id>`,
  * and never a hash of content the gateway does not keep (cross-family review E4, round 2).
  */
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { canonicalize, hashBundle, hashEvent, sha256, type EvidenceEvent } from "@pcc/spec";
 import { commitRelayEvidence } from "../services/relay-evidence-commitment.js";
-import type { CapturedDeviceBundle } from "../services/device-evidence-settlement.js";
+import { extractNodeSignedBundle, type CapturedDeviceBundle } from "../services/device-evidence-settlement.js";
 
 const TAGGED = /^sha256:[0-9a-f]{64}$/;
 /** The job the evidence is filed under (from the job row). */
@@ -30,6 +31,13 @@ const pccNodeBody = {
   result: { ok: true },
   events: [{ type: "job_started", timestamp: "2026-09-29T22:35:01Z", payload: {} }, { type: "execution_completed", timestamp: "2026-09-29T22:35:02Z", payload: {} }],
 };
+
+/** A complete pcc-node.job-evidence/1 package, as the Python node emitted it. */
+const nodePackage = JSON.parse(
+  readFileSync(new URL("../../../pcc-node/tests/fixtures/job-evidence-package-v1.json", import.meta.url), "utf8"),
+) as { jobId: string; kernelId: string; bundle: Record<string, unknown> & { bundleHash: string } };
+const nodeJob = { jobId: nodePackage.jobId, kernelId: nodePackage.kernelId };
+const nodeEvidence = { bundle: nodePackage.bundle };
 
 function captured(bundleHash: string): CapturedDeviceBundle {
   return { bundleHash, kernelSignature: { signer: "0xabc", algorithm: "ed25519", value: "sig" }, assuranceTier: 0 } as CapturedDeviceBundle;
@@ -65,11 +73,18 @@ describe("commitRelayEvidence (N80: never a made-up hash)", () => {
     expect(r).toEqual({ ok: false, refusal: { error: "bundle_hash_mismatch" } });
   });
 
-  it("a device-signed document naming this job and kernel is committed by its recomputed hash (adk #4322)", async () => {
+  it("NEGATIVE: a schemaless device-signed document naming this job and kernel is refused as schema_unknown", async () => {
     const doc = { jobId: J.jobId, kernelId: J.kernelId, operation: "plate_read", record: { A1: 0.412 }, logChain: [] };
     const digest = await sha256(canonicalize(doc));
     const r = await commitRelayEvidence({ bundle: { ...doc, bundleHash: digest } }, captured(digest), J);
-    expect(r).toEqual({ ok: true, commitment: { bundleHash: digest, hashModel: "device_signed_document", events: [] } });
+    expect(r).toEqual({ ok: false, refusal: { error: "evidence_incomplete", reason: "schema_unknown" } });
+  });
+
+  it("a complete node package naming this job and kernel is committed by its own bundleHash (adk #4322)", async () => {
+    const nodeCaptured = extractNodeSignedBundle(nodeEvidence);
+    expect(nodeCaptured).not.toBeNull();
+    const r = await commitRelayEvidence(nodeEvidence, nodeCaptured, nodeJob);
+    expect(r).toEqual({ ok: true, commitment: { bundleHash: nodePackage.bundle.bundleHash, hashModel: "device_signed_document", events: [] } });
   });
 
   it("NEGATIVE (adk #4322): a bare device digest names no job, so it is refused", async () => {
@@ -117,10 +132,10 @@ describe("commitRelayEvidence (N80: never a made-up hash)", () => {
   });
 
   it("every accepted body is committed by a canonical tagged digest", async () => {
-    const digest = `sha256:${"ef".repeat(32)}`;
-    const doc = { jobId: J.jobId, kernelId: J.kernelId, record: { ok: true } };
-    const docDigest = await sha256(canonicalize(doc));
-    const accepted = [await commitRelayEvidence({ events: [loEv("execution_completed", 1)] }, null, J), await commitRelayEvidence({ bundle: { ...doc, bundleHash: docDigest } }, captured(docDigest), J)];
+    const accepted = [
+      await commitRelayEvidence({ events: [loEv("execution_completed", 1)] }, null, J),
+      await commitRelayEvidence(nodeEvidence, extractNodeSignedBundle(nodeEvidence), nodeJob),
+    ];
     for (const r of accepted) expect(r.ok && r.commitment.bundleHash).toMatch(TAGGED);
   });
 });
