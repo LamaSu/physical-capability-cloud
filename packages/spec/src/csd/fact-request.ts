@@ -15,11 +15,12 @@ const EvidenceSchema = z.array(z.string());
 const OptionsSchema = z.object({
   repeatAllowed: z.boolean(), requiredEvidence: EvidenceSchema.optional(),
 }).strict();
-const FactsSchema = z.record(z.object({
+const FactEntrySchema = z.object({
   quantity: QuantitySchema.optional(),
   value: z.union([z.string(), z.number().finite(), z.boolean()]).optional(),
   evidence: EvidenceSchema.optional(),
-}).strict());
+}).strict();
+const FactsSchema = z.record(FactEntrySchema);
 const requestFields = {
   requestId: IdSchema,
   requestRevision: z.number().int().safe().min(1),
@@ -39,8 +40,13 @@ export const FactRequestSchema = z.object({
   factKey: z.string().regex(/^(?:asset|fact|node-output):[\s\S]+$/),
   createdAt: TimestampSchema,
   visibility: VisibilitySchema,
+  // Present only on a permitted repeat request, and then always together.
+  remedy: z.literal("repeat-measurement").optional(),
+  priorObservation: FactEntrySchema.optional(),
 }).strict().refine((request) => Date.parse(request.deadline) > Date.parse(request.createdAt),
-  "deadline must follow creation");
+  "deadline must follow creation")
+  .refine((request) => (request.remedy === undefined) === (request.priorObservation === undefined),
+    "remedy and priorObservation must be given together");
 export type FactRequest = z.infer<typeof FactRequestSchema>;
 
 export const CreateFactRequestSchema = z.object({
@@ -50,6 +56,8 @@ export const CreateFactRequestSchema = z.object({
   options: OptionsSchema,
   predicateIndex: z.number().int().safe(),
   visibility: VisibilitySchema.default("private"),
+  /** Separate from options.repeatAllowed: permits asking for a repeat of a bound-straddling measurement. */
+  repeatPermitted: z.boolean().default(false),
   now: TimestampSchema,
 }).strict();
 export type CreateFactRequestInput = z.input<typeof CreateFactRequestSchema>;
@@ -132,7 +140,7 @@ function predicateRefs(predicate: Predicate): Extract<Predicate, { kind: "exists
 export function createFactRequest(input: unknown): CreateFactRequestResult {
   const parsed = parseData(CreateFactRequestSchema, input);
   if (!parsed) return { ok: false, reason: "invalid-request" };
-  const { predicates, facts, options, predicateIndex, now } = parsed;
+  const { predicates, facts, options, predicateIndex, repeatPermitted, now } = parsed;
   if (predicateIndex < 0 || predicateIndex >= predicates.length) {
     return { ok: false, reason: "predicate-index-out-of-range" };
   }
@@ -140,12 +148,22 @@ export function createFactRequest(input: unknown): CreateFactRequestResult {
   const predicate = predicates[predicateIndex];
   const isMissing = (result: ReturnType<typeof evaluatePredicate>): boolean =>
     result.status === "unresolved" && (result.reason === "fact-missing" || result.reason === "evidence-missing");
-  if (!isMissing(evaluatePredicate(predicate, facts, options))) {
-    return { ok: false, reason: "predicate-not-missing" };
+  const evaluation = evaluatePredicate(predicate, facts, options);
+  const factKeyOf = (subject: ReturnType<typeof predicateRefs>[number]): string => `${subject.kind}:${subject.id}`;
+  let ref: ReturnType<typeof predicateRefs>[number] | undefined;
+  let repeat: { remedy: "repeat-measurement"; priorObservation: z.infer<typeof FactEntrySchema> } | undefined;
+  if (repeatPermitted && evaluation.status === "unresolved" && evaluation.remedy === "repeat-measurement") {
+    // The overlapping measurement is the first referenced fact that exists and holds a quantity.
+    ref = predicateRefs(predicate).find((subject) => Object.hasOwn(facts, factKeyOf(subject))
+      && facts[factKeyOf(subject)].quantity !== undefined);
+    if (!ref) return { ok: false, reason: "predicate-not-missing" };
+    repeat = { remedy: "repeat-measurement", priorObservation: facts[factKeyOf(ref)] }; // owned parse copy
+  } else {
+    if (!isMissing(evaluation)) return { ok: false, reason: "predicate-not-missing" };
+    ref = predicateRefs(predicate).find((subject) =>
+      isMissing(evaluatePredicate({ kind: "exists", subject }, facts, options)));
+    if (!ref) return { ok: false, reason: "predicate-not-missing" };
   }
-  const ref = predicateRefs(predicate).find((subject) =>
-    isMissing(evaluatePredicate({ kind: "exists", subject }, facts, options)));
-  if (!ref) return { ok: false, reason: "predicate-not-missing" };
   const requiredEvidence = parsed.requiredEvidence ?? options.requiredEvidence;
   return {
     ok: true,
@@ -153,7 +171,7 @@ export function createFactRequest(input: unknown): CreateFactRequestResult {
       requestId: parsed.requestId,
       requestRevision: parsed.requestRevision,
       predicatesDigest: predicatesDigest(predicates),
-      factKey: `${ref.kind}:${ref.id}`,
+      factKey: factKeyOf(ref),
       unit: parsed.unit,
       acceptedSources: parsed.acceptedSources,
       ...(requiredEvidence === undefined ? {} : { requiredEvidence }),
@@ -162,6 +180,7 @@ export function createFactRequest(input: unknown): CreateFactRequestResult {
       deadline: parsed.deadline,
       createdAt: now,
       visibility: parsed.visibility,
+      ...(repeat ?? {}),
     },
   };
 }

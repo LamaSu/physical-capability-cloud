@@ -32,6 +32,10 @@ const second = (): Predicate => ({
 });
 const predicates = (): Predicate[] => [bore(), second()];
 const knownFacts = (): PredicateFacts => ({ "fact:ready": { value: true, evidence: ["inspection"] } });
+const straddlingFacts = (): PredicateFacts => ({
+  ...knownFacts(),
+  "fact:bore": { quantity: { value: 20.04, unit: "mm", uncertainty: 0.02 }, evidence: ["inspection"] },
+});
 const input = (overrides: Record<string, unknown> = {}) => ({
   requestId: "qualification-bore",
   requestRevision: 1,
@@ -218,6 +222,78 @@ describe("private versioned fact requests", () => {
     expect(createFactRequest(input({ facts: {
       ...knownFacts(), "fact:bore": { quantity: { value: 20.04, unit: "mm", uncertainty: 0.02 } },
     } }))).toEqual({ ok: false, reason: "predicate-not-missing" });
+  });
+
+  it("refuses the same repeat-measurement case when repeatPermitted is false", () => {
+    expect(createFactRequest(input({ facts: straddlingFacts(), repeatPermitted: false })))
+      .toEqual({ ok: false, reason: "predicate-not-missing" });
+  });
+
+  it("asks privately for a repeat of a bound-straddling bore when explicitly permitted", () => {
+    const creation = deepFreeze(input({ facts: straddlingFacts(), repeatPermitted: true }));
+    const before = structuredClone(creation);
+    const result = createFactRequest(creation);
+    expect(creation).toEqual(before);
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.factRequest).toMatchObject({
+      factKey: "fact:bore", remedy: "repeat-measurement", visibility: "private",
+      predicatesDigest: `sha256:${createHash("sha256").update(canonicalize(predicates()), "utf8").digest("hex")}`,
+    });
+    expect(result.factRequest.priorObservation).toEqual(straddlingFacts()["fact:bore"]);
+    expect(FactRequestSchema.safeParse(result.factRequest).success).toBe(true);
+  });
+
+  it("refuses a repeat request when the evaluator options forbid repeats, whatever repeatPermitted says", () => {
+    expect(createFactRequest(input({
+      facts: straddlingFacts(), options: { repeatAllowed: false }, repeatPermitted: true,
+    }))).toEqual({ ok: false, reason: "predicate-not-missing" });
+  });
+
+  it.each([20.02, 20.09])("refuses an already resolved %s mm bore even when repeats are permitted", (value) => {
+    expect(createFactRequest(input({ repeatPermitted: true, facts: {
+      ...knownFacts(), "fact:bore": { quantity: { value, unit: "mm", uncertainty: 0.01 } },
+    } }))).toEqual({ ok: false, reason: "predicate-not-missing" });
+  });
+
+  it("asks a normal missing-fact question for a missing bore when repeats are permitted", () => {
+    const factRequest = question({ repeatPermitted: true });
+    expect(factRequest.factKey).toBe("fact:bore");
+    expect("remedy" in factRequest).toBe(false);
+    expect("priorObservation" in factRequest).toBe(false);
+  });
+
+  it("leaves a repeat request unresolved on rerun without an answer", () => {
+    const factRequest = question({ facts: straddlingFacts(), repeatPermitted: true });
+    expect(rerun(factRequest, [], { facts: straddlingFacts() })).toMatchObject({
+      ok: true, status: "unresolved", answerValid: false, results: [{ reason: "uncertainty-overlaps-bound" }, {}],
+    });
+  });
+
+  it("satisfies qualification with a resolving repeat answer without changing the given facts", () => {
+    const factRequest = question({ facts: straddlingFacts(), repeatPermitted: true });
+    const answers = attach(factRequest, response({ quantity: { value: 20.02, unit: "mm", uncertainty: 0.01 } }));
+    const facts = straddlingFacts();
+    expect(rerun(factRequest, answers, { facts })).toMatchObject({
+      ok: true, status: "satisfied", answerValid: true,
+    });
+    expect(facts).toEqual(straddlingFacts());
+    expect(facts["fact:bore"].quantity).toEqual({ value: 20.04, unit: "mm", uncertainty: 0.02 });
+  });
+
+  it("contradicts qualification with an out-of-range repeat answer", () => {
+    const factRequest = question({ facts: straddlingFacts(), repeatPermitted: true });
+    const answers = attach(factRequest, response({ quantity: { value: 20.09, unit: "mm", uncertainty: 0.01 } }));
+    expect(rerun(factRequest, answers, { facts: straddlingFacts() })).toMatchObject({
+      ok: true, answerValid: true, status: "contradicted", results: [{ reason: "outside-bounds" }, {}],
+    });
+  });
+
+  it("rejects a fact request carrying only one of remedy and priorObservation", () => {
+    const factRequest = question({ facts: straddlingFacts(), repeatPermitted: true });
+    const { remedy, priorObservation, ...plain } = factRequest;
+    expect(FactRequestSchema.safeParse({ ...plain, remedy }).success).toBe(false);
+    expect(FactRequestSchema.safeParse({ ...plain, priorObservation }).success).toBe(false);
+    expect(FactRequestSchema.safeParse(plain).success).toBe(true);
   });
 
   it.each(["2026-01-01T11:59:59.999Z", NOW])("refuses a deadline at or before now (%s)", (deadline) => {
