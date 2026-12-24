@@ -29,6 +29,7 @@ import { getJobFacade, getKernelFacade } from "../facades/index.js";
 import { JOB_STATUSES, normalizeJobStatus } from "../config/job-status.js";
 import { extractNodeSignedBundle } from "../services/device-evidence-settlement.js";
 import { commitRelayEvidence } from "../services/relay-evidence-commitment.js";
+import { checkRelayEvidenceSigner } from "../services/relay-evidence-signer.js";
 import { v4 as uuidv4 } from "uuid";
 import { writeJobStatusGuarded, SETTLEMENT_OWNED_MESSAGE } from "../services/settlement-owned-status.js";
 import { authorityOf, isAnonymous, refuseKernelAction, AUTHENTICATION_REQUIRED, type KernelAction } from "../auth/kernel-authority.js";
@@ -237,6 +238,23 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
         return reply.code(conflict ? 409 : 422).send({ ...committed.refusal, stored: false, jobId });
       }
       const { bundleHash, hashModel, events } = committed.commitment;
+      // A device-signed node package is checked against the signing key registered
+      // for the job's kernel before anything is stored or acknowledged. A kernel with
+      // no registered signer keeps the earlier behavior: stored, unverified.
+      let signatureVerified = false;
+      if (captured && hashModel === "device_signed_document") {
+        const kernel = job.kernelId ? repos.kernels.findById(job.kernelId) : undefined;
+        const signer = checkRelayEvidenceSigner(captured.kernelSignature, bundleHash, kernel);
+        if (!signer.ok) {
+          return reply.code(422).send({
+            error: "evidence_signature_unverified",
+            reason: signer.reason,
+            stored: false,
+            jobId,
+          });
+        }
+        signatureVerified = signer.verified;
+      }
       const kernelSignature = captured
         ? captured.kernelSignature
         : {
@@ -264,7 +282,10 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
                 hashModel,
                 eventsStored: hashModel === "device_signed_document" ? 0 : repos.evidence.findEventsByBundle(existing.id).length,
                 deviceSigned: true,
-                signatureVerified: false,
+                // True only when this redelivered device-signed package verified
+                // against the Ed25519 key registered for the job's kernel; false
+                // for any other form, or when the kernel has no registered signer.
+                signatureVerified,
                 timestamp: existing.createdAt,
                 alreadyStored: true,
               };
@@ -326,9 +347,11 @@ export async function operatorRelayRoutes(app: FastifyInstance) {
         // True when the node's real device-signed (#236) bundle was captured
         // (real Ed25519 signature persisted); false when the placeholder was used.
         deviceSigned: !!captured,
-        // Nothing here verifies a signature: capture persists it, and the gated #52
-        // verifier owns verification.
-        signatureVerified: false,
+        // True only when a device-signed node package (device_signed_document) verified
+        // against the Ed25519 key registered for the job's kernel. False for LO-EV
+        // events, other captured forms, and kernels with no registered signer. This
+        // does not lift the stored tier: the gated #52 verifier still owns settlement.
+        signatureVerified,
         timestamp: now,
       };
     } catch (err) {
