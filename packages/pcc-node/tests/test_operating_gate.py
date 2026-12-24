@@ -19,6 +19,7 @@ from pcc_node.operating.gate import (
     GatedRuntime,
     StopReader,
 )
+from pcc_node.operating.jobport import ClaimedJob, Lease
 from pcc_node.operating.runtime import AdapterRuntime, RunResult
 
 
@@ -438,6 +439,26 @@ def test_a_missing_or_failed_lease_reader_is_refused(gated, kind):
         claim.lease_remaining_s = unreadable
     assert gated.runtime.run(OPERATION, {}, claim=claim).error == "lease_too_short"
     assert gated.inner.run_calls == []
+
+
+@pytest.mark.parametrize("timeout,error", [(600.0, "lease_too_short"), (50.0, None)])
+def test_a_real_lease_counts_only_the_time_already_granted(gated, timeout, error):
+    # A 60 s lease sent at 0 runs to 55 s on the node's clock. The renewal limit (24 h + 1 h by
+    # default) only bounds renewing and must not let a 600 s run start under it.
+    lease = Lease("job-1", 60.0, gated.clock(), lambda: ("error", None, None), clock=gated.clock)
+    try:
+        claim = ClaimedJob("job-1", OPERATION, "lab.absorbance", claim_token="token-1",
+                           kernel_id="kernel-1", lease=lease)
+        gated.inner.timeout = timeout
+        result = gated.runtime.run(OPERATION, {}, claim=claim)
+        if error is None:
+            assert result.ok is True
+            assert len(gated.inner.run_calls) == 1
+        else:
+            assert (result.ok, result.error) == (False, error)
+            assert gated.inner.run_calls == []
+    finally:
+        lease.release()
 
 
 def test_exact_timeout_lease_and_strictly_later_reclaim_are_allowed(gated):

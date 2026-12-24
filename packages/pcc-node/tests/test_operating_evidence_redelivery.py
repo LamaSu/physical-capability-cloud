@@ -35,7 +35,7 @@ class FakeGateway:
     def __call__(self, method, path, body=None, *, base_url, api_key, **kwargs):
         self.calls.append((method, path, json.loads(json.dumps(body))))
         if method == "GET" and path == JOBS:
-            return 200, {"jobs": self.jobs}
+            return 200, {"jobs": self.jobs, "emergencyStop": "clear"}
         if method == "POST" and path == STATUS:
             return 200, {"updated": True}
         if method == "POST" and path == EVIDENCE:
