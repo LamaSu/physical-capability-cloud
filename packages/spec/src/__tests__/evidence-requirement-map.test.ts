@@ -11,6 +11,7 @@ import { resolveAcceptedProgram } from "../evidence/committed-program.js";
 import * as evidence from "../evidence/index.js";
 import {
   checkPackageAgainstMap,
+  EVIDENCE_FORMAT_V1,
   requirementMapEntry,
   requirementsForTier,
   type RequirementMapEntry,
@@ -141,6 +142,7 @@ async function completePackage(overrides: Record<string, unknown> = {}) {
     nodeId: "node-print",
     kernelId: KERNEL,
     operatorId: OPERATOR,
+    evidenceFormat: 1,
     labelHash: LABEL,
     events: [await event("execution_started"), await event("execution_completed")],
     ...overrides,
@@ -306,6 +308,7 @@ describe("requirementMapEntry", () => {
         tier: 1,
         kernelId: KERNEL,
         producer: { kernelId: KERNEL, operatorId: OPERATOR },
+        evidenceFormat: 1,
         requirementKind: "required",
         requirements: [{ requirementId: "tier1.0", evidenceTypeId: "receipt.kernel_signed", tier: 1 }],
         requiredEventTypes: [["execution_completed"], ["execution_started"]],
@@ -486,6 +489,7 @@ describe("requirementMapEntry", () => {
 function mailEntry(verifier: { kernelId: string; operatorId: string } | null) {
   return {
     nodeId: "node-mail", kernelId: KERNEL, producer: { kernelId: KERNEL, operatorId: OPERATOR },
+    evidenceFormat: 1,
     requirementKind: "required",
     requiredEventTypes: [["courier_pickup_confirmed"]],
     independence: [{
@@ -499,7 +503,7 @@ function mailEntry(verifier: { kernelId: string; operatorId: string } | null) {
 }
 
 function mailPackage(events: EvidenceEvent[], overrides: Record<string, unknown> = {}) {
-  return { nodeId: "node-mail", kernelId: KERNEL, operatorId: OPERATOR, events, ...overrides };
+  return { nodeId: "node-mail", kernelId: KERNEL, operatorId: OPERATOR, evidenceFormat: 1, events, ...overrides };
 }
 
 /** A courier_pickup_confirmed event on `kernelId` carrying the independent carrier scan label. */
@@ -589,11 +593,12 @@ describe("checkPackageAgainstMap", () => {
   it("treats a none-required entry with no events as met", () => {
     const entry = {
       nodeId: "node-declared", kernelId: KERNEL, producer: { kernelId: KERNEL, operatorId: OPERATOR },
+      evidenceFormat: 1,
       requirementKind: "none-required",
       requiredEventTypes: [], independence: [], absentEventTypes: [], labelHash: null,
       deadline: "1900000000", measurementProfileDigest: null,
     };
-    expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, operatorId: OPERATOR, events: [] }]))
+    expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, operatorId: OPERATOR, evidenceFormat: 1, events: [] }]))
       .toEqual([{ nodeId: "node-declared", verdict: "met" }]);
   });
 
@@ -822,7 +827,7 @@ describe("checkPackageAgainstMap", () => {
     const entry = await printLegTier1Entry();
     for (const [entries, packages] of [
       [undefined, undefined], [null, []], ["entries", []], [[entry], "packages"], [[entry], [null]],
-      [[{ nodeId: 7 }], []], [[entry], [{ nodeId: "node-print", kernelId: KERNEL, events: [{ type: 1 }] }]],
+      [[{ nodeId: 7 }], []], [[entry], [{ nodeId: "node-print", kernelId: KERNEL, evidenceFormat: 1, events: [{ type: 1 }] }]],
     ] as const) {
       expect(() => checkPackageAgainstMap(entries, packages)).not.toThrow();
       const verdicts = checkPackageAgainstMap(entries, packages);
@@ -1057,5 +1062,97 @@ describe("checkPackageAgainstMap measurement profile and deadline", () => {
     expect(second).toEqual(first);
     expect(isDeepFrozen(first)).toBe(true);
     expect(isDeepFrozen(second)).toBe(true);
+  });
+});
+
+describe("evidence format 1", () => {
+  const unsupported = [{ nodeId: "node-print", verdict: "unsupported-format" }];
+
+  it("is exported as 1 through the evidence entry point", () => {
+    expect(evidence.EVIDENCE_FORMAT_V1).toBe(1);
+    expect(EVIDENCE_FORMAT_V1).toBe(1);
+  });
+
+  it("records evidenceFormat 1 in the print-leg tier-one entry, ignoring a step's own evidenceFormat", async () => {
+    expect((await printLegTier1Entry()).evidenceFormat).toBe(1);
+    const document = csd();
+    const pin = await pinFor(document);
+    const result = await requirementMapEntry(
+      stepFor(pin, { evidenceFormat: 2, inputs: { labelHash: LABEL } }), pin, document, NOW,
+    );
+    expect(result).toMatchObject({ ok: true, entry: { evidenceFormat: 1 } });
+    expect(isDeepFrozen(result)).toBe(true);
+  });
+
+  it("is met by the valid print package declaring evidenceFormat 1", async () => {
+    const pkg = await completePackage();
+    expect(pkg.evidenceFormat).toBe(1);
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [pkg])).toEqual([{ nodeId: "node-print", verdict: "met" }]);
+  });
+
+  it.each([
+    ["2", 2],
+    ["0", 0],
+    ["the string '1'", "1"],
+    ["null", null],
+    ["1.5", 1.5],
+    ["an absent member", undefined],
+  ])("reports a package with evidenceFormat %s as unsupported-format", async (_description, evidenceFormat) => {
+    const entry = await printLegTier1Entry();
+    const pkg: Record<string, unknown> = await completePackage({ evidenceFormat });
+    if (evidenceFormat === undefined) delete pkg.evidenceFormat;
+    expect(Object.hasOwn(pkg, "evidenceFormat")).toBe(evidenceFormat !== undefined);
+    expect(checkPackageAgainstMap([entry], [pkg])).toEqual(unsupported);
+  });
+
+  it("reports format 2 on another kernel as unsupported-format, not substituted-device", async () => {
+    const pkg = await completePackage({ evidenceFormat: 2, kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    expect(checkPackageAgainstMap([await printLegTier1Entry()], [pkg])).toEqual(unsupported);
+  });
+
+  it("keeps missing-step and unmapped-package ahead of unsupported-format in the same call", async () => {
+    const entry = await printLegTier1Entry();
+    const other = { ...entry, nodeId: "node-second" };
+    const formatTwo = await completePackage({ evidenceFormat: 2 });
+    expect(checkPackageAgainstMap([other, entry], [formatTwo])).toEqual([
+      { nodeId: "node-second", verdict: "missing-step" },
+      { nodeId: "node-print", verdict: "unsupported-format" },
+    ]);
+    expect(checkPackageAgainstMap([other, entry], [formatTwo, await completePackage({ nodeId: "node-unknown", evidenceFormat: 2 })])).toEqual([
+      { nodeId: "node-second", verdict: "missing-step" },
+      { nodeId: "node-print", verdict: "unmapped-package" },
+      { nodeId: "node-unknown", verdict: "unmapped-package" },
+    ]);
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["the string '1'", "1"],
+    ["2", 2],
+  ])("refuses an entry whose evidenceFormat is %s as invalid-input", async (_description, evidenceFormat) => {
+    const entry: Record<string, unknown> = { ...(await printLegTier1Entry()), evidenceFormat };
+    if (evidenceFormat === undefined) delete entry.evidenceFormat;
+    expect(checkPackageAgainstMap([entry], [await completePackage()])).toEqual([
+      { nodeId: null, verdict: "invalid-input" },
+      { nodeId: "node-print", verdict: "unmapped-package" },
+    ]);
+  });
+
+  it("refuses an entry whose evidenceFormat is 1n as invalid-input: the entry list cannot be read", async () => {
+    const entry = { ...(await printLegTier1Entry()), evidenceFormat: 1n };
+    expect(checkPackageAgainstMap([entry], [await completePackage()])).toEqual([{ nodeId: null, verdict: "invalid-input" }]);
+  });
+
+  it("gives equal results for two calls with the same format-2 package and leaves the input unchanged", async () => {
+    const entry = await printLegTier1Entry();
+    const pkg = await completePackage({ evidenceFormat: 2 });
+    const before = structuredClone(pkg);
+    const first = checkPackageAgainstMap([entry], [pkg]);
+    const second = checkPackageAgainstMap([entry], [pkg]);
+    expect(first).toEqual(unsupported);
+    expect(second).toEqual(first);
+    expect(pkg).toEqual(before);
+    expect(pkg.evidenceFormat).toBe(2);
+    expect(isDeepFrozen(first)).toBe(true);
   });
 });

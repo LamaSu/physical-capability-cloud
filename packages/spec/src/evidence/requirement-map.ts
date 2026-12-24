@@ -22,6 +22,10 @@
  * counts). The step supplies both; this module holds no list of operators,
  * kernels or services.
  *
+ * Every entry also records the evidence format it commits to,
+ * `evidenceFormat: EVIDENCE_FORMAT_V1`, and a package must declare exactly that
+ * format. No other format is accepted, coerced or downgraded.
+ *
  * Fail closed: anything this module cannot fully check (a tier requirement
  * that is not an event type, a program predicate it does not know) refuses
  * the mapping instead of being dropped, so no verdict reads `met` for a
@@ -43,6 +47,15 @@ import { isMeasurementProfileDigest, type MeasurementProfileDigest } from "./mea
 import { resolvePinnedDefinition, type PinnedDefinitionFailureCode } from "./pinned-definition.js";
 
 // ── Types ────────────────────────────────────────────────────────────────────
+
+/**
+ * Evidence format 1: the only format a map entry commits to and the only one
+ * `checkPackageAgainstMap` accepts from a package. It has the same value as
+ * `VNEXT.EVIDENCE_PACKAGE_FORMAT_V1` in packages/contracts/ts/vnext/compiler.ts
+ * (the escrow's evidence-commitment layout label). It is not a package body's
+ * own `packageFormat`.
+ */
+export const EVIDENCE_FORMAT_V1 = 1 as const;
 
 /**
  * Requirements use the composition commitment's EvidenceRequirement shape:
@@ -110,6 +123,8 @@ export interface RequirementMapEntry {
   kernelId: string;
   /** Who produces the evidence: `kernelId` is the entry's kernelId. */
   producer: RequirementParty;
+  /** The evidence format the entry commits to: always EVIDENCE_FORMAT_V1. */
+  evidenceFormat: typeof EVIDENCE_FORMAT_V1;
   requirementKind: "required" | "none-required";
   requirements: readonly EvidenceRequirement[];
   /**
@@ -147,11 +162,14 @@ export type RequirementMapEntryResult =
  * `timestamp` of the form `YYYY-MM-DDTHH:MM:SS[.sss]Z` naming a real UTC
  * calendar instant. An absent `labelHash` or `measurementProfileDigest` reads
  * as null. `operatorId` names the operator that produced the package.
+ * `evidenceFormat` must be exactly the number EVIDENCE_FORMAT_V1; a package
+ * that does not own it reads `unsupported-format`.
  */
 export interface EvidencePackageForMap {
   nodeId: string;
   kernelId: string;
   operatorId: string;
+  evidenceFormat: typeof EVIDENCE_FORMAT_V1;
   labelHash?: string | null;
   measurementProfileDigest?: MeasurementProfileDigest | null;
   events?: readonly EvidenceEvent[];
@@ -162,6 +180,7 @@ export type PackageVerdictCode =
   | "no-steps"
   | "missing-step"
   | "unmapped-package"
+  | "unsupported-format"
   | "substituted-device"
   | "substituted-producer"
   | "label-mismatch"
@@ -406,7 +425,9 @@ export function requirementsForTier(definition: unknown, tierKey: unknown): Requ
  * through unchanged. Then the step must name the pinned tier and commit to the
  * resolved program (null at tier 0). The step's program hash is validated as
  * 0x plus 64 hex digits and lowercased before the comparison; the entry keeps
- * the resolver's lowercase hash.
+ * the resolver's lowercase hash. The entry's `evidenceFormat` is always
+ * EVIDENCE_FORMAT_V1; a step member named `evidenceFormat` is ignored like any
+ * other extra member.
  *
  * `checkPackageAgainstMap` reads event types, the kernel, the label, the
  * measurement profile digest, event timestamps against the deadline and
@@ -510,6 +531,7 @@ export async function requirementMapEntry(
       tier: resolved.tier,
       kernelId: parsedStep.kernelId,
       producer,
+      evidenceFormat: EVIDENCE_FORMAT_V1,
       requirementKind: mapped.kind,
       requirements: mapped.requirements.map((r) => ({ ...r })),
       requiredEventTypes,
@@ -547,6 +569,8 @@ interface ParsedPackage {
   nodeId: string;
   kernelId: string;
   operatorId: string;
+  /** True only when the package owns `evidenceFormat` that is exactly EVIDENCE_FORMAT_V1. */
+  formatV1: boolean;
   labelHash: string | null;
   measurementProfileDigest: MeasurementProfileDigest | null;
   events: Data[];
@@ -564,6 +588,7 @@ function parseEntry(raw: unknown): ParsedEntry | null {
   const kernelId = own(raw, "kernelId");
   const producer = partyOf(own(raw, "producer"));
   if (producer === null || producer.kernelId !== kernelId) return null;
+  if (own(raw, "evidenceFormat") !== EVIDENCE_FORMAT_V1) return null;
   const requirementKind = own(raw, "requirementKind");
   const requiredEventTypes = own(raw, "requiredEventTypes");
   const independence = own(raw, "independence");
@@ -637,6 +662,7 @@ function parsePackage(raw: unknown): ParsedPackage | null {
   const nodeId = own(raw, "nodeId");
   const kernelId = own(raw, "kernelId");
   const operatorId = own(raw, "operatorId");
+  const formatV1 = own(raw, "evidenceFormat") === EVIDENCE_FORMAT_V1;
   const labelHash = Object.hasOwn(raw, "labelHash") ? raw.labelHash : null;
   const measurementProfileDigest = Object.hasOwn(raw, "measurementProfileDigest") ? raw.measurementProfileDigest : null;
   const events = Object.hasOwn(raw, "events") ? raw.events : [];
@@ -650,6 +676,7 @@ function parsePackage(raw: unknown): ParsedPackage | null {
     nodeId,
     kernelId,
     operatorId,
+    formatV1,
     labelHash,
     measurementProfileDigest,
     events: readable,
@@ -685,6 +712,7 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
   const nodeId = entry.nodeId;
   if (pkg === undefined) return { nodeId, verdict: "missing-step" };
   if (unmapped) return { nodeId, verdict: "unmapped-package" };
+  if (!pkg.formatV1) return { nodeId, verdict: "unsupported-format" };
   if (namesOtherKernel(pkg, entry)) return { nodeId, verdict: "substituted-device" };
   if (pkg.operatorId !== entry.producer.operatorId) return { nodeId, verdict: "substituted-producer" };
   if (entry.labelHash !== null && pkg.labelHash !== entry.labelHash) return { nodeId, verdict: "label-mismatch" };
@@ -720,10 +748,11 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  * authenticates them; this reads their data only): one verdict per entry, in
  * entry order, then one `unmapped-package` verdict per package no entry
  * received, in package order. Precedence per entry: missing-step,
- * unmapped-package, substituted-device, substituted-producer, label-mismatch,
- * measurement-mismatch, simulated, late-evidence, no-evidence,
- * not-independent, forbidden-evidence, missing-evidence, met. Simulated proof
- * therefore reads `simulated` even when it is also late.
+ * unmapped-package, unsupported-format, substituted-device,
+ * substituted-producer, label-mismatch, measurement-mismatch, simulated,
+ * late-evidence, no-evidence, not-independent, forbidden-evidence,
+ * missing-evidence, met. Simulated proof therefore reads `simulated` even when
+ * it is also late.
  *
  * The result is never empty and never all `met` while some input went
  * unjudged:
@@ -732,6 +761,10 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  *     readable entry, or a second package for one node) adds its own
  *     `unmapped-package` verdict and makes every packaged entry
  *     `unmapped-package` too;
+ *   - `unsupported-format` when the package does not own an `evidenceFormat`
+ *     that is exactly the number EVIDENCE_FORMAT_V1 (1). Nothing is coerced:
+ *     2, 0, "1", null, 1.5 or an absent member all read `unsupported-format`,
+ *     never `invalid-input`, and before any device or producer check;
  *   - the device is read from the events: `substituted-device` when the
  *     package kernelId differs from the producer's kernel, or an event's
  *     `source.kernelId` or own `payload.kernelId` names another kernel. The
@@ -756,8 +789,8 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  * field, an event without a `source.kernelId` or a readable `timestamp`, a
  * package without a non-empty string `operatorId`, an entry without a
  * canonical `deadline`, an own `measurementProfileDigest`, a `producer` on
- * its kernel or, on each independence item, a verifier that is null or a
- * well-formed party)
+ * its kernel, an own `evidenceFormat` that is exactly the number 1 or, on
+ * each independence item, a verifier that is null or a well-formed party)
  * are refused as `invalid-input`
  * without being read: an unreadable entry gets its own `invalid-input`, and an
  * unreadable package list or package makes every entry `invalid-input` (with
