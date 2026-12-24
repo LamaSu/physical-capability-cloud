@@ -14,6 +14,7 @@ import {
   requirementMapEntry,
   requirementsForTier,
   type RequirementMapEntry,
+  type RequirementMapFailureCode,
 } from "../evidence/requirement-map.js";
 import { compileTierLadder, PINNED_TIER_LADDER_DIGESTS } from "../evidence/tier-ladder.js";
 import type { EvidenceEvent, EvidenceEventType } from "../types/evidence.js";
@@ -23,6 +24,8 @@ const NOW = 2_000;
 const OTHER_PROGRAM_HASH = `0x${"a".repeat(64)}`;
 const KERNEL = "kernel-synthetic-1";
 const OTHER_KERNEL = "kernel-synthetic-2";
+const OPERATOR = "operator-synthetic-1";
+const OTHER_OPERATOR = "operator-synthetic-2";
 const LABEL = `0x${"1".repeat(64)}`;
 const PROFILE = `0x${"2".repeat(64)}`;
 const OTHER_PROFILE = `0x${"3".repeat(64)}`;
@@ -52,6 +55,7 @@ function stepFor(pin: Awaited<ReturnType<typeof pinFor>>, extra: Record<string, 
     tierKey: pin.tierKey,
     committedProgramHash: pin.programHash,
     kernelId: KERNEL,
+    operatorId: OPERATOR,
     reclaimAt: 1_900_000_000n,
     ...extra,
   };
@@ -136,6 +140,7 @@ async function completePackage(overrides: Record<string, unknown> = {}) {
   return {
     nodeId: "node-print",
     kernelId: KERNEL,
+    operatorId: OPERATOR,
     labelHash: LABEL,
     events: [await event("execution_started"), await event("execution_completed")],
     ...overrides,
@@ -300,6 +305,7 @@ describe("requirementMapEntry", () => {
         tierKey: "tier1",
         tier: 1,
         kernelId: KERNEL,
+        producer: { kernelId: KERNEL, operatorId: OPERATOR },
         requirementKind: "required",
         requirements: [{ requirementId: "tier1.0", evidenceTypeId: "receipt.kernel_signed", tier: 1 }],
         requiredEventTypes: [["execution_completed"], ["execution_started"]],
@@ -382,11 +388,23 @@ describe("requirementMapEntry", () => {
     ["conflicting profile digests", { measurementProfileDigest: PROFILE, inputs: { measurementProfileDigest: `0x${"3".repeat(64)}` } }],
     ["an empty labelHash", { inputs: { labelHash: "" } }],
     ["non-object inputs", { inputs: "label" }],
+    ["no operatorId", { operatorId: undefined }],
+    ["an empty operatorId", { operatorId: "" }],
+    ["a non-string operatorId", { operatorId: 7 }],
+    ["an independentVerifier with an empty kernelId", { independentVerifier: { kernelId: "" } }],
+    ["an independentVerifier with an empty operatorId", { independentVerifier: { kernelId: OTHER_KERNEL, operatorId: "" } }],
+    ["an independentVerifier with an extra key", {
+      independentVerifier: { kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR, service: "carrier" },
+    }],
+    ["a null independentVerifier", { independentVerifier: null }],
+    ["a string independentVerifier", { independentVerifier: OTHER_KERNEL }],
   ])("refuses a step with %s as invalid-step", async (_description, change) => {
     const document = csd();
     const pin = await pinFor(document);
     const step: Record<string, unknown> = { ...stepFor(pin), ...change };
-    if (Object.hasOwn(change, "nodeId") && change.nodeId === undefined) delete step.nodeId;
+    for (const key of ["nodeId", "operatorId"]) {
+      if (Object.hasOwn(change, key) && (change as Record<string, unknown>)[key] === undefined) delete step[key];
+    }
     expect(await requirementMapEntry(step, pin, document, NOW)).toEqual({ ok: false, code: "invalid-step" });
   });
 
@@ -421,6 +439,34 @@ describe("requirementMapEntry", () => {
     expect(requirementsForTier(document, "tier1")).toEqual(requirementsForTier(document, "tier1"));
   });
 
+  it("records the print-leg tier-one producer as the step's kernel and operator, with no independence", async () => {
+    const entry = await printLegTier1Entry();
+    expect(entry.producer).toEqual({ kernelId: KERNEL, operatorId: OPERATOR });
+    expect(entry.producer.kernelId).toBe(entry.kernelId);
+    expect(entry.independence).toEqual([]);
+    expect(isDeepFrozen(entry)).toBe(true);
+  });
+
+  it("ignores an independentVerifier when the program has no independence stage", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const result = await requirementMapEntry(
+      stepFor(pin, { independentVerifier: { kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR } }), pin, document, NOW,
+    );
+    expect(result).toMatchObject({ ok: true, entry: { producer: { kernelId: KERNEL, operatorId: OPERATOR }, independence: [] } });
+  });
+
+  it("refuses a getter on the step's independentVerifier without running it", async () => {
+    const document = csd();
+    const pin = await pinFor(document);
+    const verifier = { kernelId: OTHER_KERNEL } as Record<string, unknown>;
+    const getter = vi.fn(() => OTHER_OPERATOR);
+    Object.defineProperty(verifier, "operatorId", { enumerable: true, get: getter });
+    expect(await requirementMapEntry(stepFor(pin, { independentVerifier: verifier }), pin, document, NOW))
+      .toEqual({ ok: false, code: "invalid-step" });
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("keeps no definition JSON, name or url of its own", () => {
     const source = readFileSync(fileURLToPath(new URL("../evidence/requirement-map.ts", import.meta.url)), "utf8");
     expect(source).not.toContain("csds/");
@@ -435,6 +481,31 @@ describe("requirementMapEntry", () => {
     expect(evidence.checkPackageAgainstMap).toBe(checkPackageAgainstMap);
   });
 });
+
+/** A hand-built entry with one courier_pickup_confirmed independence stage, produced by KERNEL / OPERATOR. */
+function mailEntry(verifier: { kernelId: string; operatorId: string } | null) {
+  return {
+    nodeId: "node-mail", kernelId: KERNEL, producer: { kernelId: KERNEL, operatorId: OPERATOR },
+    requirementKind: "required",
+    requiredEventTypes: [["courier_pickup_confirmed"]],
+    independence: [{
+      stageId: "mail", eventType: "courier_pickup_confirmed", allowedProvenance: ["independent_carrier_scan"], verifier,
+    }],
+    absentEventTypes: [],
+    labelHash: null,
+    deadline: "1900000000",
+    measurementProfileDigest: null,
+  };
+}
+
+function mailPackage(events: EvidenceEvent[], overrides: Record<string, unknown> = {}) {
+  return { nodeId: "node-mail", kernelId: KERNEL, operatorId: OPERATOR, events, ...overrides };
+}
+
+/** A courier_pickup_confirmed event on `kernelId` carrying the independent carrier scan label. */
+function scan(kernelId: string) {
+  return event("courier_pickup_confirmed", { kernelId, payload: { provenance: "independent_carrier_scan" } });
+}
 
 describe("checkPackageAgainstMap", () => {
   it("is met by kernel-hashed start and completion events on the mapped kernel and label", async () => {
@@ -517,29 +588,19 @@ describe("checkPackageAgainstMap", () => {
 
   it("treats a none-required entry with no events as met", () => {
     const entry = {
-      nodeId: "node-declared", kernelId: KERNEL, requirementKind: "none-required",
+      nodeId: "node-declared", kernelId: KERNEL, producer: { kernelId: KERNEL, operatorId: OPERATOR },
+      requirementKind: "none-required",
       requiredEventTypes: [], independence: [], absentEventTypes: [], labelHash: null,
       deadline: "1900000000", measurementProfileDigest: null,
     };
-    expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, events: [] }]))
+    expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, operatorId: OPERATOR, events: [] }]))
       .toEqual([{ nodeId: "node-declared", verdict: "met" }]);
   });
 
   it("requires the independence provenance an entry names", async () => {
-    const entry = {
-      nodeId: "node-mail", kernelId: KERNEL, requirementKind: "required",
-      requiredEventTypes: [["courier_pickup_confirmed"]],
-      independence: [{ stageId: "mail", eventType: "courier_pickup_confirmed", allowedProvenance: ["independent_carrier_scan"] }],
-      absentEventTypes: [],
-      labelHash: null,
-      deadline: "1900000000",
-      measurementProfileDigest: null,
-    };
-    const selfReported = { nodeId: "node-mail", kernelId: KERNEL, events: [await event("courier_pickup_confirmed")] };
-    const scanned = {
-      nodeId: "node-mail", kernelId: KERNEL,
-      events: [await event("courier_pickup_confirmed", { payload: { provenance: "independent_carrier_scan" } })],
-    };
+    const entry = mailEntry({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    const selfReported = mailPackage([await event("courier_pickup_confirmed", { kernelId: OTHER_KERNEL })]);
+    const scanned = mailPackage([await scan(OTHER_KERNEL)]);
     expect(checkPackageAgainstMap([entry], [selfReported]))
       .toEqual([{ nodeId: "node-mail", verdict: "missing-evidence", missing: ["courier_pickup_confirmed"] }]);
     expect(checkPackageAgainstMap([entry], [scanned])).toEqual([{ nodeId: "node-mail", verdict: "met" }]);
@@ -617,6 +678,125 @@ describe("checkPackageAgainstMap", () => {
     }
   });
 
+  it("refuses a package without a non-empty string operatorId as invalid-input", async () => {
+    const entry = await printLegTier1Entry();
+    const { operatorId: _operator, ...operatorless } = await completePackage();
+    for (const bad of [operatorless, await completePackage({ operatorId: "" }), await completePackage({ operatorId: 7 })]) {
+      expect(checkPackageAgainstMap([entry], [bad])).toEqual([{ nodeId: "node-print", verdict: "invalid-input" }]);
+    }
+  });
+
+  it("reports a package from another operator as substituted-producer", async () => {
+    const entry = await printLegTier1Entry();
+    expect(checkPackageAgainstMap([entry], [await completePackage({ operatorId: OTHER_OPERATOR })]))
+      .toEqual([{ nodeId: "node-print", verdict: "substituted-producer" }]);
+  });
+
+  it("keeps substituted-device ahead of substituted-producer, and substituted-producer ahead of label-mismatch", async () => {
+    const entry = await printLegTier1Entry();
+    expect(checkPackageAgainstMap([entry], [await completePackage({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR })]))
+      .toEqual([{ nodeId: "node-print", verdict: "substituted-device" }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ operatorId: OTHER_OPERATOR, labelHash: null })]))
+      .toEqual([{ nodeId: "node-print", verdict: "substituted-producer" }]);
+  });
+
+  it("refuses an entry without a producer on its kernel as invalid-input", async () => {
+    const entry = await printLegTier1Entry();
+    const { producer: _producer, ...producerless } = entry;
+    for (const bad of [
+      producerless,
+      { ...entry, producer: null },
+      { ...entry, producer: { kernelId: OTHER_KERNEL, operatorId: OPERATOR } },
+      { ...entry, producer: { kernelId: KERNEL, operatorId: "" } },
+      { ...entry, producer: { kernelId: KERNEL } },
+      { ...entry, producer: { kernelId: KERNEL, operatorId: OPERATOR, service: "print" } },
+    ]) {
+      expect(checkPackageAgainstMap([bad], [await completePackage()])).toEqual([
+        { nodeId: null, verdict: "invalid-input" },
+        { nodeId: "node-print", verdict: "unmapped-package" },
+      ]);
+    }
+  });
+
+  it("refuses an independence item without a null or well-formed verifier as invalid-input", async () => {
+    const entry = mailEntry({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    const stage = entry.independence[0]!;
+    const { verifier: _verifier, ...verifierless } = stage;
+    for (const badStage of [
+      verifierless,
+      { ...stage, verifier: { kernelId: OTHER_KERNEL } },
+      { ...stage, verifier: { kernelId: "", operatorId: OTHER_OPERATOR } },
+      { ...stage, verifier: OTHER_KERNEL },
+    ]) {
+      expect(checkPackageAgainstMap([{ ...entry, independence: [badStage] }], [mailPackage([await scan(OTHER_KERNEL)])])).toEqual([
+        { nodeId: null, verdict: "invalid-input" },
+        { nodeId: "node-mail", verdict: "unmapped-package" },
+      ]);
+    }
+  });
+
+  it("is met only by the labelled independence event from the separate verifier's kernel", async () => {
+    const entry = mailEntry({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(OTHER_KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "met" }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "missing-evidence", missing: ["courier_pickup_confirmed"] }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await event("courier_pickup_confirmed", { kernelId: OTHER_KERNEL })])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "missing-evidence", missing: ["courier_pickup_confirmed"] }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(OTHER_KERNEL), await scan(KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "met" }]);
+  });
+
+  it("allows the verifier kernel only for its own event type: anything else from it is substituted-device", async () => {
+    const entry = mailEntry({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    const completed = await event("execution_completed", { kernelId: OTHER_KERNEL });
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(OTHER_KERNEL), completed])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "substituted-device" }]);
+    const mixed = await event("courier_pickup_confirmed", {
+      kernelId: OTHER_KERNEL, payload: { provenance: "independent_carrier_scan", kernelId: KERNEL },
+    });
+    expect(checkPackageAgainstMap([entry], [mailPackage([mixed])])).toEqual([{ nodeId: "node-mail", verdict: "substituted-device" }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(OTHER_KERNEL)], { kernelId: OTHER_KERNEL })]))
+      .toEqual([{ nodeId: "node-mail", verdict: "substituted-device" }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan("kernel-synthetic-3")])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "substituted-device" }]);
+  });
+
+  it.each([
+    ["a null verifier", null],
+    ["a verifier on the producer's kernel", { kernelId: KERNEL, operatorId: OTHER_OPERATOR }],
+    ["a verifier run by the producer's operator", { kernelId: OTHER_KERNEL, operatorId: OPERATOR }],
+  ])("reports an entry with %s as not-independent", async (_description, verifier) => {
+    const entry = mailEntry(verifier);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(verifier?.kernelId ?? KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "not-independent" }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "not-independent" }]);
+  });
+
+  it("reports an event from a kernel no verifier names as substituted-device, ahead of not-independent", async () => {
+    expect(checkPackageAgainstMap([mailEntry(null)], [mailPackage([await scan(OTHER_KERNEL)])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "substituted-device" }]);
+  });
+
+  it("keeps no-evidence ahead of not-independent, and not-independent ahead of forbidden-evidence", async () => {
+    const entry = { ...mailEntry(null), absentEventTypes: ["execution_failed"] };
+    expect(checkPackageAgainstMap([entry], [mailPackage([])])).toEqual([{ nodeId: "node-mail", verdict: "no-evidence" }]);
+    expect(checkPackageAgainstMap([entry], [mailPackage([await scan(KERNEL), await event("execution_failed")])]))
+      .toEqual([{ nodeId: "node-mail", verdict: "not-independent" }]);
+  });
+
+  it("gives deep-equal, frozen verdicts for two calls with equal producer and verifier inputs", async () => {
+    const entry = mailEntry({ kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR });
+    const pkg = mailPackage([await scan(OTHER_KERNEL)]);
+    const first = checkPackageAgainstMap([entry], [pkg]);
+    const second = checkPackageAgainstMap([structuredClone(entry)], [structuredClone(pkg)]);
+    expect(first).toEqual([{ nodeId: "node-mail", verdict: "met" }]);
+    expect(second).toEqual(first);
+    expect(isDeepFrozen(first)).toBe(true);
+    expect(isDeepFrozen(second)).toBe(true);
+  });
+
   it("refuses getters and proxies in packages and entries without reading them", async () => {
     const entry = await printLegTier1Entry();
     const pkg = await completePackage();
@@ -658,7 +838,7 @@ describe("checkPackageAgainstMap", () => {
 // of requirement-map.ts whose resolver import returns the real resolution with
 // the program's stages replaced, so the stage walk itself is exercised.
 describe("requirementMapEntry program stage walk", () => {
-  async function mapWithStages(stages: unknown[]) {
+  async function mapWithStages(stages: unknown[], extra: Record<string, unknown> = {}) {
     vi.resetModules();
     vi.doMock("../evidence/pinned-definition.js", async (importOriginal) => {
       const actual = await importOriginal<typeof import("../evidence/pinned-definition.js")>();
@@ -676,7 +856,7 @@ describe("requirementMapEntry program stage walk", () => {
       const fresh = await import("../evidence/requirement-map.js");
       const document = csd();
       const pin = await pinFor(document);
-      return await fresh.requirementMapEntry(stepFor(pin), pin, document, NOW);
+      return await fresh.requirementMapEntry(stepFor(pin, extra), pin, document, NOW);
     } finally {
       vi.doUnmock("../evidence/pinned-definition.js");
       vi.resetModules();
@@ -711,6 +891,55 @@ describe("requirementMapEntry program stage walk", () => {
   ])("refuses %s as unsupported-tier", async (_description, stage) => {
     expect(await mapWithStages([{ id: "done", predicate: "event-present", eventType: "execution_completed" }, stage]))
       .toEqual({ ok: false, code: "unsupported-tier" });
+  });
+
+  const independentStages = [
+    { id: "done", predicate: "event-present", eventType: "execution_completed" },
+    {
+      id: "mail", predicate: "event-present-independent", eventType: "courier_pickup_confirmed",
+      allowedProvenance: ["independent_carrier_scan"],
+    },
+  ];
+
+  it("copies a separate independentVerifier onto each independence item", async () => {
+    const verifier = { kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR };
+    const result = await mapWithStages(independentStages, { independentVerifier: verifier });
+    expect(result).toMatchObject({
+      ok: true,
+      entry: {
+        producer: { kernelId: KERNEL, operatorId: OPERATOR },
+        independence: [{
+          stageId: "mail", eventType: "courier_pickup_confirmed", allowedProvenance: ["independent_carrier_scan"], verifier,
+        }],
+      },
+    });
+    expect(isDeepFrozen(result)).toBe(true);
+  });
+
+  it.each([
+    ["no independentVerifier", {}],
+    ["a verifier on the producer's kernel", { independentVerifier: { kernelId: KERNEL, operatorId: OTHER_OPERATOR } }],
+    ["a verifier run by the producer's operator", { independentVerifier: { kernelId: OTHER_KERNEL, operatorId: OPERATOR } }],
+  ])("refuses an independence stage with %s as independence-not-separate", async (_description, extra) => {
+    const code: RequirementMapFailureCode = "independence-not-separate";
+    expect(await mapWithStages(independentStages, extra)).toEqual({ ok: false, code });
+  });
+
+  it("still refuses an unsupported stage as unsupported-tier before independence is judged", async () => {
+    expect(await mapWithStages([...independentStages, { id: "seq", predicate: "event-sequence", eventType: "execution_completed" }]))
+      .toEqual({ ok: false, code: "unsupported-tier" });
+  });
+
+  it("still refuses the bundled print-and-mail tier-two pin, which has an independence stage", async () => {
+    const document = csd(printAndMail);
+    const pin = await pinFor(document, "tier2");
+    const accepted = resolveAcceptedProgram("document-print-and-mail", "tier2");
+    if (!accepted.ok || accepted.program === null) throw new Error("print-and-mail tier2 has a registry program");
+    expect(accepted.program.stages.some((stage) => stage.predicate === "event-present-independent")).toBe(true);
+    for (const extra of [{}, { independentVerifier: { kernelId: OTHER_KERNEL, operatorId: OTHER_OPERATOR } }]) {
+      const result = await requirementMapEntry(stepFor(pin, extra), pin, document, NOW);
+      expect(result.ok).toBe(false);
+    }
   });
 });
 
