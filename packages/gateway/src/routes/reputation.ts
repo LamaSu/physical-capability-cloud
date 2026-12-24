@@ -26,7 +26,8 @@
  * Scoring defaults: score ∈ [0, 1000], starts at 500 (neutral). step_completed
  * +10, step_failed -15, dispute_upheld -50 (disputed agent), dispute_rejected
  * +5 (disputed agent) / -5 (frivolous disputer), composition_completed +5 to
- * all participants when every step succeeds.
+ * all participants when every step succeeds. A composition with a failed step
+ * leaves no participant completion credit (step_completed or bonus).
  */
 
 import { randomUUID } from "node:crypto";
@@ -272,6 +273,78 @@ function bonusApplied(compositionId: string): boolean {
   return !!row;
 }
 
+/**
+ * Completion credit an agent still holds for one step of a composition
+ * (`stepIndex` a number → its step_completed credit) or for the composition
+ * bonus (`stepIndex` null → its composition_completed credit), read from
+ * reputation_deltas alone.
+ *
+ * Effective credit is the score change the matching credit rows actually
+ * caused, found by replaying the agent's deltas in seq order from the starting
+ * score with the same [0, 1000] clamp — a +10 recorded at 995 raised the score
+ * by 5, at 1000 by nothing. The replay is exact because an agent's score only
+ * ever changes through {@link applyDelta}, which records every change as a delta
+ * row, starting from STARTING_SCORE. From that is subtracted the size of every
+ * negative manual_adjustment already recorded for the same agent, composition
+ * and stepIndex (null = bonus), i.e. reversals already made. Floored at 0.
+ */
+function heldCredit(
+  agentId: string,
+  compositionId: string,
+  stepIndex: number | null,
+): number {
+  const rows = db()
+    .select({
+      delta: schema.reputationDeltas.delta,
+      reason: schema.reputationDeltas.reason,
+      compositionId: schema.reputationDeltas.compositionId,
+      stepIndex: schema.reputationDeltas.stepIndex,
+    })
+    .from(schema.reputationDeltas)
+    .where(eq(schema.reputationDeltas.agentId, agentId))
+    .orderBy(schema.reputationDeltas.seq)
+    .all();
+
+  const creditReason = stepIndex === null ? "composition_completed" : "step_completed";
+  let score = STARTING_SCORE;
+  let effective = 0;
+  let reversed = 0;
+  for (const row of rows) {
+    const next = clampScore(score + row.delta);
+    const sameTarget =
+      row.compositionId === compositionId && (row.stepIndex ?? null) === stepIndex;
+    if (sameTarget && row.reason === creditReason) effective += next - score;
+    if (sameTarget && row.reason === "manual_adjustment" && row.delta < 0) {
+      reversed += Math.abs(row.delta);
+    }
+    score = next;
+  }
+  return Math.max(0, effective - reversed);
+}
+
+/**
+ * Take back whatever completion credit the agent still holds for this
+ * (composition, stepIndex | null) pair with one negative manual_adjustment.
+ * Writes nothing when nothing is held. Returns the reversal delta (or null)
+ * and the credit still held afterwards.
+ */
+function reverseHeldCredit(
+  agentId: string,
+  compositionId: string,
+  stepIndex: number | null,
+  context: { appliedBy?: string; note: string },
+): { reversal: ReputationDelta | null; remaining: number } {
+  const held = heldCredit(agentId, compositionId, stepIndex);
+  if (held === 0) return { reversal: null, remaining: 0 };
+  const reversal = applyDelta(agentId, -held, "manual_adjustment", {
+    compositionId,
+    stepIndex: stepIndex ?? undefined,
+    appliedBy: context.appliedBy,
+    note: context.note,
+  });
+  return { reversal, remaining: heldCredit(agentId, compositionId, stepIndex) };
+}
+
 // ── composition_step_outcomes ──────────────────────────────────────────
 
 /** All outcomes for a composition, ordered by stepIndex ascending. */
@@ -416,8 +489,14 @@ export function recordStepOutcome(
  * (+10) / `step_failed` (-15) per step, then a one-time `composition_completed`
  * (+5) bonus to each participant when EVERY step succeeded.
  *
- * Idempotent: outcomes carry `finalReputationApplied` and the bonus is guarded
- * by a recorded composition_completed delta, so a second call applies nothing.
+ * When any step failed, nobody keeps completion credit: an unsettled success
+ * step is recorded as a step_completed delta of 0, no bonus is paid, and the
+ * credit still held (see {@link heldCredit}) for each already-settled success
+ * or disputed step and for each participant's bonus is reversed.
+ *
+ * Idempotent: outcomes carry `finalReputationApplied`, the bonus is guarded
+ * by a recorded composition_completed delta and reversals only take back credit
+ * still held, so a second call applies nothing.
  * Returns the deltas applied during this call (empty array on a no-op re-finalize).
  */
 export function finalizeReputation(
@@ -426,9 +505,32 @@ export function finalizeReputation(
 ): ReputationDelta[] {
   const compOutcomes = outcomesForComposition(compositionId);
   const deltasApplied: ReputationDelta[] = [];
+  // A composition with any failed step leaves no participant completion credit.
+  const hasFailure = compOutcomes.some((o) => o.status === "failed");
 
   for (const outcome of compOutcomes) {
-    if (outcome.finalReputationApplied) continue;
+    if (outcome.finalReputationApplied) {
+      // Credit settled by an earlier finalize is taken back once the
+      // composition has a failure (only the part still held, so a dispute
+      // revert or a clamp at the cap is never reversed twice).
+      if (hasFailure && (outcome.status === "success" || outcome.status === "disputed")) {
+        const { reversal, remaining } = reverseHeldCredit(
+          outcome.agentId,
+          compositionId,
+          outcome.stepIndex,
+          {
+            appliedBy: finalizerId,
+            note: `revert step_completed credit: composition ${compositionId} has a failed step`,
+          },
+        );
+        if (reversal) {
+          deltasApplied.push(reversal);
+          outcome.reputationDelta = remaining;
+          saveOutcome(outcome);
+        }
+      }
+      continue;
+    }
 
     if (
       (outcome.status === "success" || outcome.status === "failed") &&
@@ -441,14 +543,16 @@ export function finalizeReputation(
     }
 
     if (outcome.status === "success") {
-      const delta = applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
+      // Recorded either way; worth nothing when another step failed.
+      const credit = hasFailure ? 0 : STEP_COMPLETED_DELTA;
+      const delta = applyDelta(outcome.agentId, credit, "step_completed", {
         compositionId,
         stepIndex: outcome.stepIndex,
         evidenceBundleId: outcome.evidenceBundleId,
         appliedBy: finalizerId,
       });
       if (delta) deltasApplied.push(delta);
-      outcome.reputationDelta = STEP_COMPLETED_DELTA;
+      outcome.reputationDelta = credit;
       outcome.finalReputationApplied = true;
       saveOutcome(outcome);
     } else if (outcome.status === "failed") {
@@ -484,6 +588,18 @@ export function finalizeReputation(
         { compositionId, appliedBy: finalizerId },
       );
       if (delta) deltasApplied.push(delta);
+    }
+  }
+
+  // A failure arriving after the bonus was paid takes back what is left of it.
+  if (hasFailure) {
+    const participants = [...new Set(compOutcomes.map((o) => o.agentId))];
+    for (const agentId of participants) {
+      const { reversal } = reverseHeldCredit(agentId, compositionId, null, {
+        appliedBy: finalizerId,
+        note: `revert composition_completed bonus: composition ${compositionId} has a failed step`,
+      });
+      if (reversal) deltasApplied.push(reversal);
     }
   }
 
@@ -764,26 +880,24 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
           rep.disputesUpheld += 1;
           saveReputation(rep);
 
-          // Revert a previously-credited step_completed +10 if finalize already
-          // settled this step before the dispute was upheld.
-          if (
-            outcome &&
-            outcome.finalReputationApplied &&
-            typeof outcome.reputationDelta === "number" &&
-            outcome.reputationDelta > 0
-          ) {
-            const revert = applyDelta(
+          // Take back whatever step_completed credit this step still holds
+          // (none if it was never settled, was clamped at the cap, or a
+          // composition failure already reversed it).
+          if (outcome) {
+            const { reversal, remaining } = reverseHeldCredit(
               disputedAgentId,
-              -outcome.reputationDelta,
-              "manual_adjustment",
+              dispute.compositionId,
+              dispute.stepIndex,
               {
-                compositionId: dispute.compositionId,
-                stepIndex: dispute.stepIndex,
                 appliedBy: resolverId,
                 note: `revert step_completed credit after dispute ${disputeId} upheld`,
               },
             );
-            if (revert) applied.push(revert);
+            if (reversal) {
+              applied.push(reversal);
+              outcome.reputationDelta = remaining;
+              saveOutcome(outcome);
+            }
           }
         }
       } else {

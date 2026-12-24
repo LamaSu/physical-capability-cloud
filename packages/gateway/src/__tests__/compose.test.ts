@@ -761,7 +761,7 @@ describe("POST /api/compose/:id/execute — reputation wiring", () => {
     ]);
 
     const prep = await app.inject({ method: "GET", url: "/api/reputation/op-prep" });
-    expect(prep.json().reputation.score).toBe(510);
+    expect(prep.json().reputation.score).toBe(500);
     const print = await app.inject({ method: "GET", url: "/api/reputation/op-print" });
     expect(print.json().reputation.score).toBe(485);
     const inspect = await app.inject({ method: "GET", url: "/api/reputation/op-inspect" });
