@@ -629,6 +629,92 @@ describe("HTTP terminal states need a fresh attempt", () => {
     await expectSilenceAfter(events);
   });
 
+  const maintenanceHttpConfig = (): GenericHttpAdapterConfig => {
+    const config = boundedHttpConfig();
+    return {
+      ...config,
+      statusMapping: {
+        ...config.statusMapping,
+        map: { ready: "idle", running: "busy", error: "error", down: "maintenance", away: "offline" },
+      },
+    };
+  };
+
+  it.each([["down", "maintenance"], ["away", "offline"]])(
+    "does not count a mapped %s (%s) status as live before stale idle full progress",
+    async (state) => {
+      let observation = { state, percent: 100 };
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")
+        ? { deviceJobId: "device-1" } : observation)));
+      const http = new GenericHttpAdapter(`http-${state}-before-idle`, maintenanceHttpConfig());
+      const events = record(http);
+      await start(http);
+      const hook = ask(http, events);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      observation = { state: "ready", percent: 100 };
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(terminals(events)).toEqual([]);
+      expect(events.map(event => event.type)).toEqual(["execution_started"]);
+      expect(hook.resolved).toBe(false);
+      expect(events.some(event => event.type === "execution_completed")).toBe(false);
+
+      observation = { state: "running", percent: 40 };
+      await vi.advanceTimersByTimeAsync(1_000);
+      observation = { state: "ready", percent: 100 };
+      await vi.advanceTimersByTimeAsync(1_000);
+      const completed = events.filter(event => event.type === "execution_completed");
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toMatchObject({ payload: { progress: 100 } });
+      expect(hook.resolved).toBe(true);
+      await expectSilenceAfter(events);
+    },
+  );
+
+  it("does not end the run on a maintenance status after a live observation", async () => {
+    let observation = { state: "running", percent: 40 };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: "device-1" } : observation)));
+    const http = new GenericHttpAdapter("http-maintenance-after-live", maintenanceHttpConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    observation = { state: "down", percent: 100 };
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "execution_progress", payload: { progress: 100 } });
+
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it("accepts new work once the device reports itself idle after completing", async () => {
+    let observation = { state: "running", percent: 40 };
+    let jobs = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => respond(url.endsWith("/load")
+      ? { deviceJobId: `device-${++jobs}` } : observation)));
+    const http = new GenericHttpAdapter("http-idle-available-again", maintenanceHttpConfig());
+    const events = record(http);
+    await start(http);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    await expectIdle(http);
+
+    const ack = await http.execute({ type: "prepare", payload: payload("job-next") });
+    expect(ack.success).toBe(true);
+    expect(ack.busy).toBeUndefined();
+  });
+
   it("confirms an accepted stop despite stale full progress before any live observation", async () => {
     const fetchMock = vi.fn(async (url: string) => respond(url.endsWith("/load")
       ? { deviceJobId: "device-1" } : { state: "ready", percent: 100 }));
