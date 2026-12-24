@@ -415,7 +415,7 @@ describe("Reputation propagation through compositions", () => {
     expect(res.json().stepsFinalized).toBe(2);
 
     const ok = await app.inject({ method: "GET", url: "/api/reputation/agent-ok" });
-    expect(ok.json().reputation.score).toBe(510);
+    expect(ok.json().reputation.score).toBe(500);
     const bad = await app.inject({ method: "GET", url: "/api/reputation/agent-bad" });
     expect(bad.json().reputation.score).toBe(485);
   });
@@ -447,7 +447,7 @@ describe("Reputation propagation through compositions", () => {
     expect(body.deltasApplied).toEqual([]);
 
     const a = await app.inject({ method: "GET", url: "/api/reputation/agent-a" });
-    expect(a.json().reputation.score).toBe(510);
+    expect(a.json().reputation.score).toBe(500);
     const b = await app.inject({ method: "GET", url: "/api/reputation/agent-b" });
     expect(b.json().reputation.score).toBe(485);
   });
@@ -637,13 +637,18 @@ describe("Reputation propagation through compositions", () => {
       httpBody.deltasApplied.map((d: { reason: string }) => d.reason).sort(),
     );
     expect(directDeltas.filter((d) => d.reason === "step_completed")).toHaveLength(1);
+    // a failed composition keeps no completion credit: the success step settles at 0
+    expect(directDeltas.find((d) => d.reason === "step_completed")!.delta).toBe(0);
+    expect(
+      httpBody.deltasApplied.find((d: { reason: string }) => d.reason === "step_completed").delta,
+    ).toBe(0);
     expect(directDeltas.filter((d) => d.reason === "step_failed")).toHaveLength(1);
     expect(httpBody.stepsFinalized).toBe(2);
 
     // identical resulting scores
-    expect(getOrInitReputation("agent-direct-0").score).toBe(510);
+    expect(getOrInitReputation("agent-direct-0").score).toBe(500);
     expect(getOrInitReputation("agent-direct-1").score).toBe(485);
-    expect(getOrInitReputation("agent-http-0").score).toBe(510);
+    expect(getOrInitReputation("agent-http-0").score).toBe(500);
     expect(getOrInitReputation("agent-http-1").score).toBe(485);
   });
 
