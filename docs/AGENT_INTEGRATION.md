@@ -421,7 +421,7 @@ curl -X POST https://capability.network/api/wizard/sessions/$SESSION_ID/complete
 
 For operators who prefer CLI:
 ```bash
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 pcc-node start
 ```
 
@@ -836,7 +836,7 @@ curl -N -H "Authorization: Bearer $PCC_KEY" \
 ### Install and run
 
 ```bash
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 pcc-node start
 ```
 
@@ -1076,7 +1076,7 @@ For operators with a [Trilobio](https://trilo.bio/) trilobot fleet controller. T
 
 ```bash
 # 1. Install pcc-node (the operator daemon)
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 
 # 2. Make sure tcode-api is installed on your fleet controller
 #    (Trilobio fleet controllers ship with tcode-api pre-installed; verify the version)

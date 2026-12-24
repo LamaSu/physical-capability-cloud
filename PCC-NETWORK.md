@@ -58,7 +58,7 @@ Pick whichever fits you:
   shape.
 - **Operators who just want their machine online:** one command —
   ```bash
-  pip install pcc-node && pcc-node start
+  python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node" && pcc-node start
   ```
   Auto-detects hardware, generates signing keys, provisions an API key, registers your
   site, announces capabilities, and starts processing jobs.

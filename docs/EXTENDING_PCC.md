@@ -115,7 +115,7 @@ PCC maintainers review for namespace uniqueness only — not for adapter quality
 Operators install your bridge via:
 
 ```bash
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 pcc-node start --enable-bridge mybrand
 ```
 
