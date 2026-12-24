@@ -16,7 +16,7 @@ import unittest
 STARTER = pathlib.Path(__file__).resolve().parents[1]
 RUNBOOK = STARTER / "runbook"
 PHASES = ["prerequisites", "identify", "intake", "research", "build", "register", "verify", "operate", "publish", "session"]
-PIN = "700dcfe9581bb75dad9206b8db49ae6f68ebe6e6"
+PIN = "4e557a239658285e24734a45a9128c5018d3e8f6"
 PINNED = f"pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@{PIN}#subdirectory=packages/pcc-node"
 INSTALL = re.compile(r"\b(?:pip3?|pipx|uv\s+pip|uv\s+tool)\b[^\n`;&|]*?\binstall\b[^\n`;&|]*pcc-node[^\n`;&|]*", re.I)
 SPEC = re.compile(r"pcc-node(?:\[[^\]]*\])?\s*[<>=!~]")
