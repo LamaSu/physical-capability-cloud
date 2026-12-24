@@ -16,6 +16,12 @@
  *   - `checkPackageAgainstMap` returns one verdict per entry, in order, then
  *     one verdict per package no entry received. It is never empty.
  *
+ * Every entry names who produces the step's evidence (`producer`: the step's
+ * kernel and operator) and, for each independence stage, who confirms it
+ * (`verifier`: a kernel and operator distinct from the producer's on both
+ * counts). The step supplies both; this module holds no list of operators,
+ * kernels or services.
+ *
  * Fail closed: anything this module cannot fully check (a tier requirement
  * that is not an event type, a program predicate it does not know) refuses
  * the mapping instead of being dropped, so no verdict reads `met` for a
@@ -55,6 +61,15 @@ export interface RequirementMapStep {
   committedProgramHash: `0x${string}` | null;
   /** The kernel the step was accepted on. */
   kernelId: string;
+  /** The operator of the producing kernel. Non-empty. */
+  operatorId: string;
+  /**
+   * Who independently confirms the step's `event-present-independent` stages:
+   * a kernel and operator, both non-empty, with no other members. Required
+   * when the program has such a stage, and then both must differ from the
+   * producer's.
+   */
+  independentVerifier?: RequirementParty;
   /** UnitConfig.reclaimAt, UTC Unix seconds: a positive uint64 as a bigint, safe integer or canonical decimal string. */
   reclaimAt: bigint | number | string;
   measurementProfileDigest?: MeasurementProfileDigest;
@@ -66,11 +81,23 @@ export interface RequirementMapStep {
   [key: string]: unknown;
 }
 
+/** A kernel and the operator who runs it. */
+export interface RequirementParty {
+  kernelId: string;
+  operatorId: string;
+}
+
 /** An `event-present-independent` stage of the committed program. */
 export interface RequirementIndependence {
   stageId: string;
   eventType: string;
   allowedProvenance: readonly string[];
+  /**
+   * The step's `independentVerifier`, or null when the step names none. Only
+   * an event of `eventType` from this kernel, carrying an allowed provenance
+   * label, satisfies the stage.
+   */
+  verifier: RequirementParty | null;
 }
 
 export interface RequirementMapEntry {
@@ -81,6 +108,8 @@ export interface RequirementMapEntry {
   tierKey: string;
   tier: AssuranceTier;
   kernelId: string;
+  /** Who produces the evidence: `kernelId` is the entry's kernelId. */
+  producer: RequirementParty;
   requirementKind: "required" | "none-required";
   requirements: readonly EvidenceRequirement[];
   /**
@@ -104,7 +133,8 @@ export type RequirementMapFailureCode =
   | "invalid-step"
   | "tier-mismatch"
   | "no-mapping"
-  | "invalid-definition";
+  | "invalid-definition"
+  | "independence-not-separate";
 
 export type RequirementMapEntryResult =
   | { ok: true; entry: RequirementMapEntry }
@@ -116,11 +146,12 @@ export type RequirementMapEntryResult =
  * the events, not only from this wrapper. Every event must also own a string
  * `timestamp` of the form `YYYY-MM-DDTHH:MM:SS[.sss]Z` naming a real UTC
  * calendar instant. An absent `labelHash` or `measurementProfileDigest` reads
- * as null.
+ * as null. `operatorId` names the operator that produced the package.
  */
 export interface EvidencePackageForMap {
   nodeId: string;
   kernelId: string;
+  operatorId: string;
   labelHash?: string | null;
   measurementProfileDigest?: MeasurementProfileDigest | null;
   events?: readonly EvidenceEvent[];
@@ -132,11 +163,13 @@ export type PackageVerdictCode =
   | "missing-step"
   | "unmapped-package"
   | "substituted-device"
+  | "substituted-producer"
   | "label-mismatch"
   | "measurement-mismatch"
   | "simulated"
   | "late-evidence"
   | "no-evidence"
+  | "not-independent"
   | "forbidden-evidence"
   | "missing-evidence"
   | "met";
@@ -215,12 +248,29 @@ function deadlineOf(reclaimAt: unknown): string | null {
   return value > 0n && value < UINT64_LIMIT ? value.toString() : null;
 }
 
+/** A plain-data party: exactly a non-empty string kernelId and operatorId. Null otherwise. */
+function partyOf(value: unknown): RequirementParty | null {
+  if (!isData(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !Object.hasOwn(value, "kernelId") || !Object.hasOwn(value, "operatorId")) return null;
+  const kernelId = value.kernelId;
+  const operatorId = value.operatorId;
+  return isNonEmptyString(kernelId) && isNonEmptyString(operatorId) ? { kernelId, operatorId } : null;
+}
+
+/** True unless `verifier` is a party whose kernel and operator both differ from the producer's. */
+function sharesProducer(producer: RequirementParty, verifier: RequirementParty | null): boolean {
+  return verifier === null || verifier.kernelId === producer.kernelId || verifier.operatorId === producer.operatorId;
+}
+
 interface ParsedStep {
   nodeId: string;
   tierKey: string;
   /** Validated against PROGRAM_HASH, then lowercased. */
   committedProgramHash: string | null;
   kernelId: string;
+  operatorId: string;
+  independentVerifier: RequirementParty | null;
   deadline: string;
   measurementProfileDigest: MeasurementProfileDigest | null;
   labelHash: string | null;
@@ -254,7 +304,14 @@ function parseStep(step: unknown): ParsedStep | null {
   const tierKey = own(data, "tierKey");
   const committedProgramHash = own(data, "committedProgramHash");
   const kernelId = own(data, "kernelId");
-  if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) || canonicalTier(tierKey) === null) return null;
+  const operatorId = own(data, "operatorId");
+  if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) || !isNonEmptyString(operatorId) ||
+      canonicalTier(tierKey) === null) return null;
+  let independentVerifier: RequirementParty | null = null;
+  if (Object.hasOwn(data, "independentVerifier")) {
+    independentVerifier = partyOf(data.independentVerifier);
+    if (independentVerifier === null) return null;
+  }
   if (committedProgramHash !== null &&
       !(typeof committedProgramHash === "string" && PROGRAM_HASH.test(committedProgramHash))) return null;
   const deadline = deadlineOf(reclaimAt);
@@ -286,6 +343,8 @@ function parseStep(step: unknown): ParsedStep | null {
     tierKey: tierKey as string,
     committedProgramHash: committedProgramHash === null ? null : (committedProgramHash as string).toLowerCase(),
     kernelId,
+    operatorId,
+    independentVerifier,
     deadline,
     measurementProfileDigest: digests[0] ?? null,
     labelHash,
@@ -364,9 +423,17 @@ export function requirementsForTier(definition: unknown, tierKey: unknown): Requ
  * Every program stage is carried into the entry:
  *   - `event-present`: its event type becomes a one-type required group,
  *     unless the entry already has exactly that one-type group;
- *   - `event-present-independent`: an `independence` item;
+ *   - `event-present-independent`: an `independence` item whose verifier is
+ *     the step's `independentVerifier`;
  *   - `event-absent`: its event type joins `absentEventTypes`, in order;
  *   - `not-simulated`: the check's `simulated` verdict covers it.
+ *
+ * The entry's `producer` is the step's kernel and operator. When the program
+ * has an `event-present-independent` stage, the mapping is refused as
+ * `independence-not-separate` unless the step names an `independentVerifier`
+ * whose kernelId and operatorId both differ from the producer's: a producer
+ * cannot confirm its own evidence. This runs after the stage walk, so an
+ * unsupported stage still reads `unsupported-tier`.
  */
 export async function requirementMapEntry(
   step: unknown,
@@ -424,8 +491,14 @@ export async function requirementMapEntry(
           stageId: stage.id,
           eventType,
           allowedProvenance: [...(stage.allowedProvenance ?? [])],
+          verifier: parsedStep.independentVerifier === null ? null : { ...parsedStep.independentVerifier },
         });
       }
+    }
+
+    const producer: RequirementParty = { kernelId: parsedStep.kernelId, operatorId: parsedStep.operatorId };
+    if (independence.length > 0 && sharesProducer(producer, parsedStep.independentVerifier)) {
+      return fail("independence-not-separate");
     }
 
     const entry: RequirementMapEntry = {
@@ -436,6 +509,7 @@ export async function requirementMapEntry(
       tierKey,
       tier: resolved.tier,
       kernelId: parsedStep.kernelId,
+      producer,
       requirementKind: mapped.kind,
       requirements: mapped.requirements.map((r) => ({ ...r })),
       requiredEventTypes,
@@ -458,9 +532,10 @@ export async function requirementMapEntry(
 interface ParsedEntry {
   nodeId: string;
   kernelId: string;
+  producer: RequirementParty;
   requirementKind: "required" | "none-required";
   requiredEventTypes: string[][];
-  independence: { eventType: string; allowedProvenance: string[] }[];
+  independence: { eventType: string; allowedProvenance: string[]; verifier: RequirementParty | null }[];
   absentEventTypes: string[];
   labelHash: string | null;
   measurementProfileDigest: MeasurementProfileDigest | null;
@@ -471,6 +546,7 @@ interface ParsedEntry {
 interface ParsedPackage {
   nodeId: string;
   kernelId: string;
+  operatorId: string;
   labelHash: string | null;
   measurementProfileDigest: MeasurementProfileDigest | null;
   events: Data[];
@@ -486,6 +562,8 @@ function parseEntry(raw: unknown): ParsedEntry | null {
   if (!isData(raw)) return null;
   const nodeId = own(raw, "nodeId");
   const kernelId = own(raw, "kernelId");
+  const producer = partyOf(own(raw, "producer"));
+  if (producer === null || producer.kernelId !== kernelId) return null;
   const requirementKind = own(raw, "requirementKind");
   const requiredEventTypes = own(raw, "requiredEventTypes");
   const independence = own(raw, "independence");
@@ -509,11 +587,16 @@ function parseEntry(raw: unknown): ParsedEntry | null {
     const eventType = own(stage, "eventType");
     const allowedProvenance = own(stage, "allowedProvenance");
     if (!isNonEmptyString(eventType) || !isStringArray(allowedProvenance) || allowedProvenance.length === 0) return null;
-    stages.push({ eventType, allowedProvenance });
+    if (!Object.hasOwn(stage, "verifier")) return null;
+    const rawVerifier = stage.verifier;
+    const verifier = rawVerifier === null ? null : partyOf(rawVerifier);
+    if (rawVerifier !== null && verifier === null) return null;
+    stages.push({ eventType, allowedProvenance, verifier });
   }
   return {
     nodeId,
     kernelId,
+    producer,
     requirementKind,
     requiredEventTypes: requiredEventTypes as string[][],
     independence: stages,
@@ -553,10 +636,11 @@ function parsePackage(raw: unknown): ParsedPackage | null {
   if (!isData(raw)) return null;
   const nodeId = own(raw, "nodeId");
   const kernelId = own(raw, "kernelId");
+  const operatorId = own(raw, "operatorId");
   const labelHash = Object.hasOwn(raw, "labelHash") ? raw.labelHash : null;
   const measurementProfileDigest = Object.hasOwn(raw, "measurementProfileDigest") ? raw.measurementProfileDigest : null;
   const events = Object.hasOwn(raw, "events") ? raw.events : [];
-  if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) ||
+  if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) || !isNonEmptyString(operatorId) ||
       (labelHash !== null && !isNonEmptyString(labelHash)) ||
       (measurementProfileDigest !== null && !isMeasurementProfileDigest(measurementProfileDigest)) ||
       !Array.isArray(events) ||
@@ -565,6 +649,7 @@ function parsePackage(raw: unknown): ParsedPackage | null {
   return {
     nodeId,
     kernelId,
+    operatorId,
     labelHash,
     measurementProfileDigest,
     events: readable,
@@ -577,21 +662,31 @@ function provenanceOf(event: Data): unknown {
   return isData(payload) ? own(payload, "provenance") : undefined;
 }
 
-/** True when the wrapper, an event's source or an event's own payload names a kernel other than `kernelId`. */
-function namesOtherKernel(pkg: ParsedPackage, kernelId: string): boolean {
-  if (pkg.kernelId !== kernelId) return true;
-  return pkg.events.some((event) => {
-    if (own(own(event, "source") as Data, "kernelId") !== kernelId) return true;
-    const payload = own(event, "payload");
-    return isData(payload) && Object.hasOwn(payload, "kernelId") && payload.kernelId !== kernelId;
-  });
+/** True when the event's source.kernelId and its own payload.kernelId (when present) are both exactly `kernelId`. */
+function isOnKernel(event: Data, kernelId: string): boolean {
+  if (own(own(event, "source") as Data, "kernelId") !== kernelId) return false;
+  const payload = own(event, "payload");
+  return !(isData(payload) && Object.hasOwn(payload, "kernelId") && payload.kernelId !== kernelId);
+}
+
+/**
+ * True when the wrapper names a kernel other than the producer's, or an event
+ * is on neither the producer kernel nor, with that item's own event type, the
+ * verifier kernel of an independence item.
+ */
+function namesOtherKernel(pkg: ParsedPackage, entry: ParsedEntry): boolean {
+  if (pkg.kernelId !== entry.producer.kernelId) return true;
+  return pkg.events.some((event) => !isOnKernel(event, entry.producer.kernelId) &&
+    !entry.independence.some((stage) => stage.verifier !== null && event.type === stage.eventType &&
+      isOnKernel(event, stage.verifier.kernelId)));
 }
 
 function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped: boolean): PackageVerdict {
   const nodeId = entry.nodeId;
   if (pkg === undefined) return { nodeId, verdict: "missing-step" };
   if (unmapped) return { nodeId, verdict: "unmapped-package" };
-  if (namesOtherKernel(pkg, entry.kernelId)) return { nodeId, verdict: "substituted-device" };
+  if (namesOtherKernel(pkg, entry)) return { nodeId, verdict: "substituted-device" };
+  if (pkg.operatorId !== entry.producer.operatorId) return { nodeId, verdict: "substituted-producer" };
   if (entry.labelHash !== null && pkg.labelHash !== entry.labelHash) return { nodeId, verdict: "label-mismatch" };
   if (entry.measurementProfileDigest !== null && pkg.measurementProfileDigest !== entry.measurementProfileDigest) {
     return { nodeId, verdict: "measurement-mismatch" };
@@ -600,6 +695,9 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
   const deadlineMs = BigInt(entry.deadline) * 1000n;
   if (pkg.instants.some((instant) => instant >= deadlineMs)) return { nodeId, verdict: "late-evidence" };
   if (entry.requirementKind === "required" && pkg.events.length === 0) return { nodeId, verdict: "no-evidence" };
+  if (entry.independence.some((stage) => sharesProducer(entry.producer, stage.verifier))) {
+    return { nodeId, verdict: "not-independent" };
+  }
   const present = new Set(pkg.events.map((event) => event.type as string));
   const forbidden = entry.absentEventTypes.find((type) => present.has(type));
   if (forbidden !== undefined) return { nodeId, verdict: "forbidden-evidence", present: [forbidden] };
@@ -607,7 +705,10 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
     if (!group.some((type) => present.has(type))) return { nodeId, verdict: "missing-evidence", missing: [...group] };
   }
   for (const stage of entry.independence) {
+    // Every verifier is a separate party here: not-independent was ruled out above.
+    const verifierKernel = (stage.verifier as RequirementParty).kernelId;
     const independent = pkg.events.some((event) => event.type === stage.eventType &&
+      isOnKernel(event, verifierKernel) &&
       stage.allowedProvenance.some((label) => label === provenanceOf(event)));
     if (!independent) return { nodeId, verdict: "missing-evidence", missing: [stage.eventType] };
   }
@@ -619,9 +720,10 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  * authenticates them; this reads their data only): one verdict per entry, in
  * entry order, then one `unmapped-package` verdict per package no entry
  * received, in package order. Precedence per entry: missing-step,
- * unmapped-package, substituted-device, label-mismatch, measurement-mismatch,
- * simulated, late-evidence, no-evidence, forbidden-evidence, missing-evidence,
- * met. Simulated proof therefore reads `simulated` even when it is also late.
+ * unmapped-package, substituted-device, substituted-producer, label-mismatch,
+ * measurement-mismatch, simulated, late-evidence, no-evidence,
+ * not-independent, forbidden-evidence, missing-evidence, met. Simulated proof
+ * therefore reads `simulated` even when it is also late.
  *
  * The result is never empty and never all `met` while some input went
  * unjudged:
@@ -631,8 +733,17 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  *     `unmapped-package` verdict and makes every packaged entry
  *     `unmapped-package` too;
  *   - the device is read from the events: `substituted-device` when the
- *     package kernelId, any event's `source.kernelId` or any event's own
- *     `payload.kernelId` differs from the entry's kernel;
+ *     package kernelId differs from the producer's kernel, or an event's
+ *     `source.kernelId` or own `payload.kernelId` names another kernel. The
+ *     one exception is an event of an independence item's own event type
+ *     whose source and payload kernel are both that item's verifier kernel;
+ *   - `substituted-producer` when the package's `operatorId` is not the
+ *     entry's `producer.operatorId`;
+ *   - `not-independent` when an independence item has a null verifier, or one
+ *     sharing the producer's kernelId or operatorId;
+ *   - an independence item is satisfied only by an event of its type, on its
+ *     verifier's kernel, carrying one of its allowed provenance labels; a
+ *     labelled event on the producer kernel is `missing-evidence`;
  *   - `measurement-mismatch` when the entry names a measurement profile
  *     digest and the package's (null when absent) is not exactly it; an
  *     entry with a null digest ignores the package's, as with labelHash;
@@ -642,8 +753,11 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  *     the package holds.
  *
  * Entries or packages that are not plain data (a getter, a proxy, a malformed
- * field, an event without a `source.kernelId` or a readable `timestamp`, an
- * entry without a canonical `deadline` or an own `measurementProfileDigest`)
+ * field, an event without a `source.kernelId` or a readable `timestamp`, a
+ * package without a non-empty string `operatorId`, an entry without a
+ * canonical `deadline`, an own `measurementProfileDigest`, a `producer` on
+ * its kernel or, on each independence item, a verifier that is null or a
+ * well-formed party)
  * are refused as `invalid-input`
  * without being read: an unreadable entry gets its own `invalid-input`, and an
  * unreadable package list or package makes every entry `invalid-input` (with
