@@ -25,6 +25,10 @@ const KERNEL = "kernel-synthetic-1";
 const OTHER_KERNEL = "kernel-synthetic-2";
 const LABEL = `0x${"1".repeat(64)}`;
 const PROFILE = `0x${"2".repeat(64)}`;
+const OTHER_PROFILE = `0x${"3".repeat(64)}`;
+/** 1900000000 UTC seconds, the deadline every entry here carries. */
+const DEADLINE_ISO = "2030-03-17T17:46:40.000Z";
+const JUST_BEFORE_DEADLINE = "2030-03-17T17:46:39.999Z";
 const csd = (document: unknown = printLeg): CSD => CsdSchema.parse(structuredClone(document));
 
 async function pinFor(document: CSD, tierKey = "tier1") {
@@ -84,10 +88,13 @@ function isDeepFrozen(value: unknown): boolean {
   return Object.isFrozen(value) && Object.values(value).every(isDeepFrozen);
 }
 
-async function event(type: EvidenceEventType, options: { kernelId?: string; simulated?: boolean; payload?: Record<string, unknown> } = {}): Promise<EvidenceEvent> {
+async function event(
+  type: EvidenceEventType,
+  options: { kernelId?: string; simulated?: boolean; payload?: Record<string, unknown>; timestamp?: string } = {},
+): Promise<EvidenceEvent> {
   const body = {
     type,
-    timestamp: "2026-12-01T00:00:00.000Z",
+    timestamp: options.timestamp ?? "2026-12-01T00:00:00.000Z",
     source: {
       deviceId: "printer-synthetic-1",
       deviceType: "controller" as const,
@@ -112,6 +119,16 @@ async function printLegTier0Entry(): Promise<RequirementMapEntry> {
   const pin = await pinFor(document, "tier0");
   const result = await requirementMapEntry(stepFor(pin), pin, document, NOW);
   if (!result.ok) throw new Error(`print leg tier0 must map, got ${result.code}`);
+  return result.entry;
+}
+
+async function profiledTier1Entry(): Promise<RequirementMapEntry> {
+  const document = csd();
+  const pin = await pinFor(document);
+  const result = await requirementMapEntry(
+    stepFor(pin, { measurementProfileDigest: PROFILE, inputs: { labelHash: LABEL } }), pin, document, NOW,
+  );
+  if (!result.ok) throw new Error(`profiled print leg tier1 must map, got ${result.code}`);
   return result.entry;
 }
 
@@ -502,6 +519,7 @@ describe("checkPackageAgainstMap", () => {
     const entry = {
       nodeId: "node-declared", kernelId: KERNEL, requirementKind: "none-required",
       requiredEventTypes: [], independence: [], absentEventTypes: [], labelHash: null,
+      deadline: "1900000000", measurementProfileDigest: null,
     };
     expect(checkPackageAgainstMap([entry], [{ nodeId: "node-declared", kernelId: KERNEL, events: [] }]))
       .toEqual([{ nodeId: "node-declared", verdict: "met" }]);
@@ -514,6 +532,8 @@ describe("checkPackageAgainstMap", () => {
       independence: [{ stageId: "mail", eventType: "courier_pickup_confirmed", allowedProvenance: ["independent_carrier_scan"] }],
       absentEventTypes: [],
       labelHash: null,
+      deadline: "1900000000",
+      measurementProfileDigest: null,
     };
     const selfReported = { nodeId: "node-mail", kernelId: KERNEL, events: [await event("courier_pickup_confirmed")] };
     const scanned = {
@@ -691,5 +711,122 @@ describe("requirementMapEntry program stage walk", () => {
   ])("refuses %s as unsupported-tier", async (_description, stage) => {
     expect(await mapWithStages([{ id: "done", predicate: "event-present", eventType: "execution_completed" }, stage]))
       .toEqual({ ok: false, code: "unsupported-tier" });
+  });
+});
+
+describe("checkPackageAgainstMap measurement profile and deadline", () => {
+  const met = [{ nodeId: "node-print", verdict: "met" }];
+  const invalid = [{ nodeId: "node-print", verdict: "invalid-input" }];
+
+  it("has the deadline the fixtures assume", () => {
+    expect(new Date(1_900_000_000 * 1000).toISOString()).toBe(DEADLINE_ISO);
+  });
+
+  it("is met only by a package carrying the entry's profile digest", async () => {
+    const entry = await profiledTier1Entry();
+    expect(entry.measurementProfileDigest).toBe(PROFILE);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ measurementProfileDigest: PROFILE })])).toEqual(met);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ measurementProfileDigest: OTHER_PROFILE })]))
+      .toEqual([{ nodeId: "node-print", verdict: "measurement-mismatch" }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage()]))
+      .toEqual([{ nodeId: "node-print", verdict: "measurement-mismatch" }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ measurementProfileDigest: null })]))
+      .toEqual([{ nodeId: "node-print", verdict: "measurement-mismatch" }]);
+    expect(checkPackageAgainstMap([entry], [await completePackage({ measurementProfileDigest: "0xABC" })])).toEqual(invalid);
+  });
+
+  it("ignores the package's digest when the entry's is null", async () => {
+    const entry = await printLegTier1Entry();
+    expect(entry.measurementProfileDigest).toBeNull();
+    expect(checkPackageAgainstMap([entry], [await completePackage({ measurementProfileDigest: OTHER_PROFILE })])).toEqual(met);
+  });
+
+  it("is met just before the deadline and late-evidence at it", async () => {
+    const entry = await printLegTier1Entry();
+    expect(entry.deadline).toBe("1900000000");
+    const onTime = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { timestamp: JUST_BEFORE_DEADLINE })],
+    });
+    const atDeadline = await completePackage({
+      events: [await event("execution_started"), await event("execution_completed", { timestamp: DEADLINE_ISO })],
+    });
+    expect(checkPackageAgainstMap([entry], [onTime])).toEqual(met);
+    expect(checkPackageAgainstMap([entry], [atDeadline])).toEqual([{ nodeId: "node-print", verdict: "late-evidence" }]);
+  });
+
+  it("reports one late event among on-time events as late-evidence", async () => {
+    const entry = await printLegTier1Entry();
+    const pkg = await completePackage({
+      events: [
+        await event("execution_started"),
+        await event("execution_completed"),
+        await event("printer_log_captured", { timestamp: "2031-01-01T00:00:00Z" }),
+      ],
+    });
+    expect(checkPackageAgainstMap([entry], [pkg])).toEqual([{ nodeId: "node-print", verdict: "late-evidence" }]);
+  });
+
+  it("keeps simulated ahead of late-evidence", async () => {
+    const entry = await printLegTier1Entry();
+    const pkg = await completePackage({
+      events: [await event("execution_started", { simulated: true, timestamp: DEADLINE_ISO }), await event("execution_completed")],
+    });
+    expect(checkPackageAgainstMap([entry], [pkg])).toEqual([{ nodeId: "node-print", verdict: "simulated" }]);
+  });
+
+  it("keeps label-mismatch ahead of measurement-mismatch, and measurement-mismatch ahead of simulated", async () => {
+    const entry = await profiledTier1Entry();
+    const both = await completePackage({ labelHash: `0x${"9".repeat(64)}`, measurementProfileDigest: OTHER_PROFILE });
+    expect(checkPackageAgainstMap([entry], [both])).toEqual([{ nodeId: "node-print", verdict: "label-mismatch" }]);
+    const simulated = await completePackage({
+      measurementProfileDigest: OTHER_PROFILE,
+      events: [await event("execution_started", { simulated: true }), await event("execution_completed")],
+    });
+    expect(checkPackageAgainstMap([entry], [simulated])).toEqual([{ nodeId: "node-print", verdict: "measurement-mismatch" }]);
+  });
+
+  it.each([
+    ["an offset timestamp", "2026-12-01T00:00:00+01:00"],
+    ["a date that does not exist", "2026-02-30T00:00:00Z"],
+    ["a space-separated timestamp", "2026-12-01 00:00:00Z"],
+    ["a numeric timestamp", 1_764_547_200],
+    ["a missing timestamp", undefined],
+  ])("refuses an event with %s as invalid-input", async (_description, timestamp) => {
+    const entry = await printLegTier1Entry();
+    const bad: Record<string, unknown> = { ...(await event("execution_completed")), timestamp };
+    if (timestamp === undefined) delete bad.timestamp;
+    const pkg = await completePackage({ events: [await event("execution_started"), bad] });
+    expect(checkPackageAgainstMap([entry], [pkg])).toEqual(invalid);
+  });
+
+  it("refuses an entry without a canonical string deadline or an own measurementProfileDigest as invalid-input", async () => {
+    const entry = await printLegTier1Entry();
+    const { deadline: _deadline, ...withoutDeadline } = entry;
+    const { measurementProfileDigest: _digest, ...withoutDigest } = entry;
+    for (const bad of [
+      withoutDeadline,
+      { ...entry, deadline: "01900000000" },
+      { ...entry, deadline: 1_900_000_000 },
+      withoutDigest,
+    ]) {
+      expect(checkPackageAgainstMap([bad], [await completePackage()])).toEqual([
+        { nodeId: null, verdict: "invalid-input" },
+        { nodeId: "node-print", verdict: "unmapped-package" },
+      ]);
+    }
+  });
+
+  it("gives deeply equal, frozen results for equal inputs", async () => {
+    const entry = await profiledTier1Entry();
+    const late = await completePackage({
+      measurementProfileDigest: PROFILE,
+      events: [await event("execution_started"), await event("execution_completed", { timestamp: DEADLINE_ISO })],
+    });
+    const first = checkPackageAgainstMap([entry], [late]);
+    const second = checkPackageAgainstMap([structuredClone(entry)], [structuredClone(late)]);
+    expect(first).toEqual([{ nodeId: "node-print", verdict: "late-evidence" }]);
+    expect(second).toEqual(first);
+    expect(isDeepFrozen(first)).toBe(true);
+    expect(isDeepFrozen(second)).toBe(true);
   });
 });

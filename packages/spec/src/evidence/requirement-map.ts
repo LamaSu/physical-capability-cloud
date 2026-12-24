@@ -113,12 +113,16 @@ export type RequirementMapEntryResult =
 /**
  * An authenticated evidence package for one plan node. Every event must own a
  * `source` object with a non-empty string `kernelId`: the device is read from
- * the events, not only from this wrapper.
+ * the events, not only from this wrapper. Every event must also own a string
+ * `timestamp` of the form `YYYY-MM-DDTHH:MM:SS[.sss]Z` naming a real UTC
+ * calendar instant. An absent `labelHash` or `measurementProfileDigest` reads
+ * as null.
  */
 export interface EvidencePackageForMap {
   nodeId: string;
   kernelId: string;
   labelHash?: string | null;
+  measurementProfileDigest?: MeasurementProfileDigest | null;
   events?: readonly EvidenceEvent[];
 }
 
@@ -129,7 +133,9 @@ export type PackageVerdictCode =
   | "unmapped-package"
   | "substituted-device"
   | "label-mismatch"
+  | "measurement-mismatch"
   | "simulated"
+  | "late-evidence"
   | "no-evidence"
   | "forbidden-evidence"
   | "missing-evidence"
@@ -149,6 +155,7 @@ const EVENT_TYPES = new Set<string>(EVIDENCE_EVENT_TYPES);
 const PROGRAM_HASH = /^0x[0-9a-fA-F]{64}$/;
 const DECIMAL = /^[1-9][0-9]*$/;
 const UINT64_LIMIT = 1n << 64n;
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 function isData(value: unknown): value is Data {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -342,7 +349,8 @@ export function requirementsForTier(definition: unknown, tierKey: unknown): Requ
  * 0x plus 64 hex digits and lowercased before the comparison; the entry keeps
  * the resolver's lowercase hash.
  *
- * `checkPackageAgainstMap` reads event types, the kernel, the label and
+ * `checkPackageAgainstMap` reads event types, the kernel, the label, the
+ * measurement profile digest, event timestamps against the deadline and
  * provenance only, so a tier is refused as `unsupported-tier` when it requires
  * anything else, since a package could then be reported met without that
  * requirement ever being checked:
@@ -455,13 +463,19 @@ interface ParsedEntry {
   independence: { eventType: string; allowedProvenance: string[] }[];
   absentEventTypes: string[];
   labelHash: string | null;
+  measurementProfileDigest: MeasurementProfileDigest | null;
+  /** reclaimAt as a canonical decimal string of UTC seconds. */
+  deadline: string;
 }
 
 interface ParsedPackage {
   nodeId: string;
   kernelId: string;
   labelHash: string | null;
+  measurementProfileDigest: MeasurementProfileDigest | null;
   events: Data[];
+  /** Each event's instant in UTC milliseconds, in event order. */
+  instants: bigint[];
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -477,6 +491,11 @@ function parseEntry(raw: unknown): ParsedEntry | null {
   const independence = own(raw, "independence");
   const absentEventTypes = own(raw, "absentEventTypes");
   const labelHash = own(raw, "labelHash");
+  const deadline = own(raw, "deadline");
+  if (!Object.hasOwn(raw, "measurementProfileDigest")) return null;
+  const measurementProfileDigest = raw.measurementProfileDigest;
+  if (measurementProfileDigest !== null && !isMeasurementProfileDigest(measurementProfileDigest)) return null;
+  if (typeof deadline !== "string" || !DECIMAL.test(deadline) || BigInt(deadline) >= UINT64_LIMIT) return null;
   if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) ||
       (requirementKind !== "required" && requirementKind !== "none-required") ||
       !Array.isArray(requiredEventTypes) ||
@@ -500,12 +519,32 @@ function parseEntry(raw: unknown): ParsedEntry | null {
     independence: stages,
     absentEventTypes,
     labelHash,
+    measurementProfileDigest,
+    deadline,
   };
 }
 
-/** A readable event owns a non-empty string type and a source object with a non-empty string kernelId. */
+/**
+ * The UTC milliseconds a timestamp names, or null. Only the form
+ * `YYYY-MM-DDTHH:MM:SS[.sss]Z` is read, and only when it names a real calendar
+ * instant: the date and time fields must survive a round trip through Date, so
+ * `2026-02-30` or `24:00:00` is refused rather than rolled over. Never coerces.
+ */
+function instantOf(timestamp: unknown): bigint | null {
+  if (typeof timestamp !== "string" || !TIMESTAMP.test(timestamp)) return null;
+  const ms = Date.parse(timestamp);
+  if (Number.isNaN(ms)) return null;
+  const iso = new Date(ms).toISOString();
+  return iso.slice(0, 19) === timestamp.slice(0, 19) ? BigInt(ms) : null;
+}
+
+/**
+ * A readable event owns a non-empty string type, a source object with a
+ * non-empty string kernelId and a timestamp `instantOf` reads.
+ */
 function isReadableEvent(event: unknown): event is Data {
   if (!isData(event) || !isNonEmptyString(own(event, "type"))) return false;
+  if (instantOf(own(event, "timestamp")) === null) return false;
   const source = own(event, "source");
   return isData(source) && isNonEmptyString(own(source, "kernelId"));
 }
@@ -515,12 +554,22 @@ function parsePackage(raw: unknown): ParsedPackage | null {
   const nodeId = own(raw, "nodeId");
   const kernelId = own(raw, "kernelId");
   const labelHash = Object.hasOwn(raw, "labelHash") ? raw.labelHash : null;
+  const measurementProfileDigest = Object.hasOwn(raw, "measurementProfileDigest") ? raw.measurementProfileDigest : null;
   const events = Object.hasOwn(raw, "events") ? raw.events : [];
   if (!isNonEmptyString(nodeId) || !isNonEmptyString(kernelId) ||
       (labelHash !== null && !isNonEmptyString(labelHash)) ||
+      (measurementProfileDigest !== null && !isMeasurementProfileDigest(measurementProfileDigest)) ||
       !Array.isArray(events) ||
       !events.every(isReadableEvent)) return null;
-  return { nodeId, kernelId, labelHash, events: events as Data[] };
+  const readable = events as Data[];
+  return {
+    nodeId,
+    kernelId,
+    labelHash,
+    measurementProfileDigest,
+    events: readable,
+    instants: readable.map((event) => instantOf(own(event, "timestamp")) as bigint),
+  };
 }
 
 function provenanceOf(event: Data): unknown {
@@ -544,7 +593,12 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
   if (unmapped) return { nodeId, verdict: "unmapped-package" };
   if (namesOtherKernel(pkg, entry.kernelId)) return { nodeId, verdict: "substituted-device" };
   if (entry.labelHash !== null && pkg.labelHash !== entry.labelHash) return { nodeId, verdict: "label-mismatch" };
+  if (entry.measurementProfileDigest !== null && pkg.measurementProfileDigest !== entry.measurementProfileDigest) {
+    return { nodeId, verdict: "measurement-mismatch" };
+  }
   if (pkg.events.some((event) => isFabricated(event as unknown as EvidenceEvent))) return { nodeId, verdict: "simulated" };
+  const deadlineMs = BigInt(entry.deadline) * 1000n;
+  if (pkg.instants.some((instant) => instant >= deadlineMs)) return { nodeId, verdict: "late-evidence" };
   if (entry.requirementKind === "required" && pkg.events.length === 0) return { nodeId, verdict: "no-evidence" };
   const present = new Set(pkg.events.map((event) => event.type as string));
   const forbidden = entry.absentEventTypes.find((type) => present.has(type));
@@ -565,8 +619,9 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  * authenticates them; this reads their data only): one verdict per entry, in
  * entry order, then one `unmapped-package` verdict per package no entry
  * received, in package order. Precedence per entry: missing-step,
- * unmapped-package, substituted-device, label-mismatch, simulated,
- * no-evidence, forbidden-evidence, missing-evidence, met.
+ * unmapped-package, substituted-device, label-mismatch, measurement-mismatch,
+ * simulated, late-evidence, no-evidence, forbidden-evidence, missing-evidence,
+ * met. Simulated proof therefore reads `simulated` even when it is also late.
  *
  * The result is never empty and never all `met` while some input went
  * unjudged:
@@ -578,11 +633,18 @@ function verdictFor(entry: ParsedEntry, pkg: ParsedPackage | undefined, unmapped
  *   - the device is read from the events: `substituted-device` when the
  *     package kernelId, any event's `source.kernelId` or any event's own
  *     `payload.kernelId` differs from the entry's kernel;
+ *   - `measurement-mismatch` when the entry names a measurement profile
+ *     digest and the package's (null when absent) is not exactly it; an
+ *     entry with a null digest ignores the package's, as with labelHash;
+ *   - `late-evidence` when any event's timestamp is at or after the entry's
+ *     deadline (UTC seconds), compared in whole milliseconds as bigints;
  *   - `forbidden-evidence` names the first of the entry's `absentEventTypes`
  *     the package holds.
  *
  * Entries or packages that are not plain data (a getter, a proxy, a malformed
- * field, an event without a `source.kernelId`) are refused as `invalid-input`
+ * field, an event without a `source.kernelId` or a readable `timestamp`, an
+ * entry without a canonical `deadline` or an own `measurementProfileDigest`)
+ * are refused as `invalid-input`
  * without being read: an unreadable entry gets its own `invalid-input`, and an
  * unreadable package list or package makes every entry `invalid-input` (with
  * no entries, `no-steps` is followed by one `invalid-input` with a null
