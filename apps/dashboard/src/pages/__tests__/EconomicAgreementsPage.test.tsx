@@ -22,7 +22,14 @@ function templatePreview(templateId: string, withScenarios = false) {
   const ag = t.build();
   const compiled = economics.compileEconomics(ag, t.compileOptions);
   const scenarios = withScenarios
-    ? economics.simulateEconomics(ag, [{ scenarioId: "print-fails", label: "Printing fails", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: ag.units[0]!.unitRef, outcome: "refunded" }] }], t.compileOptions)
+    ? economics.simulateEconomics(ag, [{
+        scenarioId: "print-fails",
+        label: "Printing fails",
+        grossOverrides: [],
+        usesOverrides: [],
+        // A scenario states every unit's outcome: the first step refunded, every other step released.
+        outcomes: ag.units.map((u, i) => ({ unitRef: u.unitRef, outcome: i === 0 ? ("refunded" as const) : ("released" as const) })),
+      }], t.compileOptions)
     : [];
   return economics.buildEconomicPreview(ag, compiled, { feeVerified: true, scenarios });
 }
@@ -50,6 +57,27 @@ describe("EconomicAgreementView", () => {
     expect(html).toContain("Preview, not a deal");
     expect(html).toContain("Printing fails");
     expect(html).toContain("Nothing is reserved or paid yet.");
+  });
+
+  it("a what-if that leaves a step's outcome unstated shows no amounts and says which step, never that nobody is paid", () => {
+    const t = economics.AGREEMENT_TEMPLATES.find((x) => x.templateId === "print-and-mail")!;
+    const ag = t.build();
+    const compiled = economics.compileEconomics(ag, t.compileOptions);
+    const scenarios = economics.simulateEconomics(
+      ag,
+      [{ scenarioId: "mail-unstated", label: "Only the print step is stated", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: "a-print", outcome: "refunded" }] }],
+      t.compileOptions,
+    );
+    const html = renderToStaticMarkup(<EconomicAgreementView preview={economics.buildEconomicPreview(ag, compiled, { feeVerified: true, scenarios })} />);
+    const row = html.match(/<tr[^>]*><td[^>]*>Only the print step is stated<\/td>(.*?)<\/tr>/)?.[1];
+    expect(row).toBeDefined();
+    const cells = [...row!.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map((m) => m[1]);
+    expect(cells).toHaveLength(3);
+    expect(cells[0]).toBe("-");
+    expect(cells[1]).toBe("-");
+    expect(cells[2]).toContain("A what-if scenario does not say what happens to every step.");
+    expect(cells[2]).toContain("b-mail");
+    expect(html).not.toContain("Nobody is paid");
   });
 
   it("a refused agreement shows its reasons and no money", () => {

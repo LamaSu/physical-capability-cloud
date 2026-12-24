@@ -323,7 +323,12 @@ describe("M1: a once-per-agreement payment is spread over every unit that runs t
 
   it("a refunded unit refunds only its share: the licensor keeps what the released units ran", () => {
     const [r] = simulateEconomics(kitAgreement(), [
-      { scenarioId: "precheck-fails", label: "Precheck refunded", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: "a-jobA-optional-precheck", outcome: "refunded" }] },
+      { scenarioId: "precheck-fails", label: "Precheck refunded", grossOverrides: [], usesOverrides: [], outcomes: [
+          { unitRef: "a-jobA-optional-precheck", outcome: "refunded" },
+          { unitRef: "b-jobA-main", outcome: "released" },
+          { unitRef: "c-jobB-main", outcome: "released" },
+        ],
+      },
     ]);
     if (!r!.ok) throw new Error(JSON.stringify(r));
     expect(r!.paid.find((p) => p.partyId === "licensor")!.amount).toBe("980392");

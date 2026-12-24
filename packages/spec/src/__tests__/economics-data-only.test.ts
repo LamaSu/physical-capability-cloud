@@ -181,11 +181,14 @@ describe("E1 economics outputs contain only declared data", () => {
       const first = agreement.units[0]!;
       // Templates carry no scenarios. These are the release/refund/pending,
       // gross/uses override and refusal shapes in economics-simulate.test.ts.
-      const base = { grossOverrides: [], usesOverrides: [], outcomes: [] };
+      // A scenario states every unit's outcome: the first unit's as given, every other unit released.
+      const outcomesWithFirst = (outcome: "released" | "refunded" | "pending") =>
+        agreement.units.map((u) => ({ unitRef: u.unitRef, outcome: u.unitRef === first.unitRef ? outcome : "released" }));
+      const base = { grossOverrides: [], usesOverrides: [], outcomes: outcomesWithFirst("released") };
       const scenarios = [
         { ...base, scenarioId: "all-good", label: "Every step done" },
-        { ...base, scenarioId: "refunded", label: "First step fails", outcomes: [{ unitRef: first.unitRef, outcome: "refunded" }] },
-        { ...base, scenarioId: "waiting", label: "Waiting on the first step", outcomes: [{ unitRef: first.unitRef, outcome: "pending" }] },
+        { ...base, scenarioId: "refunded", label: "First step fails", outcomes: outcomesWithFirst("refunded") },
+        { ...base, scenarioId: "waiting", label: "Waiting on the first step", outcomes: outcomesWithFirst("pending") },
         { ...base, scenarioId: "price", label: "Explicit price", grossOverrides: [{ unitRef: first.unitRef, gross: first.gross }] },
         {
           ...base, scenarioId: "skip", label: "Component did not run",
@@ -220,7 +223,7 @@ describe("E1 economics outputs contain only declared data", () => {
         expect(out.totals.fee).toBe("0");
       }
       const results = simulateEconomics(agreement, [
-        { scenarioId: "released", label: "All released", grossOverrides: [], usesOverrides: [], outcomes: [] },
+        { scenarioId: "released", label: "All released", grossOverrides: [], usesOverrides: [], outcomes: agreement.units.map((u) => ({ unitRef: u.unitRef, outcome: "released" })) },
       ]);
       expect(results).toHaveLength(1);
       expect(results[0]!.ok).toBe(true);
@@ -244,7 +247,7 @@ describe("E1 economics outputs contain only declared data", () => {
       if (!out.ok) throw new Error(JSON.stringify(out.refusals));
       compiledShape(out, agreement, agreement.payer, checked);
       const results = simulateEconomics(agreement, [
-        { scenarioId: "released", label: "All released", grossOverrides: [], usesOverrides: [], outcomes: [] },
+        { scenarioId: "released", label: "All released", grossOverrides: [], usesOverrides: [], outcomes: agreement.units.map((u) => ({ unitRef: u.unitRef, outcome: "released" })) },
         { scenarioId: "refused", label: "Unknown unit", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: "unknown", outcome: "refunded" }] },
       ], options);
       expect(results.map((result) => result.ok)).toStrictEqual([true, false]);

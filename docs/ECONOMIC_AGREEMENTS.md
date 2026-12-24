@@ -266,6 +266,7 @@ There is no partial result.
 | `RATE_PIN_MISMATCH` | structure | `["clause", clauseId, "rateSource"]`: one per clause, whichever units disagree; checked only when no id is duplicated |
 | `RATE_UNVERIFIED` | structure | `["clause", clauseId, "rateSource"]`: a clause that names a rate source and pays in some unit, whose body is missing or whose segment cannot be evaluated exactly (§2.4). It never applies to a clause that has `RATE_PIN_MISMATCH` (§2.4), and it is checked only when no id is duplicated. |
 | `TOO_MANY_ALLOCATIONS` | structure | `[]` (the agreement as a whole); checked only when no id is duplicated and no split is in a cycle |
+| `OUTCOME_MISSING` | structure | `["scenario", scenarioId, unitRef]`: simulation only (§7), one for every compiled unit the scenario gives no outcome; checked only after the scenario's variant compiles |
 | `RIGHTS_UNKNOWN` | rights | `["component", ref]` |
 | `LICENSE_NOT_IN_FORCE`, `AUTHORITY_BELOW_FLOOR` | rights | `["component", ref, L]` |
 | `RIGHTS_INCOMPATIBLE` | rights | `["component", ref, L, condition]` |
@@ -487,7 +488,9 @@ Limits (schema):
 
 A malformed scenario is refused on its own (`SCHEMA_INVALID`, path `["scenario"]`). A `scenarios` value that is not such a list yields the single result `scenarios`.
 
-A unit's default outcome is `released`. A **released** unit pays its legs and its fee. A **refunded** unit returns its `G` to the payer, with no fee and no legs; that is the escrow's refund. A **pending** unit's `G` stays reserved. The per-scenario result is either the compile's refusal (a variant can be unfundable, for example when a lower price no longer covers the fixed costs) or, per party, the amounts `paid`, `refunded` and `reserved`, and the `fee` paid. Simulation results are predictions, never state.
+A scenario states the outcome of every unit. After the variant compiles, and before any amount is summed, every compiled unit with no entry in `outcomes` is refused with `OUTCOME_MISSING`, path `["scenario", scenarioId, unitRef]`: one refusal per unit, sorted as in §3 (so in byte order of `unitRef`). That result carries no amounts; a unit left out is never counted as released, or at all. The check is reached only when everything before it passed: a malformed scenario, a refused agreement, an override or outcome naming an unknown unit (`UNKNOWN_REFERENCE`) and a compile refusal are reported exactly as they are, without `OUTCOME_MISSING`. For example, for an agreement with units `a-print` and `b-mail`, the scenario `s1` with `outcomes: [{ unitRef: "a-print", outcome: "refunded" }]` is refused with exactly one refusal, `OUTCOME_MISSING` at `["scenario", "s1", "b-mail"]`.
+
+A **released** unit pays its legs and its fee. A **refunded** unit returns its `G` to the payer, with no fee and no legs; that is the escrow's refund. A **pending** unit's `G` stays reserved. The per-scenario result is either the compile's refusal (a variant can be unfundable, for example when a lower price no longer covers the fixed costs) or, per party, the amounts `paid`, `refunded` and `reserved`, and the `fee` paid. Simulation results are predictions, never state.
 
 ## 8. Adapters (existing PCC primitives in, the same IR out)
 
