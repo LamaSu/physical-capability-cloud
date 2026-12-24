@@ -42,7 +42,7 @@ SPEC_RE = re.compile(
     r"^pcc-node\[crypto\] @ git\+https://github\.com/LamaSu/physical-capability-cloud\.git@"
     r"([0-9a-f]{40})#subdirectory=packages/pcc-node$"
 )
-PIN = "700dcfe9581bb75dad9206b8db49ae6f68ebe6e6"
+PIN = "4e557a239658285e24734a45a9128c5018d3e8f6"
 KEY_QUESTION = (r"PCC API key[^\r\n]*: ", PCC_KEY)
 KEY_GUIDANCE = (
     "  This installer doesn't create PCC API keys. How to get one: "

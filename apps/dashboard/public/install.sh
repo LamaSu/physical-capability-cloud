@@ -107,7 +107,7 @@ fi
 green "  ✓ PCC_API_KEY ready"
 
 # ── 3. install pcc-node ────────────────────────────────────────────────────
-PCC_NODE_COMMIT="700dcfe9581bb75dad9206b8db49ae6f68ebe6e6"
+PCC_NODE_COMMIT="4e557a239658285e24734a45a9128c5018d3e8f6"
 SPEC="pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud.git@${PCC_NODE_COMMIT}#subdirectory=packages/pcc-node"
 cyan "[3/4] installing pcc-node from source (commit ${PCC_NODE_COMMIT:0:12})"
 EXTERNAL_MANAGEMENT=$(python3 -c '
