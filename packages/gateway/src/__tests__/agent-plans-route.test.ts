@@ -13,11 +13,12 @@
  */
 import { createHash } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { acceptedDealDigest, computeSubjectBlockHash, computeAcceptedPolicyDigest, MAX_UNITS_PER_JOB, MAX_PAYOUT_LEGS_PER_UNIT, type SubjectBlockFields, type CompiledAcceptedPlan, type EvidenceRequirement } from "@pcc/spec";
 import { agentPlanRoutes, authenticatedPrincipal, type AgentPlanRouteDeps, type ConsumeReservation } from "../routes/agent-plans.js";
 import { bindDeal, MAX_UNITS_PER_DEAL, type DealEncoder } from "../services/agent-plan-deal.js";
 import { acceptExternalPlan, planIdForReservation, type ExternalPlanSubmission, type ReservationRecord, type SeamDeps } from "../services/external-plan-seam.js";
+import * as planSeam from "../services/external-plan-seam.js";
 import type { LiveCapability, LiveKernel } from "../services/plan-snapshot-revalidation.js";
 
 const A = (b: string) => `0x${b.repeat(20)}` as `0x${string}`;
@@ -301,6 +302,20 @@ describe("POST /api/agent-plans/validate: a read-only R10 pre-check", () => {
 });
 
 describe("POST /api/settlement/agent-plans/accept: seam -> deal binding -> ONE atomic consume", () => {
+  it.each([null, "2035-01-01T00:00:00.000Z"])("kit-less steps keep their existing verdicts with validUntil=%j", async (validUntil) => {
+    const caps = CAPS.map((row) => ({ ...row, validUntil }));
+    const { store, deps } = world({ caps });
+    const app = await appWith(deps);
+    try {
+      const validation = await validate(app, { nodes: dag().nodes });
+      expect(validation.json()).toMatchObject({ ok: true, verdicts: [{ status: "current" }, { status: "current" }] });
+      expect((await accept(app, dag())).statusCode).toBe(200);
+      expect(store.state("resv-1")).toBe("consumed");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("production wiring answers 503, lists every missing piece, and consumes nothing", async () => {
     const app = await appWith(); // productionAgentPlanDeps
     const res = await accept(app, dag());
@@ -497,6 +512,65 @@ describe("POST /api/settlement/agent-plans/accept: seam -> deal binding -> ONE a
     expect(res.statusCode).toBe(500);
     expect(res.json()).toEqual({ error: "internal-error" });
     expect(faulty.store.state("resv-1")).toBe("issued");
+  });
+
+  it.each([false, true])("uses original policy and economics objects and floored seconds before deciding (kit: %s)", async (hasKit) => {
+    // A kit step needs the row to state its expiry; null is "no expiry".
+    const { store, deps } = world({ economics: legSplit(1), now: () => NOW + 0.75, caps: CAPS.map((row) => ({ ...row, validUntil: null })) });
+    const wiring = deps.accept as { seam: SeamDeps; consumeReservation: ConsumeReservation };
+    const consume = vi.fn(wiring.consumeReservation);
+    wiring.consumeReservation = consume;
+    const original = wiring.seam;
+    const proposed = dag();
+    const kitDigest = `sha256:${"a".repeat(64)}`;
+    original.revalidation.csdUrlForType = (type) => `pcc://capabilities/${CSD_OF_TYPE[type]}/v1`;
+    const loader = vi.fn(async () => ({
+      kits: [{ kitDigest, status: "published" as const, licensed: true }],
+      bindings: [{
+        capabilityId: "cap-mail", kernelId: "k-mail", csdUrl: "pcc://capabilities/courier-route/v1",
+        kitDigest, boundBy: createHash("sha256").update(OP_MAIL).digest("hex"),
+      }],
+    }));
+    deps.kitBindings = loader;
+    if (hasKit) proposed.nodes[0]!.kitDigest = kitDigest;
+    // With a kit reader wired, accept enters the seam through the entry point that reads kits last.
+    const seamCall = vi.spyOn(planSeam, "acceptExternalPlanReadingKitsLast");
+    const app = await appWith(deps);
+    try {
+      const response = await accept(app, proposed);
+      if (hasKit) {
+        expect(response.statusCode).toBe(422);
+        expect(response.json()).toMatchObject({
+          refusal: { stage: "revalidation" },
+          verdicts: [
+            { nodeId: "mail", status: "unavailable", reason: "kit-seal-unavailable" },
+            { nodeId: "print", status: "current" },
+          ],
+        });
+        expect(store.state("resv-1")).toBe("issued");
+        expect(consume).not.toHaveBeenCalled();
+      } else {
+        expect(response.statusCode).toBe(200);
+        expect(store.state("resv-1")).toBe("consumed");
+        expect(consume).toHaveBeenCalledTimes(1);
+      }
+      expect(seamCall).toHaveBeenCalledTimes(1);
+      const passed = seamCall.mock.calls[0]![2];
+      expect(passed.policy).toBe(original.policy);
+      expect(passed.economics).toBe(original.economics);
+      expect(passed.now()).toBe(NOW);
+      if (hasKit) {
+        expect(loader).toHaveBeenCalledTimes(1);
+        expect(loader).toHaveBeenCalledWith([kitDigest], ["cap-mail"], expect.objectContaining({ bindings: "read" }));
+      } else {
+        expect(passed.revalidation).toBe(original.revalidation);
+        expect(passed.revalidation).toBe(deps.revalidation);
+        expect(loader).not.toHaveBeenCalled();
+      }
+    } finally {
+      await app.close();
+      seamCall.mockRestore();
+    }
   });
 
   it("method-style wiring keeps its receiver", async () => {

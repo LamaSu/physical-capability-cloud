@@ -54,8 +54,11 @@ import {
   ID_PATTERN,
   MAX_GROSS_BASE_UNITS,
   SETTLEMENT_TOKEN_DECIMALS,
+  TAGGED_DIGEST_PATTERN,
   tierFromKey,
 } from "@pcc/spec";
+import { ownerOf } from "../auth/kernel-authority.js";
+import { principalHash } from "./kit-bindings.js";
 import { capPrice } from "./agentic-decomposer.js";
 import { matchedCapabilityDigest } from "./matched-capability-digest.js";
 
@@ -78,6 +81,7 @@ export interface SnapshotClaim {
   capabilityType?: string;
   csd?: string;
   matchedCapabilityDigest?: string;
+  kitDigest?: string | null;
 }
 
 /** The live capability fields this service reads (structurally a subset of the db `CapabilityRow`). */
@@ -95,6 +99,7 @@ export interface LiveCapability {
   } | null;
   assuranceTiers?: number[] | null;
   tenantId?: string | null;
+  validUntil?: string | null;
 }
 
 /** The live kernel fields this service reads (structurally a subset of the db `KernelRow`). */
@@ -104,6 +109,57 @@ export interface LiveKernel {
   status: string;
 }
 
+/** A kit binding, including its withdrawal state, re-read at validation time. */
+export interface LiveKitBinding {
+  capabilityId: string;
+  kernelId: string;
+  csdUrl: string;
+  kitDigest: string;
+  /** Checked against the owner of the same pinned kernel row used for the quote. */
+  boundBy: string;
+  withdrawn?: boolean;
+}
+
+/** The publication and license verdict for one named digest. */
+export interface LiveKit {
+  kitDigest: string;
+  status: "published" | "not-published" | "unreadable";
+  licensed?: boolean;
+  /** Retired by its publisher: the license is withdrawn, whatever the manifest says. */
+  retired?: boolean;
+  /**
+   * The capability definitions the published manifest pins by content: each definition URL with the
+   * digest of the definition's content when the kit was published. Absent when the reader gives none.
+   */
+  definitions?: KitDefinitionPin[];
+}
+
+/** One capability definition a published kit pins: its URL and the digest of its content. */
+export interface KitDefinitionPin {
+  csdUrl: string;
+  capabilityContractDigest: string;
+}
+
+/** At most this many pinned definitions per kit (the manifest schema allows 20). */
+const MAX_KIT_DEFINITION_PINS = 64;
+
+/**
+ * The marker for bindings that were deliberately not read (validate's read). Every step that would
+ * depend on a binding is then not current.
+ */
+export type KitBindingsNotRead = "not-read";
+
+export interface PlanKitBindings {
+  kits: LiveKit[];
+  /** Null when the binding read failed or was over the row cap; "not-read" when the read skipped them. */
+  bindings: LiveKitBinding[] | null | KitBindingsNotRead;
+}
+
+/** At most this many distinct kit digests per plan; above it every kit step is refused before any registry read. */
+export const MAX_PLAN_KIT_DIGESTS = 32;
+/** At most this many binding rows per answer. */
+export const MAX_KIT_BINDING_ROWS = 4096;
+
 export interface RevalidationDeps {
   /** Live capability rows by id (e.g. `repos.capabilities.findByIds`). Unknown ids are absent. */
   loadCapabilities(ids: string[]): LiveCapability[];
@@ -111,9 +167,22 @@ export interface RevalidationDeps {
   loadKernels(ids: string[]): LiveKernel[];
   /** The CSD slug for a capability type (see `csdSlugFromUrl`), or null when there is none. */
   csdForType(type: string): string | null;
+  /** Publication and license verdicts for named digests. */
+  loadKits?(kitDigests: string[]): LiveKit[];
+  /** Kit bindings for the visible capabilities that claim a kit, including withdrawals; "not-read" when they were not read. */
+  loadKitBindings?(capabilityIds: string[]): LiveKitBinding[] | KitBindingsNotRead;
+  /** The exact, versioned CSD URL a kit binding must name for a capability type; null when it cannot be resolved. */
+  csdUrlForType?(type: string): string | null;
+  /**
+   * The digest of the content of the definition the server resolves now for a definition URL
+   * (`sha256:` and 64 hex digits, as a kit manifest pins it); null when it cannot be read.
+   */
+  csdDigestForUrl?(csdUrl: string): string | null;
 }
 
 export interface RevalidationOpts {
+  /** Milliseconds since the Unix epoch; required when a capability has an expiry. */
+  now?: number;
   /** The claimant's tenant. A tenant-scoped capability is visible only to its own tenant. */
   tenantId?: string | null;
 }
@@ -168,7 +237,24 @@ export type NodeVerdict =
   | {
       nodeId: string;
       status: "unavailable";
-      reason: "operator-suspended" | "kernel-not-online" | "operator-address-invalid" | "malformed-tiers" | "malformed-live-row";
+      reason:
+        | "operator-suspended"
+        | "kernel-not-online"
+        | "operator-address-invalid"
+        | "malformed-tiers"
+        | "malformed-live-row"
+        | "kit-limit-exceeded"
+        | "kit-unreadable"
+        | "kit-not-published"
+        | "kit-license-missing"
+        | "kit-license-withdrawn"
+        | "kit-definition-changed"
+        | "kit-owner-unknown"
+        | "kit-bindings-unreadable"
+        | "kit-binding-not-current"
+        | "kit-seal-unavailable"
+        | "capability-expired"
+        | "capability-expiry-unreadable";
     }
   | {
       nodeId: string;
@@ -197,6 +283,7 @@ export type NodeVerdict =
         | "malformed-kernel-id"
         | "malformed-operator"
         | "malformed-cross-check"
+        | "kit-digest-malformed"
         | "unreadable-claim"
         | "too-many-claims";
     };
@@ -291,6 +378,30 @@ interface Claim {
   capabilityType?: string;
   csd?: string;
   matchedCapabilityDigest?: string;
+  kitDigest?: string;
+}
+
+/**
+ * A kit claim is a non-empty string. Only an absent value, null and "" name no kit; any other value
+ * that is not a kit digest is refused by `claimError` before this is asked.
+ */
+function namesKit(v: unknown): v is string {
+  return typeof v === "string" && v !== "";
+}
+
+/** Absent, null and "" mean the step names no kit. */
+function namesNoKit(v: unknown): boolean {
+  return v === undefined || v === null || v === "";
+}
+
+/**
+ * The distinct kit digests a plan names, counted over every readable claim (a duplicated node id
+ * included). Preload and revalidation both count with this, so they agree on the plan's kit limit.
+ */
+function namedKitDigests(parsed: readonly ReturnType<typeof readClaim>[]): Set<string> {
+  const digests = new Set<string>();
+  for (const r of parsed) if (r.ok && r.claim.kitDigest !== undefined) digests.add(r.claim.kitDigest);
+  return digests;
 }
 
 function claimError(f: Record<string, unknown>): InvalidClaimReason | null {
@@ -303,6 +414,12 @@ function claimError(f: Record<string, unknown>): InvalidClaimReason | null {
   for (const x of [f.capabilityType, f.csd]) if (x !== undefined && !isId(x)) return "malformed-cross-check";
   if (f.matchedCapabilityDigest !== undefined && !(typeof f.matchedCapabilityDigest === "string" && DIGEST_PATTERN.test(f.matchedCapabilityDigest))) {
     return "malformed-cross-check";
+  }
+  // Absent, null and "" name no kit, exactly as before kit claims existed. Every other value must be
+  // `sha256:` and 64 lower-case hex digits; anything else (false, 0, an object, an array, another
+  // prefix) is refused on this step and never makes it kit-free.
+  if (!namesNoKit(f.kitDigest) && !(typeof f.kitDigest === "string" && TAGGED_DIGEST_PATTERN.test(f.kitDigest))) {
+    return "kit-digest-malformed";
   }
   return null;
 }
@@ -325,6 +442,7 @@ function readClaim(raw: unknown): { ok: true; claim: Claim } | { ok: false; node
       capabilityType: leaf(c.capabilityType),
       csd: leaf(c.csd),
       matchedCapabilityDigest: leaf(c.matchedCapabilityDigest),
+      kitDigest: leaf(c.kitDigest),
     };
     const bad = claimError(f);
     if (bad) return { ok: false, nodeId, idKnown: true, reason: bad };
@@ -341,6 +459,7 @@ function readClaim(raw: unknown): { ok: true; claim: Claim } | { ok: false; node
     if (f.capabilityType !== undefined) claim.capabilityType = f.capabilityType as string;
     if (f.csd !== undefined) claim.csd = f.csd as string;
     if (f.matchedCapabilityDigest !== undefined) claim.matchedCapabilityDigest = f.matchedCapabilityDigest as string;
+    if (namesKit(f.kitDigest)) claim.kitDigest = f.kitDigest;
     return { ok: true, claim };
   } catch {
     return { ok: false, nodeId: isId(nodeId) ? nodeId : "<unreadable>", idKnown: isId(nodeId), reason: "unreadable-claim" };
@@ -353,6 +472,7 @@ interface CapRow {
   type: unknown;
   kernelId: unknown;
   tenantId: unknown;
+  validUntil: unknown;
   /** The validated tier list, or null when malformed. Never defaulted. */
   tiers: number[] | null;
   pricing: Readonly<Record<"currency" | "baseCost" | "minimum" | "perMinute" | "perGram" | "perCm3", unknown>> | null;
@@ -391,14 +511,18 @@ interface RowRead<T> {
  * to a claim. Its id is still reported when it could be read, so a broken second copy of a requested
  * id makes the answer malformed instead of silently leaving the first copy in charge.
  */
-function readCapRow(raw: unknown): RowRead<CapRow> {
+function readCapRow(raw: unknown, kitCapabilityIds: ReadonlySet<string>): RowRead<CapRow> {
   let id: unknown = null;
   try {
     if (typeof raw !== "object" || raw === null) return { id: null, row: null };
     const r = raw as Record<string, unknown>;
     id = leaf(r.id);
     if (!isId(id)) return { id: null, row: null };
-    const row: CapRow = { id, type: leaf(r.type), kernelId: leaf(r.kernelId), tenantId: leaf(r.tenantId), tiers: readTiers(r.assuranceTiers), pricing: null };
+    let validUntil: unknown;
+    if (kitCapabilityIds.has(id)) {
+      try { validUntil = leaf(r.validUntil); } catch { validUntil = NOT_DATA; }
+    }
+    const row: CapRow = { id, type: leaf(r.type), kernelId: leaf(r.kernelId), tenantId: leaf(r.tenantId), validUntil, tiers: readTiers(r.assuranceTiers), pricing: null };
     const p = r.pricing;
     if (typeof p === "object" && p !== null) {
       const q = p as Record<string, unknown>;
@@ -428,6 +552,208 @@ function readKernelRow(raw: unknown): RowRead<KernelRow> {
     return { id, row: { id, operatorAddress: leaf(r.operatorAddress), status: leaf(r.status) } };
   } catch {
     return { id: isId(id) ? id : null, row: null };
+  }
+}
+
+/** Snapshot only claimed, visible bindings before applying strict field checks and the row cap. */
+export function readKitBindings(answer: unknown, capabilityIds?: ReadonlySet<string>): LiveKitBinding[] | null {
+  try {
+    if (!Array.isArray(answer)) return null;
+    const n: unknown = answer.length;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) return null;
+    const rows: LiveKitBinding[] = [];
+    for (let i = 0; i < n; i++) {
+      const raw: unknown = answer[i];
+      if (typeof raw !== "object" || raw === null) return null;
+      const r = raw as Record<string, unknown>;
+      const capabilityId = leaf(r.capabilityId);
+      if (capabilityIds !== undefined && typeof capabilityId === "string" && !capabilityIds.has(capabilityId)) continue;
+      if (rows.length >= MAX_KIT_BINDING_ROWS) return null;
+      const kernelId = leaf(r.kernelId);
+      const csdUrl = leaf(r.csdUrl);
+      const kitDigest = leaf(r.kitDigest);
+      const boundBy = leaf(r.boundBy);
+      const withdrawn = leaf(r.withdrawn);
+      if (!isId(capabilityId) || !isId(kernelId) ||
+          typeof csdUrl !== "string" || csdUrl.length === 0 ||
+          typeof kitDigest !== "string" || !TAGGED_DIGEST_PATTERN.test(kitDigest) ||
+          typeof boundBy !== "string" || !/^[a-f0-9]{64}$/.test(boundBy) ||
+          (withdrawn !== undefined && typeof withdrawn !== "boolean")) return null;
+      rows.push({ capabilityId, kernelId, csdUrl, kitDigest, boundBy, withdrawn: withdrawn === true });
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
+/** A binding answer: the "not-read" marker is kept as is; anything else is read as binding rows. */
+function readKitBindingsAnswer(answer: unknown, capabilityIds: ReadonlySet<string>): LiveKitBinding[] | null | KitBindingsNotRead {
+  return answer === "not-read" ? "not-read" : readKitBindings(answer, capabilityIds);
+}
+
+/**
+ * The registry read for a plan's named kits: the distinct digests and the capability ids of the steps
+ * that name a kit, each sorted and deduplicated. The loader keeps only bindings for those digests and
+ * capabilities that are not withdrawn, and applies its row cap after that filter.
+ */
+export type PlanKitBindingsLoader = (kitDigests: string[], capabilityIds: string[], options?: PlanKitReadOptions) => Promise<PlanKitBindings>;
+
+/** Where a kit read reports a registry fault: the digest and the error's name only. */
+export interface KitReadLog {
+  error(fields: { kitDigest: string; errorName: string }, message: string): void;
+}
+
+/**
+ * How a kit read runs. `bindings: "skip"` reads publication, license and retirement only, never a
+ * binding or withdrawal, and answers `bindings: "not-read"` (validate's read). `"read"` also reads the
+ * bindings, at most once (accept's read).
+ */
+export interface PlanKitReadOptions {
+  bindings: "read" | "skip";
+  log?: KitReadLog;
+}
+
+/** Read only the named kit digests asynchronously; live rows stay unread until revalidation. */
+export async function preloadPlanKitBindings(
+  nodes: readonly SnapshotClaim[],
+  deps: RevalidationDeps,
+  loader?: PlanKitBindingsLoader,
+  options?: PlanKitReadOptions,
+): Promise<RevalidationDeps> {
+  if (loader === undefined) return deps;
+  let parsed: ReturnType<typeof readClaim>[];
+  try {
+    const items = listOnce(nodes, MAX_CLAIMS);
+    if (items === null) return deps;
+    parsed = items.map(readClaim);
+  } catch {
+    return deps;
+  }
+  const named = parsed.flatMap((r) => r.ok && r.claim.kitDigest !== undefined ? [r.claim] : []);
+  if (named.length === 0) return deps;
+  // Counted exactly as revalidation counts them, so both agree on the limit.
+  const digests = [...namedKitDigests(parsed)].sort();
+  const capabilityIds = [...new Set(named.map((claim) => claim.capabilityId))].sort();
+  // The bound comes from the claims alone, before any registry or capability read.
+  const loaded = digests.length > MAX_PLAN_KIT_DIGESTS ? null
+    : await (options === undefined ? loader(digests, capabilityIds) : loader(digests, capabilityIds, options));
+  const { loadKits, loadKitBindings } = kitSourceFrom(loaded, digests, capabilityIds, options);
+  const loadCapabilities = deps.loadCapabilities;
+  const loadKernels = deps.loadKernels;
+  const csdForType = deps.csdForType;
+  const csdUrlForType = deps.csdUrlForType;
+  const csdDigestForUrl = deps.csdDigestForUrl;
+  return {
+    loadCapabilities: (ids) => Reflect.apply(loadCapabilities, deps, [ids]),
+    loadKernels: (ids) => Reflect.apply(loadKernels, deps, [ids]),
+    csdForType: (type) => Reflect.apply(csdForType, deps, [type]),
+    ...(csdUrlForType !== undefined ? { csdUrlForType: (type: string) => Reflect.apply(csdUrlForType, deps, [type]) } : {}),
+    ...(csdDigestForUrl !== undefined ? { csdDigestForUrl: (csdUrl: string) => Reflect.apply(csdDigestForUrl, deps, [csdUrl]) } : {}),
+    loadKitBindings,
+    loadKits,
+  };
+}
+
+/** A loader's answer (null when the plan was over the kit limit) as the kit readers revalidation calls. */
+function kitSourceFrom(
+  loaded: PlanKitBindings | null,
+  digests: string[],
+  capabilityIds: string[],
+  options?: PlanKitReadOptions,
+): { loadKits: () => LiveKit[]; loadKitBindings: () => LiveKitBinding[] | KitBindingsNotRead } {
+  // A read that skipped bindings never yields a binding row, whatever the loader answered.
+  const bindings: LiveKitBinding[] | null | KitBindingsNotRead = options?.bindings === "skip" ? "not-read"
+    : loaded === null ? null : readKitBindings(loaded.bindings, new Set(capabilityIds));
+  const kits = loaded === null ? null : readKits(loaded.kits, new Set(digests));
+  return {
+    loadKitBindings: () => bindings as LiveKitBinding[] | KitBindingsNotRead,
+    loadKits: () => kits === null ? [] : [...kits.values()],
+  };
+}
+
+/**
+ * Revalidation that reads kit state last: the claims, the capability rows and the kernel rows are read
+ * first (synchronously, when this is called), then `loader` is called once with the plan's named kits,
+ * and only then is every step judged. A plan that names no kit, or whose claims cannot be read, never
+ * calls the loader. Above the kit limit the loader is not called and every kit step is refused.
+ */
+export async function revalidatePlanSnapshotsReadingKitsLast(
+  claims: readonly SnapshotClaim[],
+  deps: RevalidationDeps,
+  opts: RevalidationOpts,
+  loader: PlanKitBindingsLoader,
+  options: PlanKitReadOptions,
+): Promise<RevalidationResult> {
+  const read = readLiveRows(claims, deps, opts);
+  if (read.done !== null) return read.done;
+  const live = read.live;
+  const named = live.parsed.flatMap((r) => r.ok && r.claim.kitDigest !== undefined ? [r.claim] : []);
+  if (named.length === 0) return judgeLiveRows(live, live.loadKits, live.loadKitBindings);
+  // The same request preload makes: distinct digests over every readable claim, and the capability ids
+  // of the steps that name a kit, each sorted.
+  const digests = [...namedKitDigests(live.parsed)].sort();
+  const capabilityIds = [...new Set(named.map((claim) => claim.capabilityId))].sort();
+  const loaded = digests.length > MAX_PLAN_KIT_DIGESTS ? null : await loader(digests, capabilityIds, options);
+  const { loadKits, loadKitBindings } = kitSourceFrom(loaded, digests, capabilityIds, options);
+  return judgeLiveRows(live, loadKits, loadKitBindings);
+}
+
+interface KitBindingsSnapshot {
+  limitExceeded: boolean;
+  kits: ReadonlyMap<string, LiveKit> | null;
+  rows: LiveKitBinding[] | null | KitBindingsNotRead;
+  csdUrlOf(type: string): unknown;
+  /** The current content digest for a definition URL; null when the server cannot read it. */
+  csdDigestOf(csdUrl: string): unknown;
+}
+
+/** Copy a kit's pinned definitions once; null when the list or any entry is malformed. */
+function readDefinitionPins(x: unknown): KitDefinitionPin[] | null {
+  const items = listOnce(x, MAX_KIT_DEFINITION_PINS);
+  if (items === null) return null;
+  const pins: KitDefinitionPin[] = [];
+  for (const raw of items) {
+    if (typeof raw !== "object" || raw === null) return null;
+    const r = raw as Record<string, unknown>;
+    const csdUrl = leaf(r.csdUrl);
+    const capabilityContractDigest = leaf(r.capabilityContractDigest);
+    if (typeof csdUrl !== "string" || csdUrl === "" ||
+        typeof capabilityContractDigest !== "string" || !TAGGED_DIGEST_PATTERN.test(capabilityContractDigest)) return null;
+    pins.push({ csdUrl, capabilityContractDigest });
+  }
+  return pins;
+}
+
+/** Copy publication verdicts once; malformed or duplicate answers are unreadable. */
+function readKits(answer: unknown, digests: ReadonlySet<string>): Map<string, LiveKit> | null {
+  try {
+    const items = listOnce(answer, MAX_PLAN_KIT_DIGESTS);
+    if (items === null) return null;
+    const kits = new Map<string, LiveKit>();
+    for (const raw of items) {
+      if (typeof raw !== "object" || raw === null) return null;
+      const r = raw as Record<string, unknown>;
+      const kitDigest = leaf(r.kitDigest);
+      if (typeof kitDigest !== "string" || !digests.has(kitDigest)) continue;
+      const status = leaf(r.status);
+      const licensed = leaf(r.licensed);
+      const retired = leaf(r.retired);
+      const definitionsRaw: unknown = r.definitions;
+      if (kits.has(kitDigest) || (status !== "published" && status !== "not-published" && status !== "unreadable") ||
+          (status === "published" && typeof licensed !== "boolean") ||
+          (retired !== undefined && typeof retired !== "boolean")) return null;
+      const definitions = definitionsRaw === undefined ? undefined : readDefinitionPins(definitionsRaw);
+      if (definitions === null) return null;
+      kits.set(kitDigest, {
+        kitDigest, status,
+        ...(status === "published" ? { licensed: licensed as boolean, retired: retired === true } : {}),
+        ...(status === "published" && definitions !== undefined ? { definitions } : {}),
+      });
+    }
+    return kits;
+  } catch {
+    return null;
   }
 }
 
@@ -511,6 +837,37 @@ export function revalidatePlanSnapshots(
   deps: RevalidationDeps,
   opts: RevalidationOpts = {},
 ): RevalidationResult {
+  const read = readLiveRows(claims, deps, opts);
+  return read.done !== null ? read.done : judgeLiveRows(read.live, read.live.loadKits, read.live.loadKitBindings);
+}
+
+/** Everything revalidation has read before any kit state: the claims, the live rows and the readers. */
+interface LiveRows {
+  deps: RevalidationDeps;
+  loadKits: unknown;
+  loadKitBindings: unknown;
+  now: unknown;
+  parsed: ReturnType<typeof readClaim>[];
+  valid: Claim[];
+  verdicts: NodeVerdict[];
+  capAnswer: { rows: CapRow[]; duplicated: ReadonlySet<string> } | null;
+  brokenCaps: ReadonlySet<string>;
+  caps: ReadonlyMap<string, CapRow>;
+  kernels: Map<string, KernelRow>;
+  kernelsBroken: boolean;
+  digests: Set<string>;
+  kitLimitExceeded: boolean;
+  csdOf(type: string): unknown;
+  csdUrlOf(type: string): unknown;
+  csdDigestOf(csdUrl: string): unknown;
+}
+
+/** The read half of revalidation: dependencies, claims, capability rows and kernel rows, in that order. */
+function readLiveRows(
+  claims: readonly SnapshotClaim[],
+  deps: RevalidationDeps,
+  opts: RevalidationOpts,
+): { done: RevalidationResult; live?: undefined } | { done: null; live: LiveRows } {
   // Dependencies and options, read once, before any claim (a callback cannot swap them later). They
   // are server wiring: if they cannot be read, or are not functions, that is a wiring fault, reported
   // as a TypeError — the ONLY exception this service raises itself. A malformed tenant option means
@@ -518,17 +875,39 @@ export function revalidatePlanSnapshots(
   let loadCapabilities: unknown;
   let loadKernels: unknown;
   let csdForTypeFn: unknown;
+  let loadKitBindings: unknown;
+  let loadKits: unknown;
+  let csdUrlForTypeFn: unknown;
+  let csdDigestForUrlFn: unknown;
   let tenantRaw: unknown;
+  let now: unknown;
   try {
     loadCapabilities = deps.loadCapabilities;
     loadKernels = deps.loadKernels;
     csdForTypeFn = deps.csdForType;
+    loadKitBindings = deps.loadKitBindings;
+    loadKits = deps.loadKits;
+    csdUrlForTypeFn = deps.csdUrlForType;
+    csdDigestForUrlFn = deps.csdDigestForUrl;
     tenantRaw = leaf(opts?.tenantId ?? null);
+    now = leaf(opts?.now);
   } catch {
     throw new TypeError("revalidatePlanSnapshots: RevalidationDeps or opts could not be read (a wiring fault)");
   }
   if (typeof loadCapabilities !== "function" || typeof loadKernels !== "function" || typeof csdForTypeFn !== "function") {
     throw new TypeError("revalidatePlanSnapshots: loadCapabilities, loadKernels and csdForType must be functions");
+  }
+  if (loadKits !== undefined && typeof loadKits !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: loadKits must be a function when present");
+  }
+  if (loadKitBindings !== undefined && typeof loadKitBindings !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: loadKitBindings must be a function when present");
+  }
+  if (csdUrlForTypeFn !== undefined && typeof csdUrlForTypeFn !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: csdUrlForType must be a function when present");
+  }
+  if (csdDigestForUrlFn !== undefined && typeof csdDigestForUrlFn !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: csdDigestForUrl must be a function when present");
   }
   // Only a well-formed id is a tenant; anything else (including "") means public rows only.
   const tenantId = isId(tenantRaw) ? tenantRaw : null;
@@ -538,6 +917,24 @@ export function revalidatePlanSnapshots(
   const csdOf = (type: string): unknown => {
     if (!csdMemo.has(type)) csdMemo.set(type, leaf(Reflect.apply(csdForTypeFn as (t: string) => unknown, deps, [type])));
     return csdMemo.get(type);
+  };
+  const csdUrlMemo = new Map<string, unknown>();
+  const csdUrlOf = (type: string): unknown => {
+    if (!csdUrlMemo.has(type)) csdUrlMemo.set(type, typeof csdUrlForTypeFn === "function" ? leaf(Reflect.apply(csdUrlForTypeFn, deps, [type])) : null);
+    return csdUrlMemo.get(type);
+  };
+  // At most ONE content read per definition URL per revalidation. Without the reader, or when it throws,
+  // the server cannot read the definition: null.
+  const csdDigestMemo = new Map<string, unknown>();
+  const csdDigestOf = (csdUrl: string): unknown => {
+    if (!csdDigestMemo.has(csdUrl)) {
+      let digest: unknown = null;
+      if (typeof csdDigestForUrlFn === "function") {
+        try { digest = leaf(Reflect.apply(csdDigestForUrlFn, deps, [csdUrl])); } catch { digest = null; }
+      }
+      csdDigestMemo.set(csdUrl, digest);
+    }
+    return csdDigestMemo.get(csdUrl);
   };
 
   const verdicts: NodeVerdict[] = [];
@@ -553,7 +950,7 @@ export function revalidatePlanSnapshots(
     read = null;
   }
   if (!read) {
-    return { ok: false, verdicts: [{ nodeId: "<claims>", status: "invalid-claim", reason: overCap ? "too-many-claims" : "unreadable-claim" }] };
+    return { done: { ok: false, verdicts: [{ nodeId: "<claims>", status: "invalid-claim", reason: overCap ? "too-many-claims" : "unreadable-claim" }] } };
   }
 
   // Node identity first, on the COPIES: a malformed or duplicated node id gets one verdict and nothing else.
@@ -584,10 +981,14 @@ export function revalidatePlanSnapshots(
   // malformed live row (a contradiction the caller can see is refused, never resolved by order). If NO copy is
   // visible, the id is treated exactly like an absent one, so duplicated foreign rows reveal nothing.
   const caps = new Map<string, CapRow>();
+  const kitCapabilityIds = new Set(valid.filter((c) => c.kitDigest !== undefined).map((c) => c.capabilityId));
+  // Distinct digests over every readable claim, exactly as preload counts them.
+  const digests = namedKitDigests(parsed);
+  const kitLimitExceeded = digests.size > MAX_PLAN_KIT_DIGESTS;
   const capIds = [...new Set(valid.map((c) => c.capabilityId))].sort();
   const requested = new Set(capIds);
   const noRows = { rows: [], duplicated: new Set<string>() };
-  const capAnswer = capIds.length > 0 ? readRows(Reflect.apply(loadCapabilities, deps, [[...capIds]]), readCapRow, requested) : noRows;
+  const capAnswer = capIds.length > 0 ? readRows(Reflect.apply(loadCapabilities, deps, [[...capIds]]), (raw) => readCapRow(raw, kitCapabilityIds), requested) : noRows;
   const brokenCaps = new Set<string>();
   for (const row of capAnswer?.rows ?? []) {
     if (!requested.has(row.id) || !visibleTo(row, tenantId)) continue;
@@ -602,11 +1003,37 @@ export function revalidatePlanSnapshots(
   const kernelsBroken = kernelAnswer === null || kernelAnswer.duplicated.size > 0;
   for (const row of kernelAnswer?.rows ?? []) if (!kernels.has(row.id)) kernels.set(row.id, row);
 
+  return {
+    done: null,
+    live: {
+      deps, loadKits, loadKitBindings, now, parsed, valid, verdicts, capAnswer, brokenCaps, caps, kernels, kernelsBroken,
+      digests, kitLimitExceeded, csdOf, csdUrlOf, csdDigestOf,
+    },
+  };
+}
+
+/** The judge half of revalidation: kit state is read here, after every live row, then each step is judged. */
+function judgeLiveRows(live: LiveRows, loadKits: unknown, loadKitBindings: unknown): RevalidationResult {
+  const { deps, now, valid, verdicts, capAnswer, brokenCaps, caps, kernels, kernelsBroken, digests, kitLimitExceeded, csdUrlOf, csdDigestOf } = live;
+  const csdOf = live.csdOf;
+  // Only visible capabilities with kit-bearing claims reach this loader. Keep an owned id list so
+  // a loader cannot mutate the selection, and copy its answer before any mapping callback runs.
+  const kitIds = [...new Set(valid.filter((c) => c.kitDigest !== undefined && caps.has(c.capabilityId)).map((c) => c.capabilityId))].sort();
+  const kits: KitBindingsSnapshot = {
+    limitExceeded: kitLimitExceeded,
+    kits: !kitLimitExceeded && digests.size > 0 && typeof loadKits === "function"
+      ? readKits(Reflect.apply(loadKits, deps, [[...digests].sort()]), digests) : null,
+    rows: !kitLimitExceeded && kitIds.length > 0 && typeof loadKitBindings === "function"
+      ? readKitBindingsAnswer(Reflect.apply(loadKitBindings, deps, [[...kitIds]]), new Set(kitIds)) : [],
+    csdUrlOf,
+    csdDigestOf,
+  };
+
   for (const c of valid) {
     if (capAnswer === null || brokenCaps.has(c.capabilityId) || (caps.has(c.capabilityId) && kernelsBroken)) {
       verdicts.push({ nodeId: c.nodeId, status: "unavailable", reason: "malformed-live-row" });
     } else {
-      verdicts.push(judge(c, caps.get(c.capabilityId), csdOf, kernels));
+      verdicts.push(judge(c, caps.get(c.capabilityId), csdOf, kernels, kits, now));
     }
   }
 
@@ -627,11 +1054,27 @@ function visibleTo(row: CapRow, tenantId: string | null): boolean {
 /** The kernels table's status model (online, offline, maintenance, suspended) plus the sweeper's expired. */
 const KERNEL_STATUSES: ReadonlySet<string> = new Set(["online", "offline", "maintenance", "suspended", "expired"]);
 
+/** A zoned ISO-8601 timestamp with a real calendar date; permissive Date.parse inputs are refused. */
+function strictExpiry(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (match === null) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  if (day > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function judge(
   c: Claim,
   cap: CapRow | undefined,
   csdOf: (type: string) => unknown,
   kernels: Map<string, KernelRow>,
+  kits: KitBindingsSnapshot,
+  now: unknown,
 ): NodeVerdict {
   const nodeId = c.nodeId;
   if (!cap) return { nodeId, status: "missing", reason: "capability-not-found" };
@@ -648,13 +1091,93 @@ function judge(
   if (kernelStatus === "suspended") return { nodeId, status: "unavailable", reason: "operator-suspended" };
   if (kernelStatus !== "online") return { nodeId, status: "unavailable", reason: "kernel-not-online" };
   const operator = kernel.operatorAddress;
-  if (typeof operator !== "string" || !ADDRESS_PATTERN.test(operator) || operator.toLowerCase() === ZERO_ADDRESS) {
+  const owner = c.kitDigest !== undefined ? ownerOf(operator) : null;
+  if ((c.kitDigest === undefined || owner !== null) &&
+      (typeof operator !== "string" || !ADDRESS_PATTERN.test(operator) || operator.toLowerCase() === ZERO_ADDRESS)) {
     return { nodeId, status: "unavailable", reason: "operator-address-invalid" };
   }
   // Tiers are NEVER defaulted. The decomposer's `?? [0, 1]` would sell tier 1 on a row that offers
   // nothing; SQL NOT NULL does not validate the JSON inside the column (cross-family review, #355).
   const tiers = cap.tiers;
   if (!tiers) return { nodeId, status: "unavailable", reason: "malformed-tiers" };
+  if (!tiers.includes(c.tier)) return judgeTerms(c, cap, type, kernelId, kernelStatus, csd, operator, tiers);
+  if (c.kitDigest !== undefined) {
+    if (kits.limitExceeded) return { nodeId, status: "unavailable", reason: "kit-limit-exceeded" };
+    const expiry = cap.validUntil;
+    // Expiry rule: on a kit step only null means no expiry; an absent value, "" or whitespace only, or
+    // anything but a zoned ISO-8601 time is unreadable and refused. A kit-free step never reads expiry
+    // here, so for it "" still means no expiry, as in facades/capability.facade.ts.
+    if (expiry === undefined || (typeof expiry === "string" && expiry.trim() === "")) {
+      return { nodeId, status: "unavailable", reason: "capability-expiry-unreadable" };
+    }
+    if (expiry !== null) {
+      const expiresAt = strictExpiry(expiry);
+      if (expiresAt === null) return { nodeId, status: "unavailable", reason: "capability-expiry-unreadable" };
+      if (typeof now !== "number" || !Number.isFinite(now)) throw new TypeError("revalidatePlanSnapshots: opts.now must be finite milliseconds for capability expiry");
+      if (expiresAt <= now) return { nodeId, status: "unavailable", reason: "capability-expired" };
+    }
+    const kit = kits.kits?.get(c.kitDigest);
+    if (kit === undefined || kit.status === "unreadable") return { nodeId, status: "unavailable", reason: "kit-unreadable" };
+    if (kit.status === "not-published") return { nodeId, status: "unavailable", reason: "kit-not-published" };
+    if (kit.retired) return { nodeId, status: "unavailable", reason: "kit-license-withdrawn" };
+    if (!kit.licensed) return { nodeId, status: "unavailable", reason: "kit-license-missing" };
+    // Without an owner the operator is not a usable address, so there are no terms to compare.
+    if (owner === null) return { nodeId, status: "unavailable", reason: "kit-owner-unknown" };
+    // ONE resolved definition URL for this step: the definition comparison and the binding match both use
+    // it. It must name the same definition as the slug every step is priced against, or there is no
+    // definition a binding could match; that is refused before terms or bindings are compared.
+    const csdUrl = kits.csdUrlOf(type);
+    if (typeof csdUrl !== "string" || csdUrl === "" || csdSlugFromUrl(csdUrl) !== csd) {
+      return { nodeId, status: "unavailable", reason: "kit-binding-not-current" };
+    }
+    // The step's terms are compared exactly as a kit-free step's, BEFORE any binding check, so a changed
+    // price is stale (with its diff) whether or not a binding exists.
+    const terms = judgeTerms(c, cap, type, kernelId, kernelStatus, csd, operator, tiers);
+    if (terms.status !== "current") return terms;
+    // Where the published kit pins the content of this definition, the content the server resolves now
+    // for the same URL must be the content that was pinned.
+    const pinned = (kit.definitions ?? []).filter((d) => d.csdUrl === csdUrl);
+    if (pinned.length > 0) {
+      const currentDigest = kits.csdDigestOf(csdUrl);
+      if (typeof currentDigest !== "string" || !TAGGED_DIGEST_PATTERN.test(currentDigest)) {
+        return { nodeId, status: "unavailable", reason: "kit-unreadable" };
+      }
+      if (pinned.some((d) => d.capabilityContractDigest !== currentDigest)) {
+        return { nodeId, status: "unavailable", reason: "kit-definition-changed" };
+      }
+    }
+    // Bindings that were not read (validate) leave every binding-dependent outcome not current.
+    if (kits.rows === "not-read") return { nodeId, status: "unavailable", reason: "kit-binding-not-current" };
+    if (kits.rows === null) return { nodeId, status: "unavailable", reason: "kit-bindings-unreadable" };
+    // A binding that is missing, owned by someone else, withdrawn, or for another definition version is
+    // one reason. The exact definition version is the server's.
+    const ownerHash = principalHash(owner);
+    const current = kits.rows.some((r) =>
+      r.capabilityId === cap.id && r.kernelId === kernelId && r.kitDigest === c.kitDigest &&
+      r.boundBy === ownerHash && !r.withdrawn && r.csdUrl === csdUrl);
+    if (!current) return { nodeId, status: "unavailable", reason: "kit-binding-not-current" };
+    // The accepted deal has no field that records a kit digest, so a kit step can never be sealed:
+    // every kit step that passes every check above still ends here, refused.
+    return { nodeId, status: "unavailable", reason: "kit-seal-unavailable" };
+  }
+  return judgeTerms(c, cap, type, kernelId, kernelStatus, csd, operator, tiers);
+}
+
+/** Preserve the existing price and stale-field verdicts, including a tier the row does not offer. */
+function judgeTerms(
+  c: Claim,
+  cap: CapRow,
+  type: string,
+  kernelId: string,
+  kernelStatus: string,
+  csd: string,
+  operator: unknown,
+  tiers: number[],
+): NodeVerdict {
+  const nodeId = c.nodeId;
+  if (typeof operator !== "string" || !ADDRESS_PATTERN.test(operator) || operator.toLowerCase() === ZERO_ADDRESS) {
+    return { nodeId, status: "unavailable", reason: "operator-address-invalid" };
+  }
   const priced = livePrice(cap.pricing);
   if (!priced.ok) return { nodeId, status: "unpriceable", reason: priced.reason };
 
