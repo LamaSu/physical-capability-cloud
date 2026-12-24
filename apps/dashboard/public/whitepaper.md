@@ -532,7 +532,7 @@ Early versions of PCC routed all communication through a central gateway. This w
 The `pcc-node` package is a pip-installable CLI that turns any Linux machine with equipment into a PCC network node. The onboarding flow:
 
 ```bash
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 pcc-node start
 ```
 
@@ -948,7 +948,7 @@ Templates can be free (the default — pure substrate primitive) or monetized th
 
 ### What the substrate's existence implies
 
-In March 2026, PCC's distributed pieces ran end to end in testing. Operators can join the network with `pip install pcc-node && pcc-node start`. Hardware is auto-detected. Capabilities are announced with Ed25519 signatures and discoverable via a gossip DHT. Agent-to-agent messages are encrypted end-to-end with NaCl box. Execution scopes enforce a four-class security model that allows AI agents to control physical equipment while bounding the blast radius of errors. A real Opentrons OT-2 liquid handler has run jobs through the complete pipeline: brain reasoning, tool calls relayed through PCC, execution on the device, camera frames streaming back to the dashboard.
+In March 2026, PCC's distributed pieces ran end to end in testing. Operators can join the network with `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node" && pcc-node start`. Hardware is auto-detected. Capabilities are announced with Ed25519 signatures and discoverable via a gossip DHT. Agent-to-agent messages are encrypted end-to-end with NaCl box. Execution scopes enforce a four-class security model that allows AI agents to control physical equipment while bounding the blast radius of errors. A real Opentrons OT-2 liquid handler has run jobs through the complete pipeline: brain reasoning, tool calls relayed through PCC, execution on the device, camera frames streaming back to the dashboard.
 
 The result is a network where a machinist in Detroit and a biologist in Boston can form a trustless workflow without a broker, a marketplace, or a negotiated contract. Where the intellectual property embedded in a manufacturing process earns royalties for its designer forever. Where verified physical work builds permanent on-chain credentials. Where any AI agent can discover, book, and settle a physical capability through a typed API, the same way it calls any other microservice.
 
@@ -1016,7 +1016,7 @@ Both Story mainnet (chain 1514) and Aeneid testnet (chain 1513) share the same a
 
 **Agent Package**: [capability.network/agent-package.json](https://capability.network/agent-package.json) (218 tools, v2.8.0, for any LLM agent)
 
-**Operator Node**: `pip install pcc-node && pcc-node start`
+**Operator Node**: `python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node" && pcc-node start`
 
 **Repository**: [github.com/LamaSu/physical-capability-cloud](https://github.com/LamaSu/physical-capability-cloud)
 

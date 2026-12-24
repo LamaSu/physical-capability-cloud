@@ -12,7 +12,7 @@ If you're a **customer** discovering Trilobio-equipped operators on the network 
 
 ```bash
 # 1. Install pcc-node (the operator daemon)
-pip install pcc-node
+python3 -m pip install "pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node"
 
 # 2. Make sure tcode-api is installed on your fleet controller
 #    (Trilobio fleet controllers ship with tcode-api pre-installed; verify the version)
