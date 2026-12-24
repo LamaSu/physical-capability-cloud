@@ -114,7 +114,7 @@ export function resolveContributionRights(value: unknown): ContributionRightsRes
     for (const [index, license] of input.licenses.entries()) {
       const key = licenseKey(license);
       if (licenses.has(key)) {
-        return refuse("CONTRIBUTION_INPUT_INVALID", `duplicate registry pin: ${license.licenseId}@${license.version}`, ["licenses", String(index)]);
+        return refuse("CONTRIBUTION_INPUT_INVALID", `duplicate registry pin for ${license.subject}: ${license.licenseId}@${license.version}`, ["licenses", String(index)]);
       }
       // Keep the registry entry intact, including every array's declared order.
       licenses.set(key, license);
