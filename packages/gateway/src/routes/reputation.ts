@@ -414,10 +414,18 @@ export function recordStepOutcome(
  * Settle every not-yet-finalized step of a composition — the callable form of
  * `POST /api/compositions/:id/finalize-reputation`. Applies `step_completed`
  * (+10) / `step_failed` (-15) per step, then a one-time `composition_completed`
- * (+5) bonus to each participant when EVERY step succeeded.
+ * (+5) bonus to each participant when EVERY step succeeded. Positive credits
+ * pay only what they actually add below the 1000 cap.
  *
- * Idempotent: outcomes carry `finalReputationApplied` and the bonus is guarded
- * by a recorded composition_completed delta, so a second call applies nothing.
+ * A composition with any failed step keeps no completion credit: a success
+ * step settled now is recorded as a `step_completed` delta of 0, and a step
+ * credit or completion bonus paid by an earlier finalize is reversed once with
+ * a `manual_adjustment`. Every delta stays on record.
+ *
+ * Idempotent: outcomes carry `finalReputationApplied`, reversed step credits
+ * have `reputationDelta` 0, the bonus is guarded by a recorded
+ * composition_completed delta and its reversal by a step-less manual_adjustment,
+ * so a second call applies nothing.
  * Returns the deltas applied during this call (empty array on a no-op re-finalize).
  */
 export function finalizeReputation(
@@ -426,9 +434,33 @@ export function finalizeReputation(
 ): ReputationDelta[] {
   const compOutcomes = outcomesForComposition(compositionId);
   const deltasApplied: ReputationDelta[] = [];
+  const failed = compOutcomes.some((o) => o.status === "failed");
+
+  /** What a positive credit actually adds below the cap (stored score, or 500 with no row). */
+  const creditAmount = (agentId: string, nominal: number): number =>
+    Math.min(nominal, MAX_SCORE - (loadReputation(agentId)?.score ?? STARTING_SCORE));
 
   for (const outcome of compOutcomes) {
-    if (outcome.finalReputationApplied) continue;
+    if (outcome.finalReputationApplied) {
+      // A step credit paid before the failure was recorded is reversed once.
+      if (
+        failed &&
+        (outcome.status === "success" || outcome.status === "disputed") &&
+        typeof outcome.reputationDelta === "number" &&
+        outcome.reputationDelta > 0
+      ) {
+        const revert = applyDelta(outcome.agentId, -outcome.reputationDelta, "manual_adjustment", {
+          compositionId,
+          stepIndex: outcome.stepIndex,
+          appliedBy: finalizerId,
+          note: "step credit reversed: composition failed",
+        });
+        if (revert) deltasApplied.push(revert);
+        outcome.reputationDelta = 0;
+        saveOutcome(outcome);
+      }
+      continue;
+    }
 
     if (
       (outcome.status === "success" || outcome.status === "failed") &&
@@ -441,14 +473,15 @@ export function finalizeReputation(
     }
 
     if (outcome.status === "success") {
-      const delta = applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
+      const amount = failed ? 0 : creditAmount(outcome.agentId, STEP_COMPLETED_DELTA);
+      const delta = applyDelta(outcome.agentId, amount, "step_completed", {
         compositionId,
         stepIndex: outcome.stepIndex,
         evidenceBundleId: outcome.evidenceBundleId,
         appliedBy: finalizerId,
       });
       if (delta) deltasApplied.push(delta);
-      outcome.reputationDelta = STEP_COMPLETED_DELTA;
+      outcome.reputationDelta = amount;
       outcome.finalReputationApplied = true;
       saveOutcome(outcome);
     } else if (outcome.status === "failed") {
@@ -479,11 +512,37 @@ export function finalizeReputation(
       if (ownerOf(agentId) === null) continue;
       const delta = applyDelta(
         agentId,
-        COMPOSITION_COMPLETED_DELTA,
+        creditAmount(agentId, COMPOSITION_COMPLETED_DELTA),
         "composition_completed",
         { compositionId, appliedBy: finalizerId },
       );
       if (delta) deltasApplied.push(delta);
+    }
+  }
+
+  // A completion bonus paid before the failure was recorded is reversed once
+  // per agent; a step-less manual_adjustment for the composition marks it done.
+  if (failed) {
+    const participants = new Set(compOutcomes.map((o) => o.agentId));
+    const compDeltas = db()
+      .select()
+      .from(schema.reputationDeltas)
+      .where(eq(schema.reputationDeltas.compositionId, compositionId))
+      .orderBy(schema.reputationDeltas.seq)
+      .all();
+    for (const row of compDeltas) {
+      if (row.reason !== "composition_completed" || row.delta <= 0) continue;
+      if (!participants.has(row.agentId)) continue;
+      const reversed = compDeltas.some(
+        (r) => r.agentId === row.agentId && r.reason === "manual_adjustment" && r.stepIndex === null,
+      );
+      if (reversed) continue;
+      const revert = applyDelta(row.agentId, -row.delta, "manual_adjustment", {
+        compositionId,
+        appliedBy: finalizerId,
+        note: "completion bonus reversed: composition failed",
+      });
+      if (revert) deltasApplied.push(revert);
     }
   }
 
