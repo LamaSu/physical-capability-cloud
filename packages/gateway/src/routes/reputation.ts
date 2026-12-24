@@ -416,6 +416,11 @@ export function recordStepOutcome(
  * (+10) / `step_failed` (-15) per step, then a one-time `composition_completed`
  * (+5) bonus to each participant when EVERY step succeeded.
  *
+ * A composition with any failed outcome (finalized earlier or not) pays no
+ * completion credit: its successful steps are settled with a zero-delta
+ * `step_completed` record, and a step already credited before the failure was
+ * recorded has that credit reversed once by a `manual_adjustment`.
+ *
  * Idempotent: outcomes carry `finalReputationApplied` and the bonus is guarded
  * by a recorded composition_completed delta, so a second call applies nothing.
  * Returns the deltas applied during this call (empty array on a no-op re-finalize).
@@ -426,9 +431,30 @@ export function finalizeReputation(
 ): ReputationDelta[] {
   const compOutcomes = outcomesForComposition(compositionId);
   const deltasApplied: ReputationDelta[] = [];
+  const compositionFailed = compOutcomes.some((o) => o.status === "failed");
 
   for (const outcome of compOutcomes) {
-    if (outcome.finalReputationApplied) continue;
+    if (outcome.finalReputationApplied) {
+      // Late failure: a step credited before the composition failed loses
+      // that credit once; reputationDelta = 0 makes a re-finalize a no-op.
+      if (
+        compositionFailed &&
+        outcome.status === "success" &&
+        typeof outcome.reputationDelta === "number" &&
+        outcome.reputationDelta > 0
+      ) {
+        const revert = applyDelta(outcome.agentId, -outcome.reputationDelta, "manual_adjustment", {
+          compositionId,
+          stepIndex: outcome.stepIndex,
+          appliedBy: finalizerId,
+          note: "revert step_completed credit: composition failed",
+        });
+        if (revert) deltasApplied.push(revert);
+        outcome.reputationDelta = 0;
+        saveOutcome(outcome);
+      }
+      continue;
+    }
 
     if (
       (outcome.status === "success" || outcome.status === "failed") &&
@@ -441,14 +467,15 @@ export function finalizeReputation(
     }
 
     if (outcome.status === "success") {
-      const delta = applyDelta(outcome.agentId, STEP_COMPLETED_DELTA, "step_completed", {
+      const credit = compositionFailed ? 0 : STEP_COMPLETED_DELTA;
+      const delta = applyDelta(outcome.agentId, credit, "step_completed", {
         compositionId,
         stepIndex: outcome.stepIndex,
         evidenceBundleId: outcome.evidenceBundleId,
         appliedBy: finalizerId,
       });
       if (delta) deltasApplied.push(delta);
-      outcome.reputationDelta = STEP_COMPLETED_DELTA;
+      outcome.reputationDelta = credit;
       outcome.finalReputationApplied = true;
       saveOutcome(outcome);
     } else if (outcome.status === "failed") {
