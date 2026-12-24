@@ -59,7 +59,9 @@ this port. It uses only the node's own routes, with the operator's API key:
   Ed25519 signature over that hash. The device record travels as canonical
   text (``recordCanonical``, schema ``pcc-node.job-evidence/1``): hash it as a
   string; it parses back exactly with any JSON parser. Posted to
-  ``POST /api/operator/evidence`` with the claim token.
+  ``POST /api/operator/evidence`` with the claim token. The evidence counts as
+  stored only on HTTP 200 with a receipt naming this job and this exact
+  ``bundleHash`` (``receipt_binds``); any other answer fails the job.
 - ``complete``: ``POST /api/operator/job-status`` ``completed`` or ``failed``,
   with the reason and the claim token, then ends the lease. A job whose evidence
   was not stored is never marked ``completed``.
@@ -84,7 +86,7 @@ from pcc_node.log_capture import (
     GENESIS, assert_ed25519_available, canonicalize, compute_entry_hash, sha256_hex, sign_ed25519_utf8,
 )
 from pcc_node.operating.commitment import EVIDENCE_SCHEMA, claim_digest, portable, record_commitment
-from pcc_node.operating.evidence_store import EvidenceStore, EvidenceStoreError, EvidenceSubstituted
+from pcc_node.operating.evidence_store import EvidenceStore, EvidenceStoreError, EvidenceSubstituted, receipt_binds
 
 log = logging.getLogger("pcc-node.operating.jobport")
 
@@ -580,13 +582,19 @@ class GatewayJobPort:
             "jobId": job.job_id, "kernelId": self._kernel_id, "claimToken": job.claim_token,
             "evidence": {"bundle": bundle},
         })
-        ok = (status == 200 and isinstance(stored, dict) and stored.get("stored") is True
-              and stored.get("jobId") == job.job_id)
+        ok = status == 200 and receipt_binds(stored, job.job_id, bundle_hash)
         self._stored[job.job_id] = ok
         if not ok:
-            self._failure[job.job_id] = "evidence_not_stored"
-            log.warning("job %s: evidence not stored (HTTP %s)", job.job_id, status)
-            return ReportAck(stored=False, reason="evidence_not_stored")
+            # A 200 answer that claims storage (any truthy ``stored``) but does not
+            # name this job and this exact package is an unbound receipt.
+            if status == 200 and isinstance(stored, dict) and stored.get("stored"):
+                reason = "receipt_unbound"
+                log.warning("job %s: receipt does not name this job and package", job.job_id)
+            else:
+                reason = "evidence_not_stored"
+                log.warning("job %s: evidence not stored (HTTP %s)", job.job_id, status)
+            self._failure[job.job_id] = reason
+            return ReportAck(stored=False, reason=reason)
         return ReportAck(stored=True)
 
     def _recovered_bundle(self, entry: dict) -> dict:

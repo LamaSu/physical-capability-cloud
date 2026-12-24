@@ -60,6 +60,12 @@ def _evidence(pub, sec, job, run_id="run-1"):
             "signer": capture.signer}
 
 
+def _receipt(**extra):
+    """The relay's receipt for whatever package was posted: its job, exact bundleHash and a bundle id."""
+    return lambda body: (200, {"stored": True, "jobId": body["jobId"],
+                               "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1", **extra})
+
+
 JOBS = f"/api/operator/jobs?kernelId={KERNEL}&status=queued"
 STATUS = "/api/operator/job-status"
 UPDATED = (200, {"updated": True})
@@ -299,7 +305,7 @@ class TestReportAndComplete:
     JOB = ClaimedJob("j-1", "read_absorbance", "lab.absorbance", "tok-1")
 
     def test_the_bundle_binds_the_job_and_its_signature_verifies(self):
-        gw = FakeGateway({("POST", "/api/operator/evidence"): (200, {"stored": True, "jobId": "j-1", "deviceSigned": True})})
+        gw = FakeGateway({("POST", "/api/operator/evidence"): _receipt(deviceSigned=True)})
         port, pub, sec = _port_and_keys(gw)
         evidence = _evidence(pub, sec, self.JOB)
         assert port.report(self.JOB, evidence).stored is True
@@ -317,7 +323,7 @@ class TestReportAndComplete:
 
     def test_evidence_made_under_one_claim_is_never_signed_for_another(self):
         # 117b HIGH: a different outer hash was not enough; the evidence itself names its claim.
-        gw = FakeGateway({("POST", "/api/operator/evidence"): (200, {"stored": True, "jobId": "j-1"})})
+        gw = FakeGateway({("POST", "/api/operator/evidence"): _receipt()})
         port, pub, sec = _port_and_keys(gw)
         evidence = _evidence(pub, sec, self.JOB)
         assert port.report(self.JOB, evidence).stored is True
@@ -326,16 +332,18 @@ class TestReportAndComplete:
         assert len(gw.posted("/api/operator/evidence")) == 1
 
     def test_completed_only_with_stored_evidence(self):
-        gw = FakeGateway({("POST", "/api/operator/evidence"): (200, {"stored": True, "jobId": "j-1"}), ("POST", STATUS): UPDATED})
+        gw = FakeGateway({("POST", "/api/operator/evidence"): _receipt(), ("POST", STATUS): UPDATED})
         port, pub, sec = _port_and_keys(gw)
         port.report(self.JOB, _evidence(pub, sec, self.JOB))
         ack = port.complete(self.JOB, passed=True, reason=None)
         assert gw.posted(STATUS)[-1] == {"jobId": "j-1", "kernelId": KERNEL, "status": "completed", "claimToken": "tok-1"}
         assert ack.accepted is True and ack.status == "completed"
 
-    @pytest.mark.parametrize("stored", [(200, {"stored": False, "error": "storage_failed"}), (500, {"error": "x"}),
-                                        (200, {"stored": True, "jobId": "someone-else"}), None])
-    def test_unstored_evidence_turns_a_pass_into_a_failure(self, stored):
+    @pytest.mark.parametrize("stored,reason", [((200, {"stored": False, "error": "storage_failed"}), "evidence_not_stored"),
+                                               ((500, {"error": "x"}), "evidence_not_stored"),
+                                               ((200, {"stored": True, "jobId": "someone-else"}), "receipt_unbound"),
+                                               (None, "evidence_not_stored")])
+    def test_unstored_evidence_turns_a_pass_into_a_failure(self, stored, reason):
         routes = {("POST", STATUS): UPDATED}
         if stored is not None:
             routes[("POST", "/api/operator/evidence")] = stored
@@ -345,7 +353,7 @@ class TestReportAndComplete:
             assert port.report(self.JOB, _evidence(pub, sec, self.JOB)).stored is False
         port.complete(self.JOB, passed=True, reason=None)
         assert gw.posted(STATUS)[-1] == {"jobId": "j-1", "kernelId": KERNEL, "status": "failed", "claimToken": "tok-1",
-                                         "metadata": {"reason": "evidence_not_stored"}}
+                                         "metadata": {"reason": reason}}
 
     def test_a_refusal_fails_with_its_reason(self):
         gw = FakeGateway({("POST", STATUS): UPDATED})

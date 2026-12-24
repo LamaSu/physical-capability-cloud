@@ -89,7 +89,8 @@ class Gateway:
             return self.status_answer
         if method == "POST" and path == EVIDENCE:
             code, answer = self.evidence_answer
-            return code, answer if answer is not None else {"stored": True, "jobId": body["jobId"]}
+            return code, answer if answer is not None else {"stored": True, "jobId": body["jobId"],
+                                                           "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1"}
         return 404, {"error": "not found"}
 
     def posted(self, path):
