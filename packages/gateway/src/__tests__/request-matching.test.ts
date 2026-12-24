@@ -25,7 +25,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { requestRoutes } from "../routes/requests.js";
 import { matchListings } from "../services/request-matcher.js";
 import { initStore, closeStore, getStore, getRepos } from "../db.js";
-import { schema } from "@pcc/store";
+import { schema, sql } from "@pcc/store";
 import { initJobOffersStore, _resetJobOffersStoreForTests, getJobOffersStore } from "../services/job-offers-store.js";
 
 const { shopKernels, capabilities } = schema;
@@ -39,6 +39,22 @@ const PIZZA_KERNEL = "kernel_mqfm6xuw_1151";
 const PIZZA_CAP = "cap-kernel_mqfm6xuw_1151-wood-fired-pizza";
 const FDM_KERNEL = "kernel_mqfmpq8u_pk81";
 const FDM_CAP = "cap-kernel_mqfmpq8u_pk81-fdm";
+// Sorts before RIDESHARE_CAP, so ordering by id alone cannot put the quoted listing first.
+const UNQUOTED_CAP = "cap-a-unquoted-rideshare";
+
+/** Copy the RIDESHARE_CAP row onto PIZZA_KERNEL under `id`, with the given pricing. */
+function insertRideshareCopy(id: string, pricing: unknown): void {
+  const repos = getRepos();
+  const base = repos.capabilities.findById(RIDESHARE_CAP)!;
+  if (pricing === null) {
+    // The pricing column is NOT NULL; store JSON null so the row reads back as pricing: null.
+    repos.capabilities.insert({ ...base, id, kernelId: PIZZA_KERNEL });
+    getStore().db.run(sql`UPDATE capabilities SET pricing = 'null' WHERE id = ${id}`);
+    expect(repos.capabilities.findById(id)!.pricing).toBeNull();
+    return;
+  }
+  repos.capabilities.insert({ ...base, id, kernelId: PIZZA_KERNEL, pricing: pricing as any });
+}
 
 async function buildApp(): Promise<FastifyInstance> {
   process.env.PCC_DB_PATH = ":memory:";
@@ -269,6 +285,61 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       expect(result.matches).toHaveLength(1);
       expect(result.matches[0].capabilityId).toBe(RIDESHARE_CAP);
     });
+
+    it("never ranks a listing without a quote ahead of a quoted one", () => {
+      insertRideshareCopy(UNQUOTED_CAP, { currency: "USDC" });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((m) => m.capabilityId)).toEqual([RIDESHARE_CAP, UNQUOTED_CAP]);
+      // The projection itself is unchanged: an unquoted listing still reads "0.00".
+      expect(result.matches[1].basePrice).toBe("0.00");
+      expect(result.matches[1].currency).toBe("USDC");
+      expect(result.matches[1].queueDepth).toBe(0);
+    });
+
+    it.each([
+      ["pricing null", null],
+      ["baseCost null", { currency: "USDC", baseCost: null }],
+      ["baseCost empty string", { currency: "USDC", baseCost: "" }],
+      ["baseCost whitespace", { currency: "USDC", baseCost: "  " }],
+      ["baseCost non-numeric", { currency: "USDC", baseCost: "abc" }],
+    ])("treats a listing with %s as unquoted", (_label, pricing) => {
+      insertRideshareCopy(UNQUOTED_CAP, pricing);
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((m) => m.capabilityId)).toEqual([RIDESHARE_CAP, UNQUOTED_CAP]);
+      expect(result.matches[1].basePrice).toBe("0.00");
+    });
+
+    it("treats an explicit baseCost of \"0\" as a real quote that sorts as the cheapest", () => {
+      const freeCap = "cap-a-free-rideshare";
+      insertRideshareCopy(freeCap, { currency: "USDC", baseCost: "0", minimum: "0" });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((m) => m.capabilityId)).toEqual([freeCap, RIDESHARE_CAP]);
+      expect(result.matches[0].basePrice).toBe("0.00");
+    });
+
+    it("still orders by queueDepth before whether a listing is quoted", () => {
+      insertRideshareCopy(UNQUOTED_CAP, { currency: "USDC" });
+      getRepos().capabilities.update(RIDESHARE_CAP, { queueDepth: 2 });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((m) => m.capabilityId)).toEqual([UNQUOTED_CAP, RIDESHARE_CAP]);
+    });
+
+    it("orders several unquoted listings by id after the quoted one", () => {
+      const otherUnquoted = "cap-b-unquoted-rideshare";
+      insertRideshareCopy(otherUnquoted, { currency: "USDC" });
+      insertRideshareCopy(UNQUOTED_CAP, { currency: "USDC", baseCost: "" });
+
+      const result = matchListings("rideshare-driver");
+      expect(result.matches.map((m) => m.capabilityId)).toEqual([
+        RIDESHARE_CAP,
+        UNQUOTED_CAP,
+        otherUnquoted,
+      ]);
+    });
   });
 
   // ════════════════════════════════════════════════════════════════════
@@ -313,6 +384,20 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       expect(res.statusCode).toBe(404);
       expect(res.json().error).toBe("no_matching_listing");
       expect(res.json().count).toBe(0);
+    });
+
+    it("lists the quoted listing ahead of one without a quote", async () => {
+      insertRideshareCopy(UNQUOTED_CAP, { currency: "USDC" });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/requests/match",
+        payload: { capabilityType: "rideshare-driver" },
+      });
+      expect(res.statusCode).toBe(200);
+      const json = res.json();
+      expect(json.count).toBe(2);
+      expect(json.matches[0].capabilityId).toBe(RIDESHARE_CAP);
     });
 
     it("returns 400 when capabilityType is missing", async () => {
@@ -371,6 +456,26 @@ describe("Buyer-request → ad-hoc listing matching", () => {
       // capabilityType must stay empty, so an empty list here isn't
       // mistaken for "the feed is broken" rather than "nothing of this type".
       expect(getJobOffersStore().listOpen({ capabilityType: "fdm" })).toHaveLength(0);
+    });
+
+    it("routes a direct order to the quoted listing, not one without a quote", async () => {
+      insertRideshareCopy(UNQUOTED_CAP, { currency: "USDC" });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/requests",
+        payload: {
+          title: "Ride to downtown",
+          description: "Need a ride from the airport to downtown",
+          capabilityType: "rideshare-driver",
+          requesterEmail: "rider@example.com",
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const node = res.json().request.capabilityDag[0];
+      expect(node.capabilityId).toBe(RIDESHARE_CAP);
+      expect(node.kernelId).toBe(RIDESHARE_KERNEL);
+      expect(node.estimatedCost).toBe(18);
     });
 
     it("honors quantity for direct-match pricing (3 pizzas = 3 * 12)", async () => {
