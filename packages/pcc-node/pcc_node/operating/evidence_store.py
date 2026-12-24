@@ -32,6 +32,19 @@ class ReceiptUnbound(EvidenceStoreError):
     """The receipt does not acknowledge this job's exact evidence hash."""
 
 
+def receipt_binds(receipt, job_id, bundle_hash):
+    """Whether a gateway answer is a receipt for this job's exact signed package.
+
+    The body must be a dict with ``stored`` exactly ``True``, ``jobId`` equal to
+    the job, ``contentHash`` equal to the package's ``bundleHash`` and a
+    non-empty string ``bundleId``. The HTTP status is the caller's to check.
+    """
+    return (isinstance(receipt, dict) and receipt.get("stored") is True
+            and receipt.get("jobId") == job_id
+            and receipt.get("contentHash") == bundle_hash
+            and isinstance(receipt.get("bundleId"), str) and bool(receipt["bundleId"]))
+
+
 def _name(job_id):
     if not isinstance(job_id, str) or not job_id:
         raise EvidenceStoreError("invalid_job_id")
@@ -254,10 +267,7 @@ class EvidenceStore:
     def mark_delivered(self, job_id, receipt):
         """Record delivery only for a receipt bound to the stored job and hash."""
         entry = self.load(job_id)
-        if (not isinstance(receipt, dict) or receipt.get("stored") is not True
-                or receipt.get("jobId") != entry["jobId"]
-                or receipt.get("contentHash") != entry["bundleHash"]
-                or not isinstance(receipt.get("bundleId"), str) or not receipt["bundleId"]):
+        if not receipt_binds(receipt, entry["jobId"], entry["bundleHash"]):
             raise ReceiptUnbound("receipt_unbound")
         if entry["state"] == "delivered":
             return

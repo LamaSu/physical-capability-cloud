@@ -71,7 +71,8 @@ def _gateway(listing):
     routes = {
         ("GET", JOBS): listing,
         ("POST", STATUS): UPDATED,
-        ("POST", EVIDENCE): lambda body: (200, {"stored": True, "jobId": body["jobId"]}),
+        ("POST", EVIDENCE): lambda body: (200, {"stored": True, "jobId": body["jobId"],
+                                                  "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1"}),
     }
     for job_id in listing.jobs:
         routes[("POST", claim_path(job_id))] = (200, {"claimed": True, "jobId": job_id,

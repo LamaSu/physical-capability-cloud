@@ -107,7 +107,8 @@ class _Gateway:
             return 200, {"session": {"selections": dict(self.selections)}}
         if method == "POST" and path == "/api/operator/evidence":
             self.evidence.append(body)
-            return 200, {"stored": True, "jobId": body["jobId"]}
+            return 200, {"stored": True, "jobId": body["jobId"],
+                         "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1"}
         if method == "POST" and path == "/api/operator/job-status":
             self.statuses.append(body)
             return 200, {"updated": True}

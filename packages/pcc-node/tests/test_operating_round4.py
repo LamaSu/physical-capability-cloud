@@ -85,7 +85,8 @@ class Gateway:
         if method == "POST" and path == "/api/operator/job-status":
             return self.status_answers.pop(0) if self.status_answers else (200, {"updated": True})
         if method == "POST" and path == "/api/operator/evidence":
-            return 200, {"stored": True, "jobId": body["jobId"]}
+            return 200, {"stored": True, "jobId": body["jobId"],
+                         "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1"}
         return 404, {"error": "not found"}
 
     def posted(self, path):

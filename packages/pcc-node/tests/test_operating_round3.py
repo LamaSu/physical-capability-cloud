@@ -74,7 +74,8 @@ class Gateway:
             return 200, {"claimed": True, "jobId": job_id, "claimToken": f"tok-{job_id}",
                          "leaseExpiresAt": _iso(self.lease_s), "leaseSeconds": self.lease_s}
         if method == "POST" and path == "/api/operator/evidence":
-            return 200, {"stored": True, "jobId": body["jobId"]}
+            return 200, {"stored": True, "jobId": body["jobId"],
+                         "contentHash": body["evidence"]["bundle"]["bundleHash"], "bundleId": "ev-1"}
         if method == "POST" and path == "/api/operator/job-status":
             return 200, {"updated": True}
         return 404, {"error": "not found"}
