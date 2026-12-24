@@ -174,16 +174,31 @@ describe("node job-evidence package completeness", () => {
     expect(await commit(bundle)).toMatchObject({ ok: true, commitment: { hashModel: "device_signed_document" } });
   });
 
-  it.each([undefined, "pcc-node.job-evidence/2", "PCC-NODE.JOB-EVIDENCE/1"])(
-    "skips completeness checks when schema is %s", async (schema) => {
+  const unknownSchemas: unknown[] = [undefined, "pcc-node.job-evidence/2", "PCC-NODE.JOB-EVIDENCE/1", 1, null];
+  const chains: Array<[string, (bundle: NodeBundle) => void]> = [
+    ["the full log chain", () => {}],
+    ["an empty chain", (bundle) => { bundle.logChain = []; }],
+  ];
+  it.each(unknownSchemas.flatMap((schema) => chains.map(([chain, setChain]) => [schema, chain, setChain] as const)))(
+    "refuses a document whose schema is %s as schema_unknown, with %s", async (schema, _chain, setChain) => {
       const bundle = structuredClone(ordinary.bundle);
       if (schema === undefined) delete bundle.schema;
-      else bundle.schema = schema;
-      bundle.logChain = [];
+      else bundle.schema = schema as string;
+      setChain(bundle);
       await rehash(bundle);
-      expect(await commit(bundle)).toMatchObject({ ok: true, commitment: { hashModel: "device_signed_document" } });
+      expect(await commit(bundle)).toEqual({ ok: false, refusal: { error: "evidence_incomplete", reason: "schema_unknown" } });
     },
   );
+
+  it("refuses a document whose schema is inherited only from its prototype", async () => {
+    const { schema, ...fields } = structuredClone(ordinary.bundle);
+    expect(schema).toBe("pcc-node.job-evidence/1");
+    const bundle = Object.assign(Object.create({ schema }) as NodeBundle, fields);
+    expect(Object.prototype.hasOwnProperty.call(bundle, "schema")).toBe(false);
+    expect(bundle.schema).toBe("pcc-node.job-evidence/1");
+    await rehash(bundle);
+    expect(await commit(bundle)).toEqual({ ok: false, refusal: { error: "evidence_incomplete", reason: "schema_unknown" } });
+  });
 
   it("keeps job, kernel and digest checks ahead of completeness", async () => {
     const wrongJob = structuredClone(ordinary.bundle);

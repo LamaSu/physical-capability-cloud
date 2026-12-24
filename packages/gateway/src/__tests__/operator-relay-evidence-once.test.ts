@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import nacl from "tweetnacl";
-import { canonicalize, hashBundle, hashEvent, sha256, type EvidenceEvent } from "@pcc/spec";
+import { canonicalize, computeLogEntryHash, GENESIS_HASH, hashBundle, hashEvent, sha256, type EvidenceEvent } from "@pcc/spec";
 import { provisionApiKey } from "../auth/api-key-auth.js";
 import { closeStore, getRepos, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
@@ -21,16 +21,52 @@ function signature(bundleHash: string, key = keyA) {
   };
 }
 
-// pcc-node's job port signs the UTF-8 digest of the canonical document, without
-// bundleHash or kernelSignature. Fixed keys keep redelivery fixtures identical.
+function recordCanonicalFor(reading: number) {
+  return canonicalize({ state: "completed", result: { wavelengthNm: 450, readings: { A1: reading } } });
+}
+
+// A complete pcc-node.job-evidence/1 package. pcc-node's job port signs the UTF-8 digest of the
+// canonical document, without bundleHash or kernelSignature. Its first log entry commits the
+// record text exactly as sent. Fixed keys keep redelivery fixtures identical.
 async function signedDocument(jobId: string, kernelId: string, reading = 0.412, key = keyA) {
+  const claim = "ab".repeat(32);
+  const operation = "plate_read";
+  const runId = "run-000003";
+  const recordCanonical = recordCanonicalFor(reading);
+  const recordEntry = '{"claim":' + JSON.stringify(claim) + ',"jobId":' + JSON.stringify(jobId) +
+    ',"kernelId":' + JSON.stringify(kernelId) + ',"operation":' + JSON.stringify(operation) +
+    ',"record":' + recordCanonical + ',"runId":' + JSON.stringify(runId) + '}';
+  const logChain = [];
+  let previousHash = GENESIS_HASH;
+  for (const [index, [rawContent, source, capturedAt]] of [
+    [recordEntry, "device:run", "2026-10-04T01:25:00Z"],
+    ["read complete", "device:stdout", "2026-10-04T01:25:01Z"],
+  ].entries()) {
+    const entryHash = await computeLogEntryHash(rawContent, source, capturedAt);
+    logChain.push({
+      type: "log_hash_chain_entry",
+      timestamp: capturedAt,
+      payload: {
+        rawContent,
+        source,
+        capturedAt,
+        entryId: `${runId}:${index === 0 ? "record" : "log"}`,
+        previousHash,
+        entryHash,
+        kernelSignature: signature(entryHash, key),
+      },
+    });
+    previousHash = entryHash;
+  }
   const document = {
+    schema: "pcc-node.job-evidence/1",
     jobId,
     kernelId,
-    operation: "plate_read",
-    runId: "run-000003",
-    record: { state: "completed", result: { wavelengthNm: 450, readings: { A1: reading } } },
-    logChain: [{ seq: 1, entryHash: `sha256:${"cd".repeat(32)}` }],
+    claim,
+    operation,
+    runId,
+    recordCanonical,
+    logChain,
     signerPublicKey: `0x${hex(key.publicKey)}`,
   };
   const bundleHash = await sha256(canonicalize(document));
@@ -255,9 +291,25 @@ describe("POST /api/operator/evidence keeps one node-signed package per job and 
     }
   });
 
+  it("refuses a schemaless signed document as schema_unknown without storing it, and still accepts a valid package", async () => {
+    const { schema: _schema, bundleHash: _hash, kernelSignature: _signature, ...document } = await signedDocument(job.id, job.kernelId!);
+    const bundleHash = await sha256(canonicalize(document));
+    const schemaless = { ...document, bundleHash, kernelSignature: signature(bundleHash) };
+    const refused = await post({ bundle: schemaless });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json()).toEqual({ error: "evidence_incomplete", reason: "schema_unknown", stored: false, jobId: job.id });
+    expect(rows()).toEqual([]);
+
+    const a = await signedDocument(job.id, job.kernelId!);
+    const accepted = await post({ bundle: a });
+    expect(accepted.statusCode).toBe(200);
+    expectReceipt(accepted.json(), a.bundleHash, "device_signed_document", 0);
+    expect(rows()).toHaveLength(1);
+  });
+
   it("refuses an edited A before storing or returning a receipt for its existing hash", async () => {
     const a = await signedDocument(job.id, job.kernelId!);
-    const edited = { ...a, record: { state: "completed", result: { wavelengthNm: 450, readings: { A1: 0.999 } } } };
+    const edited = { ...a, recordCanonical: recordCanonicalFor(0.999) };
     for (const stored of [false, true]) {
       if (stored) {
         expect((await post({ bundle: a })).statusCode).toBe(200);

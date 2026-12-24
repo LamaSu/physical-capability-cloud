@@ -31,12 +31,16 @@
  *                         requires it to equal the signed digest (canonical tagged form,
  *                         `sha256:` + 64 lowercase hex). The document must name THIS job
  *                         (`jobId`) and the job's kernel (`kernelId`): a document signed for
- *                         another job or kernel is refused. A document with its own schema
- *                         `pcc-node.job-evidence/1` must also be a complete node package: its
- *                         shape, signer metadata, log hashes and chain links must agree, and
- *                         its first entry must commit the recordCanonical text exactly as
- *                         received. The record is parsed only to reject invalid JSON or null;
- *                         it is never re-rendered. Nothing verifies the signature here.
+ *                         another job or kernel is refused. Every device-signed document
+ *                         must then be a complete `pcc-node.job-evidence/1` package: its own
+ *                         `schema` property must be exactly that string, its shape, signer
+ *                         metadata, log hashes and chain links must agree, and its first entry
+ *                         must commit the recordCanonical text exactly as received. Anything
+ *                         else, including a document with no schema, another schema, or one
+ *                         inherited only from a prototype, is refused as `evidence_incomplete`
+ *                         (`schema_unknown` when the schema is not that one). The record is
+ *                         parsed only to reject invalid JSON or null; it is never re-rendered.
+ *                         Nothing verifies the signature here.
  *
  * Anything else is refused:
  *   - a device-signed digest with no document and no events: it names no job, so job A's
@@ -100,6 +104,7 @@ export interface RelayJobContext {
 type Result = { ok: true; commitment: RelayEvidenceCommitment } | { ok: false; refusal: RelayEvidenceRefusal };
 
 type NodePackageIncompleteReason =
+  | "schema_unknown"
   | "document_malformed"
   | "signer_mismatch"
   | "chain_empty"
@@ -144,7 +149,7 @@ async function nodePackageIncompleteReason(
   kernelSignature: unknown,
 ): Promise<NodePackageIncompleteReason | null> {
   try {
-    if (own(document, "schema") !== "pcc-node.job-evidence/1") return null;
+    if (own(document, "schema") !== "pcc-node.job-evidence/1") return "schema_unknown";
     const { claim, jobId, kernelId, operation, runId, recordCanonical, logChain, signerPublicKey } = document;
     if (
       !hasExactlyKeys(document, NODE_DOCUMENT_KEYS) ||
