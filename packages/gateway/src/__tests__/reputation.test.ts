@@ -395,7 +395,7 @@ describe("Reputation propagation through compositions", () => {
 
   // ── POST /api/compositions/:id/finalize-reputation ─────────────────────
 
-  it("15. finalize applies success +10 / failed -15 to each step's agent", async () => {
+  it("15. finalize applies failed -15 and no success credit when a step failed", async () => {
     await app.inject({
       method: "POST",
       url: "/api/compositions/comp-fin/step-outcome",
@@ -415,7 +415,7 @@ describe("Reputation propagation through compositions", () => {
     expect(res.json().stepsFinalized).toBe(2);
 
     const ok = await app.inject({ method: "GET", url: "/api/reputation/agent-ok" });
-    expect(ok.json().reputation.score).toBe(510);
+    expect(ok.json().reputation.score).toBe(500);
     const bad = await app.inject({ method: "GET", url: "/api/reputation/agent-bad" });
     expect(bad.json().reputation.score).toBe(485);
   });
@@ -447,7 +447,7 @@ describe("Reputation propagation through compositions", () => {
     expect(body.deltasApplied).toEqual([]);
 
     const a = await app.inject({ method: "GET", url: "/api/reputation/agent-a" });
-    expect(a.json().reputation.score).toBe(510);
+    expect(a.json().reputation.score).toBe(500);
     const b = await app.inject({ method: "GET", url: "/api/reputation/agent-b" });
     expect(b.json().reputation.score).toBe(485);
   });
@@ -632,7 +632,7 @@ describe("Reputation propagation through compositions", () => {
     });
     const httpBody = httpResp.json();
 
-    // identical delta reasons + step accounting (success +10 / failed -15, no bonus)
+    // identical delta reasons + step accounting (success 0 / failed -15, no bonus)
     expect(directDeltas.map((d) => d.reason).sort()).toEqual(
       httpBody.deltasApplied.map((d: { reason: string }) => d.reason).sort(),
     );
@@ -641,9 +641,9 @@ describe("Reputation propagation through compositions", () => {
     expect(httpBody.stepsFinalized).toBe(2);
 
     // identical resulting scores
-    expect(getOrInitReputation("agent-direct-0").score).toBe(510);
+    expect(getOrInitReputation("agent-direct-0").score).toBe(500);
     expect(getOrInitReputation("agent-direct-1").score).toBe(485);
-    expect(getOrInitReputation("agent-http-0").score).toBe(510);
+    expect(getOrInitReputation("agent-http-0").score).toBe(500);
     expect(getOrInitReputation("agent-http-1").score).toBe(485);
   });
 
