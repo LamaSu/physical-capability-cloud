@@ -45,6 +45,7 @@ import {
   buildHandoffEvidence,
   evaluateMailLeg,
 } from "../services/print-and-mail-handoff.js";
+import { closeStore, initStore } from "../db.js";
 
 // ── Time controller ──────────────────────────────────────────────────────────
 
@@ -165,6 +166,9 @@ const ADMIN_KEY = "print-and-mail-test-admin";
 const ADMIN = { "x-admin-key": ADMIN_KEY };
 
 beforeEach(() => {
+  // Courier claims check the named kernel against the store (services/offer-claim-kernel.ts).
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
   _resetCourierJobsStoreForTests();
   _resetPrintAndMailHandoffStoreForTests();
   mockNowMs = Date.parse("2026-08-27T00:00:00.000Z");
@@ -174,6 +178,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeStore();
   _resetCourierJobsStoreForTests();
   _resetPrintAndMailHandoffStoreForTests();
   delete process.env.PCC_ADMIN_KEY;
