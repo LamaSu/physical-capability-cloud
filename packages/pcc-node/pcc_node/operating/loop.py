@@ -113,6 +113,11 @@ class Job:
         alive = getattr(self.lease, "alive", None)
         return callable(alive) and alive() is True
 
+    def lease_remaining_s(self) -> float:
+        """Seconds left on the lease as already granted, or 0.0 without a lease that can say."""
+        remaining = getattr(self.lease, "remaining_s", None)
+        return remaining() if callable(remaining) else 0.0
+
 
 @dataclass(frozen=True)
 class RuntimeResult:
