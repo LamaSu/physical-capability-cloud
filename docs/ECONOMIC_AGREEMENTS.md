@@ -529,6 +529,8 @@ A unit's default outcome is `released`. A **released** unit pays its legs and it
 
 ## 9. Binding to server state (`netSplitterFor`)
 
+The gateway resolver takes currency, clock and strictly tagged acceptance from trusted server context, and decimals from `SETTLEMENT_TOKEN_DECIMALS`. The shared preview/binding fee source reads `PCC_PROTOCOL_FEE_BPS` and `PCC_PROTOCOL_FEE_RECIPIENT`; forbidden recipients come from `PCC_FORBIDDEN_RECIPIENTS`, and schedules from the contributors repository’s sealed bodies. License copies, party payouts, intended use and unit contents come only from their server sources. Those production sources remain null and are refused by name until implemented; agreement values, empty lists and defaults cannot replace them. Optional anchors come from `ipAnchorOf(subject)`, currently null in production, so registry-anchored licenses remain refused. Schedules requiring unavailable rate facts also refuse. Missing, null or malformed acceptance never means payer-accepts-now. All refusals precede reservation consumption.
+
 At accept time the accepted-plan compiler asks economics to split each unit's net. The agreement is untrusted there, whether the server loaded it or the plan carried it. The binding refuses (`economics:<CODE>[:<detail>]`), and never repairs, unless every authority-bearing field equals what the server knows, checked in this order:
 
 | Code | Refused when |
