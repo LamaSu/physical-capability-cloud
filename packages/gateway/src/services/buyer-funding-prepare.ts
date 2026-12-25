@@ -373,6 +373,16 @@ export function prepareSigningInput(row: FundingPrepareRow) {
   return { policy: JSON.parse(wire(frozenPolicy(row))), units: JSON.parse(row.configs),
     subjectBlock: subjectFor(row.payer, row.operator), bindings: [] };
 }
+function frozenScopeRefusal(row: FundingPrepareRow, nowMs: number): PrepareHttpAnswer | null {
+  const scope = scopeById(row.scopeId);
+  if (!scope || scope.status !== SCOPE_AWAITING_FUNDING) return prepareRefusalAnswer("scope_not_awaiting_funding");
+  if (scopeExpiryMs(scope.expiresAt) <= nowMs) return prepareRefusalAnswer("scope_expired");
+  if (scope.expiresAt !== row.scopeExpiresAt || scope.jobId !== row.jobId || !same(scope.createdBy, row.payer)) {
+    return prepareRefusalAnswer("scope_not_awaiting_funding");
+  }
+  const stop = emergencyStopState(scope.kernelId);
+  return stop === "clear" ? null : prepareRefusalAnswer(stop === "stopped" ? "kernel_emergency_stopped" : "policy_unavailable");
+}
 export function operatorPrepareView(scopeId: string, deps: { now?: () => Date } = {}): PrepareHttpAnswer {
   const row = fundingPrepareRow(scopeId);
   if (!row) return prepareRefusalAnswer("no_prepare");
@@ -380,6 +390,8 @@ export function operatorPrepareView(scopeId: string, deps: { now?: () => Date } 
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
   const answer = prepareRowAnswer(row, nowMs);
   if (answer.status !== 202) return answer;
+  const refusal = frozenScopeRefusal(row, nowMs);
+  if (refusal) return refusal;
   getStore().db.update(schema.fundingPrepares).set({ signatureRequestedAt: new Date(nowMs).toISOString() })
     .where(and(eq(schema.fundingPrepares.id, row.id), eq(schema.fundingPrepares.state, "pending_signature"), sql`${schema.fundingPrepares.signatureRequestedAt} IS NULL`)).run();
   return { status: 200, body: prepareSigningInput(row) };
@@ -408,17 +420,24 @@ export async function servePrepareSignature(scopeId: string, signature: unknown,
   try {
     if (!same(await recoverAddress({ hash: row.typedDataDigest as Hex, signature: signature as Hex }), row.operator)) return prepareRefusalAnswer("signature_not_operator");
   } catch { return prepareRefusalAnswer("signature_not_operator"); }
-  const scope = scopeById(scopeId);
-  if (!scope || scope.status !== SCOPE_AWAITING_FUNDING) return prepareRefusalAnswer("scope_not_awaiting_funding");
-  if (scopeExpiryMs(scope.expiresAt) <= nowMs) return prepareRefusalAnswer("scope_expired");
-  const stop = emergencyStopState(scope.kernelId);
-  if (stop !== "clear") return prepareRefusalAnswer(stop === "stopped" ? "kernel_emergency_stopped" : "policy_unavailable");
-  const marker = escrowForJob(scope.jobId);
-  if (!marker || marker.status !== "created" || !("version" in marker) || marker.version !== BUYER_FUNDED_ESCROW_VERSION) return prepareRefusalAnswer("escrow_not_created");
-  const bytes = payloadBytes(row, signature.toLowerCase());
-  const now = new Date(nowMs).toISOString();
-  getStore().db.update(schema.fundingPrepares).set({ state: "served", operatorSignature: signature.toLowerCase(), signatureVerifiedAt: now,
-    signedAt: now, servedPayload: bytes, servedPayloadSha256: createHash("sha256").update(bytes).digest("hex") })
-    .where(and(eq(schema.fundingPrepares.id, row.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
-  return repeat(fundingPrepareRow(scopeId)!);
+  const commitMs = (deps.now ?? (() => new Date()))().getTime();
+  return getStore().db.transaction((tx): PrepareHttpAnswer => {
+    const current = tx.select().from(schema.fundingPrepares).where(eq(schema.fundingPrepares.id, row.id)).get()!;
+    if (current.state !== "pending_signature") return repeat(current);
+    if (commitMs + Number(SERVE_MARGIN_SECONDS) * 1000 > current.expiry * 1000) {
+      tx.update(schema.fundingPrepares).set({ state: "expired", endedAt: new Date(commitMs).toISOString() })
+        .where(and(eq(schema.fundingPrepares.id, current.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
+      return prepareRefusalAnswer("prepare_expired");
+    }
+    const refusal = frozenScopeRefusal(current, commitMs);
+    if (refusal) return refusal;
+    const marker = escrowForJob(current.jobId);
+    if (!marker || marker.status !== "created" || !("version" in marker) || marker.version !== BUYER_FUNDED_ESCROW_VERSION) return prepareRefusalAnswer("escrow_not_created");
+    const bytes = payloadBytes(current, signature.toLowerCase());
+    const now = new Date(commitMs).toISOString();
+    tx.update(schema.fundingPrepares).set({ state: "served", operatorSignature: signature.toLowerCase(), signatureVerifiedAt: now,
+      signedAt: now, servedPayload: bytes, servedPayloadSha256: createHash("sha256").update(bytes).digest("hex") })
+      .where(and(eq(schema.fundingPrepares.id, current.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
+    return repeat(fundingPrepareRow(scopeId)!);
+  }, { behavior: "immediate" });
 }
