@@ -454,7 +454,9 @@ describe("resolveContributionRights", () => {
   it("refuses duplicate registry keys even when their contents match", () => {
     const input = graph();
     input.licenses.push(license("A"));
-    refused(input, "CONTRIBUTION_INPUT_INVALID");
+    const result = refused(input, "CONTRIBUTION_INPUT_INVALID");
+    // "for A:" names the subject itself, not just the "license-A" id.
+    expect(result.refusals[0]!.message).toContain("for A:");
   });
 
   it("allows distinct registry versions of the same license id", () => {
