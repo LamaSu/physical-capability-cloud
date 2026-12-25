@@ -40,6 +40,7 @@
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
 import { publicEvent, publicEvents, publicOffer, publicViewEvents, publicViewOffer } from "../services/job-offer-public.js";
 import {
@@ -272,6 +273,10 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     }
     const caller = offerCaller(req);
     if (caller === null) return reply.code(401).send(MISSING_IDENTITY);
+    // A claim must not name a registered kernel the caller does not operate (the work list offers
+    // only the caller's own kernels); an unregistered id (404, e.g. a courier driver agent) claims as before.
+    const refusal = refuseKernelAction(req, authorityOf(req), b.kernelId, "operate");
+    if (refusal && refusal.status !== 404) return reply.code(refusal.status).send(refusal.body);
     const store = getJobOffersStore();
     const claim: ClaimInput = {
       kernelId: b.kernelId,

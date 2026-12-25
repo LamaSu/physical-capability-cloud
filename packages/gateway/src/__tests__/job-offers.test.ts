@@ -16,6 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { jobOffersRoutes } from "../routes/job-offers.js";
+import { initStore, closeStore } from "../db.js";
 import {
   initJobOffersStore,
   _resetJobOffersStoreForTests,
@@ -128,6 +129,8 @@ function opentronsOffer(id = "opentrons-1"): Record<string, unknown> {
 // ── Setup / teardown ───────────────────────────────────────────────────────
 
 beforeEach(() => {
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
   _resetJobOffersStoreForTests();
   mockNowMs = Date.parse("2026-06-19T00:00:00.000Z");
   verifyResponses = new Map();
@@ -136,6 +139,7 @@ beforeEach(() => {
 
 afterEach(() => {
   _resetJobOffersStoreForTests();
+  closeStore();
 });
 
 // ── Healthz ────────────────────────────────────────────────────────────────
