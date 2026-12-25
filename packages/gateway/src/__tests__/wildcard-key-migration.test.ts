@@ -15,7 +15,7 @@ import {
   runWildcardKeyMigration,
   SELF_SERVICE_METADATA_PREDICATE,
 } from "../services/wildcard-key-migration.js";
-import { SCOPE_COVERED_ROUTES } from "./helpers/scope-covered-routes.js";
+import { PUBLIC_SCOPED_URLS, SCOPE_COVERED_ROUTES } from "./helpers/scope-covered-routes.js";
 
 const now = "2030-01-02T03:04:05.000Z";
 const earlier = "2020-01-02T03:04:05.000Z";
@@ -409,7 +409,7 @@ describe("wildcard migration requires explicit operator activation and verifies 
     const credential = insert(store);
     runWildcardKeyMigration(store, SELF_SERVICE_KEY_SCOPES, [], () => now);
     const money = SCOPE_COVERED_ROUTES.find((route) => route.class === "money-write")!;
-    const admin = SCOPE_COVERED_ROUTES.find((route) => route.class === "admin" && route.url !== "/api/admin/feedback")!;
+    const admin = SCOPE_COVERED_ROUTES.find((route) => route.class === "admin" && !PUBLIC_SCOPED_URLS.includes(route.url))!;
     const operator = SCOPE_COVERED_ROUTES.find((route) => route.class === "other-write" && route.requirement !== "money-default-deny" && route.requirement.includes("operator"))!;
     app = Fastify();
     app.decorateRequest("userId", null);
@@ -431,7 +431,7 @@ describe("wildcard migration requires explicit operator activation and verifies 
   it("a missing key record yields an empty caller scope set", async () => {
     vi.stubEnv("DATABASE_URL", join(directory, "missing.sqlite"));
     initStore({ seed: false });
-    const route = SCOPE_COVERED_ROUTES.find((entry) => entry.class === "admin" && entry.url !== "/api/admin/feedback")!;
+    const route = SCOPE_COVERED_ROUTES.find((entry) => entry.class === "admin" && !PUBLIC_SCOPED_URLS.includes(entry.url))!;
     app = Fastify();
     app.decorateRequest("apiKeyId", null);
     app.addHook("onRequest", async (request) => { request.apiKeyId = randomUUID(); });

@@ -412,6 +412,8 @@ const SIBLINGS = [
   "/api/beta-apply-export",
   "/api/feedback-export",
   "/api/admin/feedbacks-all",
+  "/api/admin/waitlist-all",
+  "/api/admin/beta-apply-all",
   "/api/onboard/identify-device-log",
   "/api/onboard/chatlog",
 ];
@@ -457,7 +459,7 @@ describe("N43 (b): public prefixes match only on a path-segment boundary", () =>
       expect(isPublicRoute(path, "GET"), `GET ${path}`).toBe(false);
       expect(isPublicRoute(path, "POST"), `POST ${path}`).toBe(false);
     }
-    for (const path of ["/api/health", "/api/health/deep", "/docs", "/docs/api", "/api/onboard/chat/health", "/api/waitlist/count"]) {
+    for (const path of ["/api/health", "/api/health/deep", "/docs", "/docs/api", "/api/onboard/chat/health", "/api/waitlist/count", "/api/admin/waitlist", "/api/admin/beta-apply"]) {
       expect(isPublicRoute(path, "GET"), `GET ${path}`).toBe(true);
       expect(isPublicRoute(path, "HEAD"), `HEAD ${path}`).toBe(true);
     }

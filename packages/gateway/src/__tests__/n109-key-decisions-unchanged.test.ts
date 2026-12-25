@@ -5,7 +5,7 @@ import { generateApiKey } from "../auth/api-key-auth.js";
 import { closeStore, getRepos, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import * as sc from "../middleware/scope-checker.js";
-import { SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES } from "./helpers/scope-covered-routes.js";
+import { PUBLIC_SCOPED_URLS, SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES } from "./helpers/scope-covered-routes.js";
 
 const scopeSets = [
   ["*"],
@@ -77,7 +77,7 @@ describe("API key scope decisions are unchanged", () => {
   describe.each(callers)("$label", (caller) => {
     it.each(cases)("$method $path preserves the master's decision", async (route) => {
       // apiGate leaves public routes without a principal even when they carry credentials.
-      const publicRoute = route.url === "/api/admin/feedback";
+      const publicRoute = PUBLIC_SCOPED_URLS.includes(route.url);
       const allowed = publicRoute || route.unscoped || caller.scopes.includes("*") || (
         route.requirement !== "money-default-deny" && route.requirement.some((scope) => caller.scopes.includes(scope))
       );
