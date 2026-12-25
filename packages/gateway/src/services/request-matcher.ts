@@ -85,6 +85,18 @@ function toRoutedListing(row: CapabilityRowLike): RoutedListing {
   };
 }
 
+/**
+ * Whether the row carries a real quote: a finite numeric `baseCost`, or a
+ * non-blank string that parses to one. Decided from the row, not from the
+ * projected `basePrice`, because a missing quote projects to "0.00" too.
+ */
+function hasQuote(row: CapabilityRowLike): boolean {
+  const baseCost: unknown = row.pricing?.baseCost;
+  if (typeof baseCost === "number") return Number.isFinite(baseCost);
+  if (typeof baseCost === "string") return baseCost.trim() !== "" && Number.isFinite(Number(baseCost));
+  return false;
+}
+
 /** Shared public, live listing lookup; apply scope before either caller counts. */
 function lookupListings(
   repos: ReturnType<typeof getRepos>,
@@ -222,15 +234,20 @@ export function matchListings(capabilityType: string, opts: MatchOptions = {}): 
   const { rows, reason } = lookup;
   if (rows.length === 0) return { matches: [], reason };
 
-  const matches = rows.map(toRoutedListing).sort((a, b) => {
-    // Prefer the most-available operator, then the cheapest, then a stable id
+  const ranked = rows.map((row) => ({ listing: toRoutedListing(row), quoted: hasQuote(row) }));
+  ranked.sort(({ listing: a, quoted: qa }, { listing: b, quoted: qb }) => {
+    // Prefer the most-available operator, then a quoted listing over one without
+    // a quote (whose "0.00" is not a price), then the cheapest, then a stable id
     // tie-break so routing is deterministic across runs.
     if (a.queueDepth !== b.queueDepth) return a.queueDepth - b.queueDepth;
-    const pa = parseFloat(a.basePrice);
-    const pb = parseFloat(b.basePrice);
-    if (pa !== pb) return pa - pb;
+    if (qa !== qb) return qa ? -1 : 1;
+    if (qa) {
+      const pa = parseFloat(a.basePrice);
+      const pb = parseFloat(b.basePrice);
+      if (pa !== pb) return pa - pb;
+    }
     return a.capabilityId < b.capabilityId ? -1 : a.capabilityId > b.capabilityId ? 1 : 0;
   });
 
-  return { matches };
+  return { matches: ranked.map(({ listing }) => listing) };
 }
