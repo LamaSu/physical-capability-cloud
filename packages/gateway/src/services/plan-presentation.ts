@@ -271,7 +271,7 @@ function readReservationWindow(x: unknown): ReservationWindow | null {
 }
 
 const VERDICT_STATUSES = new Set(["current", "stale", "missing", "unavailable", "unpriceable", "incompatible", "invalid-claim"]);
-const DIFF_FIELDS = new Set(["capabilityType", "csd", "currency", "kernelId", "matchedCapabilityDigest", "operator", "price", "tier"]);
+const DIFF_FIELDS = new Set(["capabilityType", "csd", "currency", "kernelId", "kitDigest", "matchedCapabilityDigest", "operator", "price", "tier"]);
 const REFUSAL_STAGES = new Set(["submission", "reservation", "revalidation", "currency", "tier", "program", "evidence", "compile", "economics"]);
 
 function readLive(x: unknown): LiveView {
