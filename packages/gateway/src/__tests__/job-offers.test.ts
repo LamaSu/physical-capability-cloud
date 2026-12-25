@@ -21,6 +21,7 @@ import {
   _resetJobOffersStoreForTests,
   type VerifyFn,
 } from "../services/job-offers-store.js";
+import { closeStore, initStore } from "../db.js";
 
 // ── Time controller ────────────────────────────────────────────────────────
 
@@ -128,6 +129,9 @@ function opentronsOffer(id = "opentrons-1"): Record<string, unknown> {
 // ── Setup / teardown ───────────────────────────────────────────────────────
 
 beforeEach(() => {
+  // Claims check the named kernel against the store (services/offer-claim-kernel.ts).
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
   _resetJobOffersStoreForTests();
   mockNowMs = Date.parse("2026-06-19T00:00:00.000Z");
   verifyResponses = new Map();
@@ -135,6 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeStore();
   _resetJobOffersStoreForTests();
 });
 

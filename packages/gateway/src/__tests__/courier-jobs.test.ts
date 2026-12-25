@@ -17,6 +17,7 @@ import {
   _resetCourierJobsStoreForTests,
   type VerifyFn,
 } from "../services/courier-jobs-store.js";
+import { closeStore, initStore } from "../db.js";
 
 // ── Time controller ────────────────────────────────────────────────────────
 
@@ -62,6 +63,9 @@ async function buildApp(): Promise<FastifyInstance> {
 // ── Setup / teardown ───────────────────────────────────────────────────────
 
 beforeEach(() => {
+  // Claims check the named kernel against the store (services/offer-claim-kernel.ts).
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
   _resetCourierJobsStoreForTests();
   mockNowMs = Date.parse("2026-06-19T00:00:00.000Z");
   verifyResponses = new Map();
@@ -69,6 +73,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeStore();
   _resetCourierJobsStoreForTests();
 });
 
