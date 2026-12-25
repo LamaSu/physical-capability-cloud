@@ -1,4 +1,4 @@
-import type { UnitConfig } from "@pcc/contracts/vnext";
+import { feeScheduleHash, payoutConfigHash, type UnitConfig } from "@pcc/contracts/vnext";
 
 export type BalanceBucket =
   | "reservedUnearned"
@@ -32,6 +32,15 @@ export interface UnitBalanceSource {
   readonly currency: { readonly token: string; readonly assetReality: AssetReality };
   readonly units: readonly UnitBalanceUnit[];
 }
+
+/** The per-unit commitments recorded when a deal was accepted. */
+export type RecordedUnitSelection = {
+  chainId: number;
+  escrow: string;
+  unitId: string;
+  payoutConfigHash: string;
+  feeScheduleHash: string;
+};
 
 /** Token addresses are scoped to their chain, including in aggregate balances. */
 export interface UnitBalanceCurrency {
@@ -71,7 +80,10 @@ export type UnitBalanceRefusalReason =
   | "conflicting_duplicate"
   | "invalid_config"
   | "unknown_state"
-  | "unreachable_state";
+  | "unreachable_state"
+  | "unrecorded_unit"
+  | "conflicting_record"
+  | "recorded_selection_mismatch";
 
 export interface UnitBalanceReport {
   units: UnitBalanceRow[];
@@ -80,6 +92,7 @@ export interface UnitBalanceReport {
   testOrUnknown: UnitCurrencyBalance[];
   refused: { source: string; unitId: string; reason: UnitBalanceRefusalReason }[];
   duplicatesIgnored: number;
+  recordsIgnored: number;
 }
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -177,13 +190,33 @@ function finalizedBucket(state: number): BalanceBucket {
 
 /**
  * Pure accounting over caller-supplied, pinned snapshots; performs no I/O or fund movement.
+ * Units contribute balances only when their payout and fee commitments match the recorded selection.
  * Addresses in output identities are lowercased. Aggregate rows retain currency and asset reality;
  * test/unknown assets never enter totals. Output order follows the first occurrence in the input.
  */
-export function buildUnitBalanceReport(sources: readonly UnitBalanceSource[]): UnitBalanceReport {
+export function buildUnitBalanceReport(
+  sources: readonly UnitBalanceSource[],
+  recorded: readonly RecordedUnitSelection[],
+): UnitBalanceReport {
   const report: UnitBalanceReport = {
-    units: [], recipients: [], totals: [], testOrUnknown: [], refused: [], duplicatesIgnored: 0,
+    units: [], recipients: [], totals: [], testOrUnknown: [], refused: [], duplicatesIgnored: 0, recordsIgnored: 0,
   };
+  const selections = new Map<string, { payoutConfigHash: string; feeScheduleHash: string; conflict: boolean }>();
+  for (const record of recorded) {
+    if (typeof record.unitId !== "string" || !UNIT_ID.test(record.unitId)
+      || typeof record.escrow !== "string" || !ADDRESS.test(record.escrow)
+      || typeof record.payoutConfigHash !== "string" || !UNIT_ID.test(record.payoutConfigHash)
+      || typeof record.feeScheduleHash !== "string" || !UNIT_ID.test(record.feeScheduleHash)) {
+      report.recordsIgnored++;
+      continue;
+    }
+    const key = `${record.chainId}:${record.escrow.toLowerCase()}:${record.unitId.toLowerCase()}`;
+    const payoutHash = record.payoutConfigHash.toLowerCase();
+    const feeHash = record.feeScheduleHash.toLowerCase();
+    const selection = selections.get(key);
+    if (!selection) selections.set(key, { payoutConfigHash: payoutHash, feeScheduleHash: feeHash, conflict: false });
+    else if (selection.payoutConfigHash !== payoutHash || selection.feeScheduleHash !== feeHash) selection.conflict = true;
+  }
   const candidates: Candidate[] = [];
   const groups = new Map<string, { first: Candidate; conflict: boolean }>();
 
@@ -211,10 +244,32 @@ export function buildUnitBalanceReport(sources: readonly UnitBalanceSource[]): U
     if (key === null) { refuse("invalid_unit_id"); continue; }
     const group = groups.get(key)!;
     if (group.conflict) { refuse("conflicting_duplicate"); continue; }
-    if (group.first !== candidate) { report.duplicatesIgnored++; continue; }
+    const selection = selections.get(key);
+    // Every otherwise-valid copy must be refused when its recorded selection conflicts.
+    if (group.first !== candidate && !selection?.conflict) { report.duplicatesIgnored++; continue; }
     if (!validConfig(unit.config)) { refuse("invalid_config"); continue; }
     if (!Number.isInteger(unit.state) || unit.state < 1 || unit.state > 9) { refuse("unknown_state"); continue; }
     if (!reachable(unit)) { refuse("unreachable_state"); continue; }
+    if (!selection) { refuse("unrecorded_unit"); continue; }
+    if (selection.conflict) { refuse("conflicting_record"); continue; }
+    try {
+      const { g, f, n, feeBps, feeRecipient, payouts } = unit.config;
+      const settlementUnitId = unitId as `0x${string}`;
+      const payoutHash = payoutConfigHash(settlementUnitId, payouts.map(payout => ({
+        recipient: payout.recipient.toLowerCase() as `0x${string}`, amount: payout.amount,
+      })));
+      const feeHash = feeScheduleHash({
+        chainId: BigInt(source.chainId), escrow: source.escrow.toLowerCase() as `0x${string}`,
+        settlementUnitId, g, f, n, feeBps, feeRecipient: feeRecipient.toLowerCase() as `0x${string}`,
+      });
+      if (payoutHash.toLowerCase() !== selection.payoutConfigHash || feeHash.toLowerCase() !== selection.feeScheduleHash) {
+        refuse("recorded_selection_mismatch");
+        continue;
+      }
+    } catch {
+      refuse("invalid_config");
+      continue;
+    }
 
     const currency: UnitBalanceCurrency = {
       chainId: source.chainId, token: source.currency.token.toLowerCase(), assetReality: source.currency.assetReality,
