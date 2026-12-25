@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
+import { initStore, closeStore } from "../db.js";
 import { jobOffersRoutes } from "../routes/job-offers.js";
 import {
   initJobOffersStore,
@@ -132,9 +133,14 @@ beforeEach(() => {
   mockNowMs = Date.parse("2026-06-19T00:00:00.000Z");
   verifyResponses = new Map();
   initJobOffersStore({ verify: stubVerify, now });
+  // Claims check the named kernel's operator against the kernel table; no seed, so the
+  // kernel ids these tests name are unregistered and keep their behaviour.
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
 });
 
 afterEach(() => {
+  closeStore();
   _resetJobOffersStoreForTests();
 });
 
