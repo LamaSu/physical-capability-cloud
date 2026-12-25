@@ -54,6 +54,7 @@ import {
   ID_PATTERN,
   MAX_GROSS_BASE_UNITS,
   SETTLEMENT_TOKEN_DECIMALS,
+  TAGGED_DIGEST_PATTERN,
   tierFromKey,
 } from "@pcc/spec";
 import { capPrice } from "./agentic-decomposer.js";
@@ -78,6 +79,7 @@ export interface SnapshotClaim {
   capabilityType?: string;
   csd?: string;
   matchedCapabilityDigest?: string;
+  kitDigest?: string;
 }
 
 /** The live capability fields this service reads (structurally a subset of the db `CapabilityRow`). */
@@ -104,6 +106,14 @@ export interface LiveKernel {
   status: string;
 }
 
+/** An active kit binding, re-read at validation time. Withdrawn bindings are excluded by the loader. */
+export interface LiveKitBinding {
+  capabilityId: string;
+  kernelId: string;
+  csdUrl: string;
+  kitDigest: string;
+}
+
 export interface RevalidationDeps {
   /** Live capability rows by id (e.g. `repos.capabilities.findByIds`). Unknown ids are absent. */
   loadCapabilities(ids: string[]): LiveCapability[];
@@ -111,6 +121,10 @@ export interface RevalidationDeps {
   loadKernels(ids: string[]): LiveKernel[];
   /** The CSD slug for a capability type (see `csdSlugFromUrl`), or null when there is none. */
   csdForType(type: string): string | null;
+  /** Active kit bindings for the visible capabilities that claim a kit. */
+  loadKitBindings?(capabilityIds: string[]): LiveKitBinding[];
+  /** The current, versioned CSD URL for a capability type. */
+  csdUrlForType?(type: string): string | null;
 }
 
 export interface RevalidationOpts {
@@ -150,6 +164,7 @@ export type SnapshotField =
   | "csd"
   | "currency"
   | "kernelId"
+  | "kitDigest"
   | "matchedCapabilityDigest"
   | "operator"
   | "price"
@@ -168,7 +183,7 @@ export type NodeVerdict =
   | {
       nodeId: string;
       status: "unavailable";
-      reason: "operator-suspended" | "kernel-not-online" | "operator-address-invalid" | "malformed-tiers" | "malformed-live-row";
+      reason: "operator-suspended" | "kernel-not-online" | "operator-address-invalid" | "malformed-tiers" | "malformed-live-row" | "kit-unverifiable";
     }
   | {
       nodeId: string;
@@ -291,6 +306,7 @@ interface Claim {
   capabilityType?: string;
   csd?: string;
   matchedCapabilityDigest?: string;
+  kitDigest?: string;
 }
 
 function claimError(f: Record<string, unknown>): InvalidClaimReason | null {
@@ -302,6 +318,9 @@ function claimError(f: Record<string, unknown>): InvalidClaimReason | null {
   if (!(typeof f.operator === "string" && ADDRESS_PATTERN.test(f.operator))) return "malformed-operator";
   for (const x of [f.capabilityType, f.csd]) if (x !== undefined && !isId(x)) return "malformed-cross-check";
   if (f.matchedCapabilityDigest !== undefined && !(typeof f.matchedCapabilityDigest === "string" && DIGEST_PATTERN.test(f.matchedCapabilityDigest))) {
+    return "malformed-cross-check";
+  }
+  if (f.kitDigest !== undefined && !(typeof f.kitDigest === "string" && TAGGED_DIGEST_PATTERN.test(f.kitDigest))) {
     return "malformed-cross-check";
   }
   return null;
@@ -325,6 +344,7 @@ function readClaim(raw: unknown): { ok: true; claim: Claim } | { ok: false; node
       capabilityType: leaf(c.capabilityType),
       csd: leaf(c.csd),
       matchedCapabilityDigest: leaf(c.matchedCapabilityDigest),
+      kitDigest: leaf(c.kitDigest),
     };
     const bad = claimError(f);
     if (bad) return { ok: false, nodeId, idKnown: true, reason: bad };
@@ -341,6 +361,7 @@ function readClaim(raw: unknown): { ok: true; claim: Claim } | { ok: false; node
     if (f.capabilityType !== undefined) claim.capabilityType = f.capabilityType as string;
     if (f.csd !== undefined) claim.csd = f.csd as string;
     if (f.matchedCapabilityDigest !== undefined) claim.matchedCapabilityDigest = f.matchedCapabilityDigest as string;
+    if (f.kitDigest !== undefined) claim.kitDigest = f.kitDigest as string;
     return { ok: true, claim };
   } catch {
     return { ok: false, nodeId: isId(nodeId) ? nodeId : "<unreadable>", idKnown: isId(nodeId), reason: "unreadable-claim" };
@@ -431,6 +452,35 @@ function readKernelRow(raw: unknown): RowRead<KernelRow> {
   }
 }
 
+/** Read the whole kit answer once. Also used to snapshot the validate route's async preload. */
+export function readKitBindings(answer: unknown): LiveKitBinding[] | null {
+  try {
+    const items = listOnce(answer, MAX_ROWS);
+    if (!items) return null;
+    const rows: LiveKitBinding[] = [];
+    for (const raw of items) {
+      if (typeof raw !== "object" || raw === null) return null;
+      const r = raw as Record<string, unknown>;
+      const capabilityId = leaf(r.capabilityId);
+      const kernelId = leaf(r.kernelId);
+      const csdUrl = leaf(r.csdUrl);
+      const kitDigest = leaf(r.kitDigest);
+      if (!isId(capabilityId) || !isId(kernelId) ||
+          typeof csdUrl !== "string" || csdUrl.length === 0 ||
+          typeof kitDigest !== "string" || !TAGGED_DIGEST_PATTERN.test(kitDigest)) return null;
+      rows.push({ capabilityId, kernelId, csdUrl, kitDigest });
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
+interface KitBindingsSnapshot {
+  rows: LiveKitBinding[] | null;
+  csdUrlOf(type: string): unknown;
+}
+
 /**
  * Read a loader's answer once. Null when it is not a readable list. A REQUESTED id that appears in it twice
  * is reported in `duplicated`: the database's primary key makes that impossible, so those copies are broken,
@@ -518,17 +568,27 @@ export function revalidatePlanSnapshots(
   let loadCapabilities: unknown;
   let loadKernels: unknown;
   let csdForTypeFn: unknown;
+  let loadKitBindings: unknown;
+  let csdUrlForTypeFn: unknown;
   let tenantRaw: unknown;
   try {
     loadCapabilities = deps.loadCapabilities;
     loadKernels = deps.loadKernels;
     csdForTypeFn = deps.csdForType;
+    loadKitBindings = deps.loadKitBindings;
+    csdUrlForTypeFn = deps.csdUrlForType;
     tenantRaw = leaf(opts?.tenantId ?? null);
   } catch {
     throw new TypeError("revalidatePlanSnapshots: RevalidationDeps or opts could not be read (a wiring fault)");
   }
   if (typeof loadCapabilities !== "function" || typeof loadKernels !== "function" || typeof csdForTypeFn !== "function") {
     throw new TypeError("revalidatePlanSnapshots: loadCapabilities, loadKernels and csdForType must be functions");
+  }
+  if (loadKitBindings !== undefined && typeof loadKitBindings !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: loadKitBindings must be a function when present");
+  }
+  if (csdUrlForTypeFn !== undefined && typeof csdUrlForTypeFn !== "function") {
+    throw new TypeError("revalidatePlanSnapshots: csdUrlForType must be a function when present");
   }
   // Only a well-formed id is a tenant; anything else (including "") means public rows only.
   const tenantId = isId(tenantRaw) ? tenantRaw : null;
@@ -538,6 +598,11 @@ export function revalidatePlanSnapshots(
   const csdOf = (type: string): unknown => {
     if (!csdMemo.has(type)) csdMemo.set(type, leaf(Reflect.apply(csdForTypeFn as (t: string) => unknown, deps, [type])));
     return csdMemo.get(type);
+  };
+  const csdUrlMemo = new Map<string, unknown>();
+  const csdUrlOf = (type: string): unknown => {
+    if (!csdUrlMemo.has(type)) csdUrlMemo.set(type, leaf(Reflect.apply(csdUrlForTypeFn as (t: string) => unknown, deps, [type])));
+    return csdUrlMemo.get(type);
   };
 
   const verdicts: NodeVerdict[] = [];
@@ -602,11 +667,18 @@ export function revalidatePlanSnapshots(
   const kernelsBroken = kernelAnswer === null || kernelAnswer.duplicated.size > 0;
   for (const row of kernelAnswer?.rows ?? []) if (!kernels.has(row.id)) kernels.set(row.id, row);
 
+  // Only visible capabilities with kit-bearing claims reach this loader. Keep an owned id list so
+  // a loader cannot mutate the selection, and copy its answer before any mapping callback runs.
+  const kitIds = [...new Set(valid.filter((c) => c.kitDigest !== undefined && caps.has(c.capabilityId)).map((c) => c.capabilityId))].sort();
+  const kits: KitBindingsSnapshot | undefined = typeof loadKitBindings === "function" && typeof csdUrlForTypeFn === "function"
+    ? { rows: kitIds.length > 0 ? readKitBindings(Reflect.apply(loadKitBindings, deps, [[...kitIds]])) : [], csdUrlOf }
+    : undefined;
+
   for (const c of valid) {
     if (capAnswer === null || brokenCaps.has(c.capabilityId) || (caps.has(c.capabilityId) && kernelsBroken)) {
       verdicts.push({ nodeId: c.nodeId, status: "unavailable", reason: "malformed-live-row" });
     } else {
-      verdicts.push(judge(c, caps.get(c.capabilityId), csdOf, kernels));
+      verdicts.push(judge(c, caps.get(c.capabilityId), csdOf, kernels, kits));
     }
   }
 
@@ -632,6 +704,7 @@ function judge(
   cap: CapRow | undefined,
   csdOf: (type: string) => unknown,
   kernels: Map<string, KernelRow>,
+  kits: KitBindingsSnapshot | undefined,
 ): NodeVerdict {
   const nodeId = c.nodeId;
   if (!cap) return { nodeId, status: "missing", reason: "capability-not-found" };
@@ -707,6 +780,21 @@ function judge(
   }
   if (c.matchedCapabilityDigest !== undefined && c.matchedCapabilityDigest.toLowerCase() !== live.matchedCapabilityDigest.toLowerCase()) {
     diffs.push({ field: "matchedCapabilityDigest", claimed: c.matchedCapabilityDigest, live: live.matchedCapabilityDigest });
+  }
+  // Preserve every ordinary diff before assessing the kit: an unverifiable kit must never hide
+  // a changed price, operator or other live term that the caller needs to re-quote.
+  if (c.kitDigest !== undefined) {
+    if (kits === undefined || kits.rows === null) {
+      if (diffs.length === 0) return { nodeId, status: "unavailable", reason: kits === undefined ? "kit-unverifiable" : "malformed-live-row" };
+      diffs.push({ field: "kitDigest", claimed: c.kitDigest, live: "unverifiable" });
+    } else {
+      const csdUrl = kits.csdUrlOf(type);
+      const digests = kits.rows
+        .filter((r) => r.capabilityId === live.capabilityId && r.kernelId === live.kernelId && r.csdUrl === csdUrl)
+        .map((r) => r.kitDigest)
+        .sort();
+      if (!digests.includes(c.kitDigest)) diffs.push({ field: "kitDigest", claimed: c.kitDigest, live: digests.join(",") });
+    }
   }
   if (diffs.length > 0) {
     diffs.sort((a, b) => (a.field < b.field ? -1 : a.field > b.field ? 1 : 0));
