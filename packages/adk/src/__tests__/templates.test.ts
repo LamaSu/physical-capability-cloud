@@ -972,7 +972,8 @@ describe("HTTP uncertain observations and commands", () => {
     const hook = ask(http, events);
     for (const unknown of ["unknown", "toString", "__proto__"]) {
       state = unknown;
-      expect(await http.getStatus()).toBe(fallback);
+      // An active run reads busy publicly, whatever the device's status reads.
+      expect(await http.getStatus()).toBe("busy");
       await vi.advanceTimersByTimeAsync(10_000);
       expect(terminals(events)).toEqual([]);
       expect(hook.resolved).toBe(false);
@@ -1005,7 +1006,7 @@ describe("HTTP uncertain observations and commands", () => {
     const hook = ask(http, events);
     expect((await http.execute({ type })).success).toBe(false);
     failedReads = true;
-    expect(await http.execute({ type: "status" })).toEqual({ success: true, data: { status: "offline", progress: 0 } });
+    expect(await http.execute({ type: "status" })).toEqual({ success: true, data: { status: "busy", progress: 0 } });
     failedReads = false;
     await vi.advanceTimersByTimeAsync(10_000);
     expect(hook.resolved).toBe(false);
@@ -1300,6 +1301,333 @@ describe("HTTP mock compatibility and disposal", () => {
     await expectSilenceAfter(events);
     expect(hook.resolved).toBe(false);
     expect((await http.execute({ type: "stop" })).success).toBe(false);
+  });
+});
+
+// A job can start and end between two polls; the device's own record must resolve it.
+interface ShortJobDevice {
+  observation: { state: string; percent?: number };
+  record?: unknown | (() => unknown);
+}
+
+function shortJobFetch(device: ShortJobDevice) {
+  return vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/load")) return respond({ deviceJobId: "device-1" });
+    if (url.endsWith("/record")) {
+      expect(JSON.parse(String(init?.body))).toEqual({ deviceJobId: "device-1" });
+      const answer = typeof device.record === "function" ? (device.record as () => unknown)() : device.record;
+      if (answer === undefined) throw new Error("record unavailable");
+      return respond(answer);
+    }
+    if (url.endsWith("/start") || url.endsWith("/stop")) return respond({});
+    return respond(device.observation);
+  });
+}
+
+const shortJobConfig = (jobRecord = true): GenericHttpAdapterConfig => {
+  const config = boundedHttpConfig();
+  return {
+    ...config,
+    unobservedMs: 5_000,
+    endpoints: { ...config.endpoints, ...(jobRecord ? { jobRecord: { method: "POST" as const, path: "/record" } } : {}) },
+    statusMapping: {
+      ...config.statusMapping,
+      map: { ready: "idle", running: "busy", error: "error", down: "maintenance", away: "offline" },
+    },
+  };
+};
+
+describe("HTTP short jobs resolve from the device record or end not observed", () => {
+  it("completes from this job's completed record after idle full progress, carrying the record", async () => {
+    const device: ShortJobDevice = {
+      observation: { state: "ready", percent: 100 },
+      record: { deviceJobId: "device-1", outcome: "completed" },
+    };
+    const fetchMock = shortJobFetch(device);
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-short-completed", shortJobConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+    expect(await http.getProgress()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const completed = events.filter(event => event.type === "execution_completed");
+    expect(completed).toHaveLength(1);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_completed",
+      payload: { deviceJobId: "device-1", progress: 100, record: { deviceJobId: "device-1", outcome: "completed" } },
+    }]);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/record"))).toHaveLength(1);
+    expect(hook.resolved).toBe(true);
+    expect(await http.getProgress()).toBe(100);
+    await expectSilenceAfter(events);
+  });
+
+  it.each([
+    ["failed", { origin: "device" }],
+    ["cancelled", { cancelled: true, origin: "device" }],
+  ] as const)("fails from this job's %s record", async (outcome, marks) => {
+    vi.stubGlobal("fetch", shortJobFetch({
+      observation: { state: "ready", percent: 100 }, record: { deviceJobId: "device-1", outcome },
+    }));
+    const http = new GenericHttpAdapter(`http-short-${outcome}`, shortJobConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_failed", payload: { ...marks, record: { deviceJobId: "device-1", outcome } },
+    }]);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
+    expect(hook.resolved).toBe(true);
+    expect(await http.getProgress()).toBeLessThanOrEqual(99);
+    await expectSilenceAfter(events);
+  });
+
+  it.each([
+    ["another job's record", { deviceJobId: "device-0", outcome: "completed" }],
+    ["an unknown outcome", { deviceJobId: "device-1", outcome: "done" }],
+    ["a failing record endpoint", undefined],
+    ["a non-object record", ["completed"]],
+  ] as const)("treats %s as no record, then ends not observed after unobservedMs", async (_name, answer) => {
+    const fetchMock = shortJobFetch({ observation: { state: "ready", percent: 100 }, record: answer });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-short-no-record", shortJobConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    // The clock starts at the first idle reading (t=1s): nothing ends before t=6s.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/record")).length).toBeGreaterThanOrEqual(4);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_failed", payload: { reason: "not-observed" } }]);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
+    expect(hook.resolved).toBe(true);
+    expect(await http.getProgress()).toBeLessThanOrEqual(99);
+    // Not a confirmed device end: the binding stays, so stop still names the device job.
+    const stop = await http.execute({ type: "stop" });
+    expect(stop.success).toBe(true);
+    const stopCall = fetchMock.mock.calls.find(([url]) => url.endsWith("/stop"))!;
+    expect(JSON.parse(String(stopCall[1]?.body))).toEqual({ deviceJobId: "device-1" });
+    await expectSilenceAfter(events);
+  });
+
+  it("ends not observed after unobservedMs with no jobRecord endpoint", async () => {
+    const fetchMock = shortJobFetch({ observation: { state: "ready", percent: 100 } });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-short-no-endpoint", shortJobConfig(false));
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(terminals(events)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_failed", payload: { reason: "not-observed" } }]);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/record"))).toBe(false);
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+  });
+
+  it.each(["down", "away"])("never starts the clock on a %s (maintenance/offline) reading", async state => {
+    const fetchMock = shortJobFetch({ observation: { state, percent: 100 } });
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter(`http-short-${state}`, shortJobConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/record"))).toBe(false);
+  });
+
+  it("clears the clock on a busy reading, so a later idle resolves from progress", async () => {
+    const device: ShortJobDevice = { observation: { state: "ready", percent: 100 } };
+    const fetchMock = shortJobFetch(device);
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-short-busy-clears", shortJobConfig());
+    const events = record(http);
+    await start(http);
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    device.observation = { state: "running", percent: 30 };
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(terminals(events)).toEqual([]);
+    device.observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(terminals(events)[0].payload.record).toBeUndefined();
+  });
+
+  it("caps public progress below 100 while running, then reads 100 only after completion", async () => {
+    const device: ShortJobDevice = { observation: { state: "running", percent: 30 } };
+    vi.stubGlobal("fetch", shortJobFetch(device));
+    const http = new GenericHttpAdapter("http-capped-progress", shortJobConfig());
+    const events = record(http);
+    await start(http);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await http.getStatus()).toBe("busy");
+    expect(await http.getProgress()).toBe(30);
+    device.observation = { state: "running", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toEqual([]);
+    expect(await http.getStatus()).toBe("busy");
+    expect(await http.getProgress()).toBeLessThanOrEqual(99);
+    expect(await http.execute({ type: "status" })).toMatchObject({ data: { status: "busy", progress: 99 } });
+
+    device.observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(await http.getProgress()).toBe(100);
+    expect(await http.getStatus()).toBe("idle");
+  });
+
+  it("keeps public progress below 100 after a mapped error that followed full progress", async () => {
+    const device: ShortJobDevice = { observation: { state: "running", percent: 100 } };
+    vi.stubGlobal("fetch", shortJobFetch(device));
+    const http = new GenericHttpAdapter("http-capped-after-error", shortJobConfig());
+    const events = record(http);
+    await start(http);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await http.getProgress()).toBeLessThanOrEqual(99);
+    device.observation = { state: "error", percent: 100 };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(terminals(events)).toMatchObject([{ type: "execution_failed", payload: { origin: "device" } }]);
+    expect(await http.getProgress()).toBeLessThanOrEqual(99);
+    expect(await http.getStatus()).toBe("error");
+  });
+});
+
+// The not-observed deadline is a timer armed by the first idle reading, not a later reading.
+const fastShortJobConfig = (jobRecord = true): GenericHttpAdapterConfig => ({
+  ...shortJobConfig(jobRecord), unobservedMs: 200, pollIntervalMs: 20,
+});
+
+describe("HTTP not-observed deadline fires on its own timer", () => {
+  it.each([
+    ["a failed status read", "failed"],
+    ["an unmapped status value", "warming"],
+    ["a mapped offline reading", "away"],
+    ["a mapped maintenance reading", "down"],
+  ] as const)("ends not observed after one idle reading followed by %s held", async (_name, second) => {
+    const device: ShortJobDevice = { observation: { state: "ready", percent: 100 } };
+    let failStatus = false;
+    const answer = shortJobFetch(device);
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (failStatus && url.endsWith("/status")) throw new Error("connection lost");
+      return answer(url, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    // A failing jobRecord endpoint: no record ever resolves the run.
+    const http = new GenericHttpAdapter(`http-unobserved-${second}`, fastShortJobConfig());
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    // The first poll (t=20) reads mapped idle and arms the deadline; then the second reading holds.
+    await vi.advanceTimersByTimeAsync(20);
+    if (second === "failed") failStatus = true;
+    else device.observation = { state: second, percent: 100 };
+    await vi.advanceTimersByTimeAsync(180);
+    expect(terminals(events)).toEqual([]);
+    expect(hook.resolved).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(40);
+    expect(terminals(events)).toMatchObject([{
+      type: "execution_failed", payload: { deviceJobId: "device-1", reason: "not-observed", origin: "kernel" },
+    }]);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
+    expect(hook.resolved).toBe(true);
+    expect(hook.at).toBeGreaterThanOrEqual(200);
+    expect(hook.at).toBeLessThanOrEqual(240);
+    await http.quiesceEvidence();
+    // Only the idle reading asked for the record; the held readings never did.
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/record"))).toHaveLength(1);
+
+    // Not a confirmed device end: stop still reaches the retained device job.
+    expect((await http.execute({ type: "stop" })).success).toBe(true);
+    const stopCalls = fetchMock.mock.calls.filter(([url]) => url.endsWith("/stop"));
+    expect(stopCalls).toHaveLength(1);
+    expect(JSON.parse(String(stopCalls[0][1]?.body))).toEqual({ deviceJobId: "device-1" });
+    await expectSilenceAfter(events);
+    expect(terminals(events)).toHaveLength(1);
+  });
+
+  it("idle, then running, then ready at 100 completes once and never ends not observed", async () => {
+    const device: ShortJobDevice = { observation: { state: "ready", percent: 100 } };
+    const fetchMock = shortJobFetch(device);
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter("http-unobserved-then-busy", fastShortJobConfig(false));
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(20);
+    device.observation = { state: "running", percent: 40 };
+    await vi.advanceTimersByTimeAsync(60);
+    expect(terminals(events)).toEqual([]);
+    device.observation = { state: "ready", percent: 100 };
+    await vi.advanceTimersByTimeAsync(20);
+    expect(terminals(events)).toMatchObject([{ type: "execution_completed", payload: { progress: 100 } }]);
+    expect(hook.resolved).toBe(true);
+
+    // Well past unobservedMs: the disarmed deadline never fires.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(events.filter(event => event.type === "execution_completed")).toHaveLength(1);
+    expect(events.some(event => event.payload.reason === "not-observed")).toBe(false);
+    expect(terminals(events)).toHaveLength(1);
+    await expectSilenceAfter(events);
+  });
+
+  it.each([
+    ["the device's idle report", "ready"],
+    ["the cancel-confirm deadline", "down"],
+  ] as const)("idle, then an accepted stop, ends only through %s", async (_name, after) => {
+    const device: ShortJobDevice = { observation: { state: "ready", percent: 100 } };
+    const fetchMock = shortJobFetch(device);
+    vi.stubGlobal("fetch", fetchMock);
+    const http = new GenericHttpAdapter(`http-unobserved-stop-${after}`, fastShortJobConfig(false));
+    const events = record(http);
+    await start(http);
+    const hook = ask(http, events);
+
+    await vi.advanceTimersByTimeAsync(30);
+    device.observation = { state: after, percent: 100 };
+    expect((await http.execute({ type: "stop" })).success).toBe(true);
+    const stopCall = fetchMock.mock.calls.find(([url]) => url.endsWith("/stop"))!;
+    expect(JSON.parse(String(stopCall[1]?.body))).toEqual({ deviceJobId: "device-1" });
+
+    if (after === "ready") {
+      await vi.advanceTimersByTimeAsync(20);
+      expect(terminals(events)).toMatchObject([{
+        type: "execution_failed", payload: { cancelled: true, origin: "device" },
+      }]);
+      expect(terminals(events)[0].payload.reason).toBeUndefined();
+    } else {
+      // Past unobservedMs, well before cancelConfirmMs (2000 ms): still pending.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(terminals(events)).toEqual([]);
+      expect(hook.resolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(terminals(events)).toMatchObject([{
+        type: "execution_failed", payload: { cancelled: true, reason: "cancel-unconfirmed" },
+      }]);
+    }
+    expect(hook.resolved).toBe(true);
+    await expectSilenceAfter(events);
+    expect(terminals(events)).toHaveLength(1);
+    expect(events.some(event => event.payload.reason === "not-observed")).toBe(false);
+    expect(events.some(event => event.type === "execution_completed")).toBe(false);
   });
 });
 
