@@ -21,6 +21,7 @@ import {
   PRINTER_KIT_SCHEDULE,
 } from "../economics/examples.js";
 import { REFUSAL_CODES, type RefusalCode } from "../economics/refusals.js";
+import { simulateEconomics } from "../economics/simulate.js";
 import type { Clause, EconomicAgreement, License } from "../economics/types.js";
 import { verifyAcceptedAgreement } from "../economics/verify.js";
 import { computeScheduleHash, type RateSchedule } from "../types/rate-schedule.js";
@@ -659,7 +660,8 @@ describe("closed rule grammar (CC1)", () => {
 
 describe("every refusal code is reachable", () => {
   const pctRule = { kind: "percent" as const, bps: 100, of: "gross" as const, min: "10", max: "5", rateSource: null };
-  const provoke: Record<RefusalCode, () => { input: unknown; options?: CompileOptions }> = {
+  // A code checked only by simulateEconomics carries `scenarios`; every other code goes through compileEconomics.
+  const provoke: Record<RefusalCode, () => { input: unknown; options?: CompileOptions; scenarios?: unknown[] }> = {
     SCHEMA_INVALID: () => ({ input: { ...baseAgreement(), extra: "smuggled term" } }),
     DUPLICATE_ID: () => ({ input: baseAgreement({ units: [...baseAgreement().units, ...baseAgreement().units] }) }),
     DUPLICATE_LICENSE_SUBJECT: () => {
@@ -717,6 +719,10 @@ describe("every refusal code is reachable", () => {
       const units = Array.from({ length: 70 }, (_, i) => ({ unitRef: `u${i}`, label: `U${i}`, gross: "1000000", components: [], measures: [] }));
       return { input: baseAgreement({ parties, units, splits: [outer, ...inner], clauses: [{ ...baseAgreement().clauses[0]!, to: { split: "out" } }] }) };
     },
+    OUTCOME_MISSING: () => ({
+      input: baseAgreement(),
+      scenarios: [{ scenarioId: "unstated", label: "Outcome unstated", grossOverrides: [], usesOverrides: [], outcomes: [] }],
+    }),
     RIGHTS_UNKNOWN: () => ({ input: baseAgreement({ units: [{ ...baseAgreement().units[0]!, components: [{ ref: "mystery-module", uses: "1" }] }] }) }),
     LICENSE_NOT_IN_FORCE: () => {
       const ag = exampleLabAssay();
@@ -774,8 +780,8 @@ describe("every refusal code is reachable", () => {
   });
 
   it.each(Object.keys(REFUSAL_CODES) as RefusalCode[])("%s", (code) => {
-    const { input, options } = provoke[code]();
-    const r = compileEconomics(input, options);
+    const { input, options, scenarios } = provoke[code]();
+    const r = scenarios === undefined ? compileEconomics(input, options) : simulateEconomics(input, scenarios, options)[0]!;
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.refusals.map((x) => x.code)).toContain(code);
   });

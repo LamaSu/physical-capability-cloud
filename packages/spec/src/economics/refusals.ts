@@ -25,6 +25,7 @@ export const REFUSAL_CODES = {
   RATE_PIN_MISMATCH: "structure",
   RATE_UNVERIFIED: "structure",
   TOO_MANY_ALLOCATIONS: "structure",
+  OUTCOME_MISSING: "structure",
   // rights
   RIGHTS_UNKNOWN: "rights",
   LICENSE_NOT_IN_FORCE: "rights",

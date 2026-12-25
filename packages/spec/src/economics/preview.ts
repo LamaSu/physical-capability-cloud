@@ -176,6 +176,7 @@ const REFUSAL_TITLES: Readonly<Record<RefusalCode, string>> = {
   INVALID_BOUNDS: "A minimum is larger than its maximum",
   RATE_PIN_MISMATCH: "A royalty rate is not the published schedule's rate",
   TOO_MANY_ALLOCATIONS: "The splits fan out into too many payments",
+  OUTCOME_MISSING: "A what-if scenario does not say what happens to every step",
   RIGHTS_UNKNOWN: "A component has no license, so its rights are unknown",
   LICENSE_NOT_IN_FORCE: "A license is not in force",
   AUTHORITY_BELOW_FLOOR: "A license's authority is not established well enough",

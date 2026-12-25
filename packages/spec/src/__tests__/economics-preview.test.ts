@@ -128,7 +128,7 @@ describe("buildEconomicPreview", () => {
     const compiled = compileEconomics(ag);
     if (!compiled.ok) throw new Error("fixture");
     const scenarios = simulateEconomics(ag, [
-      { scenarioId: "mail-fails", label: "The mailing step fails", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: "b-mail", outcome: "refunded" }] },
+      { scenarioId: "mail-fails", label: "The mailing step fails", grossOverrides: [], usesOverrides: [], outcomes: [{ unitRef: "a-print", outcome: "released" }, { unitRef: "b-mail", outcome: "refunded" }] },
       { scenarioId: "too-cheap", label: "Print at $11", grossOverrides: [{ unitRef: "a-print", gross: "11000000" }], usesOverrides: [], outcomes: [] },
     ]);
     const p = buildEconomicPreview(ag, compiled, { feeVerified: true, scenarios });

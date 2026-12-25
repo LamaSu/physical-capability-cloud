@@ -4,9 +4,10 @@
  * There is no second arithmetic here. Each scenario edits a copy of the agreement (a different price,
  * a component that did or did not run), compiles it with `compileEconomics`, and then applies the
  * escrow's outcome rules per unit: a released unit pays its legs and its fee; a refunded unit returns
- * its whole gross to the payer; a pending unit keeps its gross reserved. A variant that cannot be
- * funded comes back as the compiler's refusal, which is itself the answer ("below this price the deal
- * does not cover its fixed costs"). Results are predictions (Layer C), never state.
+ * its whole gross to the payer; a pending unit keeps its gross reserved. A scenario must state every
+ * unit's outcome: a unit left out is refused (OUTCOME_MISSING), never assumed released. A variant that
+ * cannot be funded comes back as the compiler's refusal, which is itself the answer ("below this price
+ * the deal does not cover its fixed costs"). Results are predictions (Layer C), never state.
  */
 
 import { z } from "zod";
@@ -130,14 +131,20 @@ export function simulateEconomics(
     const compiled = compileEconomics(variant, options);
     if (!compiled.ok) return { scenarioId: s.scenarioId, label: s.label, ok: false, refusals: compiled.refusals };
 
+    // A scenario states every unit's outcome (§7). A unit left out is refused, never counted as paid.
     const outcomeOf = new Map(s.outcomes.map((o) => [o.unitRef, o.outcome] as const));
+    const missing = compiled.units
+      .filter((u) => !outcomeOf.has(u.unitRef))
+      .map((u) => refusal("OUTCOME_MISSING", `scenario does not state the outcome of unit "${u.unitRef}"`, ["scenario", s.scenarioId, u.unitRef]));
+    if (missing.length > 0) return { scenarioId: s.scenarioId, label: s.label, ok: false, refusals: sortRefusals(missing) };
+
     const paid = new Map<string, bigint>();
     let spent = 0n;
     let refunded = 0n;
     let reserved = 0n;
     let feePaid = 0n;
     const units = compiled.units.map((u) => {
-      const outcome: UnitOutcome = outcomeOf.get(u.unitRef) ?? "released";
+      const outcome: UnitOutcome = outcomeOf.get(u.unitRef)!;
       if (outcome === "released") {
         spent += BigInt(u.gross);
         feePaid += BigInt(u.fee);

@@ -108,6 +108,55 @@ describe("PX-12 economics routes", () => {
     expect(cheaper.payer.spent.display).toBe("6400.00 USDC");
   });
 
+  it("the default what-ifs state every unit's outcome, and their amounts are what they were before outcomes were required", async () => {
+    const { preview: p } = await preview({ templateId: "deck-milestones" });
+    const amounts = p.scenarios.map((s) => {
+      if (!s.compiles) throw new Error(`${s.scenarioId}: ${s.reasons.join("; ")}`);
+      return [s.scenarioId, s.payer.spent.amount, s.payer.refunded.amount, s.payer.reserved.amount, s.fee.amount, s.paid.map((x) => [x.partyId, x.amount.amount])];
+    });
+    expect(amounts).toEqual([
+      ["all-released", "8000000000", "0", "0", "188000000", [["contractor", "3673600000"], ["designer", "600000000"], ["inspector", "250000000"], ["insurer", "78000000"], ["lumber", "3210400000"]]],
+      ["step-1-fails", "7200000000", "800000000", "0", "169200000", [["contractor", "3492400000"], ["inspector", "250000000"], ["insurer", "78000000"], ["lumber", "3210400000"]]],
+      ["step-2-fails", "1500000000", "6500000000", "0", "35250000", [["contractor", "614750000"], ["designer", "600000000"], ["inspector", "250000000"]]],
+      ["step-3-fails", "7300000000", "700000000", "0", "171550000", [["contractor", "3240050000"], ["designer", "600000000"], ["insurer", "78000000"], ["lumber", "3210400000"]]],
+      ["price-20-lower", "6400000000", "0", "0", "150400000", [["contractor", "2126800000"], ["designer", "600000000"], ["inspector", "250000000"], ["insurer", "62400000"], ["lumber", "3210400000"]]],
+    ]);
+    for (const templateId of economics.AGREEMENT_TEMPLATES.map((t) => t.templateId)) {
+      const { preview: t } = await preview({ templateId });
+      for (const s of t.scenarios) {
+        if (!s.compiles) expect(s.reasons.join("; "), `${templateId}/${s.scenarioId}`).not.toContain("does not say what happens to every step");
+      }
+    }
+  });
+
+  it("a posted scenario that leaves one unit's outcome unstated does not compile, and names that unit", async () => {
+    const { status, preview: p } = await preview({
+      templateId: "deck-milestones",
+      scenarios: [
+        {
+          scenarioId: "inspection-unstated",
+          label: "The inspection is left out",
+          grossOverrides: [],
+          usesOverrides: [],
+          outcomes: [
+            { unitRef: "m1-design", outcome: "released" },
+            { unitRef: "m2-build", outcome: "refunded" },
+          ],
+        },
+      ],
+    });
+    expect(status).toBe(200);
+    expect(p.status).toBe("compiles");
+    expect(p.scenarios).toHaveLength(1);
+    const [s] = p.scenarios;
+    expect(s!.scenarioId).toBe("inspection-unstated");
+    expect(s!.compiles).toBe(false);
+    if (s!.compiles) throw new Error("expected a refusal");
+    expect(s!.reasons).toHaveLength(1);
+    expect(s!.reasons[0]).toContain("does not say what happens to every step");
+    expect(s!.reasons[0]).toContain('"m3-inspect"');
+  });
+
   it("a price that no longer covers a fixed upstream cost is shown as not compiling, with the reason", async () => {
     const { preview: p } = await preview({ templateId: "print-and-mail" });
     const cheaper = p.scenarios.find((s) => s.scenarioId === "price-20-lower")!;

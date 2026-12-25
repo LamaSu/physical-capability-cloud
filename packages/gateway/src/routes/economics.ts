@@ -135,14 +135,16 @@ function asOfNow(ag: EconomicAgreement, now: number): EconomicAgreement {
 /** Default what-ifs: everything delivered, each step failing on its own, and a 20% lower price. */
 function defaultScenarios(ag: EconomicAgreement): unknown[] {
   const units = [...ag.units].sort((a, b) => (a.unitRef < b.unitRef ? -1 : a.unitRef > b.unitRef ? 1 : 0));
-  const scenarios: unknown[] = [{ scenarioId: "all-released", label: "Every step is delivered", grossOverrides: [], usesOverrides: [], outcomes: [] }];
+  // A scenario states every unit's outcome: every unit is released, except the one that fails.
+  const outcomes = (refunded?: string) => units.map((u) => ({ unitRef: u.unitRef, outcome: u.unitRef === refunded ? "refunded" : "released" }));
+  const scenarios: unknown[] = [{ scenarioId: "all-released", label: "Every step is delivered", grossOverrides: [], usesOverrides: [], outcomes: outcomes() }];
   units.slice(0, MAX_DEFAULT_FAILURE_SCENARIOS).forEach((u, i) => {
     scenarios.push({
       scenarioId: `step-${i + 1}-fails`,
       label: Array.from(`"${u.label}" fails`).slice(0, 200).join(""), // by code point: never split a pair
       grossOverrides: [],
       usesOverrides: [],
-      outcomes: [{ unitRef: u.unitRef, outcome: "refunded" }],
+      outcomes: outcomes(u.unitRef),
     });
   });
   scenarios.push({
@@ -150,7 +152,7 @@ function defaultScenarios(ag: EconomicAgreement): unknown[] {
     label: "The price is 20% lower",
     grossOverrides: units.map((u) => ({ unitRef: u.unitRef, gross: ((BigInt(u.gross) * 8n) / 10n).toString() })),
     usesOverrides: [],
-    outcomes: [],
+    outcomes: outcomes(),
   });
   return scenarios;
 }
