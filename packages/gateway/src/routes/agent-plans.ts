@@ -28,19 +28,37 @@
  * digest atomically (the #351 consumer contract); a lost race is 409.
  */
 
+import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { CompiledAcceptedPlan } from "@pcc/spec";
+import { canonicalize, resolveContractId, validateKitCompleteness, type CompiledAcceptedPlan } from "@pcc/spec";
 import { getRepos } from "../db.js";
 import { getCsdRegistry } from "./csd.js";
+import { getKitRegistry } from "../services/kit-registry.js";
 import {
   acceptExternalPlan,
+  acceptExternalPlanReadingKitsLast,
   snapshotSubmission,
   submissionDigest,
   type ExternalPlanSubmission,
   type SeamDeps,
   type SeamResult,
 } from "../services/external-plan-seam.js";
-import { csdSlugFromUrl, revalidatePlanSnapshots, type RevalidationDeps, type SnapshotClaim } from "../services/plan-snapshot-revalidation.js";
+import {
+  csdSlugFromUrl,
+  MAX_KIT_BINDING_ROWS,
+  MAX_PLAN_KIT_DIGESTS,
+  preloadPlanKitBindings,
+  revalidatePlanSnapshots,
+  type KitDefinitionPin,
+  type KitReadLog,
+  type LiveKitBinding,
+  type NodeVerdict,
+  type PlanKitBindings,
+  type PlanKitBindingsLoader,
+  type PlanKitReadOptions,
+  type RevalidationDeps,
+  type SnapshotClaim,
+} from "../services/plan-snapshot-revalidation.js";
 import { bindDeal, type DealEncoder } from "../services/agent-plan-deal.js";
 import { presentPlan } from "../services/plan-presentation.js";
 
@@ -79,6 +97,13 @@ export interface AgentPlanAcceptWiring {
 export interface AgentPlanRouteDeps {
   /** R10's live reads. Wired in production today. */
   revalidation: RevalidationDeps;
+  /**
+   * Async registry read, preloaded before synchronous snapshot revalidation: the plan's distinct kit
+   * digests and the capability ids of its kit steps, each sorted and deduplicated. Validate passes
+   * `{ bindings: "skip" }` (no binding is read); accept passes `{ bindings: "read" }`. Both pass the
+   * request's logger.
+   */
+  kitBindings?(kitDigests: string[], capabilityIds: string[], options?: PlanKitReadOptions): Promise<PlanKitBindings>;
   /** Accept's wiring, or the pieces that do not exist yet (accept then answers 503 and consumes nothing). */
   accept: AgentPlanAcceptWiring | { missing: string[] };
 }
@@ -101,6 +126,189 @@ export function authenticatedPrincipal(req: FastifyRequest): string | null {
   return p === "" ? null : p;
 }
 
+/** The CSD lookup for a capability type: the slug every plan step is checked against (`csdForType`), unchanged for every plan. */
+export function csdDefinitionForType(type: string): { url: string | null; slug: string | null } {
+  const url = getCsdRegistry().findUrlByType(type) ?? null;
+  return { url, slug: csdSlugFromUrl(url) };
+}
+
+/**
+ * The exact definition version a kit binding must name, used ONLY for kit steps. `resolveContractId`
+ * matches the type to the URL's class slug and refuses ambiguity: several registered versions resolve
+ * only when exactly one is active. When it throws, there is no version a binding could match, so the
+ * answer is null and the step is refused with kit-binding-not-current.
+ */
+export function kitDefinitionUrlForType(type: string): string | null {
+  try {
+    return resolveContractId(type, getCsdRegistry());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The digest of the content of the definition the server resolves now for a definition URL: sha256 over
+ * the canonical JSON of the resolved definition (inheritance applied), the same construction a kit
+ * manifest pins as `capabilityContractDigest`. Null when the definition cannot be read.
+ */
+function kitDefinitionDigestForUrl(csdUrl: string): string | null {
+  try {
+    const resolved = getCsdRegistry().resolve(csdUrl);
+    return `sha256:${createHash("sha256").update(canonicalize(resolved), "utf8").digest("hex")}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The definitions a published manifest pins by content; an empty list when it pins none. */
+function pinnedDefinitions(manifest: unknown): KitDefinitionPin[] {
+  const capabilities = typeof manifest === "object" && manifest !== null ? (manifest as { capabilities?: unknown }).capabilities : undefined;
+  if (!Array.isArray(capabilities)) return [];
+  return capabilities.flatMap((c: unknown) => {
+    if (typeof c !== "object" || c === null) return [];
+    const { csdUrl, capabilityContractDigest } = c as { csdUrl?: unknown; capabilityContractDigest?: unknown };
+    return typeof csdUrl === "string" && typeof capabilityContractDigest === "string" ? [{ csdUrl, capabilityContractDigest }] : [];
+  });
+}
+
+/**
+ * The production registry read for a plan's named kits. Digests are deduplicated first; each is checked
+ * for publication, license and retirement. Any error while reading a digest marks that kit unreadable
+ * (logged with the digest and the error's name only) and the other digests are still judged. With
+ * `bindings: "skip"` that is all, and the answer's bindings are "not-read": no binding or withdrawal is
+ * read. Otherwise bindings are read at most ONCE for the whole request, and only when some named kit is
+ * published, licensed and not retired. Only bindings for those kits, on the plan's kit capabilities,
+ * that are not withdrawn are kept; the row cap applies after that filter.
+ */
+async function loadPlanKitBindings(kitDigests: string[], capabilityIds: string[], options?: PlanKitReadOptions): Promise<PlanKitBindings> {
+  const digests = [...new Set(kitDigests)];
+  const capabilities = new Set(capabilityIds);
+  const skipBindings = options?.bindings === "skip";
+  const log: KitReadLog | undefined = options?.log;
+  const result: { kits: PlanKitBindings["kits"]; bindings: PlanKitBindings["bindings"] } = { kits: [], bindings: skipBindings ? "not-read" : [] };
+  if (digests.length > MAX_PLAN_KIT_DIGESTS) return result;
+  const registry = getKitRegistry();
+  const bindable = new Set<string>();
+  for (const kitDigest of digests) {
+    let published;
+    let retired = false;
+    try {
+      published = await registry.get(kitDigest);
+      // A publisher's retirement withdraws the license.
+      if (published !== null) retired = (await registry.retirement(kitDigest)) !== null;
+    } catch (err) {
+      // Never the error's message or any file contents: only the digest and the error's name.
+      const errorName = err instanceof Error ? err.name : typeof err;
+      try { log?.error({ kitDigest, errorName }, "agent-plans: kit registry read failed"); } catch { /* logging never decides */ }
+      result.kits.push({ kitDigest, status: "unreadable" });
+      continue;
+    }
+    if (published === null) {
+      result.kits.push({ kitDigest, status: "not-published" });
+      continue;
+    }
+    const licensed = !validateKitCompleteness(published.manifest).missing.includes("license");
+    result.kits.push({ kitDigest, status: "published", licensed, retired, definitions: pinnedDefinitions(published.manifest) });
+    if (licensed && !retired) bindable.add(kitDigest);
+  }
+  if (skipBindings || bindable.size === 0) return result;
+  let entries: Awaited<ReturnType<typeof registry.listBindings>>;
+  try {
+    entries = await registry.listBindings();
+  } catch {
+    // Every kit step is refused anyway; the reason says the bindings could not be read.
+    result.bindings = null;
+    return result;
+  }
+  // A withdrawn binding is never current, and a binding for another capability cannot match any step,
+  // so neither counts toward the row cap. Only live rows that could match are kept.
+  const rows = entries.filter(({ binding, withdrawal }) =>
+    bindable.has(binding.kitDigest) && capabilities.has(binding.target.capabilityId) && withdrawal === null);
+  if (rows.length > MAX_KIT_BINDING_ROWS) {
+    result.bindings = null;
+    return result;
+  }
+  result.bindings = rows.map(({ binding }) => ({
+    capabilityId: binding.target.capabilityId,
+    kernelId: binding.target.kernelId,
+    csdUrl: binding.csdUrl,
+    kitDigest: binding.kitDigest,
+    boundBy: binding.boundBy,
+    withdrawn: false,
+  }));
+  return result;
+}
+
+/** Validate's registry cache: an entry lives at most this long, measured with `performance.now()`. */
+export const KIT_VALIDATE_CACHE_TTL_MS = 5000;
+/** Validate's registry cache: at most this many entries, the oldest evicted first. */
+export const KIT_VALIDATE_CACHE_MAX_ENTRIES = 256;
+
+interface KitCacheEntry {
+  at: number;
+  loader: unknown;
+  value: PlanKitBindings;
+}
+
+/** A read worth caching: bindings were read or deliberately skipped, and no named kit was unreadable. */
+function cacheableKitRead(value: unknown): value is PlanKitBindings {
+  try {
+    if (typeof value !== "object" || value === null) return false;
+    const v = value as { kits?: unknown; bindings?: unknown };
+    const kits = v.kits;
+    if (!Array.isArray(kits) || !(Array.isArray(v.bindings) || v.bindings === "not-read")) return false;
+    return kits.every((k: unknown) => typeof k === "object" && k !== null && (k as { status?: unknown }).status !== "unreadable");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate's in-process registry cache, keyed by the sorted digests plus the sorted capability ids (and
+ * the loader, so two wirings never share an answer). Ages come from `performance.now()`, so validate
+ * still reads `Date.now` exactly once. A read that throws or fails is never cached. Accept never uses it.
+ */
+function cachedKitLoader(cache: Map<string, KitCacheEntry>, loader: unknown, load: PlanKitBindingsLoader): PlanKitBindingsLoader {
+  return async (kitDigests, capabilityIds, options) => {
+    const key = JSON.stringify([[...kitDigests].sort(), [...capabilityIds].sort()]);
+    const startedAt = performance.now();
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      const age = startedAt - hit.at;
+      if (hit.loader === loader && age >= 0 && age <= KIT_VALIDATE_CACHE_TTL_MS) return hit.value;
+      cache.delete(key);
+    }
+    const value = await load(kitDigests, capabilityIds, options);
+    if (cacheableKitRead(value)) {
+      // The age counts from before the read began, so a cached answer is never older than the TTL.
+      cache.delete(key);
+      cache.set(key, { at: startedAt, loader, value });
+      while (cache.size > KIT_VALIDATE_CACHE_MAX_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+    }
+    return value;
+  };
+}
+
+/**
+ * Validate is open to any signed-in caller, so it does not reveal binding state: an unknown owner,
+ * unreadable bindings, a binding that is not current, and a current binding that cannot be sealed are
+ * all shown as kit-binding-not-current. Accept keeps the detailed reasons.
+ */
+const VALIDATE_BINDING_REASONS: ReadonlySet<string> = new Set([
+  "kit-owner-unknown",
+  "kit-bindings-unreadable",
+  "kit-binding-not-current",
+  "kit-seal-unavailable",
+]);
+
+function validateVerdict(v: NodeVerdict): NodeVerdict {
+  return v.status === "unavailable" && VALIDATE_BINDING_REASONS.has(v.reason) ? { ...v, reason: "kit-binding-not-current" } : v;
+}
+
 /** The production wiring: live rows and the CSD registry for R10. Accept's pieces are listed as missing. */
 export function productionAgentPlanDeps(): AgentPlanRouteDeps {
   return {
@@ -108,13 +316,16 @@ export function productionAgentPlanDeps(): AgentPlanRouteDeps {
       loadCapabilities: (ids) =>
         getRepos()
           .capabilities.findByIds(ids)
-          .map((r) => ({ id: r.id, type: r.type, kernelId: r.kernelId, pricing: r.pricing, assuranceTiers: r.assuranceTiers, tenantId: r.tenantId })),
+          .map((r) => ({ id: r.id, type: r.type, kernelId: r.kernelId, pricing: r.pricing, assuranceTiers: r.assuranceTiers, tenantId: r.tenantId, get validUntil() { return r.validUntil; } })),
       loadKernels: (ids) =>
         getRepos()
           .kernels.findByIds(ids)
           .map((k) => ({ id: k.id, operatorAddress: k.operatorAddress, status: k.status })),
-      csdForType: (type) => csdSlugFromUrl(getCsdRegistry().findUrlByType(type)),
+      csdForType: (type) => csdDefinitionForType(type).slug,
+      csdUrlForType: (type) => kitDefinitionUrlForType(type),
+      csdDigestForUrl: (csdUrl) => kitDefinitionDigestForUrl(csdUrl),
     },
+    kitBindings: loadPlanKitBindings,
     accept: {
       missing: [
         "reservation-store (R13; operator decision #2240)",
@@ -155,6 +366,8 @@ function refusalStatus(result: Extract<SeamResult, { ok: false }>): number {
 
 export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRouteOptions = {}): Promise<void> {
   const depsOf = opts.deps ?? productionAgentPlanDeps;
+  // Validate's registry cache, one per registration. Accept never reads it.
+  const validateKitCache = new Map<string, KitCacheEntry>();
 
   app.post("/api/agent-plans/validate", async (req: FastifyRequest, reply: FastifyReply) => {
     if (authenticatedPrincipal(req) === null) return reply.status(401).send({ error: "authentication-required" });
@@ -162,9 +375,20 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
     const nodes = typeof body === "object" && body !== null ? (body as { nodes?: unknown }).nodes : undefined;
     if (!Array.isArray(nodes)) return reply.status(400).send({ error: "malformed-body", message: "Expected { nodes: SnapshotClaim[] }." });
     try {
-      const { revalidation } = depsOf();
-      const result = revalidatePlanSnapshots(nodes as SnapshotClaim[], revalidation, { tenantId: req.tenantId ?? null });
-      return reply.status(200).send(jsonSafe({ ok: result.ok, verdicts: result.verdicts, asOf: new Date().toISOString() }));
+      const deps = depsOf();
+      const kitBindings = deps.kitBindings;
+      // Validate never reads a binding: every outcome that depends on one is shown as not current.
+      const liveReads = await preloadPlanKitBindings(
+        nodes as SnapshotClaim[],
+        deps.revalidation,
+        typeof kitBindings === "function"
+          ? cachedKitLoader(validateKitCache, kitBindings, (digests, capabilityIds, options) => Reflect.apply(kitBindings, deps, [digests, capabilityIds, options]))
+          : undefined,
+        { bindings: "skip", log: req.log },
+      );
+      const now = Date.now();
+      const result = revalidatePlanSnapshots(nodes as SnapshotClaim[], liveReads, { tenantId: req.tenantId ?? null, now });
+      return reply.status(200).send(jsonSafe({ ok: result.ok, verdicts: result.verdicts.map(validateVerdict), asOf: new Date(now).toISOString() }));
     } catch (err) {
       req.log.error({ err }, "agent-plans validate: server fault");
       return reply.status(500).send({ error: "internal-error" });
@@ -175,7 +399,8 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
     const principal = authenticatedPrincipal(req);
     if (principal === null) return reply.status(401).send({ error: "authentication-required" });
     try {
-      const { accept } = depsOf();
+      const deps = depsOf();
+      const { accept } = deps;
       if ("missing" in accept) return reply.status(503).send({ error: "accept-not-wired", missing: [...accept.missing] });
       // The wiring, read once. Its functions are called with the wiring as receiver.
       const wiring = accept;
@@ -185,6 +410,7 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
       if (typeof seam !== "object" || seam === null || typeof encodeFn !== "function" || typeof consumeFn !== "function") {
         throw new TypeError("agent-plans accept: malformed wiring");
       }
+      const submission = req.body as ExternalPlanSubmission;
       // ONE clock reading per request. The seam, the consume and the presentation all use it; a clock
       // that cannot give a finite time fails closed.
       const nowFn: unknown = (seam as SeamDeps).now;
@@ -192,11 +418,10 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
       if (typeof clock !== "number" || !Number.isFinite(clock) || clock < 0) return reply.status(500).send({ error: "clock-unavailable" });
       const now = Math.floor(clock);
       const asOf = new Date(now * 1000).toISOString();
-      // The seam's own deps, each member read ONCE, with only the clock replaced. Every function is called
-      // on the ORIGINAL seam, so a seam whose methods use private fields or a WeakMap keyed by the instance
-      // keeps working; a prototype wrapper would hand them the wrapper as `this` (astra, round 1 of #391).
-      // Objects (revalidation, policy, economics) are passed as they are, so their own methods keep their
-      // receivers too.
+      const kitBindings = deps.kitBindings;
+      // The seam's own deps, each member read once. Every function is called on the original seam,
+      // so methods that use private fields or a WeakMap keyed by the instance keep their receiver.
+      // Objects (revalidation, policy, economics) retain their own receivers too.
       const s = seam as Record<keyof SeamDeps, unknown>;
       const onSeam = (f: unknown): unknown => (typeof f === "function" ? (...a: unknown[]) => Reflect.apply(f, seam, a) : f);
       const economics = s.economics;
@@ -211,8 +436,20 @@ export async function agentPlanRoutes(app: FastifyInstance, opts: AgentPlanRoute
         ...(economics !== undefined ? { economics } : {}),
       } as SeamDeps;
 
-      const submission = req.body as ExternalPlanSubmission;
-      const result = acceptExternalPlan(submission, { principal, tenantId: req.tenantId ?? null }, seamAt);
+      const ctx = { principal, tenantId: req.tenantId ?? null };
+      // Kit state (publication, license, retirement and bindings) is read once, after the reservation and
+      // the live capability and kernel rows for this request and immediately before the plan is judged,
+      // so a retirement or withdrawal that lands while accept runs is seen. Accept never uses validate's
+      // cache. Without a kit reader, the seam's own revalidation readers are used as they are.
+      const result = typeof kitBindings === "function"
+        ? await acceptExternalPlanReadingKitsLast(
+            submission,
+            ctx,
+            seamAt,
+            (digests, capabilityIds, options) => Reflect.apply(kitBindings, deps, [digests, capabilityIds, options]),
+            { bindings: "read", log: req.log },
+          )
+        : acceptExternalPlan(submission, ctx, seamAt);
       if (!result.ok) {
         const shown = withoutExistenceOracle(result);
         return reply.status(refusalStatus(result)).send(

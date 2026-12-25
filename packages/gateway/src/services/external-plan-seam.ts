@@ -58,7 +58,15 @@ import {
 } from "@pcc/spec";
 import {
   revalidatePlanSnapshots,
+  revalidatePlanSnapshotsReadingKitsLast,
   type LiveCapability,
+  type KitBindingsNotRead,
+  type PlanKitBindingsLoader,
+  type PlanKitReadOptions,
+  type RevalidationOpts,
+  type RevalidationResult,
+  type LiveKitBinding,
+  type LiveKit,
   type LiveKernel,
   type NodeVerdict,
   type ResolvedNodeTerms,
@@ -291,6 +299,12 @@ export type ExecJsonSnapshot =
   | { readonly kind: "invalid"; readonly reason: PlanJsonRefusal };
 
 export type SubmissionNodeSnapshot = Readonly<Record<(typeof NODE_FIELDS)[number], unknown>> & {
+  /**
+   * Absent when the node names no kit (absent, null or ""). Otherwise the value as read once: a string
+   * as is, any other primitive as is, a non-primitive as NOT_DATA. Revalidation refuses every value
+   * that is not a kit digest; it never makes the node kit-free.
+   */
+  readonly kitDigest?: unknown;
   readonly inputs: ExecJsonSnapshot;
   readonly constraints: ExecJsonSnapshot;
 };
@@ -332,8 +346,12 @@ export function snapshotSubmission(sub: unknown): SubmissionSnapshot | null {
     const nodes = nodesRaw.map((n) => {
       if (typeof n !== "object" || n === null) return null;
       const o = n as Record<string, unknown>;
-      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
+      const out = {} as Record<(typeof NODE_FIELDS)[number], unknown> & { kitDigest?: unknown; inputs: ExecJsonSnapshot; constraints: ExecJsonSnapshot };
       for (const f of NODE_FIELDS) out[f] = leaf(o[f]);
+      // Absent, null and "" name no kit, so a kit-free node's snapshot keeps exactly its earlier keys.
+      // Any other value is kept (read once), so revalidation can refuse it instead of dropping it.
+      const kitDigest = o.kitDigest;
+      if (kitDigest !== undefined && kitDigest !== null && kitDigest !== "") out.kitDigest = leaf(kitDigest);
       out.inputs = execSnapshot(o.inputs);
       out.constraints = execSnapshot(o.constraints);
       return Object.freeze(out);
@@ -367,14 +385,21 @@ function execTag(e: ExecJsonSnapshot): unknown[] {
 
 /**
  * sha256 over a deterministic encoding of the submission AS EVALUATED (fields in a fixed order).
- * v2 added each node's execution JSON (N25).
+ * Kit-bearing submissions use their own domain tag and include each present kit digest as a tagged
+ * suffix. Submissions without a kit keep their existing v2 fingerprint byte for byte.
  */
 export function submissionDigest(snap: SubmissionSnapshot): `0x${string}` {
+  // Only a string kit value enters the fingerprint, so its bytes are unchanged for every submission: a
+  // value that is no string is refused at revalidation and fingerprints as a node without a kit.
+  const hasKit = snap.nodes.some((n) => n !== null && typeof n.kitDigest === "string");
   const pre = JSON.stringify([
-    "PCC:external-plan-submission:v2",
+    hasKit ? "PCC:external-plan-submission:kit-claims:v1" : "PCC:external-plan-submission:v2",
     tag(snap.requestId),
     tag(snap.reservationId),
-    snap.nodes.map((n) => (n === null ? ["null-node"] : [...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints)])),
+    snap.nodes.map((n) => (n === null ? ["null-node"] : [
+      ...NODE_FIELDS.map((f) => tag(n[f])), execTag(n.inputs), execTag(n.constraints),
+      ...(typeof n.kitDigest !== "string" ? [] : [["k", tag(n.kitDigest)]]),
+    ])),
     snap.edges.map((e) => (e === null ? ["null-edge"] : [tag(e.from), tag(e.to)])),
   ]);
   return `0x${createHash("sha256").update(pre, "utf8").digest("hex")}`;
@@ -445,6 +470,41 @@ function readUnitGross(raw: unknown): UnitGrossRead {
 // ── The seam ─────────────────────────────────────────────────────────────────────────────────────
 
 export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext, deps: SeamDeps): SeamResult {
+  const steps = acceptSteps(sub, ctx, deps);
+  let step = steps.next();
+  while (!step.done) step = steps.next(revalidatePlanSnapshots(step.value.claims, step.value.deps, step.value.opts));
+  return step.value;
+}
+
+/**
+ * `acceptExternalPlan` with the kit state read last. Everything up to and including the reservation
+ * and the live capability and kernel rows is read first; then `loadKits` is called once with the plan's
+ * named kits, immediately before the plan is judged. A plan that names no kit, or that is refused
+ * before revalidation, never calls it.
+ */
+export async function acceptExternalPlanReadingKitsLast(
+  sub: ExternalPlanSubmission,
+  ctx: SeamContext,
+  deps: SeamDeps,
+  loadKits: PlanKitBindingsLoader,
+  options: PlanKitReadOptions,
+): Promise<SeamResult> {
+  const steps = acceptSteps(sub, ctx, deps);
+  let step = steps.next();
+  while (!step.done) {
+    step = steps.next(await revalidatePlanSnapshotsReadingKitsLast(step.value.claims, step.value.deps, step.value.opts, loadKits, options));
+  }
+  return step.value;
+}
+
+/** Where accept pauses for revalidation: the copied claims, the pinned live readers and the options. */
+interface RevalidationStep {
+  claims: SnapshotClaim[];
+  deps: RevalidationDeps;
+  opts: RevalidationOpts;
+}
+
+function* acceptSteps(sub: ExternalPlanSubmission, ctx: SeamContext, deps: SeamDeps): Generator<RevalidationStep, SeamResult, RevalidationResult> {
   // Dependencies and policy, read once, before any input. They are server wiring: if they cannot be
   // read, or are not functions, that is a wiring fault reported as a TypeError — the only exception
   // the seam raises itself. Each is later called with `deps` as its receiver, so method-style
@@ -464,6 +524,10 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
   let loadCapabilitiesFn: unknown;
   let loadKernelsFn: unknown;
   let csdForTypeFn: unknown;
+  let loadKitBindingsFn: unknown;
+  let loadKitsFn: unknown;
+  let csdUrlForTypeFn: unknown;
+  let csdDigestForUrlFn: unknown;
   try {
     revalidation = deps.revalidation;
     // R10's callables are captured HERE, before any submission property is read, like every other
@@ -474,6 +538,10 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
       loadCapabilitiesFn = rv.loadCapabilities;
       loadKernelsFn = rv.loadKernels;
       csdForTypeFn = rv.csdForType;
+      loadKitBindingsFn = rv.loadKitBindings;
+      loadKitsFn = rv.loadKits;
+      csdUrlForTypeFn = rv.csdUrlForType;
+      csdDigestForUrlFn = rv.csdDigestForUrl;
     }
     resolveProgramFn = deps.resolveProgram;
     gateFn = deps.assertProgramForTier;
@@ -505,6 +573,10 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     typeof loadCapabilitiesFn !== "function" ||
     typeof loadKernelsFn !== "function" ||
     typeof csdForTypeFn !== "function" ||
+    (loadKitBindingsFn !== undefined && typeof loadKitBindingsFn !== "function") ||
+    (loadKitsFn !== undefined && typeof loadKitsFn !== "function") ||
+    (csdUrlForTypeFn !== undefined && typeof csdUrlForTypeFn !== "function") ||
+    (csdDigestForUrlFn !== undefined && typeof csdDigestForUrlFn !== "function") ||
     typeof resolveProgram !== "function" ||
     typeof assertProgramForTier !== "function" ||
     typeof evidenceFor !== "function" ||
@@ -516,7 +588,7 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     (economicsRaw !== undefined && (typeof unitGrossFn !== "function" || typeof econSplitFn !== "function"))
   ) {
     throw new TypeError(
-      "acceptExternalPlan: malformed SeamDeps (functions, revalidation as { loadCapabilities, loadKernels, csdForType }, an integer reclaimAfterSec, and economics as { unitGross, splitNet } when present)",
+      "acceptExternalPlan: malformed SeamDeps (functions, revalidation as { loadCapabilities, loadKernels, csdForType } with optional loadKitBindings, loadKits, csdUrlForType and csdDigestForUrl, an integer reclaimAfterSec, and economics as { unitGross, splitNet } when present)",
     );
   }
   // R10 gets ONLY this frozen object: the captured callables, each called with its original receiver.
@@ -525,6 +597,18 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
     loadCapabilities: (ids: string[]) => Reflect.apply(loadCapabilitiesFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveCapability[],
     loadKernels: (ids: string[]) => Reflect.apply(loadKernelsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKernel[],
     csdForType: (type: string) => Reflect.apply(csdForTypeFn as (...a: unknown[]) => unknown, rvReceiver, [type]) as string | null,
+    ...(loadKitsFn !== undefined ? {
+      loadKits: (digests: string[]) => Reflect.apply(loadKitsFn as (...a: unknown[]) => unknown, rvReceiver, [digests]) as LiveKit[],
+    } : {}),
+    ...(loadKitBindingsFn !== undefined ? {
+      loadKitBindings: (ids: string[]) => Reflect.apply(loadKitBindingsFn as (...a: unknown[]) => unknown, rvReceiver, [ids]) as LiveKitBinding[] | KitBindingsNotRead,
+    } : {}),
+    ...(csdUrlForTypeFn !== undefined ? {
+      csdUrlForType: (type: string) => Reflect.apply(csdUrlForTypeFn as (...a: unknown[]) => unknown, rvReceiver, [type]) as string | null,
+    } : {}),
+    ...(csdDigestForUrlFn !== undefined ? {
+      csdDigestForUrl: (csdUrl: string) => Reflect.apply(csdDigestForUrlFn as (...a: unknown[]) => unknown, rvReceiver, [csdUrl]) as string | null,
+    } : {}),
   });
 
   // The authenticated context, read once BEFORE the submission and without running caller code: only
@@ -580,15 +664,19 @@ export function acceptExternalPlan(sub: ExternalPlanSubmission, ctx: SeamContext
   if (!Number.isFinite(now)) throw new TypeError("acceptExternalPlan: deps.now() must return finite unix seconds");
   if ((resv.expiresAt as number) <= now) return refuse({ stage: "reservation", reason: "expired" });
 
-  // R10 on the COPIED nodes. Anything but `current` everywhere is refused with the verdicts (a stale
-  // verdict carries the re-quote the agent can re-submit against).
-  const revalidated = revalidatePlanSnapshots(snap.nodes as unknown as SnapshotClaim[], pinnedRevalidation, {
-    tenantId: (typeof tenantId === "string" ? tenantId : null) as string | null,
-  });
+  // Recheck the copied claims after reservation authority and expiry, before compiling the deal.
+  // The clock is whole seconds, so a capability expiry is compared against the END of that second
+  // (now*1000+999): anything expiring within the clock's second is already expired.
+  const revalidated: RevalidationResult = yield {
+    claims: snap.nodes as unknown as SnapshotClaim[],
+    deps: pinnedRevalidation,
+    opts: { tenantId: (typeof tenantId === "string" ? tenantId : null) as string | null, now: now * 1000 + 999 },
+  };
   const verdicts = revalidated.verdicts;
   if (!revalidated.ok) {
     return refuse({ stage: "revalidation", verdicts: verdicts.filter((v) => v.status !== "current") }, verdicts);
   }
+
   const resolved = verdicts.map((v) => (v as Extract<NodeVerdict, { status: "current" }>).resolved);
   const claimed = new Map<string, unknown>();
   const execOf = new Map<string, SubmissionNodeSnapshot>();

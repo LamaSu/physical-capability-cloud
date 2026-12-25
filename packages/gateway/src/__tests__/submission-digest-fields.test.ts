@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
   snapshotSubmission,
   submissionDigest,
   type ExternalPlanSubmission,
 } from "../services/external-plan-seam.js";
+import { revalidatePlanSnapshots, type SnapshotClaim } from "../services/plan-snapshot-revalidation.js";
 
 function makeSubmission(): ExternalPlanSubmission {
   return {
@@ -105,6 +107,70 @@ describe("external plan submission fingerprint", () => {
     const digest = fingerprint(makeSubmission());
     expect(digest).toMatch(/^0x[0-9a-f]{64}$/);
     expect(digest).toBe(GOLDEN_FINGERPRINT);
+  });
+
+  it.each([null, ""])("treats kitDigest %j as absent: the snapshot and v2 fingerprint match a node without one", (kitDigest) => {
+    const submission = makeSubmission();
+    Object.assign(submission.nodes[0]!, { kitDigest });
+    const snapshot = snapshotSubmission(submission);
+    expect(snapshot).not.toBeNull();
+    expect(Object.keys(snapshot!.nodes[0]!)).not.toContain("kitDigest");
+    expect(snapshot).toStrictEqual(snapshotSubmission(makeSubmission()));
+    expect(fingerprint(submission)).toBe(GOLDEN_FINGERPRINT);
+  });
+
+  it.each([false, 0, {}])("refuses kitDigest %j on its step with kit-digest-malformed, keeping the v2 fingerprint bytes", (kitDigest) => {
+    const submission = makeSubmission();
+    Object.assign(submission.nodes[0]!, { kitDigest });
+    const snapshot = snapshotSubmission(submission);
+    expect(snapshot).not.toBeNull();
+    // The value is kept for revalidation, never dropped as if the step named no kit.
+    expect(Object.keys(snapshot!.nodes[0]!)).toContain("kitDigest");
+    expect(fingerprint(submission)).toBe(GOLDEN_FINGERPRINT);
+    const verdicts = revalidatePlanSnapshots(snapshot!.nodes as unknown as SnapshotClaim[], {
+      loadCapabilities: () => [], loadKernels: () => [], csdForType: () => null,
+    }).verdicts;
+    expect(verdicts).toContainEqual({ nodeId: "print", status: "invalid-claim", reason: "kit-digest-malformed" });
+    expect(verdicts.find((v) => v.nodeId === "mail")?.status).not.toBe("invalid-claim");
+  });
+
+  it("pins the kit-bearing fingerprint for PCC:external-plan-submission:kit-claims:v1", () => {
+    expect.assertions(2);
+    const submission = makeSubmission();
+    const kitDigest = `0x${"e".repeat(64)}`;
+    submission.nodes[0].kitDigest = kitDigest;
+    const expectedPreimage = JSON.stringify([
+      "PCC:external-plan-submission:kit-claims:v1",
+      ["s", "req-42"],
+      ["s", "resv-1"],
+      [
+        [
+          ["s", "print"], ["s", "cap-print"], ["s", "6.50"], ["s", "USDC"], ["s", "tier2"],
+          ["s", "kernel-print"], ["s", `0x${"1".repeat(40)}`], ["s", "document-printing"],
+          ["s", "csd-print"], ["s", `0x${"a".repeat(64)}`], ["s", `0x${"b".repeat(64)}`],
+          ["ej", JSON.stringify({ documentHash: "c".repeat(64), pages: 2 })],
+          ["ej", JSON.stringify({ deadline: "2026-09-30T00:00:00.000Z" })],
+          ["k", ["s", kitDigest]],
+        ],
+        [
+          ["s", "mail"], ["s", "cap-mail"], ["s", "2.00"], ["s", "USDC"], ["s", "tier1"],
+          ["s", "kernel-mail"], ["s", `0x${"2".repeat(40)}`], ["s", "courier"], ["s", "csd-mail"],
+          ["s", `0x${"d".repeat(64)}`], ["z"], ["ea"], ["ea"],
+        ],
+      ],
+      [[["s", "print"], ["s", "mail"]]],
+    ]);
+    const expectedDigest = `0x${createHash("sha256").update(expectedPreimage, "utf8").digest("hex")}`;
+    expect(expectedDigest).toBe("0xc7921936506ffb0bff869bf606476de84aa36bbb43116976f5d551ffcb8d56b2");
+    expect(fingerprint(submission)).toBe(expectedDigest);
+  });
+
+  it("changes submissionDigest when submitted nodes are reordered", () => {
+    expect.assertions(1);
+    const submission = makeSubmission();
+    const before = fingerprint(submission);
+    submission.nodes.reverse();
+    expect(fingerprint(submission)).not.toBe(before);
   });
 
   it("declares at least 30 uniquely named single-field changes", () => {

@@ -134,7 +134,7 @@ function publicBinding(binding: KitBindingRecord) {
   return view;
 }
 
-function principalHash(principal: string): string {
+export function principalHash(principal: string): string {
   return createHash("sha256").update(principal).digest("hex");
 }
 
