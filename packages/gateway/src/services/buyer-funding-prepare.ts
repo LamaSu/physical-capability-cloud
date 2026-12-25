@@ -86,7 +86,8 @@ export const BUYER_FUNDING_PREPARE_REFUSALS = [
 ] as const;
 export type BuyerFundingPrepareRefusal = (typeof BUYER_FUNDING_PREPARE_REFUSALS)[number];
 
-/** Refusals in servePrepareSignature's check order. */
+/** Refusals in servePrepareSignature's check order. The commit step can also answer prepare_expired,
+ * scope_not_awaiting_funding, scope_expired, kernel_emergency_stopped and policy_unavailable. */
 export const PREPARE_SIGNATURE_REFUSALS = [
   /** There is no frozen prepare. */
   "no_prepare",
@@ -408,17 +409,32 @@ export async function servePrepareSignature(scopeId: string, signature: unknown,
   try {
     if (!same(await recoverAddress({ hash: row.typedDataDigest as Hex, signature: signature as Hex }), row.operator)) return prepareRefusalAnswer("signature_not_operator");
   } catch { return prepareRefusalAnswer("signature_not_operator"); }
-  const scope = scopeById(scopeId);
-  if (!scope || scope.status !== SCOPE_AWAITING_FUNDING) return prepareRefusalAnswer("scope_not_awaiting_funding");
-  if (scopeExpiryMs(scope.expiresAt) <= nowMs) return prepareRefusalAnswer("scope_expired");
-  const stop = emergencyStopState(scope.kernelId);
-  if (stop !== "clear") return prepareRefusalAnswer(stop === "stopped" ? "kernel_emergency_stopped" : "policy_unavailable");
-  const marker = escrowForJob(scope.jobId);
-  if (!marker || marker.status !== "created" || !("version" in marker) || marker.version !== BUYER_FUNDED_ESCROW_VERSION) return prepareRefusalAnswer("escrow_not_created");
-  const bytes = payloadBytes(row, signature.toLowerCase());
-  const now = new Date(nowMs).toISOString();
-  getStore().db.update(schema.fundingPrepares).set({ state: "served", operatorSignature: signature.toLowerCase(), signatureVerifiedAt: now,
-    signedAt: now, servedPayload: bytes, servedPayloadSha256: createHash("sha256").update(bytes).digest("hex") })
-    .where(and(eq(schema.fundingPrepares.id, row.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
-  return repeat(fundingPrepareRow(scopeId)!);
+  return getStore().db.transaction((tx) => {
+    const commitMs = (deps.now ?? (() => new Date()))().getTime();
+    const current = tx.select().from(schema.fundingPrepares).where(eq(schema.fundingPrepares.id, row.id)).get()!;
+    if (current.state !== "pending_signature") return repeat(current);
+    if (commitMs + Number(SERVE_MARGIN_SECONDS) * 1000 > current.expiry * 1000) {
+      tx.update(schema.fundingPrepares).set({ state: "expired", endedAt: new Date(commitMs).toISOString() })
+        .where(and(eq(schema.fundingPrepares.id, current.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
+      return prepareRefusalAnswer("prepare_expired");
+    }
+    const scope = tx.select().from(schema.executionScopes).where(eq(schema.executionScopes.id, scopeId)).get();
+    if (!scope || scope.status !== SCOPE_AWAITING_FUNDING) return prepareRefusalAnswer("scope_not_awaiting_funding");
+    if (scopeExpiryMs(scope.expiresAt) <= commitMs) return prepareRefusalAnswer("scope_expired");
+    if (scope.expiresAt !== current.scopeExpiresAt || scope.jobId !== current.jobId || !same(scope.createdBy, current.payer)) {
+      tx.update(schema.fundingPrepares).set({ state: "expired", endedAt: new Date(commitMs).toISOString() })
+        .where(and(eq(schema.fundingPrepares.id, current.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
+      return prepareRefusalAnswer("prepare_expired");
+    }
+    const stop = emergencyStopState(scope.kernelId);
+    if (stop !== "clear") return prepareRefusalAnswer(stop === "stopped" ? "kernel_emergency_stopped" : "policy_unavailable");
+    const marker = escrowForJob(scope.jobId);
+    if (!marker || marker.status !== "created" || !("version" in marker) || marker.version !== BUYER_FUNDED_ESCROW_VERSION) return prepareRefusalAnswer("escrow_not_created");
+    const bytes = payloadBytes(current, signature.toLowerCase());
+    const now = new Date(commitMs).toISOString();
+    tx.update(schema.fundingPrepares).set({ state: "served", operatorSignature: signature.toLowerCase(), signatureVerifiedAt: now,
+      signedAt: now, servedPayload: bytes, servedPayloadSha256: createHash("sha256").update(bytes).digest("hex") })
+      .where(and(eq(schema.fundingPrepares.id, current.id), eq(schema.fundingPrepares.state, "pending_signature"))).run();
+    return repeat(tx.select().from(schema.fundingPrepares).where(eq(schema.fundingPrepares.id, current.id)).get()!);
+  }, { behavior: "immediate" });
 }
