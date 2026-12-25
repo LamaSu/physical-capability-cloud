@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useUIStore } from "../stores/ui-store.js";
-import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { OnboardChatHandoff } from "../components/onboard/OnboardChatHandoff.js";
 
-type UIRenderComponent = "photo_capture" | "machine_config_preview" | "chat_handoff" | "text_input" | "selection";
+type UIRenderComponent = "machine_config_preview" | "chat_handoff" | "text_input" | "selection";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -43,14 +42,13 @@ const INITIAL_MESSAGES: ChatMessage[] = [
     id: "msg_init_0",
     role: "agent",
     content:
-      "Hello! I'm your PCC Setup Assistant.\n\nLet's start by identifying your machine. Do you have a photo of it, or would you like to enter the details manually?",
+      "Hello! I'm your PCC Setup Assistant.\n\nLet's start by identifying your machine. Please enter its details manually.",
     timestamp: new Date().toISOString(),
     uiRequest: {
       component: "selection",
       props: {
         prompt: "How would you like to identify your machine?",
         options: [
-          { value: "photo", label: "Take or upload a photo", description: "AI identifies the machine automatically" },
           { value: "manual", label: "Enter details manually", description: "Type the make, model, and type" },
         ] satisfies SelectionOption[],
       },
@@ -75,19 +73,8 @@ async function agentStep(
   const lastAgentMsg = [...history].reverse().find((m) => m.role === "agent");
   const phase = lastAgentMsg?.uiRequest?.component ?? "selection";
 
-  if (phase === "selection" || userInput === "photo" || userInput === "manual") {
-    if (userInput === "photo") {
-      responses.push({
-        id: id(),
-        role: "agent",
-        content: "Great! Please upload a photo of your machine. I'll use AI vision to identify the make, model, and recommended adapter type.",
-        timestamp: ts(),
-        uiRequest: {
-          component: "photo_capture",
-          props: { maxSizeMb: 5, acceptedFormats: ["image/jpeg", "image/png", "image/webp"] },
-        },
-      });
-    } else if (userInput === "manual") {
+  if (phase === "selection" || userInput === "manual") {
+    if (userInput === "manual") {
       responses.push({
         id: id(),
         role: "agent",
@@ -174,71 +161,6 @@ async function agentStep(
         },
       });
     }
-  } else if (phase === "photo_capture") {
-    // User submitted a photo — show identification result
-    responses.push({
-      id: id(),
-      role: "agent",
-      content: "Photo received! Analyzing with AI vision...",
-      timestamp: ts(),
-    });
-
-    // Attempt gateway call
-    try {
-      const res = await authorizedFetch("/api/ai/identify-machine", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: userInput.replace(/^data:image\/[^;]+;base64,/, "") }),
-      });
-      const data = res.ok ? await res.json() as { make?: string; model?: string; type?: string; confidence?: number; suggestedAdapterType?: string } : null;
-
-      const config: MachineConfigPreview = {
-        make: data?.make ?? "Unknown",
-        model: data?.model ?? "Unknown",
-        type: data?.type ?? "Machine",
-        adapterType: data?.suggestedAdapterType ?? "generic-http",
-      };
-
-      const confidence = data?.confidence ?? 0;
-      const confidenceText =
-        confidence > 0.8
-          ? "I'm quite confident about this identification."
-          : confidence > 0.5
-          ? "I'm moderately confident — please verify the details."
-          : "Low confidence — please verify and correct the details below.";
-
-      responses.push({
-        id: id(),
-        role: "agent",
-        content: `Identified: **${config.make} ${config.model}** (${config.type}). ${confidenceText}\n\nPlease review the detected configuration:`,
-        timestamp: ts(),
-        uiRequest: {
-          component: "machine_config_preview",
-          props: { config, editable: true },
-        },
-      });
-    } catch {
-      responses.push({
-        id: id(),
-        role: "agent",
-        content:
-          "The AI identification service isn't available right now. No problem — let's enter the details manually.\n\nWhat type of machine is it?",
-        timestamp: ts(),
-        uiRequest: {
-          component: "selection",
-          props: {
-            prompt: "Select your machine type",
-            options: [
-              { value: "fdm_printer", label: "FDM 3D Printer" },
-              { value: "resin_printer", label: "Resin 3D Printer" },
-              { value: "cnc_router", label: "CNC Router / Mill" },
-              { value: "laser_cutter", label: "Laser Cutter/Engraver" },
-              { value: "other", label: "Other / Custom" },
-            ] satisfies SelectionOption[],
-          },
-        },
-      });
-    }
   } else if (phase === "machine_config_preview") {
     responses.push({
       id: id(),
@@ -253,7 +175,6 @@ async function agentStep(
       role: "agent",
       content: [
         "I can help you:",
-        "  - Identify machines from photos (AI vision)",
         "  - Auto-detect connection type (OctoPrint, Modbus, OPC-UA)",
         "",
         "Just describe what you want to do, or use the options I present.",
@@ -276,86 +197,6 @@ async function agentStep(
 // ---------------------------------------------------------------------------
 // UI Component renderers
 // ---------------------------------------------------------------------------
-
-function PhotoCapture({ onCapture }: { onCapture: (base64: string) => void }) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [preview, setPreview] = useState<string | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
-
-  const handleFile = useCallback(
-    (file: File) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const result = e.target?.result as string;
-        setPreview(result);
-      };
-      reader.readAsDataURL(file);
-    },
-    [],
-  );
-
-  const handleCapture = useCallback(() => {
-    if (preview) {
-      onCapture(preview);
-    }
-  }, [preview, onCapture]);
-
-  return (
-    <div className="space-y-3">
-      <div
-        className={`
-          relative border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-colors
-          ${isDragging ? "border-emerald-500/60 bg-emerald-500/10" : "border-white/20 hover:border-emerald-500/40 hover:bg-white/[0.02]"}
-        `}
-        onClick={() => inputRef.current?.click()}
-        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setIsDragging(false);
-          const file = e.dataTransfer.files[0];
-          if (file?.type.startsWith("image/")) handleFile(file);
-        }}
-      >
-        {preview ? (
-          <div className="space-y-3">
-            <img
-              src={preview}
-              alt="Machine preview"
-              className="max-h-48 mx-auto rounded-lg object-contain"
-            />
-            <p className="text-xs text-white/40">Click to change photo</p>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="text-4xl text-white/20">&#128247;</div>
-            <p className="text-sm text-white/50">Click to upload or drag a photo here</p>
-            <p className="text-xs text-white/30">JPEG, PNG, WebP up to 5MB</p>
-          </div>
-        )}
-        <input
-          ref={inputRef}
-          type="file"
-          accept="image/jpeg,image/png,image/webp"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) handleFile(file);
-          }}
-        />
-      </div>
-
-      {preview && (
-        <button
-          onClick={handleCapture}
-          className="w-full py-2.5 rounded-xl text-sm font-semibold bg-emerald-500 hover:bg-emerald-400 text-white transition-colors"
-        >
-          Identify This Machine
-        </button>
-      )}
-    </div>
-  );
-}
 
 function MachineConfigPreviewComponent({
   config,
@@ -497,9 +338,6 @@ function UIRenderer({
   onResponse: (value: string) => void;
 }) {
   switch (component) {
-    case "photo_capture":
-      return <PhotoCapture onCapture={onResponse} />;
-
     case "machine_config_preview":
       return (
         <MachineConfigPreviewComponent

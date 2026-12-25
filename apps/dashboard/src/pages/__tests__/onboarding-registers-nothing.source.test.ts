@@ -56,6 +56,13 @@ describe("T2b: removed onboarding copy", () => {
     expect(source).not.toContain("I'll guide you through adding a machine");
   });
 
+  it("SetupAgentPage sends no photo for identification", () => {
+    const source = readSource("pages/SetupAgentPage.tsx");
+    for (const forbidden of ["/api/ai/identify-machine", "authorizedFetch", "photo_capture", "imageBase64"]) {
+      expect(source).not.toContain(forbidden);
+    }
+  });
+
   it("StartPage removes the rate note and platform fee copy", () => {
     const source = readSource("pages/StartPage.tsx");
     expect(source).not.toContain("You keep 100%");

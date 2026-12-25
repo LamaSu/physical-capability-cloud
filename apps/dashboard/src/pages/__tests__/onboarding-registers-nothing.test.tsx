@@ -61,10 +61,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : null });
-    const reply = url.endsWith("/api/ai/identify-machine")
-      ? { make: "Prusa", model: "MK4", type: "FDM Printer", confidence: 0.9, suggestedAdapterType: "octoprint" }
-      : {};
-    return new Response(JSON.stringify(reply), {
+    return new Response(JSON.stringify({}), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -232,28 +229,17 @@ describe("onboarding registers nothing", () => {
     expect(textNodes("Online")).toHaveLength(0);
   });
 
-  it("T1e: SetupAgentPage photo identifies once and hands off without registering", async () => {
+  it("T1e: SetupAgentPage offers no photo option and makes no request", async () => {
     await render(<SetupAgentPage />);
-    await clickButton("Take or upload a photo");
-    const input = container.querySelector('input[type="file"]') as HTMLInputElement | null;
-    expect(input, "the photo input").not.toBeNull();
-    const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "machine.png", { type: "image/png" });
-    Object.defineProperty(input!, "files", { value: [photo] });
-    await act(async () => {
-      input!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    await clickButton("Identify This Machine");
-    expect(calls).toHaveLength(1);
-    const identification = { ...calls[0]! };
-    expect(new URL(identification.url, location.href).pathname).toBe("/api/ai/identify-machine");
-    expect(identification.method).toBe("POST");
-    expect(typeof JSON.parse(identification.body!).imageBase64).toBe("string");
-
-    await clickButton("Confirm Configuration");
-    expectHandoffWithoutRegistration();
-    expect(calls).toEqual([identification]);
-    expect(textNodes("Online")).toHaveLength(0);
+    const buttons = [...container.querySelectorAll("button")];
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(buttons.some((b) => b.textContent?.includes("Take or upload a photo"))).toBe(false);
+    expect(container.querySelector('input[type="file"]')).toBeNull();
+    await clickButton("Enter details manually");
+    await clickButton("FDM 3D Printer");
+    expect(container.querySelector('input[type="file"]')).toBeNull();
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(0);
+    expect(calls).toEqual([]);
   });
 
   it("T1f: the hub describes a machine without promising registration", async () => {
