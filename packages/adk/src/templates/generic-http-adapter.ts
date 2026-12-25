@@ -62,6 +62,14 @@ export interface GenericHttpAdapterConfig {
     stop: HttpEndpointConfig;
     pause?: HttpEndpointConfig;
     resume?: HttpEndpointConfig;
+    /**
+     * NON-ACTUATING read of the device's own record of a job, sent the JSON { deviceJobId }
+     * body (so use POST or PUT). It returns JSON { deviceJobId, outcome, ...other fields },
+     * outcome being "completed", "failed" or "cancelled". Only a record naming this run's
+     * staged deviceJobId with one of those outcomes counts; it resolves a job that ended
+     * between two polls and so was never seen running.
+     */
+    jobRecord?: HttpEndpointConfig;
   };
   statusMapping: StatusMapping;
   progressMapping: ProgressMapping;
@@ -72,6 +80,11 @@ export interface GenericHttpAdapterConfig {
   /** After an accepted stop, bound terminal confirmation (default: 20000 ms).
    * Keep cancelConfirmMs + pollIntervalMs within the kernel's cancelWindowMs. */
   cancelConfirmMs?: number;
+  /** A run never seen running ends as 'not observed' (never as completed) once the device
+   * has read mapped idle for this long with no usable job record (default: 60000 ms).
+   * The clock starts at the first mapped idle reading; a mapped busy reading clears it.
+   * Failed, unmapped, maintenance, offline and error readings never start it. */
+  unobservedMs?: number;
   /** No HTTP requests; all emitted evidence is marked simulated and mock. */
   mockMode?: boolean;
 }
@@ -86,10 +99,17 @@ interface StagedJob {
 interface ActiveJob {
   staged: StagedJob;
   lastProgress: number;
+  /** Progress read only after this run was already seen live; what public reads report. */
+  liveProgress: number;
   sawLive: boolean;
   pollInFlight: boolean;
   cancelAccepted: boolean;
+  /** Date.now() at the first mapped idle reading before any live observation. */
+  idleUnseenSince?: number;
 }
+
+type JobOutcome = "completed" | "failed" | "cancelled";
+const JOB_OUTCOMES: readonly string[] = ["completed", "failed", "cancelled"];
 
 export class GenericHttpAdapter {
   readonly id: string;
@@ -105,6 +125,8 @@ export class GenericHttpAdapter {
   /** Retain the device binding even after an unconfirmed cancellation deadline. */
   private deviceJob: StagedJob | null = null;
   private cancelUnconfirmed = false;
+  /** Public progress from a run's end until the next start: 100 only if it completed. */
+  private endedProgress: number | null = null;
   private prepareSettled: Promise<void> = Promise.resolve();
   private startSettled: Promise<void> = Promise.resolve();
   private stopRequests = 0;
@@ -141,12 +163,20 @@ export class GenericHttpAdapter {
 
   async getStatus(): Promise<MachineStatus> {
     if (this.config.mockMode) return this.mockStatus;
+    // An active run has not ended, whatever the device's snapshot says (it may be the
+    // previous job's idle). Only the poll loop decides how a run ends.
+    if (this.active) return "busy";
     try { return (await this.readStatus()).status; }
     catch { return "offline"; }
   }
 
   async getProgress(): Promise<number> {
     if (this.config.mockMode) return this.mockProgress;
+    // Never the previous job's full progress: only progress read after this run was seen
+    // live, then, until the next start, 100 for a completed run and below 100 otherwise.
+    const run = this.active;
+    if (run) return run.liveProgress;
+    if (this.endedProgress !== null) return this.endedProgress;
     try { return (await this.readProgress()) ?? 0; }
     catch { return 0; }
   }
@@ -284,8 +314,11 @@ export class GenericHttpAdapter {
     let settled!: () => void;
     this.startSettled = new Promise(resolve => { settled = resolve; });
     // A lost start reply cannot prove the device did not start. Own its evidence work now.
-    const run: ActiveJob = { staged, lastProgress: 0, sawLive: false, pollInFlight: false, cancelAccepted: false };
+    const run: ActiveJob = {
+      staged, lastProgress: 0, liveProgress: 0, sawLive: false, pollInFlight: false, cancelAccepted: false,
+    };
     this.active = run;
+    this.endedProgress = null;
     this.endPolling = this.work.begin();
     try {
       if (!this.config.mockMode) {
@@ -465,6 +498,8 @@ export class GenericHttpAdapter {
         run.lastProgress = this.mockProgress;
         status = run.lastProgress >= 100 ? "idle" : this.mockStatus;
       } else {
+        // A progress read taken before this run is seen live may be the previous job's.
+        const wasLive = run.sawLive;
         // Progress can disappear at a device end; it must never gate the status read.
         const progress = await this.readProgress().catch(() => null);
         if (this.disposed || this.active !== run) return;
@@ -475,9 +510,23 @@ export class GenericHttpAdapter {
         // including its full progress. Only a mapped busy status is live; maintenance,
         // offline, unmapped or failed reads are not. A mapped error still ends the run.
         const live = mapped && status === "busy";
-        if (live) run.sawLive = true;
-        else if (!(mapped && status === "error") && !run.sawLive && !run.cancelAccepted) return;
-        if (progress !== null) run.lastProgress = progress;
+        if (live) {
+          run.sawLive = true;
+          run.idleUnseenSince = undefined;
+        } else if (!(mapped && status === "error") && !run.sawLive && !run.cancelAccepted) {
+          // A job shorter than one poll is never seen running: only the device's own record
+          // of it may complete it; without one it ends as not observed, never completed.
+          if (mapped && status === "idle") {
+            // Start the clock before awaiting the record: a stalled record request must not move it.
+            run.idleUnseenSince ??= Date.now();
+            await this.resolveUnobserved(run);
+          }
+          return;
+        }
+        if (progress !== null) {
+          run.lastProgress = progress;
+          if (wasLive) run.liveProgress = progress;
+        }
       }
       if (this.disposed || this.active !== run) return;
       const progress = run.lastProgress;
@@ -501,6 +550,48 @@ export class GenericHttpAdapter {
     }
   }
 
+  /** The caller has started the first-idle clock right after the status read returned. */
+  private async resolveUnobserved(run: ActiveJob): Promise<void> {
+    if (this.disposed || this.active !== run) return;
+    const endpoint = this.config.endpoints.jobRecord;
+    if (endpoint) {
+      const record = await this.readJobRecord(endpoint, run.staged.deviceJobId);
+      if (this.disposed || this.active !== run || run.sawLive || run.cancelAccepted) return;
+      if (record) {
+        if (record.outcome === "completed") {
+          this.finishRun(run, "execution_completed", { progress: 100, record });
+        } else if (record.outcome === "failed") {
+          this.finishRun(run, "execution_failed", { error: "Device record reports failure", record, origin: "device" });
+        } else {
+          this.finishRun(run, "execution_failed", { error: "Job cancelled", cancelled: true, record, origin: "device" });
+        }
+        return;
+      }
+    }
+    // Checked when the record call returns, against the clock started before it.
+    const since = run.idleUnseenSince;
+    if (since !== undefined && Date.now() - since >= this.unobservedMs()) {
+      this.finishRun(run, "execution_failed", {
+        error: "Job was not observed running and the device has no record of it", reason: "not-observed",
+      }, false);
+    }
+  }
+
+  /** A failed read, another job's record or an unknown outcome is no record. */
+  private async readJobRecord(
+    endpoint: HttpEndpointConfig, deviceJobId: string,
+  ): Promise<(Record<string, unknown> & { outcome: JobOutcome }) | null> {
+    try {
+      const record = await this.callJobEndpoint(endpoint, deviceJobId);
+      if (record === null || typeof record !== "object" || Array.isArray(record)) return null;
+      if (record.deviceJobId !== deviceJobId) return null;
+      if (typeof record.outcome !== "string" || !JOB_OUTCOMES.includes(record.outcome)) return null;
+      return record as Record<string, unknown> & { outcome: JobOutcome };
+    } catch {
+      return null;
+    }
+  }
+
   private finishRun(
     run: ActiveJob,
     type: "execution_completed" | "execution_failed",
@@ -510,6 +601,7 @@ export class GenericHttpAdapter {
     if (this.active !== run) return;
     this.active = null;
     this.cancelUnconfirmed = !deviceEnded;
+    this.endedProgress = type === "execution_completed" ? 100 : Math.min(run.liveProgress, 99);
     if (deviceEnded && this.deviceJob === run.staged) this.deviceJob = null;
     this.mockStatus = "idle";
     try {
@@ -545,6 +637,11 @@ export class GenericHttpAdapter {
   private requestTimeoutMs(): number {
     const value = this.config.requestTimeoutMs ?? 15000;
     return Number.isFinite(value) && value > 0 ? value : 15000;
+  }
+
+  private unobservedMs(): number {
+    const value = this.config.unobservedMs ?? 60000;
+    return Number.isFinite(value) && value >= 0 ? value : 60000;
   }
 
   private errorMessage(error: unknown): string {
