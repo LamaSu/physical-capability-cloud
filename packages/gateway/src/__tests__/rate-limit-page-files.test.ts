@@ -127,11 +127,11 @@ describe("the files of the pages have an allowance of their own", () => {
     expect((await get(ASSET, "192.0.2.45")).headers["cache-control"]).toBe(IMMUTABLE);
     expect((await get(FONT, "192.0.2.45")).headers["cache-control"]).toBe("public, max-age=604800");
     expect((await get(PAGE_FILE, "192.0.2.45")).headers["cache-control"]).toBe("public, max-age=0");
-    // A made-up name under /assets/ gets the page fallback, never a lifetime.
+    // A made-up name under /assets/ answers 404 that no cache keeps, never the page or a lifetime.
     const missing = await get("/assets/TEST_missing-ffff.js", "192.0.2.45");
-    expect(missing.statusCode).toBe(200);
-    expect(missing.body).toContain("TEST_index");
-    expect(missing.headers["cache-control"]).toBeUndefined();
+    expect(missing.statusCode).toBe(404);
+    expect(missing.body).not.toContain("TEST_index");
+    expect(missing.headers["cache-control"]).toBe("no-store");
     expect(missing.headers["ratelimit-limit"]).toBe("3000");
   });
 });

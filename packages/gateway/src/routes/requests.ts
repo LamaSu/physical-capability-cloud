@@ -39,7 +39,7 @@ import type {
   DecompositionResult,
   AnalyticsEvent,
 } from "@pcc/spec";
-import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
+import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions, CURRENCY_PATTERN } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
 import { requestTextRefusal } from "../services/request-text-limits.js";
 import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
@@ -47,7 +47,6 @@ import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, provenByCookieOnly } from "../auth/kernel-authority.js";
-import { setCounted } from "../middleware/address-key.js";
 import { creatorOf } from "./compose.js";
 import {
   decomposeAgentic,
@@ -319,20 +318,62 @@ export const REQUEST_CREATORS_REMEMBERED = 10_000;
 
 /**
  * Request id -> the digest of its creator's proven identity (creatorOf: offerCaller, identityDigest),
- * in memory only and for the newest `max` requests: a new entry past `max` pushes out the oldest.
- * Never served, logged or published.
+ * in memory only and for at most `max` requests. A full memory gives up the oldest entry of the
+ * creator who holds the most; when the newcomer's creator holds as many as anybody, its own oldest
+ * (the rule of services/fair-place.ts, kept here per creator so that no new request walks every
+ * entry). On a tie between other creators, the one that reached that count first gives. One
+ * creator can't push everybody else out. Never served, logged or published.
  */
 export class RequestCreators {
   private readonly byRequest = new Map<string, string>();
+  /** Creator -> its remembered request ids, oldest first. */
+  private readonly byCreator = new Map<string, Set<string>>();
+  /** How many entries a creator holds -> the creators that hold that many, in the order they reached it. */
+  private readonly holdingCount = new Map<number, Set<string>>();
+  private most = 0;
   constructor(readonly max: number = REQUEST_CREATORS_REMEMBERED) {}
   remember(requestId: string, creator: string): void {
-    setCounted(this.byRequest, requestId, creator, this.max);
+    if (this.byRequest.has(requestId)) this.forget(requestId);
+    if (this.byRequest.size >= this.max) {
+      const own = this.byCreator.get(creator)?.size ?? 0;
+      const giver = own > 0 && own >= this.most ? creator : this.holdingCount.get(this.most)?.values().next().value;
+      const oldest = giver === undefined ? undefined : this.byCreator.get(giver)?.values().next().value;
+      if (oldest !== undefined) this.forget(oldest);
+    }
+    this.byRequest.set(requestId, creator);
+    let ids = this.byCreator.get(creator);
+    if (!ids) this.byCreator.set(creator, ids = new Set());
+    this.moveCount(creator, ids.size, ids.size + 1);
+    ids.add(requestId);
   }
   creatorOf(requestId: string): string | undefined {
     return this.byRequest.get(requestId);
   }
   get size(): number {
     return this.byRequest.size;
+  }
+  private forget(requestId: string): void {
+    const creator = this.byRequest.get(requestId);
+    if (creator === undefined) return;
+    this.byRequest.delete(requestId);
+    const ids = this.byCreator.get(creator)!;
+    ids.delete(requestId);
+    this.moveCount(creator, ids.size + 1, ids.size);
+    if (ids.size === 0) this.byCreator.delete(creator);
+  }
+  private moveCount(creator: string, from: number, to: number): void {
+    const before = this.holdingCount.get(from);
+    if (before) {
+      before.delete(creator);
+      if (before.size === 0) this.holdingCount.delete(from);
+    }
+    if (to > 0) {
+      let after = this.holdingCount.get(to);
+      if (!after) this.holdingCount.set(to, after = new Set());
+      after.add(creator);
+    }
+    if (to > this.most) this.most = to;
+    else if (from === this.most && !this.holdingCount.has(from)) this.most = from - 1;
   }
 }
 
@@ -343,6 +384,26 @@ function requestWriteRefusal(req: FastifyRequest, creators: RequestCreators, id:
   const remembered = creators.creatorOf(id);
   if (caller === null || remembered === undefined || caller !== remembered) return REQUEST_WRITE_REFUSAL;
   if (provenByCookieOnly(authorityOf(req))) return EXPLICIT_CREDENTIAL_REQUIRED;
+  return null;
+}
+
+/** The words of CapabilityRequest["urgency"]. */
+const REQUEST_URGENCIES: ReadonlyArray<CapabilityRequest["urgency"]> = ["standard", "rush", "emergency"];
+
+/**
+ * A refusal when a named budget, urgency or currency can't be stored: the same check for a creation
+ * and a change. A field that is not named is not checked; rows stored before are served as they are.
+ */
+function requestFieldsRefusal(body: { budget?: unknown; urgency?: unknown; currency?: unknown }): { error: string; field?: string; message: string } | null {
+  if (body.budget !== undefined && !(typeof body.budget === "number" && Number.isFinite(body.budget) && body.budget > 0)) {
+    return { error: "bad_request", message: "budget must be a positive number" };
+  }
+  if (body.urgency !== undefined && !REQUEST_URGENCIES.includes(body.urgency as CapabilityRequest["urgency"])) {
+    return { error: "bad_request", field: "urgency", message: `urgency must be one of ${REQUEST_URGENCIES.join(", ")}` };
+  }
+  if (body.currency !== undefined && !(typeof body.currency === "string" && CURRENCY_PATTERN.test(body.currency))) {
+    return { error: "bad_request", field: "currency", message: "currency must be a short code such as USDC: a capital letter, then 2 to 11 capital letters or digits" };
+  }
   return null;
 }
 
@@ -522,12 +583,8 @@ export async function requestRoutes(app: FastifyInstance, opts: { creators?: Req
     const textRefusal = requestTextRefusal(body);
     if (textRefusal) return reply.status(400).send(textRefusal);
 
-    if (body.budget !== undefined && !(typeof body.budget === "number" && Number.isFinite(body.budget) && body.budget > 0)) {
-      return reply.status(400).send({
-        error: "bad_request",
-        message: "budget must be a positive number",
-      });
-    }
+    const fieldsProblem = requestFieldsRefusal(body);
+    if (fieldsProblem) return reply.status(400).send(fieldsProblem);
     const deadlineProblem = deadlineRefusal(body.deadline);
     if (deadlineProblem) return reply.status(400).send(deadlineProblem);
     const quantityProblem = quantityRefusal(body.quantity);
@@ -892,6 +949,8 @@ export async function requestRoutes(app: FastifyInstance, opts: { creators?: Req
     const body = (req.body ?? {}) as Partial<CapabilityRequest>;
     const textRefusal = requestTextRefusal(body);
     if (textRefusal) return reply.status(400).send({ ...textRefusal, requestId: request.id });
+    const fieldsProblem = requestFieldsRefusal(body);
+    if (fieldsProblem) return reply.status(400).send({ ...fieldsProblem, requestId: request.id });
     const deadlineProblem = deadlineRefusal(body.deadline);
     if (deadlineProblem) return reply.status(400).send({ ...deadlineProblem, requestId: request.id });
     const updates: Record<string, unknown> = {};

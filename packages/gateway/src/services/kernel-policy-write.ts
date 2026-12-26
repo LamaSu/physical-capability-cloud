@@ -9,11 +9,23 @@
 import { getStore } from "../db.js";
 import { emergencyStopState } from "../routes/device-relay.js";
 
+/** The one route that ends an emergency stop. */
+export const EMERGENCY_RESUME_ROUTE = "POST /api/operator/emergency-resume";
+
 export class KernelPolicyStopKept extends Error {
   constructor(readonly kernelId: string) {
-    super("This policy write would clear the kernel's emergency stop; only the resume route clears it.");
+    super(`This policy write would clear the kernel's emergency stop; only ${EMERGENCY_RESUME_ROUTE} clears it.`);
     this.name = "KernelPolicyStopKept";
   }
+}
+
+/** The 409 body for a policy write that `writeKernelPolicy` refused: nothing was stored, the stop is kept. */
+export function stopKeptBody(): { error: "emergency_stop_kept"; message: string; resumeRoute: string } {
+  return {
+    error: "emergency_stop_kept",
+    message: `This kernel is emergency-stopped and this write would leave it no longer stopped; nothing was stored. Only ${EMERGENCY_RESUME_ROUTE} ends a stop.`,
+    resumeRoute: EMERGENCY_RESUME_ROUTE,
+  };
 }
 
 export function writeKernelPolicy<T>(kernelId: string, write: () => T): T {

@@ -460,7 +460,7 @@ describe("N367 offer views and real gateway readers", () => {
     }
   });
 
-  it("P4: detail event before (only the changed fields), after and payload are whole for parties and public for other readers", async () => {
+  it("detail event before (only the changed fields), after and payload are whole for parties and public for other readers", async () => {
     const D = await create();
     const CD = await create(bearer(posterKey), "courier-jobs");
     const requirements = { pickup: { name: "N367 New", lat: 37.801234, lng: -122.405678 }, customer: { name: "N367 Other" } };

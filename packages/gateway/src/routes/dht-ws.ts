@@ -14,7 +14,7 @@ import type { CapabilityAnnouncement } from "@pcc/spec";
 import { DHTNode, dhtTelemetry, verifyAnnouncementSignature, type AnnouncementVerdict } from "@pcc/dht";
 import { schema, eq } from "@pcc/store";
 import { pipelineTelemetry } from "../telemetry.js";
-import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "../sse/stream-slots.js";
 import { getStore } from "../db.js";
 import { callerPrincipal, type CallerPrincipal } from "../auth/ws-principal.js";
 import { refuseKernelAction } from "../auth/kernel-authority.js";
@@ -219,11 +219,15 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
     const refusal = takeStreamSlot(req, reply);
     if (refusal) return sendStreamRefusal(reply, refusal);
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+    // The page connects again by itself after the stream's lifetime (sse/stream-slots.ts).
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
+    const lifetime = endAfterLifetime(reply.raw);
 
     // Send the current metrics snapshot on connect
     const snapshot = JSON.stringify({
@@ -252,12 +256,13 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
     }, 15_000);
 
     req.raw.on("close", () => {
+      clearTimeout(lifetime);
       clearInterval(heartbeat);
       dhtTelemetry.removeListener("metric", onMetric as (...args: unknown[]) => void);
     });
 
-    // Keep the Fastify handler alive until the client disconnects
-    await new Promise<void>(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   // Clean up on shutdown

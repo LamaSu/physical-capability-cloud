@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createHmac, createHash } from "node:crypto";
 import { verifyEventHash } from "@pcc/spec";
@@ -170,15 +171,22 @@ beforeAll(async () => {
 
 afterAll(() => closeStore());
 
+// A label is a spend of the server's: its limits are set, as an operator must.
+const SPEND_LIMITS = { PCC_SERVER_SPEND_PER_CALLER: "1000", PCC_SERVER_SPEND_ALL: "1000", PCC_SERVER_SPEND_WINDOW_MS: "3600000" };
+
 beforeEach(() => {
   _resetCarrierShipmentStoreForTests();
   initCarrierShipmentStore({});
   _setEasyPostClientForTests(testClient());
+  Object.assign(process.env, SPEND_LIMITS);
+  __resetServerSpendForTests();
 });
 
 afterEach(() => {
   _resetCarrierShipmentStoreForTests();
   _setEasyPostClientForTests(undefined);
+  for (const name of Object.keys(SPEND_LIMITS)) delete process.env[name];
+  __resetServerSpendForTests();
 });
 
 describe("GET /api/carrier/healthz", () => {

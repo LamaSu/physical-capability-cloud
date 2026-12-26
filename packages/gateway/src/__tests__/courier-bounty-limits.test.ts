@@ -139,10 +139,17 @@ describe("courier jobs", () => {
     expect(getJobOffersStore().get(id)!.status).toBe("open");
   });
 
-  it("open again when a driver's claim sees no event within the stated time", async () => {
+  it("open again when a driver's claim sees no step within the stated time after the parcel is ready", async () => {
     const id = await posted("TEST-d-lapse");
+    // A job's default life ends half a stated time after the parcel is ready; this one lives longer, so it opens again.
+    const longer = await app.inject({ method: "PATCH", url: `/api/courier-jobs/${id}`, headers: as(TEST_POSTER), payload: { validUntil: new Date(mockNowMs + 10 * FREE_CLAIM_LAPSE_MS).toISOString() } });
+    expect(longer.statusCode, longer.body).toBe(200);
     expect((await app.inject({ method: "POST", url: `/api/courier-jobs/${id}/claim`, headers: as(TEST_STRANGER), payload: { driverAgent: "TEST-driver" } })).statusCode).toBe(200);
-    mockNowMs += FREE_CLAIM_LAPSE_MS + 1000;
+    // The parcel is ready four stated times after the claim: the claim holds until one stated time after that.
+    mockNowMs += 5 * FREE_CLAIM_LAPSE_MS - 1000;
+    const held = await app.inject({ method: "GET", url: "/api/courier-jobs/open" });
+    expect(held.json().jobs.map((j: { id: string }) => j.id)).not.toContain(id);
+    mockNowMs += 2000;
     const open = await app.inject({ method: "GET", url: "/api/courier-jobs/open" });
     expect(open.json().jobs.map((j: { id: string }) => j.id)).toContain(id);
   });

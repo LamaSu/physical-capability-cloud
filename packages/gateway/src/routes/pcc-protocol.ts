@@ -23,7 +23,8 @@ import {
 } from "../contracts/protocol-client.js";
 import { withSignerLock } from "../contracts/signer-lock.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
-import { ADMIN_SPEND_CALLER, adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 
 export async function pccProtocolRoutes(app: FastifyInstance) {
   // ── Read routes ────────────────────────────────────────────────────
@@ -202,7 +203,7 @@ export async function pccProtocolRoutes(app: FastifyInstance) {
         });
       }
 
-      const limited = takeServerSpend("protocol_escrow", ADMIN_SPEND_CALLER);
+      const limited = takeServerSpend("protocol_escrow", serverSpendCallerOf(req));
       if (limited) return reply.status(limited.status).send(limited.body);
 
       try {

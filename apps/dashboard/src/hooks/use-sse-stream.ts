@@ -30,9 +30,9 @@ interface UseSSEStreamOptions {
 
 /**
  * Hook to connect to an SSE stream with bounded reconnects (lib/sse-retry.ts): waits of 3, 6,
- * 12, 30 and then 60 seconds after an error, and none after two refusals in a row. The
- * connection and its timer end when the page is left or the address changes. Returns the
- * stream's state so the page can say when the stream was refused.
+ * 12, 30 and then 60 seconds after an error, and once a minute after two tries in a row that
+ * never opened. The connection and its timer end when the page is left or the address changes.
+ * Returns the stream's state so the page can say when the stream doesn't open.
  */
 export function useSSEStream({ url, onEvent, enabled = true }: UseSSEStreamOptions): { state: StreamState | "idle" } {
   const onEventRef = useRef(onEvent);

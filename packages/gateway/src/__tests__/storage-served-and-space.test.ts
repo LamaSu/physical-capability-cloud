@@ -169,6 +169,61 @@ describe("space has an owner and a limit", () => {
     expect(again.json().idempotent).toBe(true);
   });
 
+  it("a limit of 0 refuses every upload that needs new space, not bytes already stored", async () => {
+    const bytes = Buffer.from("TEST stored before the limit");
+    expect((await upload(bytes, "application/octet-stream")).statusCode).toBe(201);
+    process.env.PCC_STORAGE_QUOTA_TOTAL_MB = "0";
+    expect((await upload(bytes, "application/octet-stream")).statusCode).toBe(200);
+    expect((await upload(Buffer.from("TEST new bytes"), "application/octet-stream")).statusCode).toBe(507);
+  });
+
+  it("the same bytes uploaded again: the uploader and the administrator read what the uploader set, anybody else only what the bytes show", async () => {
+    const bytes = Buffer.from("TEST shared bytes");
+    mockSession.mockReturnValue({ address: OWNER });
+    const first = await app.inject({
+      method: "POST", url: "/api/storage?label=TEST_label&category=TEST_category&related_offer_id=TEST_offer",
+      headers: { "content-type": "application/octet-stream" }, payload: bytes,
+    });
+    expect(first.statusCode).toBe(201);
+
+    const own = await upload(bytes, "application/octet-stream", OWNER);
+    expect(own.json()).toMatchObject({ idempotent: true, label: "TEST_label", category: "TEST_category", related_offer_id: "TEST_offer" });
+
+    const stranger = await upload(bytes, "application/octet-stream", STRANGER);
+    expect(stranger.statusCode).toBe(200);
+    expect(stranger.json()).toEqual({
+      cid: first.json().cid, size_bytes: bytes.length, media_type: first.json().media_type, backend: first.json().backend, idempotent: true,
+    });
+    expect(stranger.body).not.toContain("TEST_");
+
+    // The metadata route gives a stranger who holds the bytes (and so the cid) no more than the re-upload does.
+    const cid = first.json().cid;
+    mockSession.mockReturnValue({ address: STRANGER });
+    const strangerMeta = await app.inject({ method: "GET", url: `/api/storage/${cid}/meta` });
+    expect(strangerMeta.statusCode).toBe(200);
+    expect(strangerMeta.json()).toEqual({
+      cid, size_bytes: bytes.length, media_type: first.json().media_type, backend: first.json().backend,
+    });
+    expect(strangerMeta.body).not.toContain("TEST_");
+    mockSession.mockReturnValue({ address: OWNER });
+    const ownMeta = await app.inject({ method: "GET", url: `/api/storage/${cid}/meta` });
+    expect(ownMeta.json()).toMatchObject({ label: "TEST_label", category: "TEST_category", related_offer_id: "TEST_offer", public_read: false });
+
+    process.env.PCC_ADMIN_KEY = "TEST_storage_admin_key";
+    try {
+      mockSession.mockReturnValue({ address: STRANGER });
+      const admin = await app.inject({
+        method: "POST", url: "/api/storage", payload: bytes,
+        headers: { "content-type": "application/octet-stream", "x-admin-key": "TEST_storage_admin_key" },
+      });
+      expect(admin.json()).toMatchObject({ idempotent: true, label: "TEST_label", category: "TEST_category", related_offer_id: "TEST_offer" });
+      const adminMeta = await app.inject({ method: "GET", url: `/api/storage/${cid}/meta`, headers: { "x-admin-key": "TEST_storage_admin_key" } });
+      expect(adminMeta.json()).toMatchObject({ label: "TEST_label", category: "TEST_category", related_offer_id: "TEST_offer" });
+    } finally {
+      delete process.env.PCC_ADMIN_KEY;
+    }
+  });
+
   it("a missing space setting refuses by name and stores nothing", async () => {
     delete process.env.PCC_STORAGE_QUOTA_TOTAL_MB;
     const res = await upload("TEST bytes", "application/octet-stream");

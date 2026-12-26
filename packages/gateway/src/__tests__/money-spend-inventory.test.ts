@@ -16,6 +16,7 @@ import { listRepoFiles, isTestPath, scanWrites } from "./helpers/negative-proof-
 import {
   PAID_SERVICE_ACCOUNT_KEYS, NOT_PAID_ACCOUNT_KEYS, SERVER_SPEND_INVENTORY, SERVER_SPEND_MONEY_PATHS,
 } from "../services/server-spend.js";
+import { PAID_CALL_LIMITS } from "../services/paid-call-budget.js";
 import { apiGate } from "../middleware/api-gate.js";
 import * as sc from "../middleware/scope-checker.js";
 import { closeStore, getRepos, initStore } from "../db.js";
@@ -33,6 +34,12 @@ let writeSites: Set<string>;
 let envSites: Set<string>;
 /** Every key the gateway reads whose name says it is an account's secret. */
 let secretKeysRead: Set<string>;
+/** The spend ids the gateway's code takes from the server-spend limits, by a literal id. */
+let spendIdsTaken: Set<string>;
+/** The paid-call budget places the gateway's code takes from, by a literal place. */
+let budgetPlacesTaken: Set<string>;
+const TAKE_SPEND = /\btakeServerSpend\(\s*"([a-z_]+)"/g;
+const TAKE_BUDGET = /\b(?:reservePaidCall|reservePaidCallOrThrow|spendPaidCall|refusePaidEmbedding|countPaidEmbeddings)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g;
 const SECRET_NAME = /process\.env\.([A-Z0-9_]*(?:API_KEY|API_KEY_ID|API_TOKEN|SECRET_KEY|PRIVATE_KEY|ORACLE_KEY))\b/g;
 
 beforeAll(() => {
@@ -40,9 +47,19 @@ beforeAll(() => {
   writeSites = new Set(scanWrites(REPO, runtimeFiles).records.map((r) => `${r.file.slice(GATEWAY_SRC.length)}#${r.enclosing}`));
   envSites = new Set<string>();
   secretKeysRead = new Set<string>();
+  spendIdsTaken = new Set<string>();
+  budgetPlacesTaken = new Set<string>();
   for (const file of runtimeFiles) {
     const text = readFileSync(`${REPO}${file}`, "utf8");
     for (const m of text.matchAll(SECRET_NAME)) secretKeysRead.add(m[1]!);
+    for (const m of text.matchAll(TAKE_SPEND)) spendIdsTaken.add(m[1]!);
+    for (const m of text.matchAll(TAKE_BUDGET)) {
+      // The embedding helpers count under "embeddings" without naming it at the call; the place is
+      // reservePaidCall's first argument and spendPaidCall's last.
+      if (/^(?:refusePaidEmbedding|countPaidEmbeddings)\(/.test(m[0])) budgetPlacesTaken.add("embeddings");
+      const place = /^spendPaidCall\(/.test(m[0]) ? /"([a-z_]+)"\s*$/.exec(m[1]!) : /^\s*"([a-z_]+)"/.exec(m[1]!);
+      if (place) budgetPlacesTaken.add(place[1]!);
+    }
     for (const key of PAID_SERVICE_ACCOUNT_KEYS) {
       if (text.includes(`process.env.${key}`)) envSites.add(`${file.slice(GATEWAY_SRC.length)}#env:${key}`);
     }
@@ -83,6 +100,42 @@ describe("every server spend has a rule", () => {
     expect(SERVER_SPEND_INVENTORY.filter((e) => e.rule === "settlement").map((e) => [e.id, e.refusedBy]))
       .toEqual([["fiat_provider", "scope"]]);
     expect(new Set(SERVER_SPEND_INVENTORY.map((e) => e.id)).size).toBe(SERVER_SPEND_INVENTORY.length);
+  });
+
+  it("every entry that names an account key or a send is limited, the administrator's, a worker's or behind the right to settle; any other says why it costs nothing", () => {
+    const unexplained = SERVER_SPEND_INVENTORY.filter((e) =>
+      e.sites.length > 0 && !e.limited && !["admin", "worker", "settlement"].includes(e.rule)
+      && !(typeof e.costsNothingBecause === "string" && e.costsNothingBecause.trim().length > 0));
+    expect(unexplained.map((e) => e.id)).toEqual([]);
+    // Nothing open stays without a limit.
+    expect(SERVER_SPEND_INVENTORY.filter((e) => e.rule === "open" && !e.limited && !e.costsNothingBecause).map((e) => e.id)).toEqual([]);
+    // A reason is only for an entry that needs one.
+    expect(SERVER_SPEND_INVENTORY.filter((e) => e.costsNothingBecause !== undefined && (e.limited || e.rule !== "own_order" && e.rule !== "open")).map((e) => e.id)).toEqual([]);
+  });
+
+  it("each entry that says it is limited has a place in the code that takes from the limit under its id, or from the budget under its places", () => {
+    expect(spendIdsTaken.size).toBeGreaterThan(0);
+    expect(budgetPlacesTaken.size).toBeGreaterThan(0);
+    const missing: string[] = [];
+    for (const e of SERVER_SPEND_INVENTORY.filter((x) => x.limited)) {
+      if (e.paidCallPlaces) {
+        expect(e.paidCallPlaces.length).toBeGreaterThan(0);
+        for (const place of e.paidCallPlaces) {
+          expect(Object.keys(PAID_CALL_LIMITS)).toContain(place);
+          if (!budgetPlacesTaken.has(place)) missing.push(`${e.id}:${place}`);
+        }
+      } else if (!spendIdsTaken.has(e.id)) missing.push(e.id);
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("each place in the code that takes from the limit or the budget belongs to an entry that says it is limited", () => {
+    const limitedIds = new Set(SERVER_SPEND_INVENTORY.filter((e) => e.limited && !e.paidCallPlaces).map((e) => e.id));
+    const limitedPlaces = new Set(SERVER_SPEND_INVENTORY.filter((e) => e.limited).flatMap((e) => e.paidCallPlaces ?? []));
+    expect([...spendIdsTaken].filter((id) => !limitedIds.has(id)).sort()).toEqual([]);
+    expect([...budgetPlacesTaken].filter((place) => !limitedPlaces.has(place)).sort()).toEqual([]);
+    // Every budget place is some entry's, so none is spent without the inventory knowing.
+    expect(Object.keys(PAID_CALL_LIMITS).filter((place) => !limitedPlaces.has(place)).sort()).toEqual([]);
   });
 });
 

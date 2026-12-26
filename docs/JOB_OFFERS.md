@@ -158,16 +158,37 @@ claimer.
   kernel is not registered). The offer stays open.
 - An offer that names no machine may be claimed under a registered kernel only
   by its operator (otherwise 403 `not_kernel_operator`), or under a free name
-  that is no registered kernel. A free-name claim that is still `claimed` ends
-  when the claimer has sent no event for 60 minutes (since the claim or its
-  last event): the offer opens again (event `open`, `reason: "claim_lapsed"`)
-  and the first claimer holds no role any more.
+  that is no registered kernel. A free-name claim whose work has not begun
+  (still `claimed`) lapses 60 minutes after the latest of: the claim, the time
+  from which the work can begin, the claimer's last step, and the claim plus the
+  arrival time the claimer gave (`etaMin`, in minutes; only a finite number above
+  zero counts, anything else is as if none was given). The time the work
+  can begin is `requirements.pickupReadyAt` on any offer whose requirements
+  carry it (a courier offer, `courier.dispatch`, does); without it, it is the claim.
+  A step is any event of the claimer but a `note`. Whatever was sent, the claim
+  lapses at the latest 24 hours after the later of the claim and the time the
+  work can begin. Then the offer opens again (event `open`,
+  `reason: "claim_lapsed"`) and the first claimer holds no role any more; when
+  the offer's own time is over by then (`validUntil`: a courier job's ends 30
+  minutes after `pickupReadyAt` unless the poster gave it longer), it reads
+  `expired`, not `open`.
+- One claimer holds at most 20 free-name claims that are not finished
+  (`claimed` and not lapsed, or `in_progress`); the next claim answers 409
+  `open_claim_limit` with `limit`, and the offer stays open. A place is free
+  again when the claimer delivers one (`delivered`), when the poster cancels
+  one, or when a claim whose work has not begun lapses; the claimer cannot
+  cancel. Claims under a kernel the caller operates are not counted and do not
+  lapse.
+- The claimer reads when its claim lapses, `claimLapsesAt` (an ISO time, or
+  `null` where nothing lapses: a claim under a kernel the caller operates, or
+  work that has begun), in the answer to the claim, in the answer to each of
+  its events, and in `GET /api/job-offers/:id`. Nobody else gets the field.
 - `/api/courier-jobs/:id/claim` follows the same rules with `driverAgent` as
   the claimed name: a `driverAgent` that is a registered kernel is taken only
   by its operator, any other name is a free name. It claims only courier jobs
   (`courier.dispatch`); any other offer answers 404 `not_found`.
 
-Returns 200 with `{ ok: true, offer }`. If already claimed/in_progress/
+Returns 200 with `{ ok: true, offer, claimLapsesAt }`. If already claimed/in_progress/
 delivered/cancelled/expired, returns 409 with `{ error: "not_open",
 currentStatus, claimedBy }`. The store serializes claims per-offer via a
 promise chain mutex — 10 concurrent claims yield exactly 1 × 200 + 9 ×
@@ -400,6 +421,13 @@ while (true) {
         body: JSON.stringify({ kernelId: MY_KERNEL_ID, etaMin: estimate(offer) }),
       });
       if (r.status === 200) {
+        // Say the work has begun before you begin it: a claim under a free name whose work has not begun
+        // lapses an hour after the latest of the claim, the time the work can begin, your last step and claim + etaMin.
+        await fetch(`${PCC_BASE}/api/job-offers/${offer.id}/events`, {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${PCC_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ event: "in_progress" }),
+        });
         await fulfill(offer);  // category-specific
         await fetch(`${PCC_BASE}/api/job-offers/${offer.id}/events`, {
           method: "POST",
@@ -455,7 +483,9 @@ The old `courier_jobs` / `courier_job_events` tables also still exist
 | `requirements`, as JSON, at create and after a PATCH merge | 16 KiB | 413 `requirements_too_large` with `limitBytes` |
 | Offers one poster holds at a time: `open`, `claimed` or `in_progress` (the server's own offers are not counted) | 200 | 409 `open_offer_limit` with `limit` |
 | `pricing.amount` | a finite number of at least 0 | 400 `invalid_pricing` |
-| A free-name claim, still `claimed`, with no event from its claimer since the claim or its last event | 60 minutes | the offer opens again |
+| A free-name claim whose work has not begun (`claimed`), after the latest of the claim, the time the work can begin (`requirements.pickupReadyAt`, where the requirements carry it), the claimer's last step (any event but a `note`) and the claim plus the claimer's `etaMin` (a finite number of minutes above zero) | 60 minutes | the offer opens again (`expired` when its `validUntil` has passed) |
+| A free-name claim whose work has not begun, after the later of the claim and the time the work can begin, whatever was sent (steps and `etaMin` alike) | 24 hours | the offer opens again (`expired` when its `validUntil` has passed) |
+| Free-name claims that one claimer holds and that are not finished (`claimed` and not lapsed, or `in_progress`; claims under a kernel the caller operates are not counted) | 20 | 409 `open_claim_limit` with `limit` |
 | `kernelId` of a claim, `driverAgent` of a courier claim | 256 characters | 400 `invalid_field` |
 | A request's `deadline` (`POST`/`PUT /api/requests`) | an ISO date at most two years ahead | 400 `invalid_deadline` |
 | A request's `quantity` | a finite number above 0, whose amount at the listing's price is finite | 400 `invalid_quantity` |
@@ -488,7 +518,7 @@ the server, not by the id itself.
    heartbeat has landed in 5min.
 3. Re-verifies `sourceVerifyUrl` (every 60s during the first 10min
    post-create, every 5min after). Failing re-verify auto-cancels.
-4. Opens again an offer whose free-name claim, still `claimed`, saw no claimer event for 60 minutes.
+4. Opens again an offer whose free-name claim, still `claimed`, has lapsed (see the claim rules above).
 
 The sweeper is wired in `server.ts` boot sequence and uses the
 `setInterval(...).unref()` pattern so tests don't hang. Sweeps cover ALL

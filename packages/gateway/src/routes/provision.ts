@@ -1,4 +1,3 @@
-import { addressKeyOf } from "../middleware/address-key.js";
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 /**
  * API Key provisioning routes.
@@ -22,6 +21,7 @@ import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { canProvision } from "../middleware/security-hardening.js";
 import { takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 import { classifyChainError } from "../services/chain-error-code.js";
 import {
   registerAgentOnChain,
@@ -217,7 +217,7 @@ export async function provisionRoutes(app: FastifyInstance) {
         | { agentId: string; txHash: string; registryAddress: string; chainId: number }
         | undefined;
       const provenWallet = provenOwnerAddress(req);
-      const spendCaller = provenWallet ?? `ip:${addressKeyOf(req.ip)}`;
+      const spendCaller = serverSpendCallerOf(req, provenWallet);
       const earlier = isIdentityWriteEnabled() && provenWallet === operatorId.toLowerCase()
         ? writtenIdentityOf(operatorId, record.id)
         : undefined;

@@ -2,7 +2,7 @@
  * Board N31 (bus #6272; the steward's ruling #6278): routes/operator.ts changed ANY kernel's
  * emergency stop, policy and approvals for ANY authenticated caller. A stranger's key could
  * resume a kernel its operator had stopped, approve or reject that kernel's jobs, rewrite its
- * guardrails (PATCH {emergencyStop:false} is a resume by another name), or submit an
+ * guardrails, or submit an
  * already-approved approval that the OT-2 executor then runs.
  *
  * The rule now, per route:
@@ -251,7 +251,7 @@ describe("N31 PUT and PATCH /api/operator/policy/:kernelId: the admin, or the op
     expect(stopped()).toBe(true);
   });
 
-  it("a stranger's PATCH {emergencyStop:false} is 403: it is a resume by another name", async () => {
+  it("a stranger's PATCH {emergencyStop:false} is 403", async () => {
     await setStop(true);
     expect((await patch(asStranger(), { emergencyStop: false })).statusCode).toBe(403);
     expect(stopped()).toBe(true);
@@ -271,9 +271,14 @@ describe("N31 PUT and PATCH /api/operator/policy/:kernelId: the admin, or the op
     expect(stopped()).toBe(true);
   });
 
-  it("the operator's proven wallet and the admin may change it", async () => {
+  it("the operator's proven wallet and the admin may change it, but neither ends a stop through it", async () => {
     await setStop(true);
-    expect((await patch(asProvenOperator(), { emergencyStop: false })).statusCode).toBe(200);
+    const kept = await patch(asProvenOperator(), { emergencyStop: false });
+    expect(kept.statusCode).toBe(409);
+    expect(kept.json().error).toBe("emergency_stop_kept");
+    expect(stopped()).toBe(true);
+    expect((await patch(asProvenOperator(), { maxConcurrentJobs: 2 })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/api/operator/emergency-resume", headers: asProvenOperator(), payload: { kernelId: KERNEL } })).statusCode).toBe(200);
     expect(stopped()).toBe(false);
     expect((await put(asAdmin(), { version: 1, emergencyStop: true })).statusCode).toBe(200);
     expect(stopped()).toBe(true);

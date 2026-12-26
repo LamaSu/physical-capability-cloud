@@ -7,8 +7,10 @@
  *
  * Keyed by the inc-1 `registryDigest` (`sha256:<hex>` =
  * `sha256(canonicalize(snapshot))`). The stored value is the EXACT canonical
- * bytes (the digest preimage), so an already-funded job's exact artifact is
- * always recoverable by digest via `GET /api/compose/registry-snapshot/:registryDigest`.
+ * bytes (the digest preimage), so an already-funded job's exact artifact stays
+ * recoverable by digest via `GET /api/compose/registry-snapshot/:registryDigest`
+ * as long as its file is kept: with PCC_REGISTRY_SNAPSHOT_KEEP unset every file is
+ * kept; with a number the oldest files beyond it are deleted, and their digests answer 404.
  *
  * Invariants:
  *   - WRITE-ONCE: a digest's bytes are written exactly once. A re-store of the
@@ -115,27 +117,30 @@ function resolveRoot(): string {
  */
 /**
  * How many snapshot files the store keeps: PCC_REGISTRY_SNAPSHOT_KEEP, read through
- * config/memory-bounds.ts (a malformed value stops the start by name), else 500. A put that creates a file beyond the bound removes the oldest files (by
- * modification time); the file just written is always kept. A put of a digest already stored
- * writes nothing, so serving an unchanged registry never adds a file.
+ * config/memory-bounds.ts (a malformed value stops the start by name). Unset keeps every
+ * file and never walks the folder: nothing records which digests a job names. With a number,
+ * a put that creates a file beyond it removes the oldest files (by modification time), and
+ * their digests answer 404; the file just written is always kept. A put of a digest already
+ * stored writes nothing, so serving an unchanged registry never adds a file.
  */
-export const DEFAULT_REGISTRY_SNAPSHOT_KEEP = 500;
-
-function resolveKeep(): number {
+function resolveKeep(): number | null {
   return memoryBound("registrySnapshotKeep");
 }
 
 export class FsRegistrySnapshotStore implements IRegistrySnapshotStore {
   private readonly rootDir: string;
-  private readonly keep: number;
+  /** null: keep every file. */
+  private readonly keep: number | null;
 
-  constructor(rootDir?: string, opts?: { keep?: number }) {
+  constructor(rootDir?: string, opts?: { keep?: number | null }) {
     this.rootDir = rootDir ?? resolveRoot();
-    this.keep = opts?.keep ?? resolveKeep();
+    this.keep = opts?.keep !== undefined ? opts.keep : resolveKeep();
   }
 
   /** Remove the oldest snapshot files beyond `keep`, never `justWritten`. */
   private async pruneOldest(justWritten: string): Promise<void> {
+    if (this.keep === null) return;
+    const keep = this.keep;
     const files: Array<{ file: string; mtimeMs: number }> = [];
     let shards: string[];
     try {
@@ -162,9 +167,9 @@ export class FsRegistrySnapshotStore implements IRegistrySnapshotStore {
         }
       }
     }
-    if (files.length <= this.keep) return;
+    if (files.length <= keep) return;
     files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.file.localeCompare(b.file));
-    let excess = files.length - this.keep;
+    let excess = files.length - keep;
     for (const f of files) {
       if (excess <= 0) break;
       if (f.file === justWritten) continue;

@@ -133,7 +133,52 @@ describe("refusals at the start, by name", () => {
     vi.stubEnv("PCC_OUTER_PROXY", "cloudflare");
   }, 60000);
 
-  it("networks and the word together are accepted; unset keeps the number alone", () => {
+  it("production with two or more counted proxies and the setting unset, naming its three forms", () => {
+    for (const hops of ["2", "3", "8"]) {
+      expect(() => proxyTrustOf({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: hops }))
+        .toThrow(/PCC_OUTER_PROXY is not set.*`cloudflare`.*networks.*`any` alone/);
+    }
+  });
+
+  it("`any` beside a network or the word cannot be read", () => {
+    expect(() => proxyTrustOf(prod({ PCC_OUTER_PROXY: "any, 192.0.2.0/24" }))).toThrow(/PCC_OUTER_PROXY entry 1 cannot be read: `any` stands alone/);
+    expect(() => proxyTrustOf(prod({ PCC_OUTER_PROXY: "cloudflare, any" }))).toThrow(/PCC_OUTER_PROXY entry 2 cannot be read: `any` stands alone/);
+  });
+
+  it("the table of settings: what the start does", () => {
+    type Row = [env: string, hops: string | undefined, outer: string | undefined, result: RegExp | { hops: number; outerChecked: boolean }];
+    const rows: Row[] = [];
+    for (const env of ["production", "development"]) {
+      for (const hops of [undefined, "0", "1", "2"]) {
+        const n = hops === undefined ? 0 : Number(hops);
+        for (const outer of [undefined, "cloudflare", "192.0.2.0/24", "any", "any, 192.0.2.0/24"]) {
+          let result: Row[3];
+          if (env === "production" && hops === undefined) result = /PCC_TRUSTED_PROXY_HOPS is not set/;
+          else if (outer === undefined) result = env === "production" && n >= 2 ? /PCC_OUTER_PROXY is not set/ : { hops: n, outerChecked: false };
+          else if (n < 2) result = /PCC_OUTER_PROXY needs PCC_TRUSTED_PROXY_HOPS of 2 or more/;
+          else if (outer === "any") result = { hops: n, outerChecked: false };
+          else if (outer.startsWith("any,")) result = /PCC_OUTER_PROXY entry 1 cannot be read: `any` stands alone/;
+          else result = { hops: n, outerChecked: true };
+          rows.push([env, hops, outer, result]);
+        }
+      }
+    }
+    for (const [env, hops, outer, result] of rows) {
+      const e: Record<string, string> = { NODE_ENV: env };
+      if (hops !== undefined) e.PCC_TRUSTED_PROXY_HOPS = hops;
+      if (outer !== undefined) e.PCC_OUTER_PROXY = outer;
+      if (result instanceof RegExp) {
+        expect(() => proxyTrustOf(e), JSON.stringify(e)).toThrow(result);
+      } else {
+        const t = proxyTrustOf(e);
+        expect({ hops: t.hops, outerChecked: t.outerChecked }, JSON.stringify(e)).toEqual(result);
+        expect(typeof t.trust, JSON.stringify(e)).toBe(result.outerChecked ? "function" : "number");
+      }
+    }
+    expect(rows).toHaveLength(40);
+  });
+
+  it("networks and the word together are accepted; `any` keeps the number alone", () => {
     const t = proxyTrustOf(prod({ PCC_OUTER_PROXY: "192.0.2.0/24, cloudflare, 2001:db8::/32" }));
     expect(t.outerChecked).toBe(true);
     expect(typeof t.trust).toBe("function");
@@ -144,7 +189,7 @@ describe("refusals at the start, by name", () => {
     expect(trust("104.16.0.1", 1)).toBe(true);
     expect(trust("198.51.100.1", 1)).toBe(false);
     expect(trust("192.0.2.200", 2)).toBe(false);
-    expect(trustedProxySetting(prod({}))).toBe(2);
+    expect(trustedProxySetting(prod({ PCC_OUTER_PROXY: "any" }))).toBe(2);
   });
 });
 
@@ -164,9 +209,9 @@ describe("the start's log", () => {
     expect(log.lines).toEqual([{ level: "info", obj: { proxiesCounted: 2, outerProxyChecked: true }, msg: expect.any(String) }]);
   });
 
-  it("unset with two or more: says once that the outer proxy is trusted by its place alone, and which setting changes that", () => {
+  it("`any` with two or more: says once that the outer proxy is trusted by its place alone, and which setting changes that", () => {
     const log = STAND_IN_log();
-    logProxyTrust(log, proxyTrustOf({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: "2" }));
+    logProxyTrust(log, proxyTrustOf({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: "2", PCC_OUTER_PROXY: "any" }));
     expect(log.lines[0]).toEqual({ level: "info", obj: { proxiesCounted: 2, outerProxyChecked: false }, msg: expect.any(String) });
     const warnings = log.lines.filter((l) => l.level === "warn");
     expect(warnings).toHaveLength(1);

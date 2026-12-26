@@ -92,9 +92,18 @@ export interface ProxyTrust {
   trust: number | ((address: string, hop: number) => boolean);
 }
 
+/** The three forms of PCC_OUTER_PROXY, as a refusal names them. */
+const OUTER_PROXY_FORMS =
+  "Give `cloudflare`, the outer proxy's networks separated by commas (such as 192.0.2.0/24, 2001:db8::/32), or `any` alone (the outermost proxy trusted by its place alone, right only where nothing but that proxy can reach the one behind it).";
+
+/** Whether PCC_OUTER_PROXY is the word `any` alone. */
+function isOuterProxyAny(raw: string): boolean {
+  return raw.trim().toLowerCase() === "any";
+}
+
 /**
  * Reads PCC_OUTER_PROXY: the word `cloudflare` and/or networks (`192.0.2.0/24, 2001:db8::/32`),
- * separated by commas. Refuses, by the setting's name and the entry's place, anything that is
+ * separated by commas (`any` alone is handled by proxyTrustOf, never here). Refuses, by the setting's name and the entry's place, anything that is
  * not one of those; never falls back to trusting by place alone.
  */
 export function outerProxyNetworksOf(raw: string): BlockList {
@@ -108,8 +117,11 @@ export function outerProxyNetworksOf(raw: string): BlockList {
       for (const network of CLOUDFLARE_NETWORKS) addNetwork(list, network);
       return;
     }
+    if (entry.toLowerCase() === "any") {
+      throw new Error(`PCC_OUTER_PROXY entry ${i + 1} cannot be read: \`any\` stands alone, never beside \`cloudflare\` or a network.`);
+    }
     if (!entry.includes("/") && !entry.includes(".") && !entry.includes(":")) {
-      throw new Error(`PCC_OUTER_PROXY entry ${i + 1} is not a known word: the only word is \`cloudflare\`.`);
+      throw new Error(`PCC_OUTER_PROXY entry ${i + 1} is not a known word: the words are \`cloudflare\` and, alone, \`any\`.`);
     }
     if (!addNetwork(list, entry)) {
       throw new Error(`PCC_OUTER_PROXY entry ${i + 1} cannot be read as a network (address/prefix, such as 192.0.2.0/24 or 2001:db8::/32).`);
@@ -141,19 +153,21 @@ export function inNetworks(list: BlockList, address: string): boolean {
  * The proxies in front of the gateway. With PCC_OUTER_PROXY the outermost counted proxy is
  * trusted only when its own address, as the proxy behind it reported it, lies in those networks;
  * otherwise that address is the caller's. A call through every proxy is then counted by the
- * visitor's address. A call to the hosting company's own address of the gateway, which reaches
- * an inner proxy directly, is counted by the caller's own address, not by what the caller wrote
- * into a header. A call that comes from the outer proxy's own networks is counted by what that
- * proxy reports. These settings decide how calls are counted, not who may call: to let in only
- * what comes through the outer proxy, restrict the hosting company's address to it.
+ * visitor's address. These settings decide how calls are counted, not who may call.
  */
 export function proxyTrustOf(env: NodeJS.ProcessEnv = process.env): ProxyTrust {
   const hops = proxyHopsOf(env);
   const outer = env.PCC_OUTER_PROXY;
-  if (outer === undefined) return { hops, outerChecked: false, trust: hops };
+  if (outer === undefined) {
+    if (hops >= 2 && env.NODE_ENV === "production") {
+      throw new Error(`PCC_OUTER_PROXY is not set: production with PCC_TRUSTED_PROXY_HOPS of 2 or more needs it. ${OUTER_PROXY_FORMS}`);
+    }
+    return { hops, outerChecked: false, trust: hops };
+  }
   if (hops < 2) {
     throw new Error("PCC_OUTER_PROXY needs PCC_TRUSTED_PROXY_HOPS of 2 or more: it checks the outermost of several proxies; unset it with fewer.");
   }
+  if (isOuterProxyAny(outer)) return { hops, outerChecked: false, trust: hops };
   const networks = outerProxyNetworksOf(outer);
   const outerHop = hops - 1;
   // Fastify calls this from the socket (hop 0) leftwards through X-Forwarded-For.

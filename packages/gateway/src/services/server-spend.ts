@@ -35,8 +35,21 @@ export interface ServerSpendEntry {
   readonly id: string;
   readonly what: string;
   readonly rule: ServerSpendRule;
-  /** Whether a call counts against the per-caller and all-callers limits. */
+  /**
+   * Whether a call counts against a limit: the per-caller and all-callers server-spend limits under
+   * this entry's id, or, for an entry that names `paidCallPlaces`, the paid-call budget under those places.
+   */
   readonly limited: boolean;
+  /**
+   * The places of the paid-call budget (services/paid-call-budget.ts, PAID_CALL_LIMITS) this entry
+   * counts under instead of the server-spend limits. That budget has limits of its own and needs no setting.
+   */
+  readonly paidCallPlaces?: readonly string[];
+  /**
+   * For an entry that is neither limited nor the administrator's, a worker's or behind the right to
+   * settle: why a call on somebody's request costs the server nothing.
+   */
+  readonly costsNothingBecause?: string;
   /**
    * Where a caller without the right is refused: "scope" when the scope checker already refuses
    * everybody but the administrator, or everybody but the administrator and a settlement key for a
@@ -139,6 +152,7 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
     id: "own_job_settlement",
     what: "Pays finished work: evidence, attestation and release on the job's own escrow.",
     rule: "own_order", limited: false,
+    costsNothingBecause: "It spends no money of the server's: the payout comes from the job's own escrow, which the buyer funded, for finished work. The server's key pays only the gas of these sends, bounded by the escrow (at most one of each per milestone); nothing new is opened.",
     routes: OWN_JOB_SETTLEMENT,
     sites: [
       "contracts/escrow-client.ts#submitEvidenceV3", "contracts/escrow-client.ts#submitAttestationV3",
@@ -149,6 +163,7 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
     id: "oracle_attestation",
     what: "Asks the oracle to verify a finished job's evidence; the oracle signs its attestation with the server operator's oracle key.",
     rule: "own_order", limited: false,
+    costsNothingBecause: "The caller asks the oracle to sign an attestation for a job of its own; signing is no payment and sends nothing on a chain.",
     routes: OWN_JOB_SETTLEMENT,
     sites: ["services/oracle-client.ts#env:PCC_ORACLE_KEY"],
   },
@@ -206,15 +221,15 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
   },
   {
     id: "mail_letter",
-    what: "Orders a letter on the server's Lob account for a job.",
-    rule: "own_order", limited: false,
+    what: "Orders a letter on the server's Lob account for a job; the kernel's operator decides (the label's proof).",
+    rule: "own_order", limited: true,
     routes: [{ method: "POST", path: "/api/lob/letters" }],
     sites: ["routes/lob.ts#env:LOB_API_KEY", "services/lob-client.ts#env:LOB_API_KEY"],
   },
   {
     id: "carrier_label",
     what: "Buys a shipping label on the server's EasyPost account for a job.",
-    rule: "own_order", limited: false,
+    rule: "own_order", limited: true,
     routes: [{ method: "POST", path: "/api/carrier/shipments" }],
     sites: ["routes/carrier.ts#env:EASYPOST_API_KEY", "services/easypost-client.ts#env:EASYPOST_API_KEY"],
   },
@@ -232,6 +247,7 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
     id: "aggregator_cdp",
     what: "The aggregator's payment gate reads the server's CDP account for x402 settlement.",
     rule: "open", limited: false,
+    costsNothingBecause: "The facilitator credentials verify and settle payments the caller makes to the server; the server pays nothing for a call.",
     routes: [],
     sites: ["routes/aggregator/index.ts#env:CDP_API_KEY_ID"],
   },
@@ -239,6 +255,7 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
     id: "model_calls",
     what: "Calls a model provider on the server's account (onboarding chat, device identification, analysis, request decomposition, commentary, photo comparison).",
     rule: "open", limited: true,
+    paidCallPlaces: ["onboard_chat", "identify_device", "onboard_analysis", "commentary", "photo_compare", "request_planner"],
     routes: [
       { method: "POST", path: "/api/onboard/chat" }, { method: "POST", path: "/api/onboard/identify-device" },
       { method: "POST", path: "/api/requests/:id/decompose" }, { method: "POST", path: "/api/commentary/stream" },
@@ -254,15 +271,17 @@ export const SERVER_SPEND_INVENTORY: readonly ServerSpendEntry[] = Object.freeze
   },
   {
     id: "evidence_search_embedding",
-    what: "Embeds evidence for search at the configured CLIP endpoint with the server's key.",
-    rule: "open", limited: false,
+    what: "Embeds evidence for search at the configured CLIP endpoint with the server's key; only a call that goes to that endpoint counts.",
+    rule: "open", limited: true,
+    paidCallPlaces: ["embeddings"],
     routes: [{ method: "POST", path: "/api/evidence/search" }],
     sites: ["routes/evidence-search.ts#env:CLIP_API_KEY"],
   },
   {
     id: "evidence_lit_decrypt",
-    what: "Decrypts an encrypted evidence bundle through Lit with the server's usage or account key.",
-    rule: "open", limited: false,
+    what: "Decrypts an encrypted evidence bundle through Lit with the server's usage or account key; only a call that goes to Lit counts.",
+    rule: "open", limited: true,
+    paidCallPlaces: ["lit_decrypt"],
     routes: [{ method: "POST", path: "/api/evidence/:bundleId/lit-decrypt" }],
     sites: ["routes/evidence-encrypted.ts#env:LIT_API_KEY"],
   },
@@ -408,3 +427,5 @@ export function adminOnlySpend(spendId: string): SpendRefusal {
 
 /** The counter key for the administrator, who is one caller. */
 export const ADMIN_SPEND_CALLER = "admin";
+
+/** Who spends, for every limited spend: services/server-spend-caller.ts, serverSpendCallerOf. */

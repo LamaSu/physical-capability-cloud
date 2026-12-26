@@ -303,7 +303,7 @@ const OPERATOR_TOOLS: SuggestedTool[] = [
   },
   {
     name: "update_policy",
-    description: "Update operator policy — pricing rules, schedule, approval mode, limits",
+    description: "Update operator policy — pricing rules, schedule, approval mode, limits. Never ends an emergency stop: while the kernel is stopped, a patch with emergencyStop false stores nothing and answers 409 emergency_stop_kept; only POST /api/operator/emergency-resume ends a stop.",
     category: "operator",
     recommended: true,
     endpoint: { method: "PATCH", path: "/api/operator/policy/{kernelId}" },

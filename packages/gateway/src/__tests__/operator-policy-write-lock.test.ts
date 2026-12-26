@@ -82,6 +82,11 @@ async function withWriteAfterRead(sql: string, request: () => Promise<{ statusCo
 }
 
 async function storeBasePolicy(): Promise<void> {
+  // A stop left by an earlier case ends only through the resume route; a policy write would be refused.
+  if (storedPolicy()?.emergencyStop === true) {
+    const resumed = await app.inject({ method: "POST", url: "/api/operator/emergency-resume", headers, payload: { kernelId: KERNEL } });
+    expect(resumed.statusCode).toBe(200);
+  }
   const res = await app.inject({
     method: "PUT", url: `/api/operator/policy/${KERNEL}`, headers,
     payload: { version: 1, emergencyStop: false, requireApproval: false, maxConcurrentJobs: 1 },

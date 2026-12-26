@@ -95,16 +95,22 @@ describe("gateway copy follow-up", () => {
     expect(response.body).not.toContain("earn verification rewards");
   });
 
-  it("T4: omits both toolCount keys and keeps discovery urls", async () => {
+  it("omits both toolCount keys and keeps discovery urls, at this server's own public address", async () => {
+    const TEST_PUBLIC_URL = "http://127.0.0.2:4599";
+    vi.stubEnv("PCC_PUBLIC_URL", TEST_PUBLIC_URL);
     const response = await app.inject({ method: "GET", url: "/?mode=agent" });
+    vi.stubEnv("PCC_PUBLIC_URL", "");
     expect(response.statusCode).toBe(200);
-    const { agentPackage, mcp } = response.json().discovery;
+    const body = response.json();
+    const { agentPackage, mcp } = body.discovery;
     expect(agentPackage).not.toHaveProperty("toolCount");
     expect(mcp).not.toHaveProperty("toolCount");
-    expect(agentPackage.url).toBe("https://capability.network/agent-package.json");
+    expect(agentPackage.url).toBe(`${TEST_PUBLIC_URL}/agent-package.json`);
     expect(mcp.transport).toBe("stdio");
-    expect(mcp.discovery).toBe("https://capability.network/.well-known/mcp");
-    expect(mcp.serverCard).toBe("https://capability.network/.well-known/mcp/server-card.json");
+    expect(mcp.discovery).toBe(`${TEST_PUBLIC_URL}/.well-known/mcp`);
+    expect(mcp.serverCard).toBe(`${TEST_PUBLIC_URL}/.well-known/mcp/server-card.json`);
+    expect(body.apiBase).toBe(TEST_PUBLIC_URL);
+    expect(new Set(response.body.match(/https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?/g))).toEqual(new Set([TEST_PUBLIC_URL]));
   });
 
   it("T7: serves an unavailable balance with the per-unit payment sentence", async () => {

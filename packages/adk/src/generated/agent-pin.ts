@@ -8,7 +8,7 @@ export const AGENT_PACKAGE_PIN = deepFreeze({
   schema: "pcc-agent-package/2.0",
   version: "2.19.9",
   toolCount: 179,
-  sha256: "sha256:cafd196df11824f69933b85b96585ae736b4af2eb721bb46a3fcda522b2b1659",
+  sha256: "sha256:366122ff32f91fcef37c969667658aa92cd35b7e4c35a0b698f886da49591e29",
 } as const);
 
 export const AGENT_TOOLS = deepFreeze({

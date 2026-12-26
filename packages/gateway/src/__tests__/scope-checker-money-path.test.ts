@@ -159,6 +159,29 @@ describe("scope-checker — money-path authorization", () => {
       await app.close();
     });
 
+    it("the dashboard's sentence about moving money holds with and without named wallets: the administrator and a named wallet pass, any other key is refused", async () => {
+      const { scopeErrorMessage, FUNDS_NOTICE } = await import("../../../../apps/dashboard/src/lib/scope-notice.js");
+      const app = await buildApp();
+      const fund = async (scopes: string[]) => {
+        keyScopes = JSON.stringify(scopes);
+        __resetScopeCacheForTests();
+        return app.inject({ method: "POST", url: FUND_URL });
+      };
+      for (const listed of ["", TEST_PROVEN_WALLET]) {
+        vi.stubEnv("PCC_SETTLEMENT_OPERATORS", listed);
+        expect((await fund(["admin"])).statusCode, `administrator, named: ${listed}`).toBe(200);
+        expect((await fund(["operator:basic", "settlement"])).statusCode, `named wallet's key, named: ${listed}`).toBe(listed ? 200 : 403);
+        const refused = await fund(["*"]);
+        expect(refused.statusCode).toBe(403);
+        const shown = await scopeErrorMessage(new Response(refused.body, { status: 403 }), FUND_URL, "POST");
+        expect(shown, `named: ${listed}`).toBe(FUNDS_NOTICE);
+      }
+      expect(FUNDS_NOTICE).toMatch(/administrator/);
+      expect(FUNDS_NOTICE).toMatch(/wallets that it names/);
+      expect(FUNDS_NOTICE).not.toMatch(/only/);
+      await app.close();
+    });
+
     it("settlement alone does not satisfy an operator-only route", async () => {
       keyScopes = JSON.stringify(["settlement"]);
       const app = await buildApp();

@@ -21,7 +21,8 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { BoundedStore, StoreFullError } from "../services/bounded-store.js";
+import { BoundedStore, OWNER_SHARE_OF, OwnerShareFullError, StoreFullError } from "../services/bounded-store.js";
+import { addressKeyOf } from "../middleware/address-key.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
 
 const UNBROWSE_URL = (process.env.UNBROWSE_URL ?? "http://localhost:6969").replace(/\/$/, "");
@@ -40,10 +41,13 @@ interface SharedSkill {
  * bytes and age are bounded; a full registry refuses a new share with a named
  * 503 and keeps every live entry. Only the caller who shared a skill (by the
  * identity offerCaller proves) may share it again; the sharer is never listed.
+ * Each skill counts for its sharer, or for the caller's network when nothing is
+ * proven, and one owner holds at most its share (OWNER_SHARE_OF): past it, a 429.
  */
+const SHARED_SKILL_BOUNDS = { maxEntries: 10_000, maxBytes: 8 * 1024 * 1024 };
 const sharedSkillRegistry = new BoundedStore<string, SharedSkill & { sharer: string | null }>(
   "The shared skill registry",
-  { maxEntries: 10_000, maxBytes: 8 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 },
+  { ...SHARED_SKILL_BOUNDS, ttlMs: 24 * 60 * 60 * 1000, ownerShare: OWNER_SHARE_OF(SHARED_SKILL_BOUNDS) },
 );
 const SHARE_LIMITS = { skillId: 128, domain: 253, intent: 500, discoveredBy: 128 } as const;
 
@@ -231,9 +235,12 @@ export async function unbrowseRoutes(app: FastifyInstance) {
         discoveredAt: new Date().toISOString(),
         usageCount: existing?.usageCount ?? 0,
         sharer,
-      });
+      }, { owner: sharer ?? addressKeyOf(req.ip) });
     } catch (err) {
       if (!(err instanceof StoreFullError)) throw err;
+      if (err instanceof OwnerShareFullError) {
+        return reply.status(429).send({ error: "shared_skills_share_full", message: err.message });
+      }
       return reply.status(503).send({ error: "shared_skills_full", message: err.message });
     }
 

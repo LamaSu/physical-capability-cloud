@@ -310,7 +310,7 @@ describe("N343 real gateway offer authorization", () => {
     await refuseEvent(id, "delivered", bearer(strangerKey), "claimer");
     await acceptedEvent(id, "delivered", bearer(claimerKey), "delivered", "claimer");
   });
-  it("A21: a stranger repeating a poster's offer id is refused and gets no poster role", async () => {
+  it("a stranger repeating a poster's offer id is refused and gets no poster role", async () => {
     const id = await create();
     const before = await read(id);
     const replay = await app.inject({ method: "POST", url: "/api/job-offers", headers: bearer(strangerKey), payload: { id, capabilityType: "pizza.order", requirements: { shopId: "shop-1", items: ["margherita"] }, pricing: { amount: 18.5, currency: "USD", model: "fixed" } } });

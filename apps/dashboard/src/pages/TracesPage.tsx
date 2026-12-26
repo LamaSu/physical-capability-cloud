@@ -342,9 +342,11 @@ function SummaryCards({ traces }: { traces: Trace[] }) {
   );
 }
 
+const UNOPENED_TEXT = "The trace stream doesn't open right now; it is tried again each minute.";
+
 function problemText(problem: Exclude<TraceStreamProblem, null>): string {
   if (problem === "sign_in") return "Sign in to see your traces.";
-  if (problem === "unreachable") return "The server can't be reached.";
+  if (problem === "unreachable") return "The server can't be reached. The trace stream is tried again each minute.";
   return problem.refused;
 }
 
@@ -384,18 +386,26 @@ export function TracesPage() {
     }
   }, [traces, selectedTraceId]);
 
-  // SSE connection. A refused stream stops (lib/sse-retry.ts); one read of /api/traces then
-  // says why: not signed in, no server, or the server's own refusal.
+  // SSE connection. A stream that doesn't open is tried again each minute (lib/sse-retry.ts); one
+  // read of /api/traces then says why when it can. A refusal that needs the person (sign in, a
+  // missing right) stops the tries; any other reason is shown while the tries go on.
   useEffect(() => {
     let cancelled = false;
     const explainRefusal = async () => {
       try {
         const res = await authorizedFetch("/api/traces?limit=1");
         if (cancelled) return;
-        if (res.status === 401) { setProblem("sign_in"); return; }
-        if (res.ok) { setProblem({ refused: "The server refused the trace stream." }); return; }
+        if (res.status === 401) { stream.close(); setProblem("sign_in"); return; }
+        if (res.ok) { setProblem({ refused: UNOPENED_TEXT }); return; }
         const body = await res.json().catch(() => null);
-        if (!cancelled) setProblem({ refused: refusalText(body) ?? `The server refused the trace stream (${res.status}).` });
+        if (cancelled) return;
+        if (res.status === 403) stream.close();
+        const reason = refusalText(body);
+        setProblem({
+          refused: res.status === 403
+            ? (reason ?? `The server refused the trace stream (${res.status}).`)
+            : `${reason ?? `The server answered ${res.status}.`} The trace stream is tried again each minute.`,
+        });
       } catch {
         if (!cancelled) setProblem("unreachable");
       }
@@ -415,7 +425,7 @@ export function TracesPage() {
       onState: (state) => {
         if (state === "open") setProblem(null);
         if (state !== "open") setConnected(false);
-        if (state === "refused") void explainRefusal();
+        if (state === "unopened") void explainRefusal();
       },
     });
     return () => {

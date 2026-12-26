@@ -24,7 +24,7 @@ import { logger, type LogLevel } from "../structured-logger.js";
 import { streamHub } from "../sse/stream-hub.js";
 import { auditService } from "../services/audit-service.js";
 import type { TelemetryStatus, PipelinePhase } from "../telemetry.js";
-import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "../sse/stream-slots.js";
 import { asSent, gateJobRead, jobReadScopeOf, jobRecordFilterOf, keepAsSent, refuseJobRead, scopeAllows } from "../readmodels/job-read-gate.js";
 import { JOB_READ_REFUSAL, jobReadCallerOf, precheckJobRead } from "../readmodels/job-execution.js";
 import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
@@ -190,11 +190,15 @@ export async function telemetryRoutes(app: FastifyInstance) {
     const refusal = takeStreamSlot(req, reply);
     if (refusal) return sendStreamRefusal(reply, refusal);
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+    // The page connects again by itself after the stream's lifetime (sse/stream-slots.ts).
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
+    const lifetime = endAfterLifetime(reply.raw);
 
     // Send recent history on connect, each record judged as it is sent (review r3 of #403, HIGH)
     for (const entry of logger.getRecent(50)) {
@@ -229,12 +233,13 @@ export async function telemetryRoutes(app: FastifyInstance) {
     }, 15_000);
 
     req.raw.on("close", () => {
+      clearTimeout(lifetime);
       clearInterval(heartbeat);
       logStreamClients.delete(reply);
     });
 
-    // Keep alive
-    await new Promise<void>(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   // ── GET /api/telemetry/audit ───────────────────────────────────────────

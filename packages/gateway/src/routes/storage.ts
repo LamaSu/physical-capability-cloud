@@ -253,7 +253,18 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
       const isPublicFlag = req.query.public === "true" ? 1 : 0;
 
       if (existing && !existing.deleted_at) {
-        // Idempotent re-upload — return existing row's metadata, do not re-insert.
+        // Idempotent re-upload — do not re-insert. What the first uploader set (label, category, offer, when,
+        // whether it is public) goes only to that uploader and the administrator, the same callers who may remove
+        // it; anybody else holding the same bytes reads what the bytes show and that they were stored already.
+        if (!mayDeleteBlob(req, existing)) {
+          return reply.code(200).send({
+            cid: existing.cid,
+            size_bytes: existing.size_bytes,
+            media_type: existing.media_type,
+            backend: existing.backend,
+            idempotent: true,
+          });
+        }
         return reply.code(200).send({
           cid: existing.cid,
           size_bytes: existing.size_bytes,
@@ -423,6 +434,11 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         if (reply.sent) return;
       }
 
+      // What the uploader set goes to the uploader, the administrator, and a public read the uploader opened;
+      // a signed-in caller who only holds the bytes (and so the cid) reads what the bytes show, as on a re-upload.
+      if (!publicAllowed && !mayDeleteBlob(req, row)) {
+        return { cid: row.cid, size_bytes: row.size_bytes, media_type: row.media_type, backend: row.backend };
+      }
       return {
         cid: row.cid,
         size_bytes: row.size_bytes,

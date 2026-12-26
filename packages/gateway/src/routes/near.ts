@@ -26,14 +26,23 @@ import {
 } from "../contracts/near-client.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
-import { BoundedStore, StoreFullError } from "../services/bounded-store.js";
+import { BoundedStore, OWNER_SHARE_OF, OwnerShareFullError, StoreFullError } from "../services/bounded-store.js";
+import { addressKeyOf } from "../middleware/address-key.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 
 // Who submitted each intent (offerCaller's proven identity), held as long as the
 // intent store holds intents. Only that caller or the administrator reads an
 // intent's status; anybody else gets the answer of an intent that does not exist.
-const intentOwners = new BoundedStore<string, string>("The NEAR intent store", { maxEntries: 10_000, maxBytes: 4 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 });
+// One caller holds at most its share (OWNER_SHARE_OF) of this store and of the
+// client's quote and intent stores; past it the route answers 429 near_share_full.
+const INTENT_OWNER_BOUNDS = { maxEntries: 10_000, maxBytes: 4 * 1024 * 1024 };
+const intentOwners = new BoundedStore<string, string>("The NEAR intent store", { ...INTENT_OWNER_BOUNDS, ttlMs: 24 * 60 * 60 * 1000, ownerShare: OWNER_SHARE_OF(INTENT_OWNER_BOUNDS) });
+
+/** Whom a stored entry counts for: the proven identity (offerCaller), else the caller's network. */
+function nearOwnerOf(req: unknown): string {
+  return offerCaller(req as never)?.identity ?? addressKeyOf((req as { ip?: string }).ip);
+}
 
 /** Empties the owner store (tests only). */
 export function __resetNearIntentOwners(): void {
@@ -58,6 +67,7 @@ function badNearField(body: Record<string, unknown>, fields: string[]): string |
 
 /** The reply for a failed call: local messages pass, a remote body never does. */
 function nearFailure(err: unknown, error: string, fallback: string): { status: number; body: Record<string, unknown> } {
+  if (err instanceof OwnerShareFullError) return { status: 429, body: { error: "near_share_full", message: err.message } };
   if (err instanceof StoreFullError) return { status: 503, body: { error: "near_store_full", message: err.message } };
   const msg = err instanceof Error ? err.message : "";
   const remote = /^1Click \S+ failed (\d+)/.exec(msg);
@@ -153,7 +163,7 @@ export async function nearRoutes(app: FastifyInstance) {
         toAsset: body.toAsset,
         amount: body.amount,
         recipient: body.recipient,
-      });
+      }, nearOwnerOf(req));
 
       trackServerEvent("near_quote_requested", {
         fromChain: body.fromChain,
@@ -213,7 +223,7 @@ export async function nearRoutes(app: FastifyInstance) {
     // the call (same value, so it always fits) and is given back on a failure.
     const pending = `pending:${randomUUID()}`;
     try {
-      intentOwners.set(pending, caller.identity);
+      intentOwners.set(pending, caller.identity, { owner: caller.identity });
     } catch (err) {
       const failure = nearFailure(err, "intent_failed", "Failed to submit intent to 1Click");
       return reply.status(failure.status).send(failure.body);
@@ -223,9 +233,9 @@ export async function nearRoutes(app: FastifyInstance) {
         quoteId: body.quoteId,
         workflowId: body.workflowId,
         recipient: body.recipient,
-      });
+      }, caller.identity);
       intentOwners.delete(pending);
-      intentOwners.set(intent.intentId, caller.identity);
+      intentOwners.set(intent.intentId, caller.identity, { owner: caller.identity });
 
       trackServerEvent("near_intent_submitted", {
         quoteId: body.quoteId,

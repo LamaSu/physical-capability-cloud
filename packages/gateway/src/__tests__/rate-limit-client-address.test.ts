@@ -24,7 +24,7 @@ describe("the client address follows the configured proxy hops", () => {
   });
 
   it("accepts a whole number from 0 to 8 and refuses anything else", () => {
-    expect(trustedProxySetting({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: "2" })).toBe(2);
+    expect(trustedProxySetting({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: "2", PCC_OUTER_PROXY: "any" })).toBe(2);
     expect(trustedProxySetting({ NODE_ENV: "development" })).toBe(0);
     for (const bad of ["true", "-1", "1.5", "9", "TEST_hops"]) {
       expect(() => trustedProxySetting({ NODE_ENV: "production", PCC_TRUSTED_PROXY_HOPS: bad })).toThrow(/whole number from 0 to 8/);

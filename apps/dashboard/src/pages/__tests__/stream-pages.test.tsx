@@ -106,15 +106,19 @@ describe("process logs page", () => {
     expect(container.textContent).toContain("Showing the logs of TEST mill (TEST_kernel_b).");
   });
 
-  it("stops a refused stream after two tries, says so, and asks nothing after the page is left", async () => {
+  it("a stream that doesn't open: says so, tries once a minute, shows it as soon as it opens, and asks nothing after the page is left", async () => {
     authorizedFetch.mockImplementation(async () => json(work([{ kernelId: "TEST_kernel_a", name: null }])));
     await render(<ProcessLogsPage />);
     await advance(TEN_MINUTES);
-    expect(STAND_IN_EventSource.all.length).toBe(2);
-    expect(container.textContent).toContain("The server refused the log stream of TEST_kernel_a.");
+    expect(STAND_IN_EventSource.all.length).toBe(11);
+    expect(container.textContent).toContain("The log stream of TEST_kernel_a doesn't open right now; it is tried again each minute.");
+    STAND_IN_EventSource.reset("deliver");
+    await advance(60_000);
+    expect(STAND_IN_EventSource.all.length).toBe(1);
+    expect(container.textContent).toContain("Showing the logs of TEST_kernel_a.");
     await leave();
     await advance(TEN_MINUTES);
-    expect(STAND_IN_EventSource.all.length).toBe(2);
+    expect(STAND_IN_EventSource.all.length).toBe(1);
   });
 
   it("a stream that opens and breaks costs 13 connections in ten minutes and none after the page is left", async () => {
@@ -154,6 +158,23 @@ describe("traces page", () => {
     await render(<TracesPage />);
     await advance(10_000);
     expect(container.textContent).toContain("TEST too many streams");
+  });
+
+  it("a refusal with a reason that needs no person shows it and keeps trying once a minute", async () => {
+    authorizedFetch.mockImplementation(async () => json({ error: "TEST_busy", message: "TEST too many streams" }, 429));
+    await render(<TracesPage />);
+    await advance(TEN_MINUTES);
+    expect(container.textContent).toContain("TEST too many streams The trace stream is tried again each minute.");
+    expect(STAND_IN_EventSource.all.length).toBe(11);
+    expect(authorizedFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/traces")).length).toBeLessThanOrEqual(2);
+  });
+
+  it("a missing right stops the tries and shows the server's sentence", async () => {
+    authorizedFetch.mockImplementation(async () => json({ error: "TEST_forbidden", message: "TEST this needs the right to read traces" }, 403));
+    await render(<TracesPage />);
+    await advance(TEN_MINUTES);
+    expect(STAND_IN_EventSource.all.length).toBe(2);
+    expect(container.textContent).toContain("TEST this needs the right to read traces");
   });
 
   it("signed in and empty: says traces without a job are the administrator's", async () => {
@@ -230,27 +251,27 @@ describe("telemetry page", () => {
     expect(text).not.toContain("No events yet");
   });
 
-  it("closes its stream when the page is left, and stops after a refusal", async () => {
+  it("closes its stream when the page is left, and tries a stream that doesn't open once a minute", async () => {
     authorizedFetch.mockImplementation(async () => json({}));
     await render(<TelemetryPage />);
     await advance(TEN_MINUTES);
     const streams = STAND_IN_EventSource.all.filter((es) => es.url === "/api/telemetry/logs/stream");
-    expect(streams.length).toBe(2);
+    expect(streams.length).toBe(11);
     await leave();
     await advance(TEN_MINUTES);
-    expect(STAND_IN_EventSource.all.filter((es) => es.url === "/api/telemetry/logs/stream").length).toBe(2);
+    expect(STAND_IN_EventSource.all.filter((es) => es.url === "/api/telemetry/logs/stream").length).toBe(11);
     expect(STAND_IN_EventSource.open()).toEqual([]);
   });
 
-  it("says so on the page when its stream is refused, and not while it is open", async () => {
+  it("says so on the page while its stream doesn't open, and not while it is open", async () => {
     authorizedFetch.mockImplementation(async () => json({}));
     await render(<TelemetryPage />);
     await advance(TEN_MINUTES);
-    expect(container.textContent).toContain("The live log stream was refused.");
+    expect(container.textContent).toContain("The live log stream doesn't open right now; it is tried again each minute.");
     await leave();
     STAND_IN_EventSource.reset("deliver", "connected");
     await render(<TelemetryPage />);
     await advance(10_000);
-    expect(container.textContent).not.toContain("was refused");
+    expect(container.textContent).not.toContain("doesn't open right now");
   });
 });

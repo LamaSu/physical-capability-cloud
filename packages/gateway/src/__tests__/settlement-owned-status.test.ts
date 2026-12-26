@@ -298,7 +298,7 @@ describe("astra, round 1 of #475: jobs settled without a session or escrow link,
     signature: "0x",
   });
 
-  it("F1: a job the settlement service settled by a mined release (no session, no escrow link) cannot be re-opened", async () => {
+  it("a job the settlement service settled by a mined release (no session, no escrow link) cannot be re-opened", async () => {
     const { db } = getStore();
     expect(db.select().from(schema.escrows).all().some((e) => e.cwmId === getRepos().jobs.findById("job-bio-42")!.cwmId)).toBe(false);
     vi.mocked(isWriteEnabled).mockReturnValue(true);

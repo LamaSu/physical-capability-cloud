@@ -368,6 +368,23 @@ function clockOffMessage(offMs: number, direction: "ahead of" | "behind"): strin
     + "Set the device to take its time automatically, then sign in again.";
 }
 
+/**
+ * Why a sign-in is more than five minutes old. The server gave out the nonce NONCE_TTL_MS before its expiry:
+ * a message not earlier than that moment by more than the clock allowance was only slow; one earlier than
+ * that comes from a clock that runs behind. A nonce no longer known can't tell the two apart.
+ */
+function tooOldMessage(issuedMs: number, checkedAt: number, nonceExpiry: number | undefined): string {
+  if (nonceExpiry === undefined) {
+    return "This sign-in took longer than five minutes, or this device's clock is behind the server's. "
+      + "Begin the sign-in again; if this comes back, set the device to take its time automatically.";
+  }
+  const nonceGivenAt = nonceExpiry - NONCE_TTL_MS;
+  if (nonceGivenAt - issuedMs <= MAX_AS_OF_SKEW_MS) {
+    return "This sign-in took longer than five minutes. Begin it again.";
+  }
+  return clockOffMessage(checkedAt - issuedMs, "behind");
+}
+
 export async function siweAuthPlugin(app: FastifyInstance) {
   // ----- GET /api/auth/nonce -----
   app.get("/api/auth/nonce", async (req, reply) => {
@@ -457,7 +474,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
       return reply.status(401).send({ error: "SIWE message issued in the future", message: clockOffMessage(issuedMs - checkedAt, "ahead of") });
     }
     if (checkedAt - issuedMs > 5 * 60 * 1000) {
-      return reply.status(401).send({ error: "SIWE message too old (>5 minutes)", message: clockOffMessage(checkedAt - issuedMs, "behind") });
+      return reply.status(401).send({ error: "SIWE message too old (>5 minutes)", message: tooOldMessage(issuedMs, checkedAt, nonces.get(parsed.nonce)?.expiry) });
     }
     if (parsed.notBefore && new Date(parsed.notBefore).getTime() > checkedAt) {
       return reply.status(401).send({ error: "SIWE message not yet valid" });

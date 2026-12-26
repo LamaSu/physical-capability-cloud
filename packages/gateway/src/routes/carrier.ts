@@ -72,6 +72,8 @@ import { gatewayCommitmentKeyResolver, verifyCommitmentSignature } from "../serv
 import { getActiveSigningKey } from "../signing-key.js";
 import { getJobFacade, getKernelFacade } from "../facades/index.js";
 import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED, mayDecide, provenByCookieOnly, recordedKernelOperator } from "../auth/kernel-authority.js";
+import { takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -750,6 +752,15 @@ export async function carrierRoutes(app: FastifyInstance) {
     } catch (err) {
       const code = err instanceof CarrierStoreError ? err.code : "reserve_failed";
       return reply.code(409).send({ error: code });
+    }
+
+    // Counted only for a new purchase, after the reservation is ours and before the first provider
+    // call; a recorded purchase above is looked up and finished without it. A refusal frees the
+    // reservation again, so nothing is left behind.
+    const limited = takeServerSpend("carrier_label", serverSpendCallerOf(req));
+    if (limited) {
+      store.release(jobId);
+      return reply.code(limited.status).send(limited.body);
     }
 
     // Step 1: create + price. NO charge yet — every failure here releases.

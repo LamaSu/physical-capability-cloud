@@ -89,7 +89,7 @@ describe("the settings read through the memory bounds at the start", () => {
     const { checkMemoryBoundSettings } = await import("../config/memory-bounds.js");
     expect(() => checkMemoryBoundSettings({})).not.toThrow();
     expect(memoryBound("feedbackGlobalRateMax", {})).toBe(600);
-    expect(memoryBound("registrySnapshotKeep", {})).toBe(500);
+    expect(memoryBound("registrySnapshotKeep", {})).toBeNull();
     expect(memoryBound("writeAuditMaxAgeDays", {})).toBeNull();
     for (const name of NAMES) expect(() => checkMemoryBoundSettings({ [name]: "TEST_abc" })).toThrow(name);
   });

@@ -79,8 +79,8 @@ export function ProcessLogsPage() {
       ? machines.error.message
       : !kernelId
         ? "You operate no machine yet, so there is no log to show."
-        : stream.state === "refused"
-          ? `The server refused the log stream of ${kernelId}.`
+        : stream.state === "unopened"
+          ? `The log stream of ${kernelId} doesn't open right now; it is tried again each minute.`
           : `Showing the logs of ${shownName ? `${shownName} (${kernelId})` : kernelId}.`;
 
   // Auto-scroll

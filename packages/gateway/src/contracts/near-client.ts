@@ -7,7 +7,7 @@
  * API reference: https://1click.chaindefuser.com/v0/
  */
 
-import { BoundedStore } from "../services/bounded-store.js";
+import { BoundedStore, OWNER_SHARE_OF } from "../services/bounded-store.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -117,9 +117,11 @@ function mockQuote(req: OneClickQuoteRequest): OneClickQuoteResponse {
 }
 
 // In-memory intent store for mock mode
-const mockIntentStore = new BoundedStore<string, OneClickIntentStatus>("The NEAR intent store", { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 });
+// Each owner (the caller the route names) holds at most its share (OWNER_SHARE_OF); past it, OwnerShareFullError.
+const MOCK_INTENT_BOUNDS = { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024 };
+const mockIntentStore = new BoundedStore<string, OneClickIntentStatus>("The NEAR intent store", { ...MOCK_INTENT_BOUNDS, ttlMs: 24 * 60 * 60 * 1000, ownerShare: OWNER_SHARE_OF(MOCK_INTENT_BOUNDS) });
 
-function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteResponse): OneClickIntentResponse {
+function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteResponse, owner?: string): OneClickIntentResponse {
   const intentId = `intent-near-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const txHash = `0x${Buffer.from(intentId).toString("hex").slice(0, 64)}`;
   const status: OneClickIntentStatus = {
@@ -133,7 +135,7 @@ function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteRespon
     explorerUrl: `https://testnet.nearblocks.io/txns/${txHash}`,
     updatedAt: new Date().toISOString(),
   };
-  mockIntentStore.set(intentId, status);
+  mockIntentStore.set(intentId, status, { owner });
   return {
     intentId,
     quoteId: req.quoteId,
@@ -149,7 +151,9 @@ function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteRespon
 // ---------------------------------------------------------------------------
 
 // A quote is held until its own validUntil, at most a day; one without a readable time, 5 minutes.
-const quoteCache = new BoundedStore<string, OneClickQuoteResponse>("The NEAR quote store", { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 });
+// Each owner holds at most its share (OWNER_SHARE_OF); past it, OwnerShareFullError.
+const QUOTE_BOUNDS = { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024 };
+const quoteCache = new BoundedStore<string, OneClickQuoteResponse>("The NEAR quote store", { ...QUOTE_BOUNDS, ttlMs: 24 * 60 * 60 * 1000, ownerShare: OWNER_SHARE_OF(QUOTE_BOUNDS) });
 const quoteTtlMs = (quote: OneClickQuoteResponse): number => { const ms = Date.parse(quote.validUntil) - Date.now(); return Number.isFinite(ms) ? ms : 5 * 60 * 1000; };
 
 // ---------------------------------------------------------------------------
@@ -162,10 +166,11 @@ const quoteTtlMs = (quote: OneClickQuoteResponse): number => { const ms = Date.p
  */
 export async function fetchOneClickQuote(
   req: OneClickQuoteRequest,
+  owner?: string,
 ): Promise<OneClickQuoteResponse> {
   if (isMockMode()) {
     const quote = mockQuote(req);
-    quoteCache.set(quote.quoteId, quote, quoteTtlMs(quote));
+    quoteCache.set(quote.quoteId, quote, { ttlMs: quoteTtlMs(quote), owner });
     return quote;
   }
 
@@ -206,7 +211,7 @@ export async function fetchOneClickQuote(
     solver: (data.solver as string) ?? undefined,
   };
 
-  quoteCache.set(quote.quoteId, quote, quoteTtlMs(quote));
+  quoteCache.set(quote.quoteId, quote, { ttlMs: quoteTtlMs(quote), owner });
   return quote;
 }
 
@@ -216,6 +221,7 @@ export async function fetchOneClickQuote(
  */
 export async function submitOneClickIntent(
   req: OneClickIntentRequest,
+  owner?: string,
 ): Promise<OneClickIntentResponse> {
   // Retrieve the cached quote to embed chain info
   const quote = quoteCache.get(req.quoteId);
@@ -236,10 +242,10 @@ export async function submitOneClickIntent(
         route: ["near", "base"],
         validUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
       };
-      quoteCache.set(req.quoteId, syntheticQuote, quoteTtlMs(syntheticQuote));
-      return mockSubmitIntent(req, syntheticQuote);
+      quoteCache.set(req.quoteId, syntheticQuote, { ttlMs: quoteTtlMs(syntheticQuote), owner });
+      return mockSubmitIntent(req, syntheticQuote, owner);
     }
-    return mockSubmitIntent(req, quote);
+    return mockSubmitIntent(req, quote, owner);
   }
 
   if (!quote) {

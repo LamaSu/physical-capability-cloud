@@ -337,10 +337,43 @@ export const MAX_REQUIREMENTS_BYTES = 16 * 1024;
 export const MAX_OPEN_OFFERS_PER_POSTER = 200;
 /**
  * A claim under a free name (an offer that names no machine, claimed under an id that is no
- * registered kernel of the caller) ends after this long when the claimer has sent no event for that long since
- * the claim; the offer opens again.
+ * registered kernel of the caller) whose work has not begun (status `claimed`) ends this long after the latest of:
+ * the claim, the time from which the work can begin (workBeginsAtMs), the claimer's last step (any event of
+ * the claimer but a `note`), and the claim plus the arrival time the claimer gave (`etaMin`, stored as
+ * `driverEtaMin`; only a finite number above zero counts). The offer opens again.
  */
 export const FREE_CLAIM_LAPSE_MS = 60 * 60 * 1000;
+/**
+ * A free-name claim whose work has not begun ends at the latest this long after the later of the claim and the
+ * time from which the work can begin, whatever the claimer sent (steps and `etaMin` alike).
+ */
+export const FREE_CLAIM_MAX_HOLD_MS = 24 * 60 * 60 * 1000;
+/**
+ * Most free-name claims that are not finished (`claimed` and not lapsed, or `in_progress`) that one claimer may hold
+ * at a time; claims under a proven machine are not counted.
+ */
+export const MAX_OPEN_FREE_CLAIMS_PER_CLAIMER = 20;
+/** The 409 body for a free-name claim over MAX_OPEN_FREE_CLAIMS_PER_CLAIMER (job-offer and courier claim routes). */
+export function openClaimLimitBody(limit: number): { error: "open_claim_limit"; limit: number; message: string } {
+  return {
+    error: "open_claim_limit",
+    limit,
+    message: "You hold the most unfinished claims under a free name that one claimer may hold: deliver one, let a claim whose work has not begun lapse, or wait until a poster cancels one. Claims under a machine you operate are not counted.",
+  };
+}
+
+/** The event kind that is no step: a `note` renews no free-name claim. */
+const NO_STEP_EVENT = "note";
+
+/**
+ * The time from which an offer's work can begin, or null when the offer names none (its work can begin at once).
+ * Any offer whose requirements carry `requirements.pickupReadyAt` names it (a courier offer, `courier.dispatch`, does),
+ * the convention computeValidUntilMs reads too; only the poster sets it (`deadline` is when the work must end).
+ */
+export function workBeginsAtMs(offer: Pick<JobOffer, "requirements">): number | null {
+  const ready = offer.requirements?.pickupReadyAt;
+  return typeof ready === "string" ? isoToMs(ready) : null;
+}
 
 /** Private marker in a stored row's data: the claim was taken under a free name. */
 const FREE_CLAIM_KEY = "_freeClaim";
@@ -430,6 +463,8 @@ export class JobOffersStore {
   private readonly claimLocks = new Map<string, Promise<void>>();
   /** Offers whose current claim was taken under a free name (see FREE_CLAIM_LAPSE_MS). */
   private readonly freeClaims = new Set<string>();
+  /** Machines whose finished claimed offers were read from their rows in this process (listClaimedBy). */
+  private readonly claimedRowsRead = new Set<string>();
   /** (key scope, idempotency key) -> id; a caller's key is looked up only within its own scope. */
   private readonly idempotencyIndex = new Map<string, string>();
   private readonly verify: VerifyFn;
@@ -464,17 +499,55 @@ export class JobOffersStore {
     return null;
   }
 
-  /** True when a free-name claim has seen no event from its claimer for FREE_CLAIM_LAPSE_MS (since the claim or its last claimer event). */
-  private claimLapsed(offer: JobOffer, nowMs: number): boolean {
-    if (offer.status !== "claimed" || !this.freeClaims.has(offer.id)) return false;
+  /**
+   * When the offer's current free-name claim lapses (ms), or null when nothing lapses: no claim, a claim under a
+   * proven machine, or work that has begun. FREE_CLAIM_LAPSE_MS after the latest of the claim, the time the work can
+   * begin, the claimer's last step and the claim plus the claimer's `etaMin` (a finite number above zero, else
+   * none); at the latest FREE_CLAIM_MAX_HOLD_MS after the later of the claim and the time the work can begin.
+   */
+  private claimLapsesAtMs(offer: JobOffer): number | null {
+    if (offer.status !== "claimed" || !this.freeClaims.has(offer.id)) return null;
     const claimedMs = isoToMs(offer.claimedAt);
-    if (claimedMs == null) return false;
-    let lastMs = claimedMs;
+    if (claimedMs == null) return null;
+    const holdFromMs = Math.max(claimedMs, workBeginsAtMs(offer) ?? claimedMs);
+    let lastMs = holdFromMs;
+    const eta: unknown = offer.driverEtaMin;
+    if (typeof eta === "number" && Number.isFinite(eta) && eta > 0) lastMs = Math.max(lastMs, claimedMs + eta * 60_000);
     for (const e of this.events.get(offer.id) ?? []) {
       const at = isoToMs(e.at) ?? 0;
-      if (e.by === "claimer" && at > lastMs) lastMs = at;
+      if (e.by === "claimer" && e.event !== NO_STEP_EVENT && at > lastMs) lastMs = at;
     }
-    return nowMs - lastMs > FREE_CLAIM_LAPSE_MS;
+    return Math.min(lastMs + FREE_CLAIM_LAPSE_MS, holdFromMs + FREE_CLAIM_MAX_HOLD_MS);
+  }
+
+  /** True when the offer's free-name claim has lapsed (see claimLapsesAtMs). */
+  private claimLapsed(offer: JobOffer, nowMs: number): boolean {
+    const lapsesAt = this.claimLapsesAtMs(offer);
+    return lapsesAt !== null && nowMs > lapsesAt;
+  }
+
+  /**
+   * When the caller's claim on this offer lapses (ISO), for the claimer alone: null for anybody else, and null
+   * where nothing lapses.
+   */
+  claimLapsesAtFor(id: string, caller: OfferCaller | null): string | null {
+    if (caller === null) return null;
+    const offer = this.find(id);
+    if (offer === undefined || !this.isClaimer(offer, caller) || this.claimLapsed(offer, this.nowMs())) return null;
+    const ms = this.claimLapsesAtMs(offer);
+    return ms === null ? null : new Date(ms).toISOString();
+  }
+
+  /** The claimer's free-name claims that are not finished: `claimed` and not lapsed, or `in_progress`. */
+  private openFreeClaimsOf(claimerDigest: string): number {
+    const now = this.nowMs();
+    let n = 0;
+    for (const id of this.freeClaims) {
+      const o = this.offers.get(id);
+      if (!o || this.claimerDigests.get(id) !== claimerDigest) continue;
+      if (o.status === "in_progress" || (o.status === "claimed" && !this.claimLapsed(o, now))) n++;
+    }
+    return n;
   }
 
   /** Ends a lapsed free-name claim: the offer is open again and the claim is forgotten. */
@@ -718,8 +791,11 @@ export class JobOffersStore {
     return caller ? identityDigest(caller.identity) : NO_IDENTITY_KEY_SCOPE;
   }
 
-  /** How many offers this poster digest holds now (HELD_STATUSES); the server's own offers are not counted. */
-  private openOffersOf(posterDigest: string | undefined): number {
+  /**
+   * How many offers this poster digest holds now (HELD_STATUSES); the server's own offers are not counted.
+   * An offer without a digest (posted before digests were kept) counts for nobody.
+   */
+  private openOffersOf(posterDigest: string): number {
     let n = 0;
     for (const o of this.offers.values()) {
       const digest = this.posterDigests.get(o.id);
@@ -826,7 +902,8 @@ export class JobOffersStore {
     if (lateReplay) return lateReplay;
 
     // Counted at the write, after every await, so concurrent creates can't pass the limit together.
-    if (caller !== undefined && this.openOffersOf(caller ? identityDigest(caller.identity) : undefined) >= MAX_OPEN_OFFERS_PER_POSTER) {
+    // A caller who proved nothing is refused by the routes (POSTER_IDENTITY_REQUIRED) and has no count here.
+    if (caller && this.openOffersOf(identityDigest(caller.identity)) >= MAX_OPEN_OFFERS_PER_POSTER) {
       return { ok: false, reason: "open_offer_limit", limit: MAX_OPEN_OFFERS_PER_POSTER };
     }
 
@@ -916,10 +993,32 @@ export class JobOffersStore {
   }
 
   /**
+   * A start loads only offers that can still take a step, so the first time a machine is asked
+   * for in this process its finished claimed offers are read from their rows: one query for all
+   * machines new in this call. An offer already in memory is never replaced by its row. A failed
+   * read throws and the machines are not remembered, so the next call reads again.
+   */
+  private readFinishedClaimedRows(kernelIds: ReadonlySet<string>): void {
+    if (!this.sqlite) return;
+    const fresh = [...kernelIds].filter((k) => !this.claimedRowsRead.has(k));
+    if (fresh.length === 0) return;
+    const held = [...HELD_STATUSES];
+    const values = [...held, ...fresh];
+    const rows = this.sqlite
+      .prepare(
+        `SELECT id, data FROM job_offers WHERE status NOT IN (${held.map(() => "?").join(", ")}) AND CASE WHEN json_valid(data) THEN json_extract(data, '$.claimedByKernelId') END IN (${fresh.map(() => "?").join(", ")})`,
+      )
+      .all(...values) as Array<{ id: string; data: string }>;
+    for (const r of rows) if (!this.offers.has(r.id)) this.adoptRow(r.data);
+    for (const k of fresh) this.claimedRowsRead.add(k);
+  }
+
+  /**
    * Offers claimed by any of the given kernels, in any status after the claim (read-only;
    * the operator work read model lists them). Newest claim first.
    */
   listClaimedBy(kernelIds: ReadonlySet<string>): JobOffer[] {
+    this.readFinishedClaimedRows(kernelIds);
     const out = Array.from(this.offers.values()).filter(
       (o) => o.claimedByKernelId != null && kernelIds.has(o.claimedByKernelId),
     );
@@ -935,8 +1034,8 @@ export class JobOffersStore {
    * `kernelProven` says the route proved the caller operates the kernel `claim.kernelId` names
    * (refuseKernelAction "operate", or the admin). An offer that names its machine
    * (requirements.matchedKernelId) is claimed only under that id and only with that proof. An
-   * offer that names none may be claimed under a free name; such a claim ends after
-   * FREE_CLAIM_LAPSE_MS when the claimer sends no event, and the offer opens again.
+   * offer that names none may be claimed under a free name; such a claim lapses (claimLapsesAtMs) and the offer
+   * opens again, and one claimer holds at most MAX_OPEN_FREE_CLAIMS_PER_CLAIMER of them that are not finished.
    */
   async claim(
     id: string,
@@ -949,6 +1048,7 @@ export class JobOffersStore {
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "kernel_not_named" }
     | { ok: false; reason: "not_open"; currentStatus: JobOfferStatus; claimedBy: string | null }
+    | { ok: false; reason: "open_claim_limit"; limit: number }
   > {
     if (caller === null) return { ok: false, reason: "missing_identity" };
     const prev = this.claimLocks.get(id) ?? Promise.resolve();
@@ -972,13 +1072,17 @@ export class JobOffersStore {
           claimedBy: o.claimedByKernelId,
         };
       }
+      const claimerDigest = identityDigest(caller.identity);
+      if (opts.kernelProven !== true && this.openFreeClaimsOf(claimerDigest) >= MAX_OPEN_FREE_CLAIMS_PER_CLAIMER) {
+        return { ok: false, reason: "open_claim_limit", limit: MAX_OPEN_FREE_CLAIMS_PER_CLAIMER };
+      }
       o.status = "claimed";
       o.claimedByKernelId = claim.kernelId;
       o.claimedAt = this.nowIso();
       o.claimSignature = claim.claimSignature ?? null;
       o.driverEtaMin = claim.etaMin ?? null;
       o.driverContact = claim.contact ?? null;
-      this.claimerDigests.set(o.id, identityDigest(caller.identity));
+      this.claimerDigests.set(o.id, claimerDigest);
       if (opts.kernelProven === true) this.freeClaims.delete(o.id);
       else this.freeClaims.add(o.id);
       this.persistOffer(o);

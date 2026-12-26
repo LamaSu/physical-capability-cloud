@@ -40,6 +40,8 @@ export const PAID_CALL_LIMITS = {
   embeddings: SMALLEST_EXISTING_HOURLY_LIMIT,
   /** The model that plans the steps of a request: had none. */
   request_planner: SMALLEST_EXISTING_HOURLY_LIMIT,
+  /** Decrypting an evidence bundle through Lit on the server's usage or account key: had none. */
+  lit_decrypt: SMALLEST_EXISTING_HOURLY_LIMIT,
 } as const;
 
 export type PaidCallScope = keyof typeof PAID_CALL_LIMITS;
@@ -66,9 +68,13 @@ export type PaidCallDecision =
   | { ok: true; scope: PaidCallScope }
   | { ok: false; scope: PaidCallScope; full: "caller" | "server"; retryAfterSeconds: number };
 
-/** A time before the window's start (the clock was set back) begins a new window. */
+/**
+ * A time before the window's start (the clock was set back) keeps the window and its count, as the
+ * server's other spends do (fitsInWindow, services/server-spend.ts): this budget is money, so a clock
+ * that jumps back keeps it shut rather than open.
+ */
 const open = (w: CallWindow | undefined, now: number): w is CallWindow =>
-  w !== undefined && now >= w.windowStart && now - w.windowStart <= PAID_CALL_WINDOW_MS;
+  w !== undefined && now - w.windowStart <= PAID_CALL_WINDOW_MS;
 
 const secondsUntilOpen = (w: CallWindow, now: number) =>
   Math.max(1, Math.ceil((w.windowStart + PAID_CALL_WINDOW_MS - now) / 1000));

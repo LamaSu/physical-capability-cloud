@@ -92,6 +92,27 @@ describe("public waitlist form", () => {
     await app.close();
   });
 
+  it("a later step is known only by the leadId a stored row carries, never by a row's id or e-mail address", async () => {
+    // A row stored before rows carried an id or a leadId.
+    writeFileSync(waitlistFile, JSON.stringify({ kind: "waitlist", email: "TEST_old@example.com" }) + "\n");
+    const app = await build();
+    const first = await signup(app, { email: "TEST_noid@example.com" });
+    expect(first.statusCode).toBe(200);
+    const rowId = first.json().id as string;
+    for (let lead = 1; lead < 80; lead++) {
+      expect((await signup(app, { email: `TEST_${lead}@example.com`, leadId: `TEST_lead_${lead}` })).statusCode).toBe(200);
+    }
+    const fresh = await signup(app, { email: "TEST_new@example.com", leadId: "TEST_never_stored" });
+    expect(fresh.statusCode).toBe(429);
+    for (const notALead of ["TEST_old@example.com", "TEST_noid@example.com", rowId]) {
+      const res = await signup(app, { email: "TEST_new@example.com", leadId: notALead });
+      expect(res.statusCode, notALead).toBe(429);
+      expect(res.json(), notALead).toEqual(fresh.json());
+    }
+    expect((await signup(app, { email: "TEST_1@example.com", leadId: "TEST_lead_1", name: "later" })).statusCode).toBe(200);
+    await app.close();
+  });
+
   it("holds a limit for all callers together on first steps; a later step of a stored lead still gets in", async () => {
     const app = await build();
     expect((await signup(app, { email: "TEST_early@example.com", leadId: "TEST_early" }, "203.0.113.199")).statusCode).toBe(200);

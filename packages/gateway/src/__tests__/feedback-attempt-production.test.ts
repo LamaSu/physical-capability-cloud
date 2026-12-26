@@ -163,7 +163,7 @@ describe("attempt reports through the production wiring", () => {
     expect(writeAudit?.metadata?.url).toBe("/api/other-write");
   });
 
-  it("record no write audit for unmatched lookalikes of the sink and leak nothing (round 3)", async () => {
+  it("record no write audit for unmatched lookalikes of the sink and leak nothing", async () => {
     const spy = vi.spyOn(auditService, "log").mockImplementation((() => true) as never);
     for (const url of ["/api/feedback//token-abc", "/api/%66eedback/token-def?x=1", "/API/Feedback/token-ghi"]) {
       await app.inject({ method: "POST", url, headers: { "user-agent": UA, "x-forwarded-for": "203.0.113.9" }, payload: attempt() });

@@ -73,7 +73,7 @@ export function __resetBetaSignupLimits(): void {
 
 // Public-form limits: per IP (generous, a packed room shares NAT'd IPs) and for
 // all callers together. The first step of a lead counts in both; a later step of
-// a lead this server has stored (waitlistTally.leads) counts in neither, because
+// a lead this server has stored (by the leadId a stored row carries) counts in neither, because
 // the summit form sends one POST per step and a sign-up refused halfway is lost.
 // Such steps stay bounded by the calls of their network (middleware/rate-limiter.ts),
 // their address's share of the file and the file's size. The tracked-IP map is
@@ -122,9 +122,10 @@ const TEXT_FIELDS: Record<string, number> = {
   name: TEXT_MAX, company: TEXT_MAX, country: TEXT_MAX, role: TEXT_MAX, useCase: USE_CASE_MAX,
   inviteCode: TEXT_MAX, referral: TEXT_MAX, source: TEXT_MAX, ref: TEXT_MAX, leadId: 64,
 };
-interface Tally { rows: number; leads: Set<string> }
-const waitlistTally: Tally = { rows: 0, leads: new Set() };
-const betaTally: Tally = { rows: 0, leads: new Set() };
+/** Rows and leads, for the statistics; `leadIds` holds only the `leadId` a stored row carries, for the limit. */
+interface Tally { rows: number; leads: Set<string>; leadIds: Set<string> }
+const waitlistTally: Tally = { rows: 0, leads: new Set(), leadIds: new Set() };
+const betaTally: Tally = { rows: 0, leads: new Set(), leadIds: new Set() };
 // Each address holds its own share of the waitlist file (a quarter of its size, counted
 // for a day from the address's latest signup), so one address cannot fill the file.
 const waitlistShare = fileShareStore("The waitlist", FILE_MAX_BYTES);
@@ -138,10 +139,15 @@ function fileFull(file: string): boolean {
 function leadKey(row: Record<string, unknown>, rowIndex: number): string {
   return String(row.leadId ?? row.id ?? row.email ?? `anon-${rowIndex}`);
 }
+/** The `leadId` a stored row itself carries, or null: never its id or e-mail address. */
+function storedLeadId(row: Record<string, unknown>): string | null {
+  return typeof row.leadId === "string" && row.leadId !== "" ? row.leadId : null;
+}
 function loadTally(file: string, tally: Tally): void {
   const rows = readAll(file) as Record<string, unknown>[];
   tally.rows = rows.length;
   tally.leads = new Set(rows.map((row, i) => leadKey(row, i)));
+  tally.leadIds = new Set(rows.map(storedLeadId).filter((id): id is string => id !== null));
 }
 /** A text field is absent, or a string within its limit; anything else names the field. */
 function textField(b: Record<string, unknown>, key: string): { ok: true; value: string | null } | { ok: false } {
@@ -161,6 +167,8 @@ function append(file: string, rec: unknown, tally?: Tally): void {
   if (tally) {
     tally.rows++;
     tally.leads.add(leadKey(rec as Record<string, unknown>, tally.rows));
+    const leadId = storedLeadId(rec as Record<string, unknown>);
+    if (leadId !== null) tally.leadIds.add(leadId);
   }
 }
 function readAll(file: string): unknown[] {
@@ -226,7 +234,7 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
     const b = (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot — accept silently, drop
     // The caller's address is read for the limit only; the stored signup does not record it.
-    const knownLead = typeof b.leadId === "string" && waitlistTally.leads.has(b.leadId.trim());
+    const knownLead = typeof b.leadId === "string" && waitlistTally.leadIds.has(b.leadId.trim());
     if (!knownLead && rateLimited(addressKeyOf(req.ip))) {
       return reply.code(429).send({ error: "rate_limited", message: "Too many submissions — try again shortly." });
     }

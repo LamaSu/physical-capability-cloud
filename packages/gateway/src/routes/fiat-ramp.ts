@@ -15,7 +15,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAddress, type Address } from "viem";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { AUTHENTICATION_REQUIRED, authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
-import { ADMIN_SPEND_CALLER, adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 
 const FAUCET_TOKEN = "0x6c7ce5d5decee9983feaa3e637ea3fe3e6945cdb";
 const FAUCET_DEFAULT_DRIP = 100;
@@ -927,7 +928,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       });
     }
 
-    const limited = takeServerSpend("testnet_faucet", ADMIN_SPEND_CALLER);
+    const limited = takeServerSpend("testnet_faucet", serverSpendCallerOf(req));
     if (limited) return reply.status(limited.status).send(limited.body);
 
     try {

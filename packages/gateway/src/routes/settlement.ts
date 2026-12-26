@@ -28,7 +28,8 @@ import { isBuyerFundedEscrowRow } from "../services/buyer-funded-escrow.js";
 import { withSignerLock } from "../contracts/signer-lock.js";
 import { resolveEscrowDispute } from "../contracts/protocol-client.js";
 import { getDisputeV2, getEscrowStateV2, getMilestoneV2, isWriteEnabled, waitForReceipt } from "../contracts/escrow-client.js";
-import { ADMIN_SPEND_CALLER, adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 import { buildSettlementStatusRead, loadLegacySettlement } from "../readmodels/legacy-settlement.js";
 import { JOB_READ_REFUSAL } from "../readmodels/job-execution.js";
 import { gateJobRead, refuseJobRead } from "../readmodels/job-read-gate.js";
@@ -273,7 +274,7 @@ export async function settlementRoutes(app: FastifyInstance) {
       return reply.status(503).send({ error: "job_unreadable", message: "The job could not be read. Nothing was sent." });
     }
 
-    const limited = takeServerSpend("settlement_release", ADMIN_SPEND_CALLER);
+    const limited = takeServerSpend("settlement_release", serverSpendCallerOf(req));
     if (limited) return reply.status(limited.status).send(limited.body);
 
     const result = await getSettlementService().releaseMilestone(body.jobId, milestoneIndex, body.attestation, jobEscrow);

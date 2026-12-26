@@ -233,6 +233,8 @@ describe.each(["production", "development"] as const)("CSP through createGateway
       VITE_POSTHOG_KEY: "",
       COOKIE_SECRET: "n176r2-csp-test-cookie-secret-0123456789",
       PCC_MCP_APP_DOMAIN: "https://pcc-csp-mirror.example",
+      // The agent view names this server's public address, which production needs.
+      PCC_PUBLIC_URL: "http://127.0.0.2:4599",
     })) vi.stubEnv(key, value);
     dashboardPath = mkdtempSync(join(tmpdir(), "pcc-n176r2-csp-"));
     // The shell's JSON-LD is a data block. Its actual executable script is external.

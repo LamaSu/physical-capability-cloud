@@ -29,14 +29,34 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("a stream with bounded reconnects", () => {
-  it("stops after the second connection in a row that never opened, and says it was refused", async () => {
+  it("after the second connection in a row that never opened, says it doesn't open and tries again once a minute, no more often", async () => {
     const states: StreamState[] = [];
     openRetryingStream({ url: "/sse/x", onState: (s) => states.push(s) });
     await vi.advanceTimersByTimeAsync(TEN_MINUTES);
-    expect(STAND_IN_EventSource.all.length).toBe(2);
-    expect(startTimes()).toEqual([0, 3_000]);
-    expect(states.at(-1)).toBe("refused");
-    expect(STAND_IN_EventSource.open()).toEqual([]);
+    const t = startTimes();
+    expect(t.slice(0, 2)).toEqual([0, 3_000]);
+    // From then on one try a minute (each try ends a millisecond after it starts).
+    const gaps = t.slice(2).map((v, i) => v - t[i + 1]!);
+    expect(gaps.every((g) => g >= 60_000 && g <= 60_001)).toBe(true);
+    expect(STAND_IN_EventSource.all.length).toBe(11);
+    expect(states.at(-1)).toBe("unopened");
+    expect(states.filter((s) => s === "unopened")).toHaveLength(1);
+  });
+
+  it("a server that is away for three tries and comes back: the fourth try opens and the stream says so", async () => {
+    const states: StreamState[] = [];
+    const seen: string[] = [];
+    openRetryingStream({ url: "/sse/x", onState: (s) => states.push(s), onMessage: (e) => seen.push(e.data) });
+    await vi.advanceTimersByTimeAsync(63_002);
+    expect(STAND_IN_EventSource.all.length).toBe(3);
+    expect(states.at(-1)).toBe("unopened");
+    STAND_IN_EventSource.reset("deliver", "message", "TEST_back");
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(STAND_IN_EventSource.all.length).toBe(1); // reset cleared the list: the fourth try
+    expect(states.at(-1)).toBe("open");
+    await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+    expect(STAND_IN_EventSource.all.length).toBe(1);
+    expect(seen[0]).toBe("TEST_back");
   });
 
   it("waits 3, 6, 12, 30 and then 60 seconds after a connection that opened and broke", async () => {
@@ -82,7 +102,7 @@ describe("a stream with bounded reconnects", () => {
     expect(STAND_IN_EventSource.open()).toEqual([]);
   });
 
-  it("the stream client reports connected, disconnected and refused, and disconnect ends it", async () => {
+  it("the stream client reports connected, disconnected and unopened, and disconnect ends it", async () => {
     STAND_IN_EventSource.behavior = "open_break";
     const events: string[] = [];
     const client = createSSEClient("/sse/x", (event) => events.push(event));
@@ -91,7 +111,7 @@ describe("a stream with bounded reconnects", () => {
     expect(events).toEqual(["connected", "disconnected"]);
     STAND_IN_EventSource.behavior = "refuse";
     await vi.advanceTimersByTimeAsync(TEN_MINUTES);
-    expect(events.at(-1)).toBe("refused");
+    expect(events.at(-1)).toBe("unopened");
     const made = STAND_IN_EventSource.all.length;
     client.connect();
     client.disconnect();

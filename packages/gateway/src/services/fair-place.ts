@@ -8,7 +8,9 @@
  * flight); `entries` are the ones that can be ended. A network that holds only places that can't be ended gives
  * none; null when no entry can be ended at all, and the caller keeps its refusal.
  *
- * Used by the sessions of /mcp (mcp/http-mcp-server.ts) and the open sign-in nonces (auth/siwe-auth.ts).
+ * Used by the sessions of /mcp (mcp/http-mcp-server.ts), the open sign-in nonces (auth/siwe-auth.ts) and the
+ * wizard sessions and their step data (routes/wizard.ts). The wizard marks nothing busy: a session that is being
+ * completed never gives its place, so it is no entry and counts in `extraHeld`.
  */
 export interface PlaceHolder<K> {
   key: K;
@@ -17,6 +19,8 @@ export interface PlaceHolder<K> {
   lastUsed: number;
   /** A call in flight: ended only when the network has no other entry. */
   busy?: boolean;
+  /** How much of the store the entry holds (bytes, for a store bounded by size); 1 when not given. */
+  size?: number;
 }
 
 /** The least recently used entry of `network`, an idle one before a busy one; null when it holds none. */
@@ -46,7 +50,7 @@ export function placeForNewcomer<K>(
   const held = new Map<string, number>(extraHeld);
   const endable = new Set<string>();
   for (const e of list) {
-    held.set(e.network, (held.get(e.network) ?? 0) + 1);
+    held.set(e.network, (held.get(e.network) ?? 0) + (e.size ?? 1));
     endable.add(e.network);
   }
   const own = held.get(newcomer) ?? 0;

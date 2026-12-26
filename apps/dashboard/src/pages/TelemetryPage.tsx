@@ -597,7 +597,7 @@ export function TelemetryPage() {
   // ── SSE stream for live updates ──────────────────────────────────────────
 
   React.useEffect(() => {
-    // Bounded reconnects, none after a refusal (lib/sse-retry.ts).
+    // Bounded reconnects; one a minute while the stream does not open (lib/sse-retry.ts).
     const stream = openRetryingStream({
       url: "/api/telemetry/logs/stream",
       onState: setStreamState,
@@ -766,8 +766,8 @@ export function TelemetryPage() {
                   Streaming
                 </span>
               )}
-              {streamState === "refused" && (
-                <span>The live log stream was refused.</span>
+              {streamState === "unopened" && (
+                <span>The live log stream doesn't open right now; it is tried again each minute.</span>
               )}
             </div>
           </div>

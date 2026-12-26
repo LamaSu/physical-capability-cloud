@@ -15,7 +15,7 @@ import { scopeErrorMessage } from "../../lib/scope-notice.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const FUNDS_NOTICE = "Moving money here is open to the administrator only for now.";
+const FUNDS_NOTICE = "Moving money needs the right to settle, which this server gives to its administrator and to the wallets that it names.";
 const CONTRIBUTOR_NOTICE = "Publishing a rate schedule needs your contributor key with schedule:publish permission.";
 const ADDRESS = `0x${"1".repeat(40)}`;
 const wallet = { walletAddress: ADDRESS, network: "base", smartAccount: true };

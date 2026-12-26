@@ -9,7 +9,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { traceCollector } from "../trace-collector.js";
 import type { Trace } from "../trace-collector.js";
-import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "../sse/stream-slots.js";
 import { recordReaderOf, type RecordReader } from "../auth/job-machine-gate.js";
 
 /**
@@ -60,11 +60,15 @@ export async function traceRoutes(app: FastifyInstance) {
     const refusal = takeStreamSlot(req, reply);
     if (refusal) return sendStreamRefusal(reply, refusal);
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+    // The page connects again by itself after the stream's lifetime (sse/stream-slots.ts).
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
+    const lifetime = endAfterLifetime(reply.raw);
 
     // Send recent traces on connect. The stream keeps this reader, so it asks again for each job.
     const reader = recordReaderOf(req, { rememberJobs: false });
@@ -88,12 +92,13 @@ export async function traceRoutes(app: FastifyInstance) {
     }, 15_000);
 
     req.raw.on("close", () => {
+      clearTimeout(lifetime);
       clearInterval(heartbeat);
       traceStreamClients.delete(reply);
     });
 
-    // Keep alive
-    await new Promise<void>(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   // ── GET /api/traces/:traceId ─────────────────────────────────────────────

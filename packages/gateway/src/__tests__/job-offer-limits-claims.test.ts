@@ -195,6 +195,31 @@ describe("sizes and numbers have limits", () => {
     expect((await post(as(TEST_POSTER))).statusCode).toBe(409);
   });
 
+  it("counts an offer stored without a poster digest for nobody, also not for a caller who proved nothing", async () => {
+    const at = now().toISOString();
+    for (let i = 0; i < MAX_OPEN_OFFERS_PER_POSTER; i++) {
+      const data = {
+        id: `TEST-old-${i}`, capabilityType: "TEST.cap", requirements: {}, requirementsValidated: false,
+        serviceAreaGeofence: null, pricing: { amount: 1, currency: "USD", model: "fixed" }, deadlineIso: null,
+        assuranceTier: null, evidenceRequirements: null, sourceVerifyUrl: null, requireHeartbeat: false,
+        posterDid: null, posterKernelId: null, idempotencyKey: null, status: "open",
+        postedAt: at, validUntil: new Date(mockNowMs + 3_600_000).toISOString(), claimedByKernelId: null,
+        claimedAt: null, claimSignature: null, verified: false, lastVerifyAt: null, lastHeartbeatAt: null,
+        deliveredAt: null, cancelledAt: null, expiredAt: null,
+      };
+      sqlite.prepare("INSERT INTO job_offers (id, capability_type, status, data, posted_at, poster_did, valid_until, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(data.id, data.capabilityType, data.status, JSON.stringify(data), at, data.posterDid, data.validUntil, data.idempotencyKey);
+    }
+    _resetJobOffersStoreForTests();
+    initJobOffersStore({ sqlite, now });
+    const unproven = await getJobOffersStore().create(
+      { capabilityType: "TEST.cap", requirements: {}, pricing: { amount: 1, currency: "USD", model: "fixed" }, posterDid: null },
+      null,
+    );
+    expect(unproven.ok, JSON.stringify(unproven)).toBe(true);
+    expect((await post(as(TEST_POSTER))).statusCode).toBe(201);
+  });
+
   it("refuses a pricing amount that is no finite number", async () => {
     const res = await app.inject({
       method: "POST", url: "/api/job-offers", headers: { ...as(TEST_POSTER), "content-type": "application/json" },
@@ -306,13 +331,13 @@ describe("an offer that names no machine", () => {
     expect(late.statusCode).toBe(403);
   });
 
-  it("keeps a free-name claim while its claimer sends events within the stated time, and the sweep reopens it after the last one", async () => {
+  it("keeps a free-name claim while its claimer takes steps within the stated time, and the sweep reopens it after the last one", async () => {
     const kept = await posted({ validUntil: new Date(mockNowMs + 10 * FREE_CLAIM_LAPSE_MS).toISOString() });
     const lapsing = await posted({ validUntil: new Date(mockNowMs + 10 * FREE_CLAIM_LAPSE_MS).toISOString() });
     expect((await claim(kept, as(TEST_STRANGER), "TEST-free-a")).statusCode).toBe(200);
     expect((await claim(lapsing, as(TEST_STRANGER), "TEST-free-b")).statusCode).toBe(200);
     mockNowMs += FREE_CLAIM_LAPSE_MS / 2;
-    expect((await app.inject({ method: "POST", url: `/api/job-offers/${kept}/events`, headers: as(TEST_STRANGER), payload: { event: "note", note: "TEST" } })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: `/api/job-offers/${kept}/events`, headers: as(TEST_STRANGER), payload: { event: "progress_update", note: "TEST" } })).statusCode).toBe(200);
     mockNowMs += FREE_CLAIM_LAPSE_MS / 2 + 1000;
     await getJobOffersStore().sweep();
     expect(getJobOffersStore().get(kept)!.status).toBe("claimed");

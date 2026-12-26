@@ -28,6 +28,8 @@ import type { IRepositories } from "@pcc/store";
 import { getRepos } from "../db.js";
 import { recordedOperator } from "./onboard.js";
 import { refuseDeviceBinding } from "../services/device-binding-authority.js";
+import { addressKeyOf } from "../middleware/address-key.js";
+import { placeForNewcomer, type PlaceHolder } from "../services/fair-place.js";
 
 /**
  * Z3 — returns repos when the store is initialised, null otherwise (tests /
@@ -80,7 +82,9 @@ const VALID_TRACKS = Object.keys(TRACK_STEPS) as WizardTrack[];
 
 const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-const MAX_SESSIONS = 10_000; // A full store refuses a new session; no live one is dropped
+// A full store gives a newcomer the place of the least recently used session of the network that holds the most
+// (services/fair-place.ts); a session that is being completed never gives its place (placesOf). The same for the room of all step data.
+const MAX_SESSIONS = 10_000;
 // Step data a session may hold (all steps together), and all sessions together.
 const SESSION_DATA_MAX_BYTES = 32 * 1024;
 const TOTAL_DATA_MAX_BYTES = 64 * 1024 * 1024;
@@ -93,6 +97,15 @@ interface OwnedWizardSession extends WizardSession {
 }
 
 const sessions = new Map<string, OwnedWizardSession>();
+
+/** Per session: the network address it came from and when it was last used. Kept apart so no answer shows it. */
+const placeOf = new Map<string, { network: string; lastUsed: number }>();
+
+/**
+ * Sessions that gave their place to a newcomer (id -> owner), so whoever returns reads that the session ended and
+ * has to be begun again. Bounded like the store; the oldest marks go first, and then the answer is "not found".
+ */
+const endedSessions = new Map<string, string | undefined>();
 
 /**
  * Z1 — single-flight guard for /complete.
@@ -122,18 +135,87 @@ function pruneExpiredSessions(): void {
   }
 }
 
-/** Removes a session and its share of the stored step data. */
-function dropSession(id: string): void {
+/** Removes a session and its share of the stored step data; `ended` marks that it gave its place to a newcomer. */
+function dropSession(id: string, ended = false): void {
+  if (ended) {
+    endedSessions.set(id, sessions.get(id)?.ownerId);
+    while (endedSessions.size > MAX_SESSIONS) endedSessions.delete(endedSessions.keys().next().value as string);
+  }
   sessions.delete(id);
+  placeOf.delete(id);
   totalDataBytes -= sessionDataBytes.get(id) ?? 0;
   sessionDataBytes.delete(id);
 }
 
-/** True when the store has no place for a new session after expired ones are dropped. */
-function sessionStoreFull(): boolean {
+function holderOf(id: string, size?: number): PlaceHolder<string> {
+  const place = placeOf.get(id);
+  return { key: id, network: place?.network ?? "", lastUsed: place?.lastUsed ?? 0, size };
+}
+
+/**
+ * The places of `ids` split for placeForNewcomer: a session that is being completed never gives its place, so it
+ * is no entry and counts for its network in `extraHeld` (by `sizeOf`, 1 when not given), added to `held`.
+ */
+function placesOf(
+  ids: Iterable<string>,
+  sizeOf: (id: string) => number | undefined = () => undefined,
+  held: Map<string, number> = new Map(),
+): { entries: PlaceHolder<string>[]; extraHeld: Map<string, number> } {
+  const entries: PlaceHolder<string>[] = [];
+  for (const id of ids) {
+    const holder = holderOf(id, sizeOf(id));
+    if (completingSessions.has(id)) held.set(holder.network, (held.get(holder.network) ?? 0) + (holder.size ?? 1));
+    else entries.push(holder);
+  }
+  return { entries, extraHeld: held };
+}
+
+function touch(id: string): void {
+  const place = placeOf.get(id);
+  if (place) place.lastUsed = Date.now();
+}
+
+/**
+ * True when the store has no place for a new session from `network`, after expired ones and a newcomer's place.
+ * A session that is being completed never gives its place (placesOf).
+ */
+function sessionStoreFull(network: string): boolean {
   if (sessions.size < MAX_SESSIONS) return false;
   pruneExpiredSessions();
+  if (sessions.size < MAX_SESSIONS) return false;
+  const { entries, extraHeld } = placesOf(sessions.keys());
+  const place = placeForNewcomer(entries, network, extraHeld);
+  if (place) dropSession(place.key, true);
   return sessions.size >= MAX_SESSIONS;
+}
+
+/**
+ * Ends other sessions' step data, by the same rule, until `extra` more bytes fit for a session of `network`.
+ * A session that is being completed never gives its place (placesOf). False when they still don't fit.
+ */
+function makeDataRoom(sessionId: string, network: string, extra: number, nextBytes: number): boolean {
+  while (totalDataBytes + extra > TOTAL_DATA_MAX_BYTES) {
+    const others = [...sessionDataBytes].filter(([id, bytes]) => id !== sessionId && bytes > 0).map(([id]) => id);
+    const { entries, extraHeld } = placesOf(others, (id) => sessionDataBytes.get(id), new Map([[network, nextBytes]]));
+    const place = placeForNewcomer(entries, network, extraHeld);
+    if (!place) return false;
+    dropSession(place.key, true);
+  }
+  return true;
+}
+
+/** The 404 for a session that isn't here: "ended" to its owner when it gave its place, otherwise "not found". */
+function missingSession(id: string, callerId: string | undefined): { error: string; message?: string } {
+  if (endedSessions.has(id)) {
+    const owner = endedSessions.get(id);
+    if (!owner || owner === callerId) {
+      return {
+        error: "session_ended",
+        message: "This wizard session ended to make room for others; start a new one.",
+      };
+    }
+  }
+  return { error: "session_not_found" };
 }
 
 /** Check if the request's caller owns the session (or if session has no owner = legacy) */
@@ -190,8 +272,9 @@ export async function wizardRoutes(app: FastifyInstance) {
         });
       }
 
-      // A full store refuses the new session.
-      if (sessionStoreFull()) {
+      // A full store gives the newcomer a place (see sessionStoreFull); only a store with nothing to give refuses.
+      const network = addressKeyOf(req.ip);
+      if (sessionStoreFull(network)) {
         return reply.code(503).send({
           error: "wizard_sessions_full",
           message: "Every wizard session place is in use; try again later.",
@@ -225,6 +308,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       };
 
       sessions.set(session.id, session);
+      placeOf.set(session.id, { network, lastUsed: Date.now() });
 
       return reply.code(201).send({ session });
     },
@@ -238,7 +322,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       const session = sessions.get(req.params.id);
 
       if (!session) {
-        return reply.code(404).send({ error: "session_not_found" });
+        return reply.code(404).send(missingSession(req.params.id, (req as any).operatorId ?? (req as any).userId));
       }
 
       // Check TTL
@@ -252,6 +336,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       if (!isOwnerOrUnbound(session, callerId)) {
         return reply.code(404).send({ error: "session_not_found" });
       }
+      touch(session.id); // only the owner keeps a session in its place
 
       return { session };
     },
@@ -265,7 +350,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       const session = sessions.get(req.params.id);
 
       if (!session) {
-        return reply.code(404).send({ error: "session_not_found" });
+        return reply.code(404).send(missingSession(req.params.id, (req as any).operatorId ?? (req as any).userId));
       }
 
       if (session.expiresAt < new Date().toISOString()) {
@@ -278,6 +363,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       if (!isOwnerOrUnbound(session, callerId)) {
         return reply.code(404).send({ error: "session_not_found" });
       }
+      touch(session.id); // only the owner keeps a session in its place
 
       if (session.status !== "in_progress") {
         return reply.code(400).send({
@@ -314,7 +400,7 @@ export async function wizardRoutes(app: FastifyInstance) {
         });
       }
       const previousBytes = sessionDataBytes.get(session.id) ?? 0;
-      if (totalDataBytes - previousBytes + nextBytes > TOTAL_DATA_MAX_BYTES) {
+      if (!makeDataRoom(session.id, placeOf.get(session.id)?.network ?? addressKeyOf(req.ip), nextBytes - previousBytes, nextBytes)) {
         return reply.code(503).send({
           error: "wizard_store_full",
           message: "The wizard store is full; try again later.",
@@ -348,7 +434,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       const session = sessions.get(req.params.id);
 
       if (!session) {
-        return reply.code(404).send({ error: "session_not_found" });
+        return reply.code(404).send(missingSession(req.params.id, (req as any).operatorId ?? (req as any).userId));
       }
 
       if (session.expiresAt < new Date().toISOString()) {
@@ -361,6 +447,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       if (!isOwnerOrUnbound(session, callerId)) {
         return reply.code(404).send({ error: "session_not_found" });
       }
+      touch(session.id); // only the owner keeps a session in its place
 
       if (session.status === "completed") {
         return reply.code(400).send({
@@ -443,7 +530,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       const session = sessions.get(req.params.id);
 
       if (!session) {
-        return reply.code(404).send({ error: "session_not_found" });
+        return reply.code(404).send(missingSession(req.params.id, (req as any).operatorId ?? (req as any).userId));
       }
 
       // Ownership check
@@ -451,6 +538,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       if (!isOwnerOrUnbound(session, callerId)) {
         return reply.code(404).send({ error: "session_not_found" });
       }
+      touch(session.id); // only the owner keeps a session in its place
 
       if (session.status === "completed") {
         return reply.code(400).send({
@@ -840,8 +928,15 @@ async function orchestrateDeviceBuilder(
 /** Clears all wizard sessions (test helper — do not call in production). */
 export function _clearSessionsForTesting(): void {
   sessions.clear();
+  placeOf.clear();
+  endedSessions.clear();
   sessionDataBytes.clear();
   totalDataBytes = 0;
+}
+
+/** Returns the step data all sessions hold together, in bytes (test helper). */
+export function _getDataBytesForTesting(): number {
+  return totalDataBytes;
 }
 
 /** Returns current session count (test helper). */

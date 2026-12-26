@@ -292,6 +292,24 @@ describe("the key that made a kernel's signed registration keeps the emergency s
     expect((await stopWith(registering)).statusCode).toBe(200);
   });
 
+  it("the registering key stops the kernel by its id alone, also when it names another operator than the kernel's", async () => {
+    const registering = bearer(emailOperatorKey());
+    await registerSignedByNode(registering);
+    getRepos().kernels.update(KERNEL, { operatorAddress: "TEST_operator_recorded_later" });
+    // Another key of the operator the registering key names may no longer run the kernel, so it may not stop it.
+    const sameName = bearer(emailOperatorKey());
+    const refused = await stopWith(sameName);
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(emergencyStopState(KERNEL)).toBe("clear");
+    const stop = await stopWith(registering);
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(stop.json()).toMatchObject({ stopped: true, kernelId: KERNEL });
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+    const resumed = await app.inject({ method: "POST", url: "/api/operator/emergency-resume", headers: registering, payload: { kernelId: KERNEL } });
+    expect(resumed.statusCode, resumed.body).toBe(403);
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+  });
+
   it("a different key that asks for a challenge and signs with a new key doesn't rebind the kernel; it stops it only as a key that may run it", async () => {
     const first = bearer(emailOperatorKey());
     await registerSignedByNode(first);

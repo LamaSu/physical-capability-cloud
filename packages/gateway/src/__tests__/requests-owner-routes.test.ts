@@ -189,6 +189,8 @@ describe("the creator of a request may write it while this server remembers who 
     await app.register(requestRoutes, { creators: remembered });
     const { jobOffersRoutes } = await import("../routes/job-offers.js");
     await app.register(jobOffersRoutes);
+    const { courierJobsRoutes } = await import("../routes/courier-jobs.js");
+    await app.register(courierJobsRoutes);
     await app.ready();
     return app;
   }
@@ -419,6 +421,60 @@ describe("the creator of a request may write it while this server remembers who 
     expect(refused.json().reason).toBe("request_creator_unrecorded");
     const allowed = await app.inject({ method: "PUT", url: `/api/requests/${newest.id}`, headers: walletSession, payload: { title: "TEST in time" } });
     expect(allowed.statusCode, allowed.body).toBe(200);
+  });
+
+  it(`one creator with ${REQUEST_CREATORS_REMEMBERED} requests can't push out another creator's single one`, async () => {
+    const fresh = new RequestCreators();
+    const app = await gateApp(fresh);
+    extraApps.push(app);
+    // The single request first, then the flood: the flood gives its own oldest entries.
+    const before = await create(app, walletSession);
+    for (let i = 0; i < REQUEST_CREATORS_REMEMBERED; i++) fresh.remember(`req-TEST-flood-${i}`, "TEST_digest_flood");
+    expect(fresh.size).toBe(REQUEST_CREATORS_REMEMBERED);
+    expect(fresh.creatorOf("req-TEST-flood-0")).toBeUndefined();
+    expect(fresh.creatorOf(`req-TEST-flood-${REQUEST_CREATORS_REMEMBERED - 1}`)).toBe("TEST_digest_flood");
+    const first = await app.inject({ method: "POST", url: `/api/requests/${before.id}/publish`, headers: walletSession });
+    expect(first.statusCode, first.body).toBe(200);
+    // Another flood of the same size still keeps the single one; a second request of its creator takes the flood's oldest.
+    for (let i = 0; i < REQUEST_CREATORS_REMEMBERED; i++) fresh.remember(`req-TEST-flood2-${i}`, "TEST_digest_flood");
+    expect(fresh.creatorOf(before.id)).toBeDefined();
+    const after = await create(app, walletSession);
+    expect(fresh.size).toBe(REQUEST_CREATORS_REMEMBERED);
+    expect(fresh.creatorOf("req-TEST-flood2-1")).toBeUndefined();
+    expect(fresh.creatorOf("req-TEST-flood2-2")).toBe("TEST_digest_flood");
+    expect(fresh.creatorOf(before.id)).toBe(fresh.creatorOf(after.id));
+    const second = await app.inject({ method: "POST", url: `/api/requests/${after.id}/publish`, headers: walletSession });
+    expect(second.statusCode, second.body).toBe(200);
+  });
+
+  it("a full memory gives up the oldest entry of whoever holds the most, the newcomer's own when it holds as many", () => {
+    const small = new RequestCreators(4);
+    small.remember("r1", "TEST_a"); small.remember("r2", "TEST_b"); small.remember("r3", "TEST_a"); small.remember("r4", "TEST_c");
+    small.remember("r5", "TEST_b"); // a holds the most (2): its oldest, r1, goes
+    expect(["r1", "r2", "r3", "r4", "r5"].map((r) => small.creatorOf(r))).toEqual([undefined, "TEST_b", "TEST_a", "TEST_c", "TEST_b"]);
+    small.remember("r6", "TEST_b"); // b holds 2, as many as anybody: its own oldest, r2, goes
+    expect(["r2", "r3", "r4", "r5", "r6"].map((r) => small.creatorOf(r))).toEqual([undefined, "TEST_a", "TEST_c", "TEST_b", "TEST_b"]);
+    small.remember("r7", "TEST_d"); // b holds the most (2): r5 goes
+    expect(["r3", "r4", "r5", "r6", "r7"].map((r) => small.creatorOf(r))).toEqual(["TEST_a", "TEST_c", undefined, "TEST_b", "TEST_d"]);
+    expect(small.size).toBe(4);
+  });
+
+  it("posting an offer with a session cookie beside a key the server doesn't know is refused by what is missing", async () => {
+    const payload = { capabilityType: "TEST.cap", requirements: {}, pricing: { amount: 1, currency: "USD", model: "fixed" } };
+    const unproven = await gate.inject({ method: "POST", url: "/api/job-offers", headers: { ...walletCookie, authorization: "Bearer pcc_TEST_unknown_key" }, payload });
+    expect(unproven.statusCode, unproven.body).toBe(401);
+    expect(unproven.json().error).toBe("poster_identity_required");
+    const proven = await gate.inject({ method: "POST", url: "/api/job-offers", headers: walletSession, payload });
+    expect(proven.statusCode, proven.body).toBeLessThan(300);
+  });
+
+  it("posting a courier job with a session cookie beside a key the server doesn't know is refused by what is missing", async () => {
+    const payload = { deliveryId: "TEST_delivery_1", pickup: { address: "TEST_pickup" }, dropoff: { address: "TEST_dropoff" } };
+    const unproven = await gate.inject({ method: "POST", url: "/api/courier-jobs", headers: { ...walletCookie, authorization: "Bearer pcc_TEST_unknown_key" }, payload });
+    expect(unproven.statusCode, unproven.body).toBe(401);
+    expect(unproven.json().error).toBe("poster_identity_required");
+    const proven = await gate.inject({ method: "POST", url: "/api/courier-jobs", headers: walletSession, payload: { ...payload, deliveryId: "TEST_delivery_2" } });
+    expect(proven.statusCode, proven.body).toBeLessThan(300);
   });
 
   it("a creation whose row can't be stored leaves no entry", async () => {

@@ -6,7 +6,8 @@ const NAMED_EVENTS = ["job_progress", "evidence", "milestone", "agent_message"] 
 
 /**
  * A stream with bounded reconnects (lib/sse-retry.ts). Emits "connected" when it opens,
- * "disconnected" when it waits to try again, and "refused" when it has stopped trying.
+ * "disconnected" when it waits to try again, and "unopened" when it does not open right now and is
+ * tried again each minute.
  */
 export function createSSEClient(url: string, onEvent: SSEHandler) {
   let stream: RetryingStream | null = null;
@@ -30,7 +31,7 @@ export function createSSEClient(url: string, onEvent: SSEHandler) {
       onState: (state) => {
         if (state === "open") onEvent("connected", null);
         else if (state === "retrying") onEvent("disconnected", null);
-        else if (state === "refused") onEvent("refused", null);
+        else if (state === "unopened") onEvent("unopened", null);
       },
     });
   }

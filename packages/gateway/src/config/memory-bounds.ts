@@ -16,8 +16,8 @@ export const MEMORY_BOUND_SETTINGS = {
   relayHeldMb: { name: "PCC_RELAY_MAX_HELD_MB", fallback: 64 },
   /** Classic feedback reports from all callers together per window (routes/feedback.ts). Default 600. */
   feedbackGlobalRateMax: { name: "PCC_FEEDBACK_GLOBAL_RATE_MAX", fallback: 600 },
-  /** Registry snapshot files kept (services/registry-snapshot-store.ts). Default 500. */
-  registrySnapshotKeep: { name: "PCC_REGISTRY_SNAPSHOT_KEEP", fallback: 500 },
+  /** Registry snapshot files kept (services/registry-snapshot-store.ts). No default: unset, no file is deleted. */
+  registrySnapshotKeep: { name: "PCC_REGISTRY_SNAPSHOT_KEEP", fallback: null },
   /** Days the write audit keeps its rows (services/write-audit-hook.ts). No default: unset, no row is deleted. */
   writeAuditMaxAgeDays: { name: "PCC_WRITE_AUDIT_MAX_AGE_DAYS", fallback: null },
 } as const;

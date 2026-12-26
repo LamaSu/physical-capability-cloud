@@ -12,8 +12,11 @@
  *
  * Age: when PCC_WRITE_AUDIT_MAX_AGE_DAYS is set, a job started with the first
  * audited call deletes this hook's rows (event type "http.write") older than that
- * many days, once an hour. Rows that other services write are not touched. With
- * the setting absent no row is deleted.
+ * many days, once an hour, among them the rows of wallet set-up calls (action
+ * "wallet_ceremony"). Rows that other services write are not touched. With the
+ * setting absent no row is deleted. Between two batches the job gives way to other
+ * work; a pass still running when the next hour comes is not joined by a second; a
+ * failed pass writes one log line with its reason, and the next hour tries again.
  */
 
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -40,9 +43,8 @@ export function writeAuditMaxAgeDays(env: NodeJS.ProcessEnv = process.env): numb
 }
 
 /** Deletes this hook's rows older than `maxAgeDays`, in batches. Returns how many went. */
-export async function pruneWriteAudit(maxAgeDays: number, now = Date.now()): Promise<number> {
-  const { getStore } = await import("../db.js");
-  const sqlite = (getStore().db as unknown as { $client?: RawSqlite }).$client;
+export async function pruneWriteAudit(maxAgeDays: number, now = Date.now(), handle?: RawSqlite): Promise<number> {
+  const sqlite = handle ?? ((await import("../db.js")).getStore().db as unknown as { $client?: RawSqlite }).$client;
   if (!sqlite) throw new Error("write audit age job: the store has no SQLite handle");
   const cutoff = new Date(now - maxAgeDays * DAY_MS).toISOString();
   const stmt = sqlite.prepare(
@@ -53,6 +55,24 @@ export async function pruneWriteAudit(maxAgeDays: number, now = Date.now()): Pro
     const changes = stmt.run(cutoff, RETENTION_BATCH).changes ?? 0;
     total += changes;
     if (changes < RETENTION_BATCH) return total;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+/**
+ * One pass of the age job: skipped while an earlier pass runs; a failure writes one log
+ * line with its reason. `handle` lets a test give a stand-in database.
+ */
+let passRunning = false;
+export async function runWriteAuditPass(maxAgeDays: number, handle?: RawSqlite): Promise<void> {
+  if (passRunning) return;
+  passRunning = true;
+  try {
+    await pruneWriteAudit(maxAgeDays, Date.now(), handle);
+  } catch (err) {
+    console.error(`[audit] write audit age job failed: ${(err as Error).message}`);
+  } finally {
+    passRunning = false;
   }
 }
 
@@ -70,7 +90,7 @@ function ensureRetentionJob(): void {
   }
   if (days === null) return;
   const maxAgeDays = days;
-  const run = () => { pruneWriteAudit(maxAgeDays).catch(() => {}); };
+  const run = () => { void runWriteAuditPass(maxAgeDays); };
   run();
   retentionTimer = setInterval(run, RETENTION_INTERVAL_MS);
   retentionTimer.unref();

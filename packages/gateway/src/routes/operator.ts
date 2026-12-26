@@ -11,6 +11,7 @@ import { reconcileAnswer, reconcileFundingRefusal, reconcilePaidScope, type Reco
 import { paidScopeActivationTerms } from "../services/paid-scope-activation-terms.js";
 import { emergencyStopState, stopRefusal } from "./device-relay.js";
 import { scopeExpiryMs } from "../services/scope-expiry.js";
+import { KernelPolicyStopKept, stopKeptBody, writeKernelPolicy } from "../services/kernel-policy-write.js";
 
 const { operatorPolicies, pendingApprovals, toolCallRelay, executionScopes } = schema;
 
@@ -143,7 +144,10 @@ export async function operatorRoutes(app: FastifyInstance) {
       if (!policy || policy.version !== 1) {
         return reply.status(400).send({ error: "Invalid policy: version must be 1" });
       }
-      // N31: replacing the policy can clear the stop and every guardrail, so it is a decision.
+      // Replacing the policy changes every guardrail, so it is a decision. It never ends an emergency stop:
+      // writeKernelPolicy rolls back a write that would leave a stopped kernel no longer stopped (emergencyStop
+      // false or missing), for the admin too, and the route answers 409 emergency_stop_kept. Only the resume
+      // route ends a stop.
       const refusal = refuseKernelAction(req, authority, req.params.kernelId, "decide");
       if (refusal) return reply.code(refusal.status).send(refusal.body);
 
@@ -151,21 +155,24 @@ export async function operatorRoutes(app: FastifyInstance) {
         const { db } = getStore();
         const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({
-            kernelId: req.params.kernelId,
-            policy: policy as any,
-            updatedAt: now,
-            updatedBy: "api",
-          })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy: policy as any, updatedAt: now, updatedBy: "api" },
-          })
-          .run();
+        writeKernelPolicy(req.params.kernelId, () => {
+          db.insert(operatorPolicies)
+            .values({
+              kernelId: req.params.kernelId,
+              policy: policy as any,
+              updatedAt: now,
+              updatedBy: "api",
+            })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy: policy as any, updatedAt: now, updatedBy: "api" },
+            })
+            .run();
+        });
 
         return { policy, updated: true, updatedAt: now };
-      } catch {
+      } catch (err) {
+        if (err instanceof KernelPolicyStopKept) return reply.status(409).send(stopKeptBody());
         return reply.status(500).send({ error: "Failed to save policy" });
       }
     },
@@ -177,16 +184,18 @@ export async function operatorRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const authority = authorityOf(req);
       if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
-      // N31: PATCH {emergencyStop:false} is a resume by another name, so a patch is a decision.
+      // A patch changes guardrails, so it is a decision. It never ends an emergency stop: a patch that would
+      // leave a stopped kernel no longer stopped is rolled back by writeKernelPolicy and answers 409
+      // emergency_stop_kept, for the admin too. Only the resume route ends a stop.
       const refusal = refuseKernelAction(req, authority, req.params.kernelId, "decide");
       if (refusal) return reply.code(refusal.status).send(refusal.body);
       const patch = req.body as Partial<OperatorPolicy>;
 
       try {
         const { db } = getStore();
-        // The read and the write are one transaction that takes the write lock first, so a write by
-        // another connection (an emergency stop) lands before the read or after the write.
-        const merged = db.transaction(() => {
+        // The read and the write are one transaction that takes the write lock first (writeKernelPolicy), so a
+        // write by another connection (an emergency stop) lands before the read or after the write.
+        const merged = writeKernelPolicy(req.params.kernelId, () => {
           const row = db.select().from(operatorPolicies)
             .where(eq(operatorPolicies.kernelId, req.params.kernelId))
             .get();
@@ -208,10 +217,11 @@ export async function operatorRoutes(app: FastifyInstance) {
             })
             .run();
           return next;
-        }, { behavior: "immediate" });
+        });
 
         return { policy: merged, updated: true };
-      } catch {
+      } catch (err) {
+        if (err instanceof KernelPolicyStopKept) return reply.status(409).send(stopKeptBody());
         return reply.status(500).send({ error: "Failed to update policy" });
       }
     },

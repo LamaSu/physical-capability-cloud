@@ -14,6 +14,7 @@ import { authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
 import { getStore } from "../db.js";
 import { schema, eq, or } from "@pcc/store";
 import type { FastifyRequest } from "fastify";
+import { spendPaidCall } from "../services/paid-call-budget.js";
 
 const NOT_FOUND = { error: "not_found" };
 
@@ -320,6 +321,8 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
 
       // Path 1: Try Lit Action decrypt via Chipotle REST API
       if (useRealLit) {
+        // Only a call that goes to Lit is paid, so only it counts (429 with Retry-After when full).
+        if (!spendPaidCall(req, reply, "lit_decrypt")) return reply;
         try {
           console.log(`[LIT] attempting Lit Action decrypt for bundleId=${req.params.bundleId}`);
           const storedKey = kernelKeyStore.retrieve(req.params.bundleId);

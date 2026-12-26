@@ -156,7 +156,7 @@ PUT ${baseUrl}/api/operator/policy/[kernelId]
 { "version": 1, "approvalMode": "[selected]", "operatingHours": {...}, ... }
 \`\`\`
 
-Saving the policy, approving or rejecting a job, and saving tool choices (Step 9) are operator decisions. The gateway accepts them only with the gateway admin key, or from a wallet the operator proved (wallet sign-in proof, which is not available yet). With the operator's own API key they answer 403 with reason "operator_proof_required". When that happens, say so plainly: the choice is NOT saved yet, and the PCC team (an admin) can apply it. Never tell the operator it was saved or approved. The emergency stop is different: the operator's own key can always set it.
+Saving the policy, approving or rejecting a job, and saving tool choices (Step 9) are operator decisions. The gateway accepts them only with the gateway admin key, or from a wallet the operator proved (wallet sign-in proof, which is not available yet). With the operator's own API key they answer 403 with reason "operator_proof_required". When that happens, say so plainly: the choice is NOT saved yet, and the PCC team (an admin) can apply it. Never tell the operator it was saved or approved. The emergency stop is different: the operator's own key can always set it. Only POST ${baseUrl}/api/operator/emergency-resume ends a stop: while the kernel is stopped, a policy save that would leave it no longer stopped (emergencyStop false or missing) stores nothing and answers 409 "emergency_stop_kept". Then say the policy was NOT saved, keep emergencyStop true in it, or ask the operator whether to resume first.
 
 ### Step 8: Test Job
 Run a test to verify everything works:

@@ -10,7 +10,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sql } from "@pcc/store";
+import { schema, sql } from "@pcc/store";
 import {
   PAID_CALL_LIMITS,
   PAID_CALL_WINDOW_MS,
@@ -62,7 +62,7 @@ describe("the paid-call budget", () => {
     expect(PAID_CALL_WINDOW_MS).toBe(3_600_000);
     expect(PAID_CALL_LIMITS.onboard_chat).toBe(60);
     expect(PAID_CALL_LIMITS.identify_device).toBe(120);
-    for (const scope of ["onboard_analysis", "commentary", "photo_compare", "embeddings", "request_planner"] as const) {
+    for (const scope of ["onboard_analysis", "commentary", "photo_compare", "embeddings", "request_planner", "lit_decrypt"] as const) {
       expect(PAID_CALL_LIMITS[scope]).toBe(60);
     }
     expect(paidCallCallerLimit("identify_device")).toBe(30);
@@ -77,14 +77,20 @@ describe("the paid-call budget", () => {
     expect(reservePaidCall("onboard_chat", "TEST_b").ok).toBe(true);
   });
 
-  it("a clock set back before the window's start begins a new window, for the server and for the caller", () => {
+  it("a clock set back before the window's start keeps the window shut, for the server and for the caller", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(T0);
     fill("onboard_chat");
     expect(reservePaidCall("onboard_chat", "TEST_new").ok).toBe(false);
     vi.setSystemTime(T0 - 60 * 60 * 1000);
-    expect(reservePaidCall("onboard_chat", "TEST_new").ok).toBe(true);
-    expect(reservePaidCall("onboard_chat", "TEST_filler_0").ok).toBe(true);
+    expect(reservePaidCall("onboard_chat", "TEST_new")).toMatchObject({ ok: false, full: "server" });
+    // The caller's own share stays used as well, while the server still has room.
+    __resetPaidCallBudgetForTest("identify_device");
+    vi.setSystemTime(T0);
+    for (let i = 0; i < paidCallCallerLimit("identify_device"); i++) expect(reservePaidCall("identify_device", "TEST_one").ok).toBe(true);
+    vi.setSystemTime(T0 - 60 * 60 * 1000);
+    expect(reservePaidCall("identify_device", "TEST_one")).toMatchObject({ ok: false, full: "caller" });
+    expect(reservePaidCall("identify_device", "TEST_other").ok).toBe(true);
   });
 
   it("past the server's limit every caller is refused, and the refusal counts nothing", () => {
@@ -129,6 +135,7 @@ const MARKERS: RegExp[] = [
   /embeddingBackend\.embed\(|provider\.embed\(/,
   /\.index\.search\(|\.hybrid\.rank\(/,
   // A paid client reached through an import, whatever shape its call has.
+  /executeDecryptAction\(/,
   /from "@anthropic-ai\/sdk"|import\("@anthropic-ai\/sdk"\)|selectEmbeddingProvider\(|GeminiComparisonService|from "@pcc\/evidence-embeddings"/,
 ];
 
@@ -320,7 +327,55 @@ const PLACES: Record<string, () => Promise<void>> = {
     expect(STAND_IN_PAID.fetch).not.toHaveBeenCalled();
     await app.close();
   },
+  "routes/evidence-encrypted.ts": async () => {
+    const bundleId = await seedLitBundle();
+    vi.stubEnv("LIT_PROTOCOL_REAL", "true");
+    vi.stubEnv("LIT_API_URL", "http://127.0.0.1:9/TEST_lit");
+    vi.stubEnv("LIT_API_KEY", "TEST_lit_key");
+    vi.stubGlobal("fetch", STAND_IN_PAID.fetch);
+    const { evidenceEncryptedRoutes } = await import("../routes/evidence-encrypted.js");
+    const app = await bareApp(async (a) => { await a.register(evidenceEncryptedRoutes); }, LIT_OWNER);
+    const budget = await import("../services/paid-call-budget.js");
+    budget.__resetPaidCallBudgetForTest("lit_decrypt");
+    for (let i = 0; budget.reservePaidCall("lit_decrypt", `TEST_filler_${Math.floor(i / 15)}`).ok; i++);
+    const res = await app.inject({ method: "POST", url: `/api/evidence/${bundleId}/lit-decrypt`, payload: { authSig: LIT_AUTH_SIG } });
+    expect(res.statusCode, res.body).toBe(429);
+    expect(res.json()).toMatchObject({ error: "paid_call_budget", scope: "lit_decrypt" });
+    // The real Lit service checks its account when it starts; the decryption itself is never sent.
+    expect(STAND_IN_PAID.fetch.mock.calls.map((c) => String(c[0])).filter((url) => url.endsWith("/lit_action"))).toEqual([]);
+    await app.close();
+  },
 };
+
+const LIT_OWNER = "0x1111111111111111111111111111111111111111";
+const LIT_AUTH_SIG = { sig: "TEST_sig", derivedVia: "TEST", signedMessage: "TEST", address: LIT_OWNER };
+let litSeq = 0;
+/** A job of LIT_OWNER's kernel with one Lit-encrypted evidence bundle; returns the bundle id. */
+async function seedLitBundle(): Promise<string> {
+  const n = ++litSeq;
+  // Fresh modules, so the route, the budget and the store imported after this are one set.
+  vi.resetModules();
+  process.env.PCC_DB_PATH = ":memory:";
+  const store = await import("../db.js");
+  store.initStore({ seed: false });
+  const { db, repos } = store.getStore();
+  const now = new Date().toISOString();
+  const [kernel, job, bundle] = [`TEST_lit_kernel_${n}`, `TEST_lit_job_${n}`, `TEST_lit_bundle_${n}`];
+  repos.kernels.insert({
+    id: kernel, name: "TEST kernel", operatorAddress: LIT_OWNER, location: { lat: 0, lng: 0 }, physicalAddress: "TEST",
+    maxAssuranceTier: 0, publicKey: "TEST_key", status: "online", registeredAt: now, lastHeartbeat: now, validUntil: now, version: "1.0.0",
+  } as never);
+  db.insert(schema.jobs).values({ id: job, stepId: "step-1", cwmId: `TEST_cwm_${n}`, capabilityId: "cap-1", kernelId: kernel, status: "running", assignedDevices: [], progress: 0 } as never).run();
+  repos.evidence.insert({
+    id: bundle, jobId: job, stepId: "step-1", kernelId: kernel, assuranceTier: 0, bundleHash: "sha256:" + "0".repeat(64),
+    kernelSignature: { signer: LIT_OWNER, algorithm: "secp256k1", value: "TEST_sig" }, createdAt: now,
+  } as never);
+  repos.encryption.insertEncryptedBundle({
+    id: `TEST_enc_${n}`, bundleId: bundle, bundleHash: "TEST_hash", ciphertext: "TEST_ct", iv: "TEST_iv", authTag: "TEST_tag", encryptedAt: now,
+    litCiphertext: "TEST_lit_ct", litDataToEncryptHash: "TEST_lit_hash",
+  } as never);
+  return bundle;
+}
 
 describe("every place that calls a paid service goes through the budget", () => {
   beforeAll(async () => {
@@ -347,5 +402,45 @@ describe("every place that calls a paid service goes through the budget", () => 
 
   it.each(Object.keys(PLACES))("%s calls nothing when its budget is full", async (place) => {
     await PLACES[place]();
+  });
+});
+
+describe("a call that does not go to the paid service counts nothing", () => {
+  beforeAll(async () => {
+    process.env.PCC_DB_PATH = ":memory:";
+    const db = await import("../db.js");
+    db.initStore({ seed: true });
+  });
+
+  it("evidence embedding and search without CLIP_ENDPOINT leave the embeddings budget as it was", async () => {
+    vi.stubEnv("CLIP_ENDPOINT", "");
+    delete process.env.CLIP_ENDPOINT;
+    vi.resetModules();
+    const { evidenceSearchRoutes } = await import("../routes/evidence-search.js");
+    const app = await bareApp(async (a) => { await a.register(evidenceSearchRoutes); }, LIT_OWNER);
+    const budget = await import("../services/paid-call-budget.js");
+    budget.__resetPaidCallBudgetForTest();
+    for (let i = 0; budget.reservePaidCall("embeddings", `TEST_filler_${Math.floor(i / 15)}`).ok; i++);
+    const embed = await app.inject({ method: "POST", url: "/api/evidence/embed", payload: { cid: "TEST_cid", jobId: "TEST_job", type: "text", data: "TEST" } });
+    expect(embed.statusCode, embed.body).not.toBe(429);
+    const search = await app.inject({ method: "POST", url: "/api/evidence/search", payload: { query: { text: "TEST" } } });
+    expect(search.statusCode, search.body).not.toBe(429);
+    await app.close();
+  });
+
+  it("a decryption without Lit leaves the lit_decrypt budget as it was", async () => {
+    vi.stubEnv("LIT_PROTOCOL_REAL", "");
+    delete process.env.LIT_PROTOCOL_REAL;
+    vi.stubGlobal("fetch", STAND_IN_PAID.fetch);
+    const bundleId = await seedLitBundle();
+    const { evidenceEncryptedRoutes } = await import("../routes/evidence-encrypted.js");
+    const app = await bareApp(async (a) => { await a.register(evidenceEncryptedRoutes); }, LIT_OWNER);
+    const budget = await import("../services/paid-call-budget.js");
+    budget.__resetPaidCallBudgetForTest();
+    for (let i = 0; budget.reservePaidCall("lit_decrypt", `TEST_filler_${Math.floor(i / 15)}`).ok; i++);
+    const res = await app.inject({ method: "POST", url: `/api/evidence/${bundleId}/lit-decrypt`, payload: { authSig: LIT_AUTH_SIG } });
+    expect(res.statusCode, res.body).not.toBe(429);
+    expect(STAND_IN_PAID.fetch).not.toHaveBeenCalled();
+    await app.close();
   });
 });

@@ -1010,23 +1010,30 @@ export async function createGateway(port = 3200) {
       config: { cspStaticHtmlPath: landingHtml !== null ? "/landing.html" : "/index.html" },
     }, async (req, reply) => {
       if (req.query.mode === "agent") {
+        // This server's own public address, the way the agent card names it (services/public-origin.ts).
+        let base: string;
+        try {
+          base = publicOrigin().baseUrl;
+        } catch {
+          return reply.status(503).send({ error: "public_origin_unconfigured" });
+        }
         reply.header("Cache-Control", "public, max-age=300");
         return reply.type("application/json").send({
           schema: "pcc-agent-view/1.0",
           name: "Physical Capability Cloud",
           description:
             "Turn abilities and inventions into trusted, economically callable capacity that other agents can immediately build on. Public beta: payments settle on a test network.",
-          apiBase: "https://capability.network",
+          apiBase: base,
           auth: {
             method: "api-key",
             provision: {
               method: "POST",
-              url: "https://capability.network/api/auth/provision",
+              url: `${base}/api/auth/provision`,
               requiredIdentifier: "email or walletAddress",
               optionalFields: ["name", "capability"],
             },
             use: "Authorization: Bearer pcc_live_...",
-            guide: "https://capability.network/auth.md",
+            guide: `${base}/auth.md`,
           },
           keyCapabilities: [
             "Discover physical manufacturing, laboratory, and logistics capabilities",
@@ -1037,25 +1044,25 @@ export async function createGateway(port = 3200) {
             "Onboard operators and publish machine capabilities",
           ],
           discovery: {
-            naturalLanguage: "https://capability.network/ask",
-            capabilities: "https://capability.network/api/capabilities",
-            openapi: "https://capability.network/openapi.json",
-            documentation: "https://capability.network/docs",
+            naturalLanguage: `${base}/ask`,
+            capabilities: `${base}/api/capabilities`,
+            openapi: `${base}/openapi.json`,
+            documentation: `${base}/docs`,
             agentPackage: {
-              url: "https://capability.network/agent-package.json",
+              url: `${base}/agent-package.json`,
             },
             a2aAgentCard:
-              "https://capability.network/.well-known/agent-card.json",
+              `${base}/.well-known/agent-card.json`,
             agentSkills:
-              "https://capability.network/.well-known/agent-skills/index.json",
+              `${base}/.well-known/agent-skills/index.json`,
             mcp: {
               transport: "stdio",
-              discovery: "https://capability.network/.well-known/mcp",
+              discovery: `${base}/.well-known/mcp`,
               serverCard:
-                "https://capability.network/.well-known/mcp/server-card.json",
+                `${base}/.well-known/mcp/server-card.json`,
             },
           },
-          pricing: "https://capability.network/pricing.md",
+          pricing: `${base}/pricing.md`,
         });
       }
       return reply.type("text/html").send(landingHtml ?? indexHtml);
@@ -1123,6 +1130,11 @@ export async function createGateway(port = 3200) {
       const wellKnown404 = unimplementedWellKnownBody(cleanPath);
       if (wellKnown404) {
         return reply.status(404).type("application/json").send(wellKnown404);
+      }
+      // A script or style file this version does not have answers 404, never the page: a cache in
+      // front would otherwise keep the page under the file's name.
+      if (cleanPath.startsWith("/assets/")) {
+        return reply.status(404).header("Cache-Control", "no-store").type("application/json").send({ error: "not_found" });
       }
       return reply.type("text/html").send(indexHtml);
     });

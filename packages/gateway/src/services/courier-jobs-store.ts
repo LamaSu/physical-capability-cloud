@@ -33,6 +33,7 @@ import {
   type VerifyFn,
   type VerifyResult,
   type VerifyFail,
+  type OfferKeyRefusal,
   type VerifyOk,
   type SqliteDatabaseLike,
   initJobOffersStore,
@@ -268,7 +269,7 @@ export class CourierJobsStore {
   async create(
     input: CreateJobInput,
     caller?: OfferCaller | null,
-  ): Promise<{ ok: true; job: CourierJob; created: boolean } | (VerifyFail & { ok: false }) | { ok: false; reason: "requirements_too_large" | "open_offer_limit"; limit: number }> {
+  ): Promise<{ ok: true; job: CourierJob; created: boolean } | (VerifyFail & { ok: false }) | OfferKeyRefusal | { ok: false; reason: "requirements_too_large" | "open_offer_limit"; limit: number }> {
     const store = getJobOffersStore();
     const requirements: Record<string, unknown> = {
       pickup: input.pickup,
@@ -295,8 +296,10 @@ export class CourierJobsStore {
       posterDid: input.postedBy ?? null,
     }, caller);
     if (!result.ok) {
+      // A chosen id taken or reserved is refused by its own name, as on /api/job-offers.
+      if (result.reason === "offer_key_taken" || result.reason === "offer_key_reserved") return result;
       // Schema validation never fires in shim path (graceful degrade).
-      if (result.reason === "schema_validation_failed" || result.reason === "offer_key_taken" || result.reason === "offer_key_reserved") {
+      if (result.reason === "schema_validation_failed") {
         return {
           ok: false,
           reason: "verify_request_failed",
@@ -337,6 +340,7 @@ export class CourierJobsStore {
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "not_open"; currentStatus: CourierJobStatus; claimedBy: string | null }
     | { ok: false; reason: "kernel_not_named" }
+    | { ok: false; reason: "open_claim_limit"; limit: number }
   > {
     const result = await getJobOffersStore().claim(id, {
       kernelId: claim.driverAgent,    // v0.2 names this driverAgent

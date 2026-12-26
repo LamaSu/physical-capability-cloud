@@ -123,16 +123,46 @@ describe("sign-in belongs to the configured public origin", () => {
   });
 
   it("accepts an issue time exactly five minutes old and refuses one a millisecond older", async () => {
-    const fresh = [await nonce(), await nonce()];
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
+      const fresh = [await nonce(), await nonce()];
+      // A second after the nonces were given: the stale message is earlier than them by less than the clock allowance.
+      vi.setSystemTime(Date.now() + 1_000);
       const now = Date.now();
       const stale = await verify(message({ nonce: fresh[0]!, issuedAt: new Date(now - 300_001).toISOString() }));
       expect(stale.statusCode).toBe(401);
       expect(stale.json().error).toBe("SIWE message too old (>5 minutes)");
-      expect(stale.json().message).toBe("This device's clock seems to be about 5 minutes behind the server's. Set the device to take its time automatically, then sign in again.");
+      expect(stale.json().message).toBe("This sign-in took longer than five minutes. Begin it again.");
       const edge = await verify(message({ nonce: fresh[1]!, issuedAt: new Date(now - 300_000).toISOString() }));
       expect(edge.statusCode).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("names why a sign-in is too old: slow, a clock behind, or a nonce no longer known", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const givenAt = Date.now();
+      const slow = await nonce();
+      const behind = await nonce();
+      vi.setSystemTime(givenAt + 6 * 60_000);
+      // Signed a second after the nonce was given, sent six minutes later: the clock is right.
+      const late = await verify(message({ nonce: slow, issuedAt: new Date(givenAt + 1_000).toISOString() }));
+      expect(late.statusCode).toBe(401);
+      expect(late.json().error).toBe("SIWE message too old (>5 minutes)");
+      expect(late.json().message).toBe("This sign-in took longer than five minutes. Begin it again.");
+      // Signed with a time earlier than the nonce's by more than the clock allowance: the clock runs behind.
+      const early = await verify(message({ nonce: behind, issuedAt: new Date(givenAt - MAX_AS_OF_SKEW_MS - 1).toISOString() }));
+      expect(early.statusCode).toBe(401);
+      expect(early.json().error).toBe("SIWE message too old (>5 minutes)");
+      expect(early.json().message).toBe("This device's clock seems to be about 11 minutes behind the server's. Set the device to take its time automatically, then sign in again.");
+      // A nonce the server doesn't know (any more): both possibilities.
+      const unknown = await verify(message({ nonce: "TEST0nonce0no0longer0known", issuedAt: new Date(givenAt + 1_000).toISOString() }));
+      expect(unknown.statusCode).toBe(401);
+      expect(unknown.json().error).toBe("SIWE message too old (>5 minutes)");
+      expect(unknown.json().message).toBe("This sign-in took longer than five minutes, or this device's clock is behind the server's. Begin the sign-in again; if this comes back, set the device to take its time automatically.");
+      expect(sessionCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

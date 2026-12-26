@@ -43,12 +43,13 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
-import { offerCaller } from "../services/job-offer-event-rules.js";
+import { offerCaller, POSTER_IDENTITY_REQUIRED } from "../services/job-offer-event-rules.js";
 import { publicEvent, publicEvents, publicOffer, publicViewEvents, publicViewOffer } from "../services/job-offer-public.js";
 import {
   boundKernelOf,
   getJobOffersStore,
   OFFER_BODY_LIMIT_BYTES,
+  openClaimLimitBody,
   type ClaimInput,
   type CreateJobOfferInput,
   type EvidenceRequirements,
@@ -165,6 +166,9 @@ export async function jobOffersRoutes(app: FastifyInstance) {
       });
     }
     const caller = offerCaller(req);
+    // The gate lets in a key or a session; a session it could not take as proof (a cookie beside a key
+    // this server doesn't know) is let in without a proven poster, and is refused here by what is missing.
+    if (caller === null && typeof req.userId === "string") return reply.code(401).send(POSTER_IDENTITY_REQUIRED);
     const posterDid = resolvePoster(req);
     const store = getJobOffersStore();
     const result = await store.create(buildCreateInputFromBody(b, posterDid), caller);
@@ -278,10 +282,12 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     const store = getJobOffersStore();
     const o = store.readView(req.params.id);
     if (!o) return reply.code(404).send({ error: "not_found" });
-    const party = isAdminCaller(req) || store.isParty(o.id, offerCaller(req));
-    return party
-      ? { offer: publicOffer(o), events: publicEvents(store.getEvents(o.id)) }
-      : { offer: publicViewOffer(o), events: publicViewEvents(store.getEvents(o.id)) };
+    const caller = offerCaller(req);
+    const party = isAdminCaller(req) || store.isParty(o.id, caller);
+    if (!party) return { offer: publicViewOffer(o), events: publicViewEvents(store.getEvents(o.id)) };
+    // When the claim lapses is the claimer's alone; the poster and the admin read the offer without it.
+    const claimer = store.isClaimerOf(o.id, caller) ? { claimLapsesAt: store.claimLapsesAtFor(o.id, caller) } : {};
+    return { offer: publicOffer(o), events: publicEvents(store.getEvents(o.id)), ...claimer };
   });
 
   // ── POST /api/job-offers/:id/claim ─────────────────────────────────────
@@ -330,8 +336,13 @@ export async function jobOffersRoutes(app: FastifyInstance) {
           claimedBy: result.claimedBy,
         });
       }
+      if (result.reason === "open_claim_limit") return reply.code(409).send(openClaimLimitBody(result.limit));
     }
-    return { ok: true, offer: publicOffer((result as { ok: true; offer: JobOffer }).offer) };
+    return {
+      ok: true,
+      offer: publicOffer((result as { ok: true; offer: JobOffer }).offer),
+      claimLapsesAt: store.claimLapsesAtFor(req.params.id, caller),
+    };
   });
 
   // ── POST /api/job-offers/:id/events ────────────────────────────────────
@@ -383,7 +394,8 @@ export async function jobOffersRoutes(app: FastifyInstance) {
           });
       }
     }
-    return { ok: true, status: result.status, event: publicEvent(result.event) };
+    const claimer = store.isClaimerOf(req.params.id, caller) ? { claimLapsesAt: store.claimLapsesAtFor(req.params.id, caller) } : {};
+    return { ok: true, status: result.status, event: publicEvent(result.event), ...claimer };
   });
 
   // ── PATCH /api/job-offers/:id ──────────────────────────────────────────

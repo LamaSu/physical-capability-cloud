@@ -11,8 +11,9 @@ import { litEncryptionService } from "../services.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { refuseKernelRequest } from "./operator-relay.js";
-import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED } from "../auth/kernel-authority.js";
-import { ADMIN_SPEND_CALLER, takeServerSpend } from "../services/server-spend.js";
+import { EXPLICIT_CREDENTIAL_REQUIRED } from "../auth/kernel-authority.js";
+import { takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 
 const LIT_API_URL =
   process.env.LIT_API_URL ?? "https://api.dev.litprotocol.com/core/v1";
@@ -56,8 +57,7 @@ export async function litProvisionRoutes(app: FastifyInstance) {
       });
     }
 
-    const authority = authorityOf(req);
-    const limited = takeServerSpend("lit_usage_key", authority.admin ? ADMIN_SPEND_CALLER : authority.provenWallet ?? "");
+    const limited = takeServerSpend("lit_usage_key", serverSpendCallerOf(req));
     if (limited) return reply.status(limited.status).send(limited.body);
 
     try {

@@ -98,3 +98,66 @@ describe("request text limits", () => {
     expect(STAND_IN_PLAN_STEPS).not.toHaveBeenCalled();
   });
 });
+
+describe("budget, urgency and currency: one check for a creation and a change", () => {
+  const admin = { "x-admin-key": "TEST_requests_admin_key" };
+  const budget = { error: "bad_request", message: "budget must be a positive number" };
+  const urgency = { error: "bad_request", field: "urgency", message: "urgency must be one of standard, rush, emergency" };
+  const currency = { error: "bad_request", field: "currency", message: "currency must be a short code such as USDC: a capital letter, then 2 to 11 capital letters or digits" };
+  /** The fields a body names, and the refusal both routes give (null: stored). The callers of this repository send the accepted forms. */
+  const table: Array<[Record<string, unknown>, Record<string, unknown> | null]> = [
+    [{ budget: 1500 }, null],
+    [{ budget: 0.5 }, null],
+    [{ urgency: "standard" }, null],
+    [{ urgency: "rush" }, null],
+    [{ urgency: "emergency" }, null],
+    [{ currency: "USDC" }, null],
+    [{ currency: "USD" }, null],
+    [{ currency: "ETH" }, null],
+    [{ budget: 0 }, budget],
+    [{ budget: -5 }, budget],
+    [{ budget: "500" }, budget],
+    [{ budget: null }, budget],
+    [{ urgency: "whenever" }, urgency],
+    [{ urgency: "RUSH" }, urgency],
+    [{ urgency: 3 }, urgency],
+    [{ currency: "usdc" }, currency],
+    [{ currency: "US" }, currency],
+    [{ currency: "X".repeat(13) }, currency],
+    [{ currency: "<b>USDC</b>" }, currency],
+    [{ currency: 840 }, currency],
+  ];
+
+  it("the same table on POST /api/requests and PUT /api/requests/:id", async () => {
+    const created = (await app.inject({ method: "POST", url: "/api/requests", payload: body })).json().request;
+    for (const [fields, refusal] of table) {
+      const what = JSON.stringify(fields);
+      const post = await app.inject({ method: "POST", url: "/api/requests", payload: { ...body, ...fields } });
+      const before = JSON.stringify(getRepos().requests.findById(created.id));
+      const put = await app.inject({ method: "PUT", url: `/api/requests/${created.id}`, headers: admin, payload: fields });
+      if (refusal === null) {
+        expect(post.statusCode, what).toBe(201);
+        expect(put.statusCode, what).toBe(200);
+        const [key, value] = Object.entries(fields)[0]!;
+        expect(put.json().request[key], what).toBe(value);
+      } else {
+        expect(post.statusCode, what).toBe(400);
+        expect(post.json(), what).toEqual(refusal);
+        expect(put.statusCode, what).toBe(400);
+        expect(put.json(), what).toEqual({ ...refusal, requestId: created.id });
+        expect(JSON.stringify(getRepos().requests.findById(created.id)), what).toBe(before);
+      }
+    }
+  });
+
+  it("a row stored before is served as it is, and a change of another field still works", async () => {
+    const created = (await app.inject({ method: "POST", url: "/api/requests", payload: body })).json().request;
+    getRepos().requests.update(created.id, { urgency: "TEST_old_word", currency: "usdc" });
+    const read = await app.inject({ method: "GET", url: `/api/requests/${created.id}` });
+    expect(read.json().request.urgency).toBe("TEST_old_word");
+    expect(read.json().request.currency).toBe("usdc");
+    const put = await app.inject({ method: "PUT", url: `/api/requests/${created.id}`, headers: admin, payload: { title: "TEST new title" } });
+    expect(put.statusCode, put.body).toBe(200);
+    expect(put.json().request.currency).toBe("usdc");
+  });
+});

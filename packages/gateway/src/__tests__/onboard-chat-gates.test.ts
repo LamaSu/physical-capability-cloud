@@ -167,7 +167,7 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(urls.some(url => keyPath(new URL(url, "http://test.invalid").pathname))).toBe(false);
   });
 
-  it("K1e the onboarding-tool filter keeps onboarding paths, and nothing that only shares their prefix", async () => {
+  it("the onboarding-tool filter keeps onboarding paths, and nothing that only shares their prefix", async () => {
     const syntheticPack = {
       system_prompt: "Exercise the onboarding-tool path boundary.",
       tools: [

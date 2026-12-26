@@ -133,7 +133,7 @@ describe("CRITICAL 2 (r1 of #514): the monitor's logs carry no User-Agent text",
   });
 });
 
-describe("MEDIUM 3 (r1 of #514, legacy x402): a 402 moves exactly the counters it should", () => {
+describe("a 402 of the older payment gate moves exactly the counters it should", () => {
   const signature = Buffer.from(JSON.stringify({
     x402Version: 2,
     accepted: { scheme: "exact", network: "eip155:84532", amount: "1000", payTo: "0x0000000000000000000000000000000000000001", asset: "0x0", maxTimeoutSeconds: 60 },

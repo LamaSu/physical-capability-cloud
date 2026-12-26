@@ -1,6 +1,6 @@
 /**
- * A full NEAR intent owner store refuses before the intent is sent to 1Click,
- * so no intent is ever created upstream without an owner who can read it.
+ * A full NEAR intent owner store, or a caller at its own share of it, refuses before the
+ * intent is sent to 1Click, so no intent is ever created upstream without an owner who can read it.
  * The 1Click client is a stand-in that counts the intents it was asked to create.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -50,10 +50,12 @@ describe("NEAR intent owners", () => {
   it("a full owner store refuses before 1Click is asked, and the first owner still reads its intent", async () => {
     const first = (await submit()).json().intent.intentId as string;
     let refused: { statusCode: number; json(): Record<string, unknown> } | null = null;
-    for (let i = 0; i <= 10_000 && !refused; i++) {
+    for (let i = 1; i <= 10_000 && !refused; i++) {
+      caller = `TEST_key_${Math.floor(i / 2_000)}`; // the store is filled by several callers, each within its share
       const res = await submit();
       if (res.statusCode !== 200) refused = res;
     }
+    caller = "TEST_key_a";
     expect(refused?.statusCode).toBe(503);
     expect(refused?.json().error).toBe("near_store_full");
     expect(STAND_IN_oneClick.submitted).toBe(10_000);
@@ -63,8 +65,26 @@ describe("NEAR intent owners", () => {
   it("a failed submission gives its place back", async () => {
     STAND_IN_oneClick.failNext = true;
     expect((await submit()).statusCode).toBe(502);
-    for (let i = 0; i < 10_000; i++) expect((await submit()).statusCode).toBe(200);
+    for (let i = 0; i < 10_000; i++) {
+      caller = `TEST_key_${Math.floor(i / 2_000)}`; // several callers, each within its share
+      expect((await submit()).statusCode).toBe(200);
+    }
+    caller = "TEST_key_new";
     expect((await submit()).json().error).toBe("near_store_full");
     expect(STAND_IN_oneClick.submitted).toBe(10_001);
+  }, 30_000);
+
+  it("one caller at its own share is refused with 429 near_share_full before 1Click is asked; another caller still submits", async () => {
+    let refused: { statusCode: number; json(): Record<string, unknown> } | null = null;
+    for (let i = 0; i <= 2_500 && !refused; i++) {
+      const res = await submit();
+      if (res.statusCode !== 200) refused = res;
+    }
+    expect(refused?.statusCode).toBe(429);
+    expect(refused?.json().error).toBe("near_share_full");
+    expect(STAND_IN_oneClick.submitted).toBe(2_500);
+    caller = "TEST_key_b";
+    expect((await submit()).statusCode).toBe(200);
+    expect(STAND_IN_oneClick.submitted).toBe(2_501);
   }, 30_000);
 });

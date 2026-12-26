@@ -322,4 +322,30 @@ describe("a Lit usage key is minted only for the kernel's own operator", () => {
     expect([first.statusCode, second.statusCode]).toEqual([201, 429]);
     expect(order).toHaveBeenCalledTimes(1);
   });
+
+  it("two sign-up keys without a proven wallet each count by their own key, not under one shared name", async () => {
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "1");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "1000");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    const handles = [`signup_${"c3".repeat(16)}`, `signup_${"d4".repeat(16)}`];
+    const now = new Date().toISOString();
+    for (const handle of handles) {
+      getRepos().kernels.insert({
+        id: `TEST_kernel_${handle}`, name: "TEST kernel", operatorAddress: handle, location: { lat: 0, lng: 0 }, physicalAddress: "TEST",
+        maxAssuranceTier: 0, publicKey: "TEST_key", status: "online", registeredAt: now, lastHeartbeat: now, version: "1.0.0",
+      } as never);
+    }
+    const app = await build(async (a) => {
+      // Stand-in for apiGate: the key of a sign-up handle, nothing proven beyond holding it.
+      a.addHook("onRequest", async function STAND_IN_apiGate(req) {
+        const handle = req.headers["x-test-handle"];
+        if (typeof handle === "string") Object.assign(req as object, { operatorId: handle, apiKeyId: `TEST_key-${handle}` });
+      });
+      await a.register(litProvisionRoutes);
+    });
+    const mint = (handle: string) => app.inject({ method: "POST", url: "/api/lit/provision", headers: { "x-test-handle": handle }, payload: { kernelId: `TEST_kernel_${handle}`, operatorDid: "did:pcc:TEST" } });
+    const [one, other, oneAgain] = [await mint(handles[0]!), await mint(handles[1]!), await mint(handles[0]!)];
+    expect([one.statusCode, other.statusCode, oneAgain.statusCode]).toEqual([201, 201, 429]);
+    expect(order).toHaveBeenCalledTimes(2);
+  });
 });

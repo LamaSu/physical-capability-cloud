@@ -34,10 +34,10 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
-import { offerCaller } from "../services/job-offer-event-rules.js";
+import { offerCaller, POSTER_IDENTITY_REQUIRED } from "../services/job-offer-event-rules.js";
 import { publicCourierJob, publicEvent, publicEvents, publicViewCourierJob, publicViewEvents } from "../services/job-offer-public.js";
 import { getCourierJobsStore, COURIER_CAPABILITY_TYPE, type CourierJob } from "../services/courier-jobs-store.js";
-import { getJobOffersStore, OFFER_BODY_LIMIT_BYTES } from "../services/job-offers-store.js";
+import { getJobOffersStore, OFFER_BODY_LIMIT_BYTES, openClaimLimitBody } from "../services/job-offers-store.js";
 import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
 
 // Posting identity helper — prefers API key operatorId, falls back to
@@ -87,6 +87,9 @@ async function handleCreate(
     });
   }
   const caller = offerCaller(req);
+  // The gate lets in a key or a session; a session it could not take as proof (a cookie beside a key
+  // this server doesn't know) is let in without a proven poster, and is refused here by what is missing.
+  if (caller === null && typeof req.userId === "string") return reply.code(401).send(POSTER_IDENTITY_REQUIRED);
   const poster = resolvePoster(req);
   const store = getCourierJobsStore();
   const result = await store.create({
@@ -110,6 +113,9 @@ async function handleCreate(
     if (result.reason === "open_offer_limit") {
       return reply.code(409).send({ error: "open_offer_limit", limit: result.limit, message: "You hold the most jobs one poster may hold open, claimed or in transit; cancel one or wait until one is delivered or ends." });
     }
+    // A chosen id refused by its own name, answered as /api/job-offers answers it.
+    if (result.reason === "offer_key_taken") return reply.code(409).send({ error: "offer_key_taken", message: result.error });
+    if (result.reason === "offer_key_reserved") return reply.code(400).send({ error: "offer_key_reserved", message: result.error });
     // Never the source's status, answer or error text.
     if (result.reason === "source_url_not_allowed") {
       return reply.code(400).send({ error: "source_verify_url_not_allowed", reason: result.refusal ?? null });
@@ -170,10 +176,13 @@ async function handleGetById(req: FastifyRequest<{ Params: { id: string } }>, re
   const store = getCourierJobsStore();
   const j = store.readView(req.params.id);
   if (!j) return reply.code(404).send({ error: "not_found" });
-  const party = isAdminCaller(req) || store.isParty(j.id, offerCaller(req));
-  return party
-    ? { job: publicCourierJob(j), events: publicEvents(store.getEvents(j.id)) }
-    : { job: publicViewCourierJob(j), events: publicViewEvents(store.getEvents(j.id)) };
+  const caller = offerCaller(req);
+  const party = isAdminCaller(req) || store.isParty(j.id, caller);
+  if (!party) return { job: publicViewCourierJob(j), events: publicViewEvents(store.getEvents(j.id)) };
+  // When the claim lapses is the claimer's alone; the poster and the admin read the job without it.
+  const offers = getJobOffersStore();
+  const claimer = offers.isClaimerOf(j.id, caller) ? { claimLapsesAt: offers.claimLapsesAtFor(j.id, caller) } : {};
+  return { job: publicCourierJob(j), events: publicEvents(store.getEvents(j.id)), ...claimer };
 }
 
 export async function courierJobsRoutes(app: FastifyInstance) {
@@ -251,8 +260,13 @@ export async function courierJobsRoutes(app: FastifyInstance) {
           claimedBy: result.claimedBy,
         });
       }
+      if (result.reason === "open_claim_limit") return reply.code(409).send(openClaimLimitBody(result.limit));
     }
-    return { ok: true, job: publicCourierJob((result as { ok: true; job: CourierJob }).job) };
+    return {
+      ok: true,
+      job: publicCourierJob((result as { ok: true; job: CourierJob }).job),
+      claimLapsesAt: getJobOffersStore().claimLapsesAtFor(req.params.id, caller),
+    };
   });
 
   // ── POST /api/courier-jobs/:id/events ───────────────────────────────────
@@ -303,7 +317,9 @@ export async function courierJobsRoutes(app: FastifyInstance) {
           });
       }
     }
-    return { ok: true, status: result.status, event: publicEvent(result.event) };
+    const offers = getJobOffersStore();
+    const claimer = offers.isClaimerOf(req.params.id, caller) ? { claimLapsesAt: offers.claimLapsesAtFor(req.params.id, caller) } : {};
+    return { ok: true, status: result.status, event: publicEvent(result.event), ...claimer };
   });
 
   // ── PATCH /api/courier-jobs/:id ─────────────────────────────────────────

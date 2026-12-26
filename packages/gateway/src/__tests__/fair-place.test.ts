@@ -29,4 +29,12 @@ describe("the place a full store gives a newcomer", () => {
     expect(placeForNewcomer([e("a1", "A", 0), e("b1", "B", 1)], "C", new Map([["B", 4]]))?.key).toBe("b1");
     expect(placeForNewcomer([], "C", new Map([["A", 100]]))).toBeNull();
   });
+
+  it("weighs each entry by what it holds when a size is given: the network holding the most bytes gives", () => {
+    const entries: PlaceHolder<string>[] = [
+      { key: "a1", network: "A", lastUsed: 0, size: 10 }, { key: "a2", network: "A", lastUsed: 1, size: 10 },
+      { key: "b1", network: "B", lastUsed: 2, size: 500 },
+    ];
+    expect(placeForNewcomer(entries, "C")?.key).toBe("b1");
+  });
 });
