@@ -130,10 +130,7 @@ export async function onboardRoutes(app: FastifyInstance) {
     try {
       const sourceDocumentId = coalesceSourceDocumentId(req.body);
       const { analysis, mode, warning } = await analyzeOnboardingText(text, { sourceDocumentId, caller: paidCallCallerOf(req) });
-      trackServerEvent("document_analyzed", {
-        mode,
-        type: analysis.suggestedCapabilities[0]?.type ?? "unknown",
-      });
+      trackServerEvent("document_analyzed", { mode });
       return { status: "ok", analysis, mode, ...(warning ? { warning } : {}) };
     } catch (e) {
       if (e instanceof PaidCallRefused) return sendPaidCallRefusal(reply, e.decision);
@@ -213,7 +210,6 @@ export async function onboardRoutes(app: FastifyInstance) {
       return reply.code(503).send({ error: "registration_not_stored", message: "The registration could not be stored. Nothing was registered; try again shortly." });
     }
     pipelineTelemetry.emit(registration.id, "operator_register", "completed", { metadata: { name: registration.name, category: registration.category } });
-    trackServerEvent("operator_registered", { name: registration.name, category: registration.category });
     auditService.log({
       eventType: "operator.registered",
       actor: (req as any).operatorId ?? (req as any).apiKeyId ?? registration.operator?.walletAddress,

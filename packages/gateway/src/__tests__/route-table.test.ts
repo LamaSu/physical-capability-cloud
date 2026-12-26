@@ -3,6 +3,9 @@
  * routes is walked as nobody signed in and as a stranger's signed-in wallet, with path values no
  * record has. Each route must be in the table with the status each caller gets, and a route that
  * lets nobody or a stranger in must give its reason. A new route without an entry fails here.
+ *
+ * What it proves: it is an inventory of the registered routes and of what nobody and a stranger
+ * get in this test's own setup. It does not prove that every role may do exactly what it should.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";

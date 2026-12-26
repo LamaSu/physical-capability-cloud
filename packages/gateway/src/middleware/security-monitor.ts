@@ -480,8 +480,6 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
       emitSecurityEvent("bot_detected", {
         ...fp,
         botType: bot.type,
-        confidence: bot.confidence,
-        reason: bot.reason,
         severity: bot.confidence >= 0.8 ? "high" : "medium",
       });
       if (bot.confidence >= 0.7) {
@@ -537,7 +535,6 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
       ...fp,
       statusCode: reply.statusCode,
       durationMs: Math.round(reply.elapsedTime ?? 0),
-      responseSize: reply.getHeader("content-length") ?? null,
     });
   });
 

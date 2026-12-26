@@ -1,7 +1,7 @@
 /**
  * The security monitor's events spread a request fingerprint into their properties, so the field
  * list in services/posthog-service.ts (FINGERPRINT) is checked against a fingerprint the monitor
- * really builds: the same keys, and every key of every security event declared for that event.
+ * really builds: the same keys, and of every security event only the keys declared with a kind are sent.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -12,7 +12,10 @@ vi.mock("../services/posthog-service.js", async (importActual) => ({
   trackServerEvent: (name: string, props: Record<string, unknown>) => events.push({ name, props }),
 }));
 
-import { EVENT_FIELDS, FINGERPRINT } from "../services/posthog-service.js";
+import { EVENT_FIELDS, FINGERPRINT, declaredProperties } from "../services/posthog-service.js";
+
+/** Fields the monitor builds that have no kind, so they never leave the gateway. */
+const NOT_SENT = new Set(["acceptLanguage", "cfCountry", "timestamp", "attackPayload"]);
 
 let app: FastifyInstance;
 
@@ -46,7 +49,12 @@ describe("security event fields", () => {
     );
     expect(new Set(events.map((e) => e.name))).toEqual(new Set(["request_fingerprint", "honeypot_triggered", "attack_detected"]));
     for (const e of events) {
-      for (const key of Object.keys(e.props)) expect(EVENT_FIELDS[e.name], `${e.name}.${key}`).toContain(key);
+      const sent = declaredProperties(e.name, e.props)!;
+      expect(sent, e.name).not.toBeNull();
+      // A built field without a kind is not sent: the language, the country, the time and the attack's summary text.
+      const notSent = Object.keys(e.props).filter((key) => !(key in sent)).sort();
+      expect(notSent.filter((key) => !NOT_SENT.has(key)), e.name).toEqual([]);
+      for (const key of Object.keys(sent)) expect(EVENT_FIELDS[e.name], `${e.name}.${key}`).toContain(key);
     }
     const sent = JSON.stringify(events);
     for (const value of ["198.51.100.9", "203.0.113.7", "TEST_record", "TEST_query", "TEST_page"]) expect(sent).not.toContain(value);

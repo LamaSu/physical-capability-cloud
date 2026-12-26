@@ -74,12 +74,12 @@ function register(id: string, selected?: string) {
 
 describe("wallet header preserves normal telemetry sinks", () => {
   it("15 preserves facade audit and PostHog events for a self-linked wallet header", async () => {
-    expect((await register("kernel-w1b-private", wallet.address)).statusCode).toBe(201);
+    expect((await register("kernel-00000000000001b1", wallet.address)).statusCode).toBe(201);
     const audit = getRepos().auditLog.query({ limit: 100 });
-    expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-private" })[0]).toMatchObject({ actor: OPERATOR, ip: "127.0.0.1" });
+    expect(getRepos().auditLog.query({ resourceId: "kernel-00000000000001b1" })[0]).toMatchObject({ actor: OPERATOR, ip: "127.0.0.1" });
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered", distinctId: "pcc-gateway",
-      properties: { kernelId: "kernel-w1b-private" } });
+      properties: { kernelId: "kernel-00000000000001b1" } });
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
     const sinks = JSON.stringify([audit, sdk.capture.mock.calls, sdk.identify.mock.calls]);
     expect(sinks.toLowerCase()).not.toContain(wallet.address.toLowerCase());
@@ -87,34 +87,34 @@ describe("wallet header preserves normal telemetry sinks", () => {
 
   it("15 preserves audit and PostHog events even when the wallet header is malformed", async () => {
     const selected = "wallet-header-sensitive-marker";
-    expect((await register("kernel-w1b-malformed", selected)).statusCode).toBe(201);
-    expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-malformed" })[0]).toMatchObject({ actor: OPERATOR, ip: "127.0.0.1" });
+    expect((await register("kernel-00000000000001b2", selected)).statusCode).toBe(201);
+    expect(getRepos().auditLog.query({ resourceId: "kernel-00000000000001b2" })[0]).toMatchObject({ actor: OPERATOR, ip: "127.0.0.1" });
     const sinks = JSON.stringify([getRepos().auditLog.query({ limit: 100 }), sdk.capture.mock.calls]);
     expect(sinks).not.toContain(selected);
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered",
-      properties: { kernelId: "kernel-w1b-malformed" } });
+      properties: { kernelId: "kernel-00000000000001b2" } });
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
   });
 
   it("keeps ordinary audit and PostHog behavior without a header", async () => {
-    expect((await register("kernel-w1b-ordinary")).statusCode).toBe(201);
+    expect((await register("kernel-00000000000001b3")).statusCode).toBe(201);
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered",
-      properties: { kernelId: "kernel-w1b-ordinary" } });
+      properties: { kernelId: "kernel-00000000000001b3" } });
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
-    expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-ordinary" })[0]?.actor).toBe(OPERATOR);
+    expect(getRepos().auditLog.query({ resourceId: "kernel-00000000000001b3" })[0]?.actor).toBe(OPERATOR);
   });
 
   it("preserves telemetry for concurrent header and ordinary requests", async () => {
-    const responses = await Promise.all([register("kernel-w1b-concurrent-private", wallet.address), register("kernel-w1b-concurrent-ordinary")]);
+    const responses = await Promise.all([register("kernel-00000000000001b5", wallet.address), register("kernel-00000000000001b4")]);
     expect(responses.map(response => response.statusCode)).toEqual([201, 201]);
     expect(sdk.capture).toHaveBeenCalledTimes(2);
     expect(sdk.capture.mock.calls.map(([event]) => event.properties.kernelId).sort()).toEqual([
-      "kernel-w1b-concurrent-ordinary", "kernel-w1b-concurrent-private",
+      "kernel-00000000000001b4", "kernel-00000000000001b5",
     ]);
-    expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-concurrent-private" })[0]?.actor).toBe(OPERATOR);
-    expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-concurrent-ordinary" })[0]?.actor).toBe(OPERATOR);
+    expect(getRepos().auditLog.query({ resourceId: "kernel-00000000000001b5" })[0]?.actor).toBe(OPERATOR);
+    expect(getRepos().auditLog.query({ resourceId: "kernel-00000000000001b4" })[0]?.actor).toBe(OPERATOR);
     expect(JSON.stringify([getRepos().auditLog.query({ limit: 100 }), sdk.capture.mock.calls]).toLowerCase()).not.toContain(wallet.address.toLowerCase());
   });
 

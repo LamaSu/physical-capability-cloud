@@ -165,12 +165,7 @@ export async function nearRoutes(app: FastifyInstance) {
         recipient: body.recipient,
       }, nearOwnerOf(req));
 
-      trackServerEvent("near_quote_requested", {
-        fromChain: body.fromChain,
-        toChain: body.toChain,
-        fromAsset: body.fromAsset,
-        toAsset: body.toAsset,
-      }, (req as any).operatorId);
+      trackServerEvent("near_quote_requested", {}, (req as any).operatorId);
       return {
         quote,
         _meta: {

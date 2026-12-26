@@ -753,9 +753,6 @@ export async function setupRoutes(app: FastifyInstance) {
         trackServerEvent("device_registered", {
           deviceId,
           kernelId,
-          type,
-          adapterType,
-          model,
           action,
           capabilitiesRegistered: capabilities?.length ?? 0,
         }, (req as any).operatorId ?? (req as any).apiKeyId);

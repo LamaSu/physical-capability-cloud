@@ -140,6 +140,13 @@ Every field except `deployMetadata` comes **only** from `/app/BUILD_INFO.json`, 
 - **Any served gateway, any time:** from a clone that has the commit, run `sh scripts/verify-build-source.sh <commit> https://capability.network`. It rebuilds the digested tree with `git archive <commit>` and compares both the digest and the recorded commit. `source MATCHES` means the image was built from exactly that commit's source, in the digest's scope. A Railway Dockerfile build of a commit verifies the same way.
 - A build from a working tree with local or ignored files in scope (for example `.turbo` logs) gets a different digest. That is intended: its source is not exactly the commit's.
 
+**What the logs and statistics keep, after an update to the test server:**
+1. Send one request with a made-up word in its query: `curl -s "https://<test-server>/api/health?probe=TEST_zebra"`.
+2. In the hosting's log of the gateway service, find its line with `"msg":"request completed"`. It must show the method, the route pattern (`"url":"/api/health"`), `statusCode` and `responseTime`, and neither `TEST_zebra` nor any IP address.
+3. File one made-up report: `curl -s -X POST -H 'content-type: application/json' --data '{"type":"comment","message":"TEST_zebra deploy check"}' https://<test-server>/api/feedback` (answer 201 with an `id`).
+4. While nobody else is filing reports (a report written between the two commands would be lost), remove it in the directory of `PCC_DB_PATH` (here `/app/data`): `grep -v TEST_zebra /app/data/feedback.jsonl > /app/data/feedback.jsonl.new && mv /app/data/feedback.jsonl.new /app/data/feedback.jsonl`; then `grep -c TEST_zebra /app/data/feedback.jsonl` prints `0`. Its write-audit row (route `/api/feedback`) stays until the age setting removes it.
+5. Statistics are off when neither `POSTHOG_API_KEY` nor `VITE_POSTHOG_KEY` is set on the service; its start log then has no line `[posthog] Server-side analytics initialised`.
+
 **What this cannot prove.**
 - Whoever controls the deployment (the container's files, mounts or image) can serve different code and a different `BUILD_INFO.json`, including a copied digest. `/api/health` reports what the image's build recorded; it is not proof against the deployment operator.
 - `sourceDigest` says which source files entered the build, not what the build then did with them. CI builds with the commit's own `Dockerfile` (which is inside the digest), but a build run with a different recipe (for example `docker build -f other.Dockerfile`) could record a matching digest and still change the code it builds.
@@ -214,6 +221,25 @@ docker buildx imagetools create \
 ```
 
 Railway sees the manifest digest change and redeploys in seconds. No git revert, no rebuild.
+
+## Going back to the copy before an update
+
+A version that opens the database for the first time keeps a whole copy of it beside the file before it changes
+anything: `pcc.db.before-<first 12 characters of its commit>` (only when `/api/health` reports a `commit`). The start
+log says `[store] copy before the update: <name> (<bytes> bytes, <ms> ms)`, or why none was made (too little room: it
+needs twice the file with its `-wal` file, plus 64 MiB free). The two newest copies stay; none stays longer than 30 days.
+
+To go back to the state before the version `<sha>`:
+
+1. Stop the gateway.
+2. Move away the database with its `-wal` and `-shm` files: `pcc.db`, `pcc.db-wal`, `pcc.db-shm`.
+3. Copy `pcc.db.before-<first 12 of sha>` to `pcc.db`. Keep the copy itself until the old version runs. When
+   `<sha>` is started again later, it makes a fresh copy under the same name, with what the old version wrote meanwhile.
+4. Start the version that ran before `<sha>` (Rollback above). A later version would update the file again.
+
+Everything written since the update is gone. Stored files (`blobs/`, `feedback.jsonl`, `waitlist.jsonl` and the like)
+and `workflow.sqlite` are not in the copy; they stay as they are. The copy sits on the same disk as the database: it
+does not help when that disk is lost, so it is no backup.
 
 ## The right to settle (`PCC_SETTLEMENT_OPERATORS`)
 

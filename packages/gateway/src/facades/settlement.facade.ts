@@ -325,7 +325,7 @@ export class SettlementFacade extends BaseFacade {
         ? await chainFundEscrowV2(address)
         : await chainFundEscrow(address);
       pipelineTelemetry.emit(address, "escrow_fund", "completed", { metadata: { escrow: address } });
-      trackServerEvent("escrow_funded", { amount: result?.toString?.() ?? address }, actorId);
+      trackServerEvent("escrow_funded", {}, actorId);
       auditService.log({
         eventType: "escrow.funded",
         actor: actorId,

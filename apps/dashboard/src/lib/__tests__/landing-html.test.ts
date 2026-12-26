@@ -123,6 +123,7 @@ const MANIFEST: Manifest = {
   "/landing/robot.jpg": [["apps/dashboard/public/landing/robot.jpg"]],
   "/landing/p3d.jpg": [["apps/dashboard/public/landing/p3d.jpg"]],
   "/landing/chip.jpg": [["apps/dashboard/public/landing/chip.jpg"]],
+  "/landing/credits.html": [["apps/dashboard/public/landing/credits.html"]],
   "/docs": [["packages/gateway/src/routes/docs.ts", 'app.get("/docs"']],
   "/docs/csd-spec": [["packages/gateway/src/routes/docs.ts", '"csd-spec":',
     "for (const [slug, meta] of Object.entries(DOCS))", 'app.get(`/docs/${slug}`']],

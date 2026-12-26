@@ -17,10 +17,15 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { createStore, type Store, type IRepositories } from "@pcc/store";
+import { createStore, removeExpiredCopies, type Store, type IRepositories } from "@pcc/store";
+import { readBuildInfo } from "./build-info.js";
 import { applyWildcardKeyMigrationFromEnv } from "./services/wildcard-key-migration.js";
 
 let _store: Store | undefined;
+let _dailyCopyCheck: ReturnType<typeof setInterval> | undefined;
+
+/** Copies before an update older than 30 days go at each start (createStore) and once a day while the server runs. */
+export const COPY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Initializes the database, runs migrations, and optionally seeds.
@@ -47,7 +52,13 @@ export function initStore(options?: { seed?: boolean }): Store {
   _store = createStore({
     dbPath,
     seed: options?.seed ?? true,
+    // The commit recorded in the image; null (commitSource "unknown") makes no copy.
+    version: { commit: readBuildInfo().commit },
   });
+  if (dbPath !== ":memory:") {
+    _dailyCopyCheck = setInterval(() => removeExpiredCopies(dbPath), COPY_CHECK_INTERVAL_MS);
+    _dailyCopyCheck.unref();
+  }
   try {
     applyWildcardKeyMigrationFromEnv(_store);
   } catch (error) {
@@ -79,6 +90,8 @@ export function getStore(): Store {
  * Closes the underlying SQLite connection. Used in graceful shutdown.
  */
 export function closeStore(): void {
+  if (_dailyCopyCheck) clearInterval(_dailyCopyCheck);
+  _dailyCopyCheck = undefined;
   if (_store) {
     _store.close();
     _store = undefined;

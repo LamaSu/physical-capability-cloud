@@ -352,7 +352,6 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
               bundleId: req.params.bundleId,
               operation: "decrypt",
               path: "lit_action",
-              role: result.role,
             }, (req as any).operatorId);
             return { bundle: { decryptionKey: result.key, role: result.role, path: "lit_action" } };
           }

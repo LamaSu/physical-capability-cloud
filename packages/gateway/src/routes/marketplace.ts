@@ -381,9 +381,6 @@ export async function marketplaceRoutes(app: FastifyInstance) {
     mockListings.push(listing);
     trackServerEvent("marketplace_listing_created", {
       listingId: listing.id,
-      category: listing.category,
-      pricePerUnit: listing.pricePerUnit,
-      currency: listing.currency,
     }, (req as any).operatorId);
     auditService.log({
       eventType: "marketplace.listing_created",
@@ -456,7 +453,6 @@ export async function marketplaceRoutes(app: FastifyInstance) {
       orderId: order.id,
       listingId: order.listingId,
       quantity: order.quantity,
-      totalPrice: order.totalPrice,
     }, (req as any).operatorId);
     auditService.log({
       eventType: "marketplace.order_placed",
