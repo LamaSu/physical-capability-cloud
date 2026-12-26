@@ -24,6 +24,7 @@ import {
   getAggregatorRegistry,
   _resetAggregatorRegistryForTests,
 } from "../routes/aggregator/index.js";
+import { restoreOutboundDeps, sendOutboundThroughFetch } from "./helpers/outbound-through-fetch.js";
 import { initStore, closeStore } from "../db.js";
 import {
   type IndexedTool,
@@ -219,11 +220,13 @@ describe("aggregator x402 gating (e2e)", () => {
     _resetAggregatorRegistryForTests();
     process.env.PCC_DB_PATH = ":memory:";
     initStore({ seed: false });
+    sendOutboundThroughFetch();
     clearGateEnv();
   });
   afterEach(() => {
     closeStore();
     vi.restoreAllMocks();
+    restoreOutboundDeps();
     clearGateEnv();
     _resetAggregatorRegistryForTests();
   });

@@ -81,7 +81,7 @@ function resolveRpId(fromBody: string | undefined, hostname: string): string {
     // server-side allowlist blocks the "fake rpId in stored session" angle.
     if (rpIdAllowlist().includes(explicit)) return explicit;
   }
-  return hostname.replace(/:\d+$/, "");
+  return hostname;
 }
 
 function resolveExpectedOrigin(fromBody: string | undefined, req: {

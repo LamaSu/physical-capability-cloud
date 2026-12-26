@@ -185,10 +185,10 @@ describe("startCommentarySession", () => {
     expect(needsKey?.message ?? "").toMatch(/ANTHROPIC_API_KEY/);
   });
 
-  it("subscribes to streamHub and batches events into window chunks", async () => {
+  it("subscribes to streamHub and batches the events its read rule keeps into window chunks", async () => {
     const chunks: CommentaryChunk[] = [];
     const session = startCommentarySession(
-      { windowMs: 300, topic: "all" },
+      { windowMs: 300, topic: "all", keep: () => true },
       (c) => { chunks.push(c); },
     );
 
@@ -215,8 +215,8 @@ describe("startCommentarySession", () => {
       payload: { verifier: "v1" },
     });
 
-    // Wait for at least one window flush
-    await new Promise((r) => setTimeout(r, 500));
+    // Wait for at least one window flush (a window is at least 1500 ms)
+    await new Promise((r) => setTimeout(r, 1800));
     session.stop();
     await session.done;
 
@@ -241,7 +241,7 @@ describe("startCommentarySession", () => {
   it("respects the topic filter and drops non-matching events", async () => {
     const chunks: CommentaryChunk[] = [];
     const session = startCommentarySession(
-      { windowMs: 300, topic: "escrows" },
+      { windowMs: 300, topic: "escrows", keep: () => true },
       (c) => { chunks.push(c); },
     );
 
@@ -260,7 +260,7 @@ describe("startCommentarySession", () => {
       payload: { amountUsdc: "5.00" },
     });
 
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 1800));
     session.stop();
     await session.done;
 

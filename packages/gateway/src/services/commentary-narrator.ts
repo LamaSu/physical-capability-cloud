@@ -4,6 +4,13 @@
  * Subscribes to the in-process StreamHub (global topic) and produces
  * sports-broadcaster-style running commentary over batched event windows.
  *
+ * Each event passes the caller's read rule (`keep`, the route gives it
+ * jobRecordFilterOf) before it enters a window, judged as it will be sent;
+ * an event the caller may not read is neither shown nor narrated. A window
+ * with no event makes no model call. The model is the server's own
+ * (COMMENTARY_MODEL), a window is at least COMMENTARY_MIN_WINDOW_MS, and each
+ * window's model call is counted first in the shared paid-call budget.
+ *
  * The Anthropic SDK is loaded lazily so the gateway can build and serve
  * other routes even if @anthropic-ai/sdk is absent or ANTHROPIC_API_KEY is
  * unset. In that case `start()` returns a session that emits a single
@@ -14,18 +21,29 @@
 import { streamHub, type StreamEvent } from "../sse/stream-hub.js";
 import type { StreamTopic } from "@pcc/spec";
 import { isFeatureEnabled, featurePaused } from "./feature-switches.js";
+import { asSent } from "../readmodels/job-read-gate.js";
+import { reservePaidCall } from "./paid-call-budget.js";
+
+/** The model that narrates: the server's choice, never the caller's. */
+export const COMMENTARY_MODEL = "claude-sonnet-4-5";
+/** The shortest window between narrations. */
+export const COMMENTARY_MIN_WINDOW_MS = 1500;
 
 // ── Types ──────────────────────────────────────────────────────────
 
 export type CommentaryTopic = "jobs" | "escrows" | "attestations" | "all";
 
 export interface CommentaryOptions {
-  /** Window batching interval in milliseconds. Default 1500. */
+  /** Window batching interval in milliseconds. Default and minimum 1500. */
   windowMs?: number;
   /** Topic filter — narrows raw events to a class. Default "all". */
   topic?: CommentaryTopic;
-  /** Anthropic model id. Defaults to claude-sonnet-4-5. */
-  model?: string;
+  /**
+   * The caller's read rule for one record, judged as sent. Without one, no event is kept.
+   */
+  keep?: (record: unknown) => boolean;
+  /** Who each window's model call is counted for (paidCallCallerOf). */
+  caller?: string;
   /** Maximum number of windows to keep in narration history. Default 6 (~9s @ 1.5s). */
   historyWindows?: number;
   /** Anthropic API key (override). Default reads env. */
@@ -38,6 +56,7 @@ export type ChunkType =
   | "window"
   | "needs_api_key"
   | "error"
+  | "budget"
   | "heartbeat";
 
 export interface CommentaryChunk {
@@ -51,6 +70,8 @@ export interface CommentaryChunk {
   window_id?: string;
   /** Error message for `error` chunks; explanatory text for `needs_api_key`. */
   message?: string;
+  /** On a `budget` chunk: seconds until narration can be counted again. */
+  retry_after_seconds?: number;
   error?: "feature_paused";
   feature?: "commentary";
 }
@@ -251,6 +272,15 @@ class EventWindow {
 
 // ── Streaming session ──────────────────────────────────────────────
 
+/** The binding key for the topic an event was published to, so the read rule sees it. */
+function topicBinding(topic: StreamTopic | undefined): Record<string, string> | null {
+  if (!topic || typeof topic.id !== "string") return null;
+  if (topic.type === "job") return { jobId: topic.id };
+  if (topic.type === "kernel") return { kernelId: topic.id };
+  if (topic.type === "batch") return { batchId: topic.id };
+  return null;
+}
+
 export interface CommentarySession {
   /** Stop the session and release the StreamHub subscription. */
   stop: () => void;
@@ -270,9 +300,12 @@ export function startCommentarySession(
   options: CommentaryOptions,
   onChunk: ChunkHandler,
 ): CommentarySession {
-  const windowMs = Math.max(250, options.windowMs ?? 1500);
+  const windowMs = Math.max(COMMENTARY_MIN_WINDOW_MS, options.windowMs ?? COMMENTARY_MIN_WINDOW_MS);
   const topic: CommentaryTopic = options.topic ?? "all";
-  const model = options.model ?? "claude-sonnet-4-5";
+  const model = COMMENTARY_MODEL;
+  const keep = options.keep ?? (() => false);
+  const caller = options.caller ?? "unattributed";
+  let budgetClosedUntil = 0;
   const historyCap = Math.max(1, options.historyWindows ?? 6);
   const apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY;
 
@@ -324,7 +357,12 @@ export function startCommentarySession(
       if (Number.isFinite(evMs) && evMs < sinceMs) return;
     }
     if (!eventMatchesTopic(event, topic)) return;
-    window.push(event);
+    // Judged as sent, with the topic it was published to named as a binding.
+    const sent = asSent({ id: event.id, type: event.type, timestamp: event.timestamp, topic: event.topic, payload: event.payload });
+    if (!sent) return;
+    const binding = topicBinding(event.topic);
+    if (!keep(binding ? { ...(sent.value as object), ...binding } : sent.value)) return;
+    window.push(sent.value as StreamEvent);
   });
 
   // Kickoff: announce ready, then async load client and start ticking
@@ -386,6 +424,19 @@ export function startCommentarySession(
 
         if (stopped || !client) {
           // Without a client, raw windows are still emitted but no narration
+          return;
+        }
+        if (Date.now() < budgetClosedUntil) return;
+        const budget = reservePaidCall("commentary", caller);
+        if (!budget.ok) {
+          budgetClosedUntil = Date.now() + budget.retryAfterSeconds * 1000;
+          await safeEmit({
+            type: "budget",
+            ts: new Date().toISOString(),
+            window_id: flushed.id,
+            message: `Narration is paused: the commentary budget is used. Events keep flowing; narration resumes in ${budget.retryAfterSeconds} seconds.`,
+            retry_after_seconds: budget.retryAfterSeconds,
+          });
           return;
         }
 

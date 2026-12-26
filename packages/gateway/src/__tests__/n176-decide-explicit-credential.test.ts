@@ -54,6 +54,10 @@ beforeEach(() => {
     delete process.env[name];
   }
   vi.stubEnv("LIT_API_KEY", randomUUID());
+  // A Lit usage key spends the server's account; its limits must be set for it to be issued.
+  vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+  vi.stubEnv("PCC_SERVER_SPEND_ALL", "1000");
+  vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
   closeStore();
   initStore({ seed: false });
   __resetScopeCacheForTests();

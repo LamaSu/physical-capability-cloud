@@ -50,6 +50,7 @@ import {
   type ToolSource,
 } from "@pcc/tool-index";
 import { isHybridActive, isHybridServed, readRankerMode } from "../ranker-config.js";
+import { countPaidEmbeddings, paidCallsAs, refuseLongPaidText } from "../services/paid-call-budget.js";
 
 // ── Allowlist for /reload ────────────────────────────────────────────────
 
@@ -163,7 +164,7 @@ function buildIndex(
   path: string | null;
   tools: IndexedTool[];
 } {
-  const provider = selectEmbeddingProvider(process.env);
+  const provider = countPaidEmbeddings(selectEmbeddingProvider(process.env));
   const index = new ToolIndex(provider);
   const path = resolveAgentPackagePath();
   const mode = readRankerMode();
@@ -262,7 +263,10 @@ export async function toolSearchRoutes(app: FastifyInstance) {
       profile?: unknown;
       explain?: unknown;
     };
-  }>("/api/tools/search", async (req, reply) => {
+  }>("/api/tools/search", (req, reply) => searchTools(req, reply));
+
+  // Every embedding request of a search counts against the paid-call budget.
+  const searchTools = paidCallsAs(async (req: FastifyRequest<{ Body: { query?: unknown; topK?: unknown; source?: unknown; profile?: unknown; explain?: unknown } }>, reply: FastifyReply) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const query = body.query;
     if (typeof query !== "string" || query.trim().length === 0) {
@@ -288,6 +292,7 @@ export async function toolSearchRoutes(app: FastifyInstance) {
       warn: (m) => app.log.warn(m),
     });
 
+    if (refuseLongPaidText(reply, st.index.providerName.startsWith("openai"), query)) return reply;
     // Legacy ranker (always evaluated for legacy + shadow modes).
     const legacyHits =
       mode === "hybrid" && st.hybrid

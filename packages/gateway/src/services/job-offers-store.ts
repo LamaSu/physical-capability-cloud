@@ -34,6 +34,10 @@
  */
 
 import { sameIdentity } from "../auth/buyer-identity.js";
+import {
+  checkOutboundUrl, guardedFetch, OutboundError,
+  type GuardedFetchResponse, type OutboundUrlRefusal,
+} from "./outbound-url-guard.js";
 import { coarseCoordinate } from "./job-offer-public.js";
 import {
   CLAIMER_DIGEST_KEY,
@@ -138,10 +142,22 @@ export interface JobOffer {
 
   verified: boolean;
   lastVerifyAt: string | null;
+  /**
+   * Why a re-verify could not reach the source: the outbound guard's address rule refused its
+   * address. Such an offer stays open and unverified instead of being cancelled; null or absent otherwise.
+   */
+  unverifiedReason?: UnverifiedReason | null;
   lastHeartbeatAt: string | null;
   deliveredAt: string | null;
   cancelledAt: string | null;
   expiredAt: string | null;
+}
+
+export interface UnverifiedReason {
+  reason: "source_url_not_allowed" | "verify_request_failed";
+  /** The guard rule: a refusal of the address itself, or blocked_destination / redirect_not_followed. */
+  rule: OutboundUrlRefusal | "blocked_destination" | "redirect_not_followed";
+  since: string;
 }
 
 export interface JobOfferEvent {
@@ -286,64 +302,63 @@ export function extractRequirementsCoords(
 // Verify against external source. Same semantics as v0.2:
 //   ok=true if HTTP 2xx (treats non-JSON 2xx as alive),
 //   ok=false on non-2xx, on placed:false/valid:false, on fetch error.
-export type VerifyOk = { ok: true; body: unknown };
+// The address is caller-named: it passes the outbound guard when the offer is stored and on
+// every fetch, redirects are never followed, and neither the answer nor an error text of that
+// address is part of the result (the result carries only a reason and the HTTP status).
+export type VerifyOk = { ok: true };
 export type VerifyFail = {
   ok: false;
-  reason: "http_non_2xx" | "source_says_not_real" | "verify_request_failed";
+  reason: "http_non_2xx" | "source_says_not_real" | "verify_request_failed" | "source_url_not_allowed";
   status?: number;
-  body?: unknown;
+  /** Which guard rule refused the address (source_url_not_allowed only). */
+  refusal?: OutboundUrlRefusal;
+  /** Set when the guard stopped the request at fetch time (verify_request_failed only), not the source. */
+  addressRule?: "blocked_destination" | "redirect_not_followed";
+  /** Text this server wrote itself; never text of the fetched address. */
   error?: string;
 };
 export type VerifyResult = VerifyOk | VerifyFail;
 
 export type VerifyFn = (url: string) => Promise<VerifyResult>;
 
+const VERIFY_TIMEOUT_MS = 8000;
+
 const defaultVerifyFn: VerifyFn = async (url) => {
+  let res: GuardedFetchResponse;
   try {
-    const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), 8000);
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: "GET",
-        headers: { accept: "application/json" },
-        signal: ac.signal,
-      });
-    } finally {
-      clearTimeout(t);
-    }
-    if (!res.ok) {
-      let body: string | null = null;
-      try { body = await res.text(); } catch { /* ignore */ }
-      return {
-        ok: false,
-        reason: "http_non_2xx",
-        status: res.status,
-        body: body?.slice(0, 500) ?? null,
-      };
-    }
-    let body: unknown;
-    try {
-      body = await res.json();
-    } catch {
-      return { ok: true, body: null };
-    }
-    if (
-      body && typeof body === "object" &&
-      ((body as Record<string, unknown>).placed === false ||
-       (body as Record<string, unknown>).valid === false)
-    ) {
-      return { ok: false, reason: "source_says_not_real", status: res.status, body };
-    }
-    return { ok: true, body };
+    res = await guardedFetch(url, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      timeoutMs: VERIFY_TIMEOUT_MS,
+      keepBody: true,
+    });
   } catch (err) {
-    return {
-      ok: false,
-      reason: "verify_request_failed",
-      error: err instanceof Error ? err.message : String(err),
-    };
+    if (err instanceof OutboundError && err.code === "invalid_url") {
+      return { ok: false, reason: "source_url_not_allowed", refusal: err.reason as OutboundUrlRefusal };
+    }
+    if (err instanceof OutboundError && (err.code === "blocked_destination" || err.code === "redirect_not_followed")) {
+      return { ok: false, reason: "verify_request_failed", addressRule: err.code };
+    }
+    return { ok: false, reason: "verify_request_failed" };
   }
+  if (!res.ok) return { ok: false, reason: "http_non_2xx", status: res.status };
+  let body: unknown;
+  try {
+    body = JSON.parse((res.body ?? Buffer.alloc(0)).toString("utf8"));
+  } catch {
+    return { ok: true };
+  }
+  if (
+    body && typeof body === "object" &&
+    ((body as Record<string, unknown>).placed === false ||
+     (body as Record<string, unknown>).valid === false)
+  ) {
+    return { ok: false, reason: "source_says_not_real", status: res.status };
+  }
+  return { ok: true };
 };
+
+type SweepCounts = { expired: number; reverified: number; autoCancelled: number };
 
 // ── Store ──────────────────────────────────────────────────────────────────
 
@@ -885,7 +900,17 @@ export class JobOffersStore {
    * Run one sweep tick. Idempotent; safe to call from interval timers OR
    * directly in tests for deterministic state. Returns counts for observability.
    */
-  async sweep(): Promise<{ expired: number; reverified: number; autoCancelled: number }> {
+  sweep(): Promise<SweepCounts> {
+    // One sweep at a time: a call while a sweep runs shares that sweep instead of starting another.
+    if (this.sweepInFlight) return this.sweepInFlight;
+    const run = this.sweepOnce().finally(() => { this.sweepInFlight = null; });
+    this.sweepInFlight = run;
+    return run;
+  }
+
+  private sweepInFlight: Promise<SweepCounts> | null = null;
+
+  private async sweepOnce(): Promise<SweepCounts> {
     const now = this.nowMs();
     const REVERIFY_EARLY_INTERVAL_MS = 60 * 1000;
     const REVERIFY_LATE_INTERVAL_MS = 5 * 60 * 1000;
@@ -920,7 +945,18 @@ export class JobOffersStore {
         if (now - lastVMs >= interval) {
           const v = await this.verify(o.sourceVerifyUrl);
           o.lastVerifyAt = this.nowIso();
-          if (!v.ok) {
+          const rule = v.ok ? undefined : v.reason === "source_url_not_allowed" ? v.refusal ?? "invalid_url" : v.addressRule;
+          if (!v.ok && rule !== undefined) {
+            // The guard's address rule, not the source, stopped the request: the offer stays open,
+            // marked unverified with the reason. The event is written once per reason.
+            const changed = o.unverifiedReason?.reason !== v.reason || o.unverifiedReason?.rule !== rule;
+            o.verified = false;
+            if (changed) o.unverifiedReason = { reason: v.reason as UnverifiedReason["reason"], rule, since: o.lastVerifyAt };
+            this.persistOffer(o);
+            if (changed) {
+              this.appendEvent(o.id, { at: o.lastVerifyAt, event: "source_unverified", verifyReason: v.reason, rule });
+            }
+          } else if (!v.ok) {
             o.status = "cancelled";
             o.cancelledAt = o.lastVerifyAt;
             o.verified = false;
@@ -930,11 +966,11 @@ export class JobOffersStore {
               event: "cancelled",
               reason: "source_verify_failed_after_post",
               verifyReason: v.reason,
-              sourceStatus: v.status ?? null,
             });
             autoCancelled++;
           } else {
             o.verified = true;
+            o.unverifiedReason = null;
             this.persistOffer(o);
             reverified++;
           }

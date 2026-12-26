@@ -1,7 +1,8 @@
 /**
  * Outbound URL guard — SSRF protection for requests the gateway makes to a URL
- * a caller supplied (N84; today the only such site is the operator-channel
- * webhook send in routes/operator-channels.ts).
+ * a caller supplied. The sites are the operator-channel webhook send in
+ * routes/operator-channels.ts, the source check of job offers and courier jobs,
+ * the kernel-marketplace smoke test and the aggregator's tool invoke.
  *
  * Three layers, each independently tested:
  *
@@ -26,9 +27,10 @@
  *     of them, so a defect in layer 2 still cannot make the dialer connect to
  *     a blocked address.
  *
- * Redirects are never followed: any 3xx is a failure. Responses are never
- * returned to the caller (only status and headers) and are read only up to a
- * byte cap. The whole exchange, name resolution included, has a deadline.
+ * Redirects are never followed: any 3xx is a failure. Responses are read only
+ * up to a byte cap; their bytes come back only when a caller asks for them
+ * (keepBody) to make its own decision. The whole exchange, name resolution
+ * included, has a deadline.
  *
  * Transport: Node core http/https, not undici. `undici` is not a dependency of
  * this package and adding one is out of scope; the property that matters (the
@@ -330,6 +332,8 @@ export interface OutboundTransportRequest {
   body?: string;
   timeoutMs: number;
   maxResponseBytes: number;
+  /** Keep the bytes read (at most maxResponseBytes) for the server's own decision. */
+  keepBody?: boolean;
   /** Aborted when the overall deadline passes. */
   signal: AbortSignal;
 }
@@ -340,6 +344,8 @@ export interface OutboundTransportResponse {
   bytesRead: number;
   /** True when the body was cut short (byte cap or deadline); the status is still valid. */
   truncated: boolean;
+  /** The bytes read, only when the request asked to keep them. */
+  body?: Buffer;
 }
 
 /** One raw HTTP exchange. Policy lives in guardedFetch(); a transport only moves bytes. */
@@ -383,6 +389,11 @@ export interface GuardedFetchInit {
   timeoutMs?: number;
   /** Response bytes read before the connection is dropped. Default 64 KiB. */
   maxResponseBytes?: number;
+  /**
+   * Keep the bytes read (never more than maxResponseBytes) so the server can decide on them.
+   * They are for the server's own decision; a caller must not echo them to whoever named the URL.
+   */
+  keepBody?: boolean;
 }
 
 export interface GuardedFetchResponse {
@@ -391,6 +402,8 @@ export interface GuardedFetchResponse {
   ok: boolean;
   headers: Record<string, string | string[] | undefined>;
   truncated: boolean;
+  /** Present only when keepBody was asked for. */
+  body?: Buffer;
 }
 
 export const DEFAULT_TIMEOUT_MS = 5_000;
@@ -534,6 +547,7 @@ export const nodeTransport: OutboundTransport = (req) =>
     let settled = false;
     let received: { status: number; headers: http.IncomingHttpHeaders } | null = null;
     let bytes = 0;
+    const kept: Buffer[] = [];
     let clientReq: http.ClientRequest | undefined;
 
     const onAbort = () => expire();
@@ -546,7 +560,10 @@ export const nodeTransport: OutboundTransport = (req) =>
     const succeed = (truncated: boolean) => {
       if (settled || !received) return;
       cleanup();
-      resolve({ status: received.status, headers: received.headers, bytesRead: bytes, truncated });
+      resolve({
+        status: received.status, headers: received.headers, bytesRead: bytes, truncated,
+        ...(req.keepBody ? { body: Buffer.concat(kept).subarray(0, req.maxResponseBytes) } : {}),
+      });
       clientReq?.destroy();
     };
     const fail = (err: unknown) => {
@@ -582,6 +599,7 @@ export const nodeTransport: OutboundTransport = (req) =>
       received = { status: res.statusCode ?? 0, headers: res.headers };
       res.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
+        if (req.keepBody) kept.push(chunk);
         if (bytes > req.maxResponseBytes) succeed(true);
       });
       res.on("end", () => succeed(false));
@@ -709,6 +727,7 @@ export async function guardedFetch(
         body: init.body,
         timeoutMs: remaining(),
         maxResponseBytes,
+        keepBody: init.keepBody === true,
         signal: controller.signal,
       }),
       remaining(),
@@ -730,5 +749,8 @@ export async function guardedFetch(
       status: res.status,
     });
   }
-  return { status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers, truncated: res.truncated };
+  return {
+    status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers, truncated: res.truncated,
+    ...(init.keepBody === true && Buffer.isBuffer(res.body) ? { body: res.body.subarray(0, maxResponseBytes) } : {}),
+  };
 }

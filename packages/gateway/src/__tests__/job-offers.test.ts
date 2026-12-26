@@ -300,19 +300,19 @@ describe("POST /api/job-offers — generic surface", () => {
   });
 
   it("returns 400 source_verify_failed when sourceVerifyUrl returns 404", async () => {
-    verifyResponses.set("https://upstream/missing", "fail-404");
+    verifyResponses.set("https://TEST_upstream.example/missing", "fail-404");
     const app = await buildApp();
     try {
       const res = await app.inject({
         method: "POST",
         url: "/api/job-offers",
-        payload: { ...courierOffer(), sourceVerifyUrl: "https://upstream/missing" },
+        payload: { ...courierOffer(), sourceVerifyUrl: "https://TEST_upstream.example/missing" },
       });
       expect(res.statusCode).toBe(400);
       const body = res.json();
       expect(body.error).toBe("source_verify_failed");
       expect(body.reason).toBe("http_non_2xx");
-      expect(body.sourceStatus).toBe(404);
+      expect(body).not.toHaveProperty("sourceStatus");
     } finally {
       await app.close();
     }

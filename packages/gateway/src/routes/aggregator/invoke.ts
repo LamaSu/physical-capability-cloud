@@ -25,6 +25,8 @@
  * the effective class auto-downgrades to DCC1.
  */
 
+import { guardedFetch, OutboundError, type GuardedFetchResponse } from "../../services/outbound-url-guard.js";
+import { IDEMPOTENCY_TTL_MS, idempotencyClientId } from "../../middleware/idempotency.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   type IndexedTool,
@@ -41,6 +43,7 @@ import {
 import {
   signReceipt,
   requirePayment,
+  isPaidPrice,
   recordSettlement,
   type GateVerdict,
 } from "@pcc/aggregator";
@@ -87,6 +90,8 @@ interface InvokeResponse {
   downgraded: boolean;
   downgradeReason?: string;
   result: unknown;
+  /** Present when the tool answered but its answer is not passed on; `result` is then null. */
+  resultWithheld?: "answer_too_large";
   /** Verdict from evaluateReceipt(). */
   evaluation: {
     finalScore: number;
@@ -95,6 +100,45 @@ interface InvokeResponse {
   };
   /** Present when the call was x402-billed. */
   payment?: InvokePayment;
+}
+
+/**
+ * How long the gateway waits for a tool, name resolution included. The x402 gate announces a payment
+ * window of 300 s (`maxTimeoutSeconds` in ./index.ts), and before the call went through the outbound
+ * guard it waited as long as Node's fetch does for an answer's headers (also 300 s). An answer later
+ * than this leaves the outcome of a tool that changes something unknown.
+ */
+export const TOOL_CALL_TIMEOUT_MS = 300_000;
+
+/**
+ * Keys of calls to a tool that changes something whose outcome is not known: sent, and then no
+ * answer, a late one, or a redirect. A repeat with the same key does not call the tool again while
+ * its key is here. A key is the caller's Idempotency-Key, or the payer and nonce of its payment.
+ */
+const unknownOutcomes = new Map<string, number>();
+
+function outcomeKeys(req: FastifyRequest, toolId: string, verdict: GateVerdict): string[] {
+  const keys: string[] = [];
+  const header = req.headers["idempotency-key"];
+  if (typeof header === "string" && header.length > 0) {
+    keys.push(`${toolId}|${idempotencyClientId(req)}|key:${header}`);
+  }
+  if (verdict.kind === "verified") {
+    const auth = verdict.paymentPayload.payload.authorization;
+    keys.push(`${toolId}|payer:${auth.from.toLowerCase()}|nonce:${auth.nonce.toLowerCase()}`);
+  }
+  return keys;
+}
+
+function hasUnknownOutcome(keys: string[]): boolean {
+  const now = Date.now();
+  for (const [key, expiresAt] of unknownOutcomes) if (expiresAt <= now) unknownOutcomes.delete(key);
+  return keys.some((key) => unknownOutcomes.has(key));
+}
+
+/** Test helper: forget every recorded unknown outcome. */
+export function _clearUnknownOutcomesForTests(): void {
+  unknownOutcomes.clear();
 }
 
 function hashJson(value: unknown): `sha256:${string}` {
@@ -226,25 +270,57 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
 
     let upstreamResult: unknown = null;
     let status = 0;
+    const changesSomething = tool.actionClass !== "read";
+    const keys = changesSomething ? outcomeKeys(req, tool.id, gateVerdict) : [];
+    if (hasUnknownOutcome(keys)) {
+      return reply.status(409).send({
+        error: "tool_outcome_unknown",
+        message: `tool ${tool.id}: an earlier call with this key has no known outcome; the tool was not called again`,
+      });
+    }
+    // Held while the call runs, so a concurrent repeat with the same key is not sent either.
+    for (const key of keys) unknownOutcomes.set(key, Date.now() + IDEMPOTENCY_TTL_MS);
+    // The tool's address was named by whoever listed it. The call goes through the outbound guard:
+    // the address and every name answer must be public, a redirect is never followed, and an
+    // error text of the upstream never goes back to the caller. The guard's byte cap applies.
+    let upstream: GuardedFetchResponse;
     try {
-      const response = await fetch(tool.upstreamUrl, {
-        method: tool.actionClass === "read" ? "GET" : "POST",
+      upstream = await guardedFetch(tool.upstreamUrl, {
+        method: changesSomething ? "POST" : "GET",
         headers: { "Content-Type": "application/json" },
-        body:
-          tool.actionClass === "read" ? undefined : JSON.stringify(args),
+        body: changesSomething ? JSON.stringify(args) : undefined,
+        timeoutMs: TOOL_CALL_TIMEOUT_MS,
+        keepBody: true,
       });
-      status = response.status;
-      try {
-        upstreamResult = await response.json();
-      } catch {
-        upstreamResult = await response.text();
-      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return reply.status(502).send({
-        error: "upstream_unreachable",
-        message: msg,
-      });
+      const unsent = err instanceof OutboundError &&
+        ["invalid_url", "blocked_destination", "dns_failure", "dns_busy"].includes(err.code);
+      if (!unsent && changesSomething) {
+        // Sent, then no answer in time, a broken exchange, or a redirect: the work may have been done.
+        // The keys stay, and no payment is settled.
+        return reply.status(502).send({
+          error: "tool_outcome_unknown",
+          message: `tool ${tool.id}: the call was sent and its outcome is not known; it may have been carried out, and no payment was settled`,
+        });
+      }
+      for (const key of keys) unknownOutcomes.delete(key);
+      if (err instanceof OutboundError && (err.code === "invalid_url" || err.code === "blocked_destination")) {
+        return reply.status(502).send({ error: "upstream_not_allowed", message: `tool ${tool.id}: ${err.reason ?? err.code}` });
+      }
+      return reply.status(502).send({ error: "upstream_unreachable", message: `tool ${tool.id} did not answer` });
+    }
+    for (const key of keys) unknownOutcomes.delete(key);
+    status = upstream.status;
+    // An answer longer than the guard's byte cap still carries its status, so its outcome is known.
+    // Its body is withheld rather than passed on cut short, and the reply says so.
+    const resultWithheld = upstream.truncated ? ("answer_too_large" as const) : undefined;
+    if (!resultWithheld) {
+      const answerText = upstream.body?.toString("utf8") ?? "";
+      try {
+        upstreamResult = JSON.parse(answerText);
+      } catch {
+        upstreamResult = answerText;
+      }
     }
 
     // Upstream returned 5xx: do NOT settle (we don't broadcast the
@@ -312,7 +388,7 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
         status,
         headersHash: hashJson({}),
         bodyHash: hashJson(upstreamResult),
-        middlewareRedactions: [],
+        middlewareRedactions: resultWithheld ? ["body"] : [],
         timestamp: respTimestamp,
       },
       requestedDccClass: requested,
@@ -389,6 +465,7 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
       downgraded: effective !== requested,
       downgradeReason: downgradeReason ?? undefined,
       result: upstreamResult,
+      ...(resultWithheld ? { resultWithheld } : {}),
       evaluation: {
         finalScore: evaluation.finalScore,
         verdict: evaluation.verdict,

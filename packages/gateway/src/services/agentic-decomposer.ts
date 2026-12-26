@@ -34,6 +34,7 @@ import type {
   CapabilityNode,
   DecompositionResult,
 } from "@pcc/spec";
+import { reservePaidCallOrThrow } from "./paid-call-budget.js";
 import { matchedCapabilityDigest } from "./matched-capability-digest.js";
 
 // ---------------------------------------------------------------------------
@@ -114,6 +115,12 @@ export interface DecomposeDeps {
    * ever reintroducing a document DAG for a non-document goal.
    */
   legacyFallback?: (req: CapabilityRequest) => DecompositionResult;
+  /**
+   * Who the planner's model call is counted for in the shared paid-call budget
+   * (paidCallCallerOf). When the budget refuses, the planner is not called and
+   * decomposeAgentic throws PaidCallRefused, which says when to come again.
+   */
+  caller?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +613,7 @@ export async function decomposeAgentic(
   let usedLLM = false;
   let steps: PlannedStep[] = [];
   if (llm) {
+    reservePaidCallOrThrow("request_planner", deps.caller ?? "unattributed");
     try {
       steps = await llm.planSteps({ title: req.title, description: req.description });
       usedLLM = Array.isArray(steps) && steps.length > 0;

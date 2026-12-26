@@ -133,12 +133,22 @@ describe("onboarding chat gates with a bare gateway", () => {
     post(payload, `203.0.113.${Math.floor(index / 10) + 1}`);
   const nextPost = () => post({ message: "Next message." }, "203.0.113.250");
 
-  it("K1 the chat neither offers nor runs a tool under /api/auth/", async () => {
+  it("K1 the chat offers only the onboarding's tools, and neither offers nor runs a tool under /api/auth/", async () => {
     const eligible = pack.tools.filter(t => t.name && t.input_schema);
     const excluded = eligible.filter(t => keyPath(t.endpoint?.path ?? "")).map(t => t.name);
     expect(excluded.length).toBeGreaterThan(0);
     expect(excluded).toEqual(expect.arrayContaining(["provision_api_key", "list_api_keys", "revoke_api_key"]));
-    const expected = eligible.filter(t => !keyPath(t.endpoint?.path ?? "")).map(t => t.name);
+    // The onboarding's tools in the published package, written out by name: device setup, the
+    // onboarding's registration and session routes, and the reporting route its prompt names.
+    const expected = [
+      "setup_detect", "setup_generate_config", "setup_validate", "setup_register_device", "setup_test_job", "setup_status",
+      "onboard_machine", "redeem_invite", "check_invite", "submit_feedback",
+      "approve_registration", "reject_registration", "activate_registration", "prove_registration", "list_registrations", "get_registration",
+      "pcc_onboard_session_start", "pcc_onboard_session_scrape", "pcc_onboard_session_ingest_docs", "pcc_onboard_session_build_agent",
+      "pcc_onboard_session_status", "pcc_onboard_session_live_data", "pcc_report", "pcc_report_attempt",
+    ];
+    expect(eligible.map(t => t.name)).toEqual(expect.arrayContaining([...expected, "get_token_allowance", "analyze_machine_docs"]));
+    expect(expected.length * 4).toBeLessThan(eligible.length);
     const names = ["provision_api_key", "list_api_keys", "revoke_api_key", "setup_detect"];
     sdk.create.mockResolvedValueOnce({
       stop_reason: "tool_use",
@@ -157,12 +167,15 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(urls.some(url => keyPath(new URL(url, "http://test.invalid").pathname))).toBe(false);
   });
 
-  it("K1e the key-tool filter leaves out /api/auth and paths under it, and nothing that only shares the prefix", async () => {
+  it("K1e the onboarding-tool filter keeps onboarding paths, and nothing that only shares their prefix", async () => {
     const syntheticPack = {
-      system_prompt: "Exercise the key-tool path boundary.",
+      system_prompt: "Exercise the onboarding-tool path boundary.",
       tools: [
         { name: "auth_root", description: "Read the auth root.", input_schema: { type: "object", properties: {} }, endpoint: { method: "GET", path: "/api/auth" } },
-        { name: "authx_status", description: "Read the authx status.", input_schema: { type: "object", properties: {} }, endpoint: { method: "GET", path: "/api/authx/status" } },
+        { name: "setup_x_status", description: "Read the setup status.", input_schema: { type: "object", properties: {} }, endpoint: { method: "GET", path: "/api/setup/x-status" } },
+        { name: "onboardx_status", description: "Read the onboardx status.", input_schema: { type: "object", properties: {} }, endpoint: { method: "GET", path: "/api/onboardx/status" } },
+        // A paid route of its own under the onboarding's prefix: counted for its caller, not offered to the chat.
+        { name: "identify_status", description: "Identify a device.", input_schema: { type: "object", properties: {} }, endpoint: { method: "GET", path: "/api/onboard/identify-device" } },
       ],
     };
     const directory = mkdtempSync(join(tmpdir(), "onboard-chat-key-boundary-"));
@@ -191,13 +204,16 @@ describe("onboarding chat gates with a bare gateway", () => {
       const res = await boundaryApp.inject({ method: "POST", url: CHAT, payload: { message: "Check both paths." } });
       expect(res.statusCode, res.body).toBe(200);
       expect(sdk.create.mock.calls[0][0].tools).toStrictEqual([
-        { name: "authx_status", description: syntheticPack.tools[1].description, input_schema: syntheticPack.tools[1].input_schema },
+        { name: "setup_x_status", description: syntheticPack.tools[1].description, input_schema: syntheticPack.tools[1].input_schema },
       ]);
-      expect(res.json().toolCalls.map((call: { name: string }) => call.name)).toEqual(["auth_root", "authx_status"]);
+      expect(res.json().toolCalls.map((call: { name: string }) => call.name)).toEqual(["auth_root", "setup_x_status", "onboardx_status", "identify_status"]);
+      expect(res.json().toolCalls[3].result).toStrictEqual({ error: "unknown_tool", name: "identify_status" });
       expect(res.json().toolCalls[0].status).toBe(404);
       expect(res.json().toolCalls[0].result).toStrictEqual({ error: "unknown_tool", name: "auth_root" });
       expect(res.json().toolCalls[1].status).toBe(200);
-      expect(boundaryUrls.filter(url => url !== CHAT)).toEqual(["/api/authx/status"]);
+      expect(res.json().toolCalls[2].status).toBe(404);
+      expect(res.json().toolCalls[2].result).toStrictEqual({ error: "unknown_tool", name: "onboardx_status" });
+      expect(boundaryUrls.filter(url => url !== CHAT)).toEqual(["/api/setup/x-status"]);
       expect(boundaryUrls).not.toContain("/api/auth");
     } finally {
       await boundaryApp.close();
@@ -233,17 +249,43 @@ describe("onboarding chat gates with a bare gateway", () => {
       && JSON.parse(block.content).error === "invalid_path_param"))).toBe(true);
   });
 
-  it("K1d-3 path parameters refuse the first invalid segment in template order", async () => {
-    for (const [input, param] of [
-      [{ tokenAddress: "..", owner: ".", spender: "" }, "tokenAddress"],
-      [{ tokenAddress: "token", owner: "..", spender: "." }, "owner"],
-      [{ tokenAddress: "token", owner: "owner", spender: [".."] }, "spender"],
-      [{ tokenAddress: "..", owner: { toString: "not callable" }, spender: "spender" }, "tokenAddress"],
-    ] as const) {
-      sdk.create.mockResolvedValueOnce(toolTurn("get_token_allowance", input));
-      const res = await post();
-      expect(res.json().toolCalls[0]).toMatchObject({ status: 400, result: { error: "invalid_path_param", param } });
-      expect(injected()).toEqual([]);
+  it("K1d-3 path parameters of an onboarding tool refuse the first invalid segment in template order", async () => {
+    const syntheticPack = {
+      system_prompt: "Exercise path parameter order.",
+      tools: [{
+        name: "setup_allowance",
+        description: "Read a setup allowance.",
+        input_schema: { type: "object", properties: {} },
+        endpoint: { method: "GET", path: "/api/setup/{tokenAddress}/{owner}/{spender}" },
+      }],
+    };
+    const directory = mkdtempSync(join(tmpdir(), "onboard-chat-path-order-"));
+    const orderApp = Fastify({ logger: false });
+    const orderUrls: string[] = [];
+    try {
+      const publicDirectory = join(directory, "apps/dashboard/public");
+      mkdirSync(publicDirectory, { recursive: true });
+      writeFileSync(join(publicDirectory, "agent-package.json"), JSON.stringify(syntheticPack));
+      vi.spyOn(process, "cwd").mockReturnValue(directory);
+      _resetAgentPackageCache();
+      orderApp.addHook("onRequest", async req => { orderUrls.push(req.url); });
+      orderApp.get("/api/setup/:tokenAddress/:owner/:spender", async req => ({ params: req.params }));
+      await orderApp.register(onboardChatRoutes);
+      await orderApp.ready();
+      for (const [input, param] of [
+        [{ tokenAddress: "..", owner: ".", spender: "" }, "tokenAddress"],
+        [{ tokenAddress: "token", owner: "..", spender: "." }, "owner"],
+        [{ tokenAddress: "token", owner: "owner", spender: [".."] }, "spender"],
+        [{ tokenAddress: "..", owner: { toString: "not callable" }, spender: "spender" }, "tokenAddress"],
+      ] as const) {
+        sdk.create.mockResolvedValueOnce(toolTurn("setup_allowance", input));
+        const res = await orderApp.inject({ method: "POST", url: CHAT, payload: { message: "Check the order." }, remoteAddress: "198.51.100.77" });
+        expect(res.json().toolCalls[0]).toMatchObject({ status: 400, result: { error: "invalid_path_param", param } });
+        expect(orderUrls.filter(url => url !== CHAT)).toEqual([]);
+      }
+    } finally {
+      await orderApp.close();
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
@@ -358,8 +400,14 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
-  it("K5 each address gets 20 messages per 10 minutes", async () => {
-    for (let i = 0; i < 20; i++) expect((await post(undefined, "198.51.100.10")).statusCode).toBe(200);
+  it("K5 each address gets 20 messages per 10 minutes; its model calls stop first at its quarter of the hour", async () => {
+    const share = L / 4;
+    for (let i = 0; i < share; i++) expect((await post(undefined, "198.51.100.10")).statusCode).toBe(200);
+    for (let i = share; i < 20; i++) {
+      const busy = await post(undefined, "198.51.100.10");
+      expect(busy.statusCode).toBe(429);
+      expect(busy.json().error).toBe("chat_busy");
+    }
     const reads = vi.spyOn(getStore().db, "all");
     const writes = vi.spyOn(getStore().db, "run");
     const blocked = await post(undefined, "198.51.100.10");
@@ -369,11 +417,11 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(writes).not.toHaveBeenCalled();
     reads.mockRestore();
     writes.mockRestore();
-    expect(sdk.create).toHaveBeenCalledTimes(20);
-    expect(rowCount()).toBe(20);
+    expect(sdk.create).toHaveBeenCalledTimes(share);
+    expect(rowCount()).toBe(share);
     expect((await post(undefined, "198.51.100.11")).statusCode).toBe(200);
-    expect(sdk.create).toHaveBeenCalledTimes(21);
-    expect(rowCount()).toBe(21);
+    expect(sdk.create).toHaveBeenCalledTimes(share + 1);
+    expect(rowCount()).toBe(share + 1);
   });
 
   it("K5b every POST counts toward the limit", async () => {
@@ -395,15 +443,20 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(rowCount()).toBe(0);
   });
 
-  it("K5c the window reopens after 10 minutes", async () => {
+  it("K5c the address window reopens after 10 minutes, and the caller's share after its hour", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.now();
     vi.setSystemTime(start);
-    for (let i = 0; i < 20; i++) expect((await post(undefined, "198.51.100.13")).statusCode).toBe(200);
-    expect((await post(undefined, "198.51.100.13")).statusCode).toBe(429);
+    for (let i = 0; i < L / 4; i++) expect((await post(undefined, "198.51.100.13")).statusCode).toBe(200);
+    for (let i = L / 4; i < 20; i++) expect((await post(undefined, "198.51.100.13")).json().error).toBe("chat_busy");
+    expect((await post(undefined, "198.51.100.13")).json()).toStrictEqual(RATE_REFUSAL);
     vi.setSystemTime(start + 600_000);
-    expect((await post(undefined, "198.51.100.13")).statusCode).toBe(429);
+    expect((await post(undefined, "198.51.100.13")).json()).toStrictEqual(RATE_REFUSAL);
     vi.setSystemTime(start + 600_001);
+    const share = await post(undefined, "198.51.100.13");
+    expect(share.statusCode).toBe(429);
+    expect(share.json()).toStrictEqual({ ...BUSY, retry_after_seconds: 3000 });
+    vi.setSystemTime(start + ONBOARD_CHAT_GLOBAL_WINDOW_MS + 1);
     expect((await post(undefined, "198.51.100.13")).statusCode).toBe(200);
   });
 
@@ -475,18 +528,30 @@ describe("onboarding chat gates with a bare gateway", () => {
     expect(sdk.create).toHaveBeenCalledTimes(L + 1);
   });
 
-  it("K5g a message counts once toward the budget, however many model calls it makes", async () => {
+  it("K5g each model call counts toward the budget, the tool loop's calls one by one", async () => {
     expect(pack.tools.some(t => t.name === "not_a_pack_tool_chat_gate")).toBe(false);
     sdk.create.mockImplementation(async () => sdk.create.mock.calls.length % 2
       ? toolTurn("not_a_pack_tool_chat_gate", {}) : endTurn());
-    for (let i = 0; i < L; i++) expect((await budgetPost(i)).statusCode).toBe(200);
-    expect(sdk.create).toHaveBeenCalledTimes(2 * L);
+    // Five two-call messages per address keep every address inside its share.
+    for (let i = 0; i < L / 2; i++) expect((await post(undefined, `203.0.113.${Math.floor(i / 5) + 1}`)).statusCode).toBe(200);
+    expect(sdk.create).toHaveBeenCalledTimes(L);
     const res = await nextPost();
     expect(res.statusCode).toBe(429);
-    expect(res.json()).toStrictEqual(BUSY);
-    expect(sdk.create).toHaveBeenCalledTimes(2 * L);
-    expect(rowCount()).toBe(L);
+    expect(res.json().error).toBe("chat_busy");
+    expect(sdk.create).toHaveBeenCalledTimes(L);
+    expect(rowCount()).toBe(L / 2);
     expect(injected()).toEqual([]);
+  });
+
+  it("K5g-2 a tool loop stops when the budget has no place for its next call, and says when to come again", async () => {
+    for (let i = 0; i < L - 1; i++) expect((await post(undefined, `203.0.113.${Math.floor(i / 10) + 1}`)).statusCode).toBe(200);
+    expect(sdk.create).toHaveBeenCalledTimes(L - 1);
+    sdk.create.mockResolvedValueOnce(toolTurn("not_a_pack_tool_chat_gate", {}));
+    const res = await nextPost();
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ done: false, doneReason: "paid_call_budget", turns: 1 });
+    expect(res.json().retry_after_seconds).toBeGreaterThan(3500);
+    expect(sdk.create).toHaveBeenCalledTimes(L);
   });
 
   it("K5h E2 admits 60 messages per hour per process", async () => {

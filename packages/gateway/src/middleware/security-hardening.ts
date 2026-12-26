@@ -10,6 +10,7 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isIrBindablePath } from "../mcp/dashboard-ir.js";
+import { PAID_CALL_LIMITS, PAID_CALL_WINDOW_MS, __resetPaidCallBudgetForTest } from "../services/paid-call-budget.js";
 import { projectIrRead } from "../mcp/dashboard-ir-read-projection.js";
 
 declare module "fastify" {
@@ -237,8 +238,8 @@ export function __resetAnonA2aDiscoverForTest(): void {
   anonA2aDiscoverAttempts.clear();
 }
 
-// Bounds onboarding-chat model calls on PCC's key, per address. Every POST
-// counts, including refused messages. The operator sets the limit and window.
+// Bounds onboarding-chat messages per address. Every POST counts, including
+// refused messages; each model call is counted again in the paid-call budget.
 const onboardChatAttempts = new Map<string, { count: number; windowStart: number }>();
 const ONBOARD_CHAT_LIMIT = 20;
 const ONBOARD_CHAT_WINDOW_MS = 600_000;
@@ -255,27 +256,16 @@ export function canOnboardChat(ip: string): boolean {
   return true;
 }
 
-// Bounds onboarding-chat model calls on PCC's key across all addresses, per
-// process: each gateway process keeps its own count. The operator sets the numbers.
-export const ONBOARD_CHAT_GLOBAL_LIMIT = 60;
-export const ONBOARD_CHAT_GLOBAL_WINDOW_MS = 3_600_000;
-let onboardChatGlobal: { count: number; windowStart: number } | null = null;
+// The onboarding chat's model calls are counted in the shared paid-call budget
+// (services/paid-call-budget.ts): each model call, for the caller and for the
+// process. These names stay for the routes and tests that read them.
+export const ONBOARD_CHAT_GLOBAL_LIMIT = PAID_CALL_LIMITS.onboard_chat;
+export const ONBOARD_CHAT_GLOBAL_WINDOW_MS = PAID_CALL_WINDOW_MS;
 
-export function canOnboardChatGlobally(): boolean {
-  const now = Date.now();
-  if (!onboardChatGlobal || now - onboardChatGlobal.windowStart > ONBOARD_CHAT_GLOBAL_WINDOW_MS) {
-    onboardChatGlobal = { count: 1, windowStart: now };
-    return true;
-  }
-  if (onboardChatGlobal.count >= ONBOARD_CHAT_GLOBAL_LIMIT) return false;
-  onboardChatGlobal.count++;
-  return true;
-}
-
-/** Test hook — clears both chat windows so suites don't bleed into each other. */
+/** Test hook — clears the per-address window and the chat's paid-call counts. */
 export function __resetOnboardChatForTest(): void {
   onboardChatAttempts.clear();
-  onboardChatGlobal = null;
+  __resetPaidCallBudgetForTest("onboard_chat");
 }
 
 // Cleanup stale onboarding-chat entries periodically

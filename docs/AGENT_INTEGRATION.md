@@ -170,7 +170,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/onboard/analyze` | Upload doc, get AI capability analysis. Returns `DocumentAnalysisResult`. |
+| POST | `/api/onboard/analyze` | Upload doc text (up to 8,000 characters), get AI capability analysis. Returns `DocumentAnalysisResult`. |
 | POST | `/api/onboard/register` | Submit machine registration. Body: `MachineRegistration`. |
 | GET | `/api/onboard/registrations` | List all registrations. |
 | GET | `/api/onboard/registrations/:id` | Get registration detail. |

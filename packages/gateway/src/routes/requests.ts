@@ -41,6 +41,7 @@ import type {
 } from "@pcc/spec";
 import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
+import { requestTextRefusal } from "../services/request-text-limits.js";
 import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
@@ -63,6 +64,7 @@ import {
 } from "../services/unmet-capture.js";
 import { schema } from "@pcc/store";
 import { shouldSeedDemoData } from "../config/seed-policy.js";
+import { PaidCallRefused, paidCallCallerOf, sendPaidCallRefusal } from "../services/paid-call-budget.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -170,11 +172,11 @@ export function loadCapabilityCandidates(): CapabilityLite[] {
 
 /**
  * Run agentic decompose against the current registry. Returns null when
- * the feature is off — caller falls back to `decomposeRequest`.
+ * the feature is off — caller falls back to `decomposeRequest` — and the refusal when the planner's budget is full.
  */
 async function tryAgenticDecompose(
-  request: CapabilityRequest,
-): Promise<DecompositionResult | null> {
+  request: CapabilityRequest, caller?: string,
+): Promise<DecompositionResult | PaidCallRefused | null> {
   if (!isFeatureEnabled("request_planner")) return null;
   if (!agenticEnabled()) return null;
   const matcher = createMatcher(loadCapabilityCandidates);
@@ -182,8 +184,9 @@ async function tryAgenticDecompose(
   const legacyFallback = (r: CapabilityRequest): DecompositionResult =>
     decomposeRequest(r, { availableTypes: liveCapabilityTypes() });
   try {
-    return await decomposeAgentic(request, { llm, matcher, legacyFallback });
-  } catch {
+    return await decomposeAgentic(request, { llm, matcher, legacyFallback, caller });
+  } catch (err) {
+    if (err instanceof PaidCallRefused) return err;
     return null;
   }
 }
@@ -393,6 +396,8 @@ export async function requestRoutes(app: FastifyInstance) {
         message: "title and description are required",
       });
     }
+    const textRefusal = requestTextRefusal(body);
+    if (textRefusal) return reply.status(400).send(textRefusal);
 
     if (body.budget !== undefined && body.budget <= 0) {
       return reply.status(400).send({
@@ -448,7 +453,8 @@ export async function requestRoutes(app: FastifyInstance) {
       // Composite decomposes NEVER auto-publish — buyer explicitly publishes
       // after reviewing the DAG. This is the composition-keystone fix per
       // coord bulletin 223 / inbox lane 133.
-      const agentic = await tryAgenticDecompose(request);
+      const agentic = await tryAgenticDecompose(request, paidCallCallerOf(req));
+      if (agentic instanceof PaidCallRefused) return sendPaidCallRefusal(reply, agentic.decision);
       result =
         agentic ??
         decomposeRequest(request, { availableTypes: liveCapabilityTypes() });
@@ -617,6 +623,9 @@ export async function requestRoutes(app: FastifyInstance) {
     if (request.status === "cancelled") {
       return reply.status(409).send({ error: "conflict", message: "Cannot decompose a cancelled request" });
     }
+    // A stored row is checked again: the planner model never receives an over-long text.
+    const storedTextRefusal = requestTextRefusal(request);
+    if (storedTextRefusal) return reply.status(422).send({ ...storedTextRefusal, requestId: request.id });
 
     request.status = "decomposing";
     request.updatedAt = new Date().toISOString();
@@ -624,7 +633,8 @@ export async function requestRoutes(app: FastifyInstance) {
     // Try agentic (LLM + semantic match) first; fall through to template.
     // Composition-keystone fix: NEVER auto-publish here; leave the request in
     // status="decomposed" for the buyer to review + explicit publish.
-    const agentic = await tryAgenticDecompose(request);
+    const agentic = await tryAgenticDecompose(request, paidCallCallerOf(req));
+    if (agentic instanceof PaidCallRefused) return sendPaidCallRefusal(reply, agentic.decision);
     const result =
       agentic ??
       decomposeRequest(request, { availableTypes: liveCapabilityTypes() });

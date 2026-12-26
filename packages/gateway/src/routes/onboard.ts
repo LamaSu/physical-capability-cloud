@@ -14,7 +14,9 @@ import {
   analyzeOnboardingText,
   coalesceAnalysisText,
   coalesceSourceDocumentId,
+  ONBOARD_TEXT_MAX_CHARS,
 } from "./onboard-analysis.js";
+import { PaidCallRefused, paidCallCallerOf, sendPaidCallRefusal } from "../services/paid-call-budget.js";
 // Wave 4.1 — TENANT_ENFORCE feature flag. Default OFF; when on, the listing
 // route filters registrations by req.tenantId (from T1.9 tenantContext
 // middleware). The /register handler always backfills tenant_id at insert
@@ -115,15 +117,24 @@ export async function onboardRoutes(app: FastifyInstance) {
       });
     }
 
+    if (text.length > ONBOARD_TEXT_MAX_CHARS) {
+      return reply.status(400).send({
+        error: "text_too_long",
+        message: `Keep the description under ${ONBOARD_TEXT_MAX_CHARS} characters.`,
+        max_chars: ONBOARD_TEXT_MAX_CHARS,
+      });
+    }
+
     try {
       const sourceDocumentId = coalesceSourceDocumentId(req.body);
-      const { analysis, mode, warning } = await analyzeOnboardingText(text, { sourceDocumentId });
+      const { analysis, mode, warning } = await analyzeOnboardingText(text, { sourceDocumentId, caller: paidCallCallerOf(req) });
       trackServerEvent("document_analyzed", {
         mode,
         type: analysis.suggestedCapabilities[0]?.type ?? "unknown",
       });
       return { status: "ok", analysis, mode, ...(warning ? { warning } : {}) };
     } catch (e) {
+      if (e instanceof PaidCallRefused) return sendPaidCallRefusal(reply, e.decision);
       req.log.error(e, "[onboard] analyze failed");
       return reply.status(500).send({
         error: "analysis_failed",

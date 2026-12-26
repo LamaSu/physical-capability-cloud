@@ -18,6 +18,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * exclusively. No canary/hotkey terminology.
  */
 
+import { checkOutboundUrl, guardedFetch, OutboundError } from "../services/outbound-url-guard.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type {
   DigitalKernelManifest,
@@ -32,14 +33,20 @@ import type {
 
 const manifestRegistry = new Map<string, DigitalKernelManifest>();
 
-// Dependency-injectable fetch so tests can mock the smoke-test network call
-// without monkey-patching globalThis. Defaults to the runtime's fetch.
-type FetchImpl = typeof globalThis.fetch;
-let smokeTestFetch: FetchImpl = globalThis.fetch as FetchImpl;
+// The endpoint is builder-named, so the smoke test sends through the outbound guard: no private
+// destination, no redirect, and nothing of the endpoint's answer goes back to the caller.
+// Injectable so tests can stand in for the network call without monkey-patching globalThis.
+type SmokeTestFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number }>;
+const guardedSmokeTestFetch: SmokeTestFetch = (url, init) =>
+  guardedFetch(url, { method: init.method, headers: init.headers, body: init.body, timeoutMs: 10_000 });
+let smokeTestFetch: SmokeTestFetch = guardedSmokeTestFetch;
 
 /** Test-only helper: override fetch used by the verify endpoint. */
-export function _setSmokeTestFetch(impl: FetchImpl | null) {
-  smokeTestFetch = impl ?? (globalThis.fetch as FetchImpl);
+export function _setSmokeTestFetch(impl: SmokeTestFetch | null) {
+  smokeTestFetch = impl ?? guardedSmokeTestFetch;
 }
 
 /** Test-only helper: wipe the registry between tests. */
@@ -123,6 +130,8 @@ function validateManifest(body: unknown): {
 
   if (typeof body.endpointURL !== "string" || !body.endpointURL.startsWith("https://")) {
     errors.push("endpointURL must be an HTTPS URL");
+  } else if (!checkOutboundUrl(body.endpointURL).ok) {
+    errors.push("endpointURL is not an allowed destination");
   }
 
   const policy = body.sessionKeyPolicy;
@@ -243,10 +252,9 @@ async function runSmokeTest(
       clearTimeout(timeout);
     }
   } catch (err) {
-    return {
-      ok: false,
-      detail: err instanceof Error ? err.message : "smoke_test_error",
-    };
+    // A fixed text: an error of the endpoint never goes back to the caller.
+    const refused = err instanceof OutboundError && (err.code === "invalid_url" || err.code === "blocked_destination");
+    return { ok: false, detail: refused ? "smoke_test_destination_not_allowed" : "smoke_test_error" };
   }
 }
 

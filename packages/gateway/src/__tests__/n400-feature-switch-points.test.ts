@@ -76,7 +76,8 @@ function snapshot() {
 }
 function invoke(p: Point) {
   vi.stubEnv("PCC_COMPOSE_EXECUTE_REAL", p.realCompose ? "true" : "false");
-  return app.inject({ method: p.method, url: p.url, ...(p.method === "POST" ? { payload: p.skill ? { jsonrpc: "2.0", id: ++sequence, method: "tasks/send", params: { skill: p.skill, params: { userAgentId: "unproved-buyer" } } } : {} } : {}) });
+  // The commentary stream carries only what its caller may read, so its cells call as the admin.
+  return app.inject({ method: p.method, url: p.url, ...(p.feature === "commentary" ? { headers: { "x-admin-key": secret } } : {}), ...(p.method === "POST" ? { payload: p.skill ? { jsonrpc: "2.0", id: ++sequence, method: "tasks/send", params: { skill: p.skill, params: { userAgentId: "unproved-buyer" } } } : {} } : {}) });
 }
 function expectPaused(response: Awaited<ReturnType<typeof app.inject>>, p: Point) {
   if (p.skill) {
@@ -245,21 +246,21 @@ it.each(["off", "missing", "dropped", "two", "text"])("T5: open commentary close
   narrator._resetAnthropicCache();
   const chunks: narrator.CommentaryChunk[] = [];
   vi.useFakeTimers();
-  const session = narrator.startCommentarySession({ windowMs: 250 }, (chunk) => { chunks.push(chunk); });
+  const session = narrator.startCommentarySession({ windowMs: narrator.COMMENTARY_MIN_WINDOW_MS, keep: () => true }, (chunk) => { chunks.push(chunk); });
   try {
     await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2));
     const timerCount = vi.getTimerCount();
     expect(timerCount).toBeGreaterThanOrEqual(2);
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-event-1", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-job" } });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(models.stream).toHaveBeenCalledTimes(1);
     models.stream.mockClear();
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-event-2", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-next-job" } });
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'commentary'`);
     else setRaw("commentary", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     await session.done;
     expect(chunks.at(-1)).toEqual({ type: "error", ts: expect.any(String), message: "Live commentary is paused.", error: "feature_paused", feature: "commentary" });
     expect(new Date(chunks.at(-1)!.ts).toISOString()).toBe(chunks.at(-1)!.ts);
@@ -346,7 +347,7 @@ it.each(["off", "missing", "dropped", "two", "text"])("R5: an open stream ends a
     yield { type: "content_block_delta", delta: { text: "Synthetic delayed narration." } };
   });
   vi.useFakeTimers();
-  const session = narrator.startCommentarySession({ windowMs: 250 }, (chunk) => { chunks.push(chunk); });
+  const session = narrator.startCommentarySession({ windowMs: narrator.COMMENTARY_MIN_WINDOW_MS, keep: () => true }, (chunk) => { chunks.push(chunk); });
   let done = false;
   void session.done.then(() => { done = true; });
   try {
@@ -355,12 +356,12 @@ it.each(["off", "missing", "dropped", "two", "text"])("R5: an open stream ends a
     const timerCount = vi.getTimerCount();
     expect(timerCount).toBeGreaterThanOrEqual(2);
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-inflight-event", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-inflight-job" } });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(models.stream).toHaveBeenCalledTimes(1);
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'commentary'`);
     else setRaw("commentary", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(chunks.at(-1)).toEqual({ type: "error", ts: expect.any(String), message: "Live commentary is paused.", error: "feature_paused", feature: "commentary" });
     expect(new Date(chunks.at(-1)!.ts).toISOString()).toBe(chunks.at(-1)!.ts);
     expect(chunks.filter((c) => c.error === "feature_paused")).toHaveLength(1);

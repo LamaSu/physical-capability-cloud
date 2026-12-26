@@ -31,12 +31,28 @@ import { invokeRoutes } from "./invoke.js";
 import { receiptsRoutes } from "./receipts.js";
 import { randomBytes } from "node:crypto";
 import { agntcyAdminRoutes } from "./agntcy.js";
+import { checkOutboundUrl } from "../../services/outbound-url-guard.js";
+
+/**
+ * A tool's upstreamUrl was named by whoever listed it (a crawled directory, a manifest), and the
+ * invoke route fetches it. Every store passes the outbound guard's address check; the ingest
+ * pipeline records a refused tool in its publish errors and stores nothing for it.
+ */
+class GuardedToolRegistry extends IndexedToolRegistry {
+  override upsert(tool: Parameters<IndexedToolRegistry["upsert"]>[0]): ReturnType<IndexedToolRegistry["upsert"]> {
+    const destination = checkOutboundUrl(tool.upstreamUrl);
+    if (!destination.ok) {
+      throw new Error(`tool ${tool.id}: upstreamUrl is not an allowed destination (${destination.reason})`);
+    }
+    return super.upsert(tool);
+  }
+}
 
 /** Process-singleton registry used by every aggregator route. */
 let _registry: IndexedToolRegistry | undefined;
 
 export function getAggregatorRegistry(): IndexedToolRegistry {
-  if (!_registry) _registry = new IndexedToolRegistry();
+  if (!_registry) _registry = new GuardedToolRegistry();
   return _registry;
 }
 

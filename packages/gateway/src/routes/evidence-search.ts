@@ -10,6 +10,7 @@ import {
   type EvidenceEmbedding,
   type SearchResult,
 } from "@pcc/evidence-embeddings";
+import { refusePaidEmbedding } from "../services/paid-call-budget.js";
 
 // ── Backend Factory ─────────────────────────────────────────────────
 // Select embedding backend based on environment variables.
@@ -91,6 +92,7 @@ export async function evidenceSearchRoutes(app: FastifyInstance) {
       });
     }
 
+    if (refusePaidEmbedding(req, reply, embeddingBackend.name !== "mock")) return reply;
     try {
       // Generate embedding from the input data (or CID as fallback input)
       const inputData = data ?? cid;
@@ -169,6 +171,7 @@ export async function evidenceSearchRoutes(app: FastifyInstance) {
         }
         queryEmbedding = existing[0].embedding;
       } else {
+        if (refusePaidEmbedding(req, reply, embeddingBackend.name !== "mock", query.text)) return reply;
         // Text query: embed the text first
         queryEmbedding = await embeddingBackend.embed({
           type: "text",

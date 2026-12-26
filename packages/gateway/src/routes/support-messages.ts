@@ -47,7 +47,8 @@ async function notifyDiscord(thread: SupportThread, msg: Message): Promise<void>
     const res = await fetch(DISCORD_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, username: "PCC Support" }),
+      // Operator text never pings @everyone, @here, a role or a user.
+      body: JSON.stringify({ content, username: "PCC Support", allowed_mentions: { parse: [] } }),
     });
     if (!res.ok) {
       console.error(`Discord webhook failed: ${res.status}`);

@@ -169,8 +169,6 @@ export async function jobOffersRoutes(app: FastifyInstance) {
       return reply.code(400).send({
         error: "source_verify_failed",
         reason: result.reason,
-        sourceStatus: result.status ?? null,
-        sourceBody: result.body ?? null,
       });
     }
     if (!result.created) {
