@@ -6,8 +6,10 @@ import { csdRoutes, resetCsdRegistry } from "../routes/csd.js";
 // Test app builder
 // ---------------------------------------------------------------------------
 
+// Writes need a caller. This stand-in plays apiGate's part: every request comes from one key holder.
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
+  app.addHook("onRequest", async (req) => { (req as unknown as { apiKeyId: string }).apiKeyId = "STAND_IN_csd_key"; });
   await app.register(csdRoutes);
   await app.ready();
   return app;

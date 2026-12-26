@@ -1,5 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { PoolService, BountyService } from "@pcc/payments";
+import { gateDemoRoutes, notAvailable } from "../config/demo-routes.js";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // ---------------------------------------------------------------------------
 // Shared service instances (in-memory mock)
@@ -7,15 +10,32 @@ import { PoolService, BountyService } from "@pcc/payments";
 
 const bountyService = new BountyService();
 const poolService = new PoolService({}, bountyService);
+/** poolId -> the principal that created it (in memory, like the pools). */
+const poolCreators = new Map<string, string>();
+
+/**
+ * The pools are an in-memory stand-in with no funds behind them: outside test and development
+ * (PCC_DEMO_ROUTES=1) every route answers this refusal.
+ */
+const POOLS_NOT_AVAILABLE = notAvailable(
+  "Capability pools are not recorded on this gateway, and no stake moves any funds.",
+  "The pool service here is an in-memory stand-in, served only in test and development.",
+  [],
+);
+
+const POOL_AUTH_REQUIRED = { error: "authentication_required", message: "Pool writes need an API key or a signed-in wallet." } as const;
 
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
 
 export async function poolRoutes(app: FastifyInstance) {
+  gateDemoRoutes(app, POOLS_NOT_AVAILABLE);
   // ── Create Pool ───────────────────────────────────────────────
 
   app.post("/api/pool/create", async (req, reply) => {
+    const creator = gateCaller(req)?.principal;
+    if (!creator) return reply.code(401).send(POOL_AUTH_REQUIRED);
     const body = (req.body ?? {}) as {
       capabilityType?: string;
       description?: string;
@@ -41,27 +61,30 @@ export async function poolRoutes(app: FastifyInstance) {
       sunsetMultiplier: body.sunsetMultiplier,
     });
 
+    poolCreators.set(pool.id, creator);
     return reply.code(201).send({ pool });
   });
 
   // ── Stake ─────────────────────────────────────────────────────
 
   app.post("/api/pool/stake", async (req, reply) => {
+    // The staker is the caller; a staker named in the body is not read.
+    const staker = gateCaller(req)?.principal;
+    if (!staker) return reply.code(401).send(POOL_AUTH_REQUIRED);
     const body = (req.body ?? {}) as {
       poolId?: string;
-      staker?: string;
       amount?: number;
     };
 
-    if (!body.poolId || !body.staker || body.amount === undefined) {
+    if (!body.poolId || body.amount === undefined) {
       return reply.code(400).send({
         error: "bad_request",
-        message: "poolId, staker, and amount are required",
+        message: "poolId and amount are required",
       });
     }
 
     try {
-      const stake = poolService.stake(body.poolId, body.staker, body.amount);
+      const stake = poolService.stake(body.poolId, staker, body.amount);
       return reply.code(201).send({ stake });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -74,6 +97,12 @@ export async function poolRoutes(app: FastifyInstance) {
   app.post<{ Params: { poolId: string } }>(
     "/api/pool/close/:poolId",
     async (req, reply) => {
+      // Its creator or the administrator closes a pool; anyone else gets the answer of a missing pool.
+      const caller = gateCaller(req)?.principal;
+      if (!caller) return reply.code(401).send(POOL_AUTH_REQUIRED);
+      if (!isAdminCaller(req) && poolCreators.get(req.params.poolId) !== caller) {
+        return reply.code(404).send({ error: "not_found", message: `Pool ${req.params.poolId} not found` });
+      }
       try {
         const pool = poolService.closePool(req.params.poolId);
         return { pool };
@@ -89,8 +118,8 @@ export async function poolRoutes(app: FastifyInstance) {
   app.post<{ Params: { poolId: string } }>(
     "/api/pool/claim/:poolId",
     async (req, reply) => {
-      // IDOR fix: derive operatorId from session, not body (red team #10)
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
+      // The claimant is the caller apiGate resolved, never a name in the body.
+      const operatorId = gateCaller(req)?.principal;
       if (!operatorId) {
         return reply.code(401).send({ error: "authentication_required" });
       }
@@ -155,8 +184,11 @@ export async function poolRoutes(app: FastifyInstance) {
   app.post<{ Params: { bountyId: string } }>(
     "/api/pool/from-bounty/:bountyId",
     async (req, reply) => {
+      const creator = gateCaller(req)?.principal;
+      if (!creator) return reply.code(401).send(POOL_AUTH_REQUIRED);
       try {
         const pool = poolService.createPoolFromBounty(req.params.bountyId);
+        poolCreators.set(pool.id, creator);
         return reply.code(201).send({ pool });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);

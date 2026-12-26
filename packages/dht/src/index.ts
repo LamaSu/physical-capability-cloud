@@ -6,12 +6,14 @@
  */
 
 // Core DHT node
-export { DHTNode, type DHTNodeOpts } from "./dht-node.js";
+export { DHTNode, type DHTNodeOpts, type AnnouncementAdmission, type AnnouncementVerdict } from "./dht-node.js";
 
 // Announcement creation and verification
 export {
   createAnnouncement,
   verifyAnnouncementSignature,
+  isWellFormedAnnouncement,
+  ANNOUNCEMENT_BOUNDS,
   type CreateAnnouncementOpts,
 } from "./announcement.js";
 

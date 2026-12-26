@@ -30,7 +30,9 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * surface against an in-memory better-sqlite3 store.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { z } from "zod";
 import { getRepos } from "../db.js";
 import { provisionApiKey } from "../auth/api-key-auth.js";
@@ -133,10 +135,27 @@ const TrainingManifestBodySchema = z.object({
 // Route plugin
 // ---------------------------------------------------------------------------
 
+/**
+ * A contributor's profile and rate schedules are written by that contributor: the profile's
+ * address and the schedule's publisher are the caller's proven wallet. A model's training manifest (its dataset revenue split) is written once by a
+ * proven wallet; replacing it needs the administrator. The administrator may write either.
+ */
+const CONTRIBUTOR_WALLET_REQUIRED = {
+  error: "proven_wallet_required",
+  message: "This write needs a signed-in wallet, or a key minted from one.",
+} as const;
+
+function provenWalletOf(req: FastifyRequest): string | null {
+  return gateCaller(req)?.authority.provenWallet?.toLowerCase() ?? null;
+}
+
 export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors ───────────────────────────────────────────────
 
   app.post("/api/contributors", async (req, reply) => {
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
     const parse = RegisterProfileBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
@@ -147,6 +166,12 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const body = parse.data;
+    if (!admin && body.address.toLowerCase() !== wallet) {
+      return reply.code(403).send({
+        error: "profile_not_callers",
+        message: "A contributor profile is written by the wallet it names.",
+      });
+    }
     const repos = getRepos();
 
     // The `id` is a deterministic composite of address + role + (tokenId or
@@ -315,6 +340,16 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const { publishedBy, schedule } = parse.data;
+    // The publisher is the caller's proven wallet; the administrator may publish for anybody.
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
+    if (!admin && publishedBy.toLowerCase() !== wallet) {
+      return reply.code(403).send({
+        error: "schedule_not_callers",
+        message: "A rate schedule is published by the wallet it names.",
+      });
+    }
 
     // A schedule is sealed immutably under its hash, so a malformed one can never be corrected. Refuse
     // overlapping, out-of-order and unreachable segments, and numbers the economics compiler could not
@@ -407,6 +442,8 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors/training-manifests ────────────────────────────
 
   app.post("/api/contributors/training-manifests", async (req, reply) => {
+    const admin = isAdminCaller(req);
+    if (!admin && !provenWalletOf(req)) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
     const parse = TrainingManifestBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
@@ -417,6 +454,12 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const { modelIpId, baseModelIpId, datasetWeights, methodologyHash } = parse.data;
+    if (!admin && getRepos().contributors.getTrainingManifest(modelIpId)) {
+      return reply.code(409).send({
+        error: "training_manifest_exists",
+        message: "This model's training manifest is already recorded; replacing it needs the administrator.",
+      });
+    }
 
     const totalBps = datasetWeights.reduce((sum, d) => sum + d.weightBps, 0);
     if (totalBps > 10000) {

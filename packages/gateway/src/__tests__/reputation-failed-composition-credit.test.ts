@@ -22,6 +22,7 @@ import {
   recordStepOutcome,
   reputationRoutes,
 } from "../routes/reputation.js";
+import { actAsAdministrator } from "./act-as-administrator.js";
 
 const COMP = "comp-credit";
 
@@ -38,6 +39,7 @@ beforeEach(async () => {
   app = Fastify({ logger: false });
   await app.register(reputationRoutes);
   await app.ready();
+  actAsAdministrator(app);
 });
 
 afterEach(async () => {

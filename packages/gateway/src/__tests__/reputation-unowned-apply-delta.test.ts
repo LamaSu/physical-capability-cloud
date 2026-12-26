@@ -12,6 +12,7 @@ import {
   recordStepOutcome,
   reputationRoutes,
 } from "../routes/reputation.js";
+import { actAsAdministrator } from "./act-as-administrator.js";
 
 const ZERO_ADDRESS = `0x${"0".repeat(40)}`;
 const UNOWNED_IDS = ["", "   ", ZERO_ADDRESS, `0X${"0".repeat(40)}`];
@@ -55,6 +56,7 @@ async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(reputationRoutes);
   await app.ready();
+  actAsAdministrator(app);
   return app;
 }
 

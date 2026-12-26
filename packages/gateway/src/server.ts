@@ -188,6 +188,8 @@ import { OrchestratorSessionStore } from "./services/orchestrator-session-store.
 import { startEventBusOtelBridge } from "./services/event-bus-otel-bridge.js";
 import { initAgentBridge, getAgentStatus, getConversations, getRecentMessages, getAgentCards, isAgentBridgeReady } from "./agent-bridge.js";
 import { a2aRelayRoutes } from "@pcc/a2a";
+import { relayBoundsFromSettings } from "./config/memory-bounds.js";
+import { relayNameOwner, relayPrincipal } from "./auth/ws-principal.js";
 import { notificationSSE } from "./sse/notifications.js";
 import { topicSSE } from "./sse/topic-sse.js";
 import { ProducerManager } from "./sse/producers.js";
@@ -365,7 +367,7 @@ export async function createGateway(port = 3200) {
         })()
       : randomBytes(32).toString("hex"));
   await app.register(cookie, { secret: cookieSecret });
-  await app.register(websocket);
+  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
 
   // OpenAPI 3.x spec generator — MUST register BEFORE any route plugins so the
   // onRoute hook captures their schema declarations. Spec exposed at
@@ -887,7 +889,8 @@ export async function createGateway(port = 3200) {
   await app.register(visualizerEvents);
 
   // A2A relay — WebSocket + REST relay for networked agent-to-agent messaging
-  await app.register(a2aRelayRoutes);
+  // Its bounds come from PCC_RELAY_MAX_CONVERSATIONS, PCC_RELAY_MAX_QUEUED_AGENTS and PCC_RELAY_MAX_HELD_MB.
+  await app.register(a2aRelayRoutes, { resolvePrincipal: relayPrincipal, nameOwner: relayNameOwner, bounds: relayBoundsFromSettings() });
 
   // DHT — distributed capability discovery (WebSocket gossip + REST fallback)
   await app.register(dhtWebSocketRoutes);

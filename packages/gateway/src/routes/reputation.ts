@@ -33,7 +33,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   RecordStepOutcomeSchema,
   FileDisputeSchema,
@@ -50,7 +50,8 @@ import {
 } from "@pcc/spec";
 import { z } from "zod";
 import { schema, eq, and, desc } from "@pcc/store";
-import { ownerOf } from "../auth/kernel-authority.js";
+import { authorityOf, ownerOf } from "../auth/kernel-authority.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { getStore, initStore } from "../db.js";
 import { readReputationProfile, ReputationProfileSourceError } from "../readmodels/reputation-profile.js";
 
@@ -614,6 +615,37 @@ const LeaderboardQuerySchema = z.object({
 // Routes
 // ---------------------------------------------------------------------------
 
+/**
+ * Reputation is written by the server's own work (compose.ts calls recordStepOutcome and
+ * finalizeReputation in process) or by the administrator. Over HTTP, recording an outcome,
+ * resolving a dispute and finalizing a composition need the administrator; a dispute is filed
+ * under the caller's proven wallet. The ids that name who acted come from the caller: the
+ * administrator may name them in the body, anyone else never.
+ */
+const ADMIN_REQUIRED = {
+  error: "forbidden",
+  reason: "admin_required",
+  message: "Reputation is written by the server's own work or by the administrator.",
+} as const;
+
+const PROVEN_WALLET_REQUIRED = {
+  error: "forbidden",
+  reason: "proven_wallet_required",
+  message: "Filing a dispute needs a signed-in wallet, or a key minted from one.",
+} as const;
+
+function refuseUnlessAdmin(req: FastifyRequest, reply: FastifyReply): FastifyReply | null {
+  return isAdminCaller(req) ? null : reply.status(403).send(ADMIN_REQUIRED);
+}
+
+/** The administrator's named id when given, else "admin". */
+const adminActor = (named: unknown): string =>
+  typeof named === "string" && named.length > 0 ? named : "admin";
+
+const FileDisputeBodySchema = FileDisputeSchema.extend({ disputerId: z.string().min(1).optional() });
+const ResolveDisputeBodySchema = ResolveDisputeSchema.extend({ resolverId: z.string().min(1).optional() });
+const FinalizeBodySchema = FinalizeCompositionReputationSchema.extend({ finalizerId: z.string().min(1).optional() });
+
 export async function reputationRoutes(app: FastifyInstance): Promise<void> {
   // ── GET /api/reputation/leaderboard ─────────────────────────────────
   // Registered BEFORE the parameterized /:agentId route so "leaderboard"
@@ -728,6 +760,8 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { compositionId: string } }>(
     "/api/compositions/:compositionId/step-outcome",
     async (req, reply) => {
+      const refused = refuseUnlessAdmin(req, reply);
+      if (refused) return refused;
       const parsed = RecordStepOutcomeSchema.safeParse(req.body);
       if (!parsed.success) {
         return reply.status(400).send({
@@ -766,7 +800,10 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { compositionId: string } }>(
     "/api/compositions/:compositionId/disputes",
     async (req, reply) => {
-      const parsed = FileDisputeSchema.safeParse(req.body);
+      const admin = isAdminCaller(req);
+      const proven = authorityOf(req).provenWallet;
+      if (!admin && !proven) return reply.status(403).send(PROVEN_WALLET_REQUIRED);
+      const parsed = FileDisputeBodySchema.safeParse(req.body);
       if (!parsed.success) {
         return reply.status(400).send({
           error: "invalid_body",
@@ -790,7 +827,7 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
         disputeId: randomUUID(),
         compositionId,
         stepIndex: data.stepIndex,
-        disputerId: data.disputerId,
+        disputerId: admin ? adminActor(data.disputerId) : proven!.toLowerCase(),
         reason: data.reason,
         description: data.description,
         evidence: data.evidence,
@@ -827,7 +864,9 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { disputeId: string } }>(
     "/api/disputes/:disputeId/resolve",
     async (req, reply) => {
-      const parsed = ResolveDisputeSchema.safeParse(req.body);
+      const refused = refuseUnlessAdmin(req, reply);
+      if (refused) return refused;
+      const parsed = ResolveDisputeBodySchema.safeParse(req.body);
       if (!parsed.success) {
         return reply.status(400).send({
           error: "invalid_body",
@@ -850,7 +889,8 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const { resolverId, decision, resolutionNote } = parsed.data;
+      const { decision, resolutionNote } = parsed.data;
+      const resolverId = adminActor(parsed.data.resolverId);
       const outcome = getOutcomeByStep(dispute.compositionId, dispute.stepIndex);
       const disputedAgentId = outcome?.agentId;
       const applied: ReputationDelta[] = [];
@@ -932,7 +972,9 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { compositionId: string } }>(
     "/api/compositions/:compositionId/finalize-reputation",
     async (req, reply) => {
-      const parsed = FinalizeCompositionReputationSchema.safeParse(req.body);
+      const refused = refuseUnlessAdmin(req, reply);
+      if (refused) return refused;
+      const parsed = FinalizeBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         return reply.status(400).send({
           error: "invalid_body",
@@ -941,7 +983,7 @@ export async function reputationRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const compositionId = req.params.compositionId;
-      const { finalizerId } = parsed.data;
+      const finalizerId = adminActor(parsed.data.finalizerId);
 
       const deltasApplied = finalizeReputation(compositionId, finalizerId);
       // Exactly one step delta (step_completed | step_failed) is pushed per

@@ -58,7 +58,12 @@ export interface CoreTransportStats {
 export interface CoreTransportOpts {
   /** Optional human-friendly tag included in default peer IDs. */
   label?: string;
+  /** Largest frame accepted from a peer, in bytes (default 1 MiB); a larger one closes the connection with 1009. */
+  maxFrameBytes?: number;
 }
+
+/** Default largest frame accepted from a peer: 1 MiB. */
+export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
 
 export class CoreTransport {
   private server: WebSocketServer | null = null;
@@ -73,8 +78,11 @@ export class CoreTransport {
   private inboundConnections = 0;
   private outboundConnections = 0;
 
+  private readonly maxFrameBytes: number;
+
   constructor(opts: CoreTransportOpts = {}) {
     this.label = opts.label ?? "core";
+    this.maxFrameBytes = opts.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
   }
 
   /** Start a WebSocket server on the given port. Idempotent if already listening. */
@@ -82,7 +90,7 @@ export class CoreTransport {
     if (this.server) return;
     return new Promise((resolve, reject) => {
       try {
-        this.server = new WebSocketServer({ port });
+        this.server = new WebSocketServer({ port, maxPayload: this.maxFrameBytes });
         this.server.on("listening", () => resolve());
         this.server.on("error", (err) => reject(err));
 
@@ -101,7 +109,7 @@ export class CoreTransport {
   async connect(url: string): Promise<string> {
     return new Promise((resolve, reject) => {
       try {
-        const ws = new WebSocket(url);
+        const ws = new WebSocket(url, { maxPayload: this.maxFrameBytes });
         const peerId = `peer_${this.label}_out_${++this.peerCounter}`;
 
         ws.on("open", () => {
@@ -199,6 +207,15 @@ export class CoreTransport {
     for (const h of this.connectHandlers) h(peerId);
 
     ws.on("message", (data) => {
+      // A socket adopted from another server keeps that server's own payload limit; this
+      // check holds the same bound for every peer.
+      const size = Array.isArray(data)
+        ? data.reduce((n, b) => n + b.length, 0)
+        : (data as Buffer | ArrayBuffer).byteLength;
+      if (size > this.maxFrameBytes) {
+        ws.close(1009, "frame too large");
+        return;
+      }
       try {
         const str = data.toString();
         this.bytesReceived += str.length;

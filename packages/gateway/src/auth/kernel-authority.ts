@@ -160,6 +160,21 @@ export interface Refusal {
 }
 
 /**
+ * The kernel's recorded operator, read from its row: what every ownership decision compares. The kernel's public
+ * answers show only a wallet operator, so a decision never reads them. Undefined for an unregistered kernel; a
+ * failed read throws.
+ */
+export function recordedKernelOperator(kernelId: string): { operatorAddress: string } | undefined {
+  const { db } = getStore();
+  return db
+    .select({ operatorAddress: schema.shopKernels.operatorAddress })
+    .from(schema.shopKernels)
+    .where(eq(schema.shopKernels.id, kernelId))
+    .get();
+}
+
+
+/**
  * Null when this caller may take `action` on the kernel; otherwise the refusal to send. The admin
  * may act on any id, registered or not, as before. For anyone else an unregistered kernel is 404
  * (kernel ids are public through GET /api/kernels), and a failed kernel read is 503, never a pass.
@@ -172,12 +187,7 @@ export function refuseKernelAction(req: FastifyRequest, a: KernelAuthority, kern
   }
   let kernel: { operatorAddress: string } | undefined;
   try {
-    const { db } = getStore();
-    kernel = db
-      .select({ operatorAddress: schema.shopKernels.operatorAddress })
-      .from(schema.shopKernels)
-      .where(eq(schema.shopKernels.id, kernelId))
-      .get();
+    kernel = recordedKernelOperator(kernelId);
   } catch (err) {
     req.log.warn({ kernelId, err }, "kernel read for an operator action failed");
     return { status: 503, body: { error: "read_failed", message: "The kernel could not be read to check who operates it. Try again shortly." } };

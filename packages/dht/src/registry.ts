@@ -15,6 +15,8 @@ export interface StoredAnnouncement {
   receivedAt: number;
   expiresAt: number;
   hops: number;
+  /** Who the entry was admitted for (the announcing principal, or the peer); counts toward per-sender limits. */
+  owner?: string;
 }
 
 export interface StoredEvidenceAnnouncement {
@@ -31,6 +33,14 @@ export interface EvidenceQuery {
   operatorDid?: string;
 }
 
+/** The capability list of an entry, or an empty one when the entry has none of the right form. */
+function capabilitiesOf(a: CapabilityAnnouncement): CapabilityAnnouncement["capabilities"] {
+  return Array.isArray(a?.capabilities) ? a.capabilities : [];
+}
+
+/** Longest time an announcement is kept, whatever TTL it names: 1 hour. */
+export const DEFAULT_MAX_TTL_SECONDS = 3600;
+
 /** Default TTL for evidence announcements: 1 hour */
 const EVIDENCE_TTL_SECONDS = 3600;
 
@@ -39,9 +49,11 @@ export class AnnouncementRegistry {
   private evidenceStore = new Map<string, StoredEvidenceAnnouncement>();
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
   private pruneIntervalMs: number;
+  private maxTtlSeconds: number;
 
-  constructor(opts?: { pruneIntervalMs?: number }) {
+  constructor(opts?: { pruneIntervalMs?: number; maxTtlSeconds?: number }) {
     this.pruneIntervalMs = opts?.pruneIntervalMs ?? 30_000;
+    this.maxTtlSeconds = opts?.maxTtlSeconds ?? DEFAULT_MAX_TTL_SECONDS;
   }
 
   /** Start the periodic prune timer */
@@ -66,18 +78,22 @@ export class AnnouncementRegistry {
    * Store a verified announcement. Overwrites any existing entry for the same
    * kernelDid (each kernel has at most one active announcement).
    */
-  store(announcement: CapabilityAnnouncement, hops = 0): void {
+  store(announcement: CapabilityAnnouncement, hops = 0, owner?: string): void {
     const now = Date.now();
-    const ttlMs = (announcement.ttlSeconds ?? 300) * 1000;
+    // The named TTL is kept within (0, maxTtlSeconds]; the announcement itself is not changed,
+    // so its signature still verifies where it is forwarded.
+    const named = Number(announcement.ttlSeconds ?? 300);
+    const ttlSeconds = Number.isFinite(named) && named > 0 ? Math.min(named, this.maxTtlSeconds) : 0;
     this.announcements.set(announcement.kernelDid, {
       announcement,
       receivedAt: now,
-      expiresAt: now + ttlMs,
+      expiresAt: now + ttlSeconds * 1000,
       hops,
+      owner,
     });
     dhtTelemetry.announcementReceived(
       announcement.kernelDid,
-      announcement.capabilities.map((c) => c.type),
+      capabilitiesOf(announcement).map((c) => c.type),
     );
   }
 
@@ -123,6 +139,13 @@ export class AnnouncementRegistry {
     return this.announcements.get(kernelDid);
   }
 
+  /** Number of active entries admitted for `owner`. */
+  countByOwner(owner: string): number {
+    let n = 0;
+    for (const stored of this.announcements.values()) if (stored.owner === owner) n++;
+    return n;
+  }
+
   /** Remove a specific announcement */
   remove(kernelDid: string): boolean {
     return this.announcements.delete(kernelDid);
@@ -133,7 +156,8 @@ export class AnnouncementRegistry {
     this.prune();
     const counts: Record<string, number> = {};
     for (const stored of this.announcements.values()) {
-      for (const cap of stored.announcement.capabilities) {
+      for (const cap of capabilitiesOf(stored.announcement)) {
+        if (typeof cap?.type !== "string") continue;
         counts[cap.type] = (counts[cap.type] ?? 0) + 1;
       }
     }

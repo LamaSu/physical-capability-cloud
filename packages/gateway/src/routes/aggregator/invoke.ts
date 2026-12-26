@@ -181,15 +181,15 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
     let effective = downgrade.effective;
     let downgradeReason = downgrade.reason;
 
-    // Phase 1 self-downgrade for DCC2+ if required artifacts missing.
+    // DCC2+ needs a checked attestation artifact; none is checked here, so it becomes DCC1.
     effective = autoDowngradeForMissingArtifacts(effective, body);
     if (DCC_TIER[effective] < DCC_TIER[requested] && !downgradeReason) {
-      downgradeReason = `requested ${requested} downgraded to ${effective} (missing attestation artifact)`;
+      downgradeReason = `requested ${requested} downgraded to ${effective} (attestation artifacts are not checked)`;
     } else if (
       DCC_TIER[effective] < DCC_TIER[downgrade.effective] &&
       !downgradeReason
     ) {
-      downgradeReason = `requested ${requested} downgraded to ${effective} (missing attestation artifact)`;
+      downgradeReason = `requested ${requested} downgraded to ${effective} (attestation artifacts are not checked)`;
     }
 
     // ---- x402 payment gate ------------------------------------------------
@@ -394,11 +394,7 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
       requestedDccClass: requested,
       effectiveDccClass: effective,
       downgradeReason,
-      upstreamSignature: body.upstreamSignature,
-      upstreamKeyId: body.upstreamKeyId,
-      sigstoreBundleRef: body.sigstoreBundleRef,
-      teeQuote: body.teeQuote,
-      zkProof: body.zkProof,
+      ...UNCHECKED_ARTIFACTS,
       callerAgentId,
       callerSessionId,
       pricePaidUsdc: priceForReceipt,
@@ -477,37 +473,40 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
 }
 
 /**
- * If the caller requested DCC2+ but didn't supply the required attestation
- * artifact (upstream signature for DCC2, Sigstore for DCC3, TEE quote for
- * DCC4, zk proof for DCC5), auto-downgrade to the highest class their
- * payload supports. Returns DCC1 if none.
+ * DCC2 and above rest on an attestation artifact (an upstream signature for DCC2, a Sigstore
+ * bundle for DCC3, a TEE quote for DCC4, a zk proof for DCC5). This gateway checks none of
+ * them, so a caller's artifact never raises the class: DCC2+ becomes DCC1, and the signed
+ * receipt names no artifact (see UNCHECKED_ARTIFACTS).
  */
 function autoDowngradeForMissingArtifacts(
   effective: DigitalCaptureClass,
-  body: InvokeBody,
+  _body: InvokeBody,
 ): DigitalCaptureClass {
   switch (effective) {
     case DigitalCaptureClass.DCC0:
     case DigitalCaptureClass.DCC1:
       return effective;
     case DigitalCaptureClass.DCC2:
-      if (body.upstreamSignature && body.upstreamKeyId) return effective;
-      return DigitalCaptureClass.DCC1;
     case DigitalCaptureClass.DCC3:
-      if (body.sigstoreBundleRef && body.upstreamSignature) return effective;
-      return body.upstreamSignature
-        ? DigitalCaptureClass.DCC2
-        : DigitalCaptureClass.DCC1;
     case DigitalCaptureClass.DCC4:
-      if (body.teeQuote) return effective;
-      return DigitalCaptureClass.DCC1;
     case DigitalCaptureClass.DCC5:
-      if (body.zkProof) return effective;
       return DigitalCaptureClass.DCC1;
     default:
       return DigitalCaptureClass.DCC0;
   }
 }
+
+/**
+ * Receipt fields for attestation artifacts. A receipt names a proof only when it was checked;
+ * nothing here checks one, so all four stay empty whatever the caller sent.
+ */
+const UNCHECKED_ARTIFACTS = {
+  upstreamSignature: undefined,
+  upstreamKeyId: undefined,
+  sigstoreBundleRef: undefined,
+  teeQuote: undefined,
+  zkProof: undefined,
+} as const;
 
 // Re-export the helper for invokeRoutes consumers if needed.
 export { TIER_TO_DCC };

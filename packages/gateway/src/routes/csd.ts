@@ -9,12 +9,60 @@
  * DELETE /api/csd/:url          — retire a CSD (sets status to "retired")
  */
 
-import type { FastifyInstance } from "fastify";
-import { loadBuiltinCsds, CsdRegistry, CsdSchema, dashboardV1Csd, type CsdUsageRepository } from "@pcc/spec";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { loadBuiltinCsds, CsdRegistry, CsdSchema, dashboardV1Csd, buildContractRegistrySnapshot, type CSD, type CsdUsageRepository } from "@pcc/spec";
 import { getRepos } from "../db.js";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // Module-level registry instance — initialized once at startup
 let _registry: CsdRegistry | null = null;
+/** URLs present when the registry was built: compiled in, never replaced or retired over HTTP. */
+let _builtinUrls = new Set<string>();
+/** url -> the principal that registered it over HTTP (in memory, like the registry itself). */
+const _publishers = new Map<string, string>();
+
+const CSD_AUTH_REQUIRED = {
+  error: "authentication_required",
+  message: "Registering or retiring a capability definition needs an API key or a signed-in wallet.",
+} as const;
+const CSD_BUILTIN = {
+  error: "csd_builtin",
+  message: "This capability definition is built in; it can't be replaced or retired.",
+} as const;
+const CSD_URL_TAKEN = {
+  error: "csd_url_taken",
+  message: "This capability definition URL is registered by another publisher.",
+} as const;
+
+/** Who may write: the administrator, or the caller's proven principal. */
+function csdWriter(req: FastifyRequest): { admin: boolean; principal: string | null } {
+  return { admin: isAdminCaller(req), principal: gateCaller(req)?.principal ?? null };
+}
+
+/**
+ * Null when the registry with `candidate` in place of its URL still projects into the public
+ * registry snapshot (GET /api/compose/registry-snapshot); otherwise the reason it would not.
+ */
+let _writeChain: Promise<unknown> = Promise.resolve();
+/** Runs `task` after every earlier write has finished; a failed task doesn't stop the next. */
+function serialWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = _writeChain.then(task, task);
+  _writeChain = run.catch(() => undefined);
+  return run;
+}
+
+async function snapshotBreakage(registry: CsdRegistry, candidate: CSD): Promise<string | null> {
+  const trial = new CsdRegistry();
+  for (const c of registry.list()) if (c.url !== candidate.url) trial.register(c);
+  trial.register(candidate);
+  try {
+    await buildContractRegistrySnapshot(trial);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
 
 /**
  * Get (or lazily initialize) the shared CSD registry.
@@ -55,6 +103,8 @@ export function getCsdRegistry(): CsdRegistry {
         err instanceof Error ? err.message : err,
       );
     }
+    _builtinUrls = new Set(_registry.list().map((c) => c.url));
+    _publishers.clear();
   }
   return _registry;
 }
@@ -62,6 +112,8 @@ export function getCsdRegistry(): CsdRegistry {
 /** Reset the registry (used in tests). */
 export function resetCsdRegistry(): void {
   _registry = null;
+  _builtinUrls = new Set();
+  _publishers.clear();
 }
 
 export async function csdRoutes(app: FastifyInstance) {
@@ -151,6 +203,8 @@ export async function csdRoutes(app: FastifyInstance) {
       [key: string]: unknown;
     };
   }>("/api/csd", async (req, reply) => {
+    const writer = csdWriter(req);
+    if (!writer.admin && !writer.principal) return reply.status(401).send(CSD_AUTH_REQUIRED);
     const parsed = CsdSchema.safeParse(req.body);
     if (!parsed.success) {
       const errors = parsed.error.errors.map(
@@ -159,15 +213,33 @@ export async function csdRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "Invalid CSD", errors });
     }
 
+    // The checks below await a digest; registrations run one at a time so that
+    // each is judged against the registry the one before it left behind.
+    return serialWrite(async () => {
     const registry = getCsdRegistry();
+    const url = parsed.data.url;
+    if (_builtinUrls.has(url)) return reply.status(403).send(CSD_BUILTIN);
+    const publisher = _publishers.get(url);
+    if (publisher !== undefined && !writer.admin && publisher !== writer.principal) {
+      return reply.status(409).send(CSD_URL_TAKEN);
+    }
+    const breakage = await snapshotBreakage(registry, parsed.data);
+    if (breakage !== null) {
+      return reply.status(409).send({
+        error: "csd_breaks_registry_snapshot",
+        message: `This capability definition would stop the public registry snapshot from building: ${breakage}`,
+      });
+    }
     try {
       registry.register(parsed.data);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(400).send({ error: message });
     }
+    if (publisher === undefined) _publishers.set(url, writer.principal ?? "admin");
 
     return { registered: true, url: parsed.data.url, storyIpSkipped: "register_via_capability" };
+    });
   });
 
   // ── GET /api/csd/:url ───────────────────────────────────────────
@@ -184,11 +256,16 @@ export async function csdRoutes(app: FastifyInstance) {
 
   // ── DELETE /api/csd/:url ────────────────────────────────────────
   // Retire a CSD by setting its status to "retired".
+  // Built-ins are refused; anybody's but one's own answers as a CSD that doesn't exist.
   app.delete<{ Params: { url: string } }>("/api/csd/:url", async (req, reply) => {
+    const writer = csdWriter(req);
+    if (!writer.admin && !writer.principal) return reply.status(401).send(CSD_AUTH_REQUIRED);
     const csdUrl = decodeURIComponent(req.params.url);
     const registry = getCsdRegistry();
     const csd = registry.get(csdUrl);
-    if (!csd) {
+    if (csd && _builtinUrls.has(csdUrl)) return reply.status(403).send(CSD_BUILTIN);
+    const mine = writer.admin || (writer.principal !== null && _publishers.get(csdUrl) === writer.principal);
+    if (!csd || !mine) {
       return reply.status(404).send({ error: "not_found" });
     }
 

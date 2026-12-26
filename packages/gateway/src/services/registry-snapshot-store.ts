@@ -112,11 +112,65 @@ function resolveRoot(): string {
  * the canonical snapshot bytes (the digest preimage) — no wrapping, so the stored
  * artifact is byte-identical to what was hashed.
  */
+/**
+ * How many snapshot files the store keeps: PCC_REGISTRY_SNAPSHOT_KEEP when it is a positive
+ * integer, else 500. A put that creates a file beyond the bound removes the oldest files (by
+ * modification time); the file just written is always kept. A put of a digest already stored
+ * writes nothing, so serving an unchanged registry never adds a file.
+ */
+export const DEFAULT_REGISTRY_SNAPSHOT_KEEP = 500;
+
+function resolveKeep(): number {
+  const n = Number(process.env.PCC_REGISTRY_SNAPSHOT_KEEP);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_REGISTRY_SNAPSHOT_KEEP;
+}
+
 export class FsRegistrySnapshotStore implements IRegistrySnapshotStore {
   private readonly rootDir: string;
+  private readonly keep: number;
 
-  constructor(rootDir?: string) {
+  constructor(rootDir?: string, opts?: { keep?: number }) {
     this.rootDir = rootDir ?? resolveRoot();
+    this.keep = opts?.keep ?? resolveKeep();
+  }
+
+  /** Remove the oldest snapshot files beyond `keep`, never `justWritten`. */
+  private async pruneOldest(justWritten: string): Promise<void> {
+    const files: Array<{ file: string; mtimeMs: number }> = [];
+    let shards: string[];
+    try {
+      shards = await fs.readdir(this.rootDir);
+    } catch {
+      return;
+    }
+    for (const shard of shards) {
+      if (!/^[0-9a-f]{2}$/.test(shard)) continue;
+      const dir = path.join(this.rootDir, shard);
+      let names: string[];
+      try {
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+        const file = path.join(dir, name);
+        try {
+          files.push({ file, mtimeMs: (await fs.stat(file)).mtimeMs });
+        } catch {
+          // removed meanwhile
+        }
+      }
+    }
+    if (files.length <= this.keep) return;
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.file.localeCompare(b.file));
+    let excess = files.length - this.keep;
+    for (const f of files) {
+      if (excess <= 0) break;
+      if (f.file === justWritten) continue;
+      await fs.rm(f.file, { force: true });
+      excess--;
+    }
   }
 
   /** `<root>/<hex[0:2]>/<hex>.json` where hex is the digest minus the `sha256:` prefix. */
@@ -161,6 +215,7 @@ export class FsRegistrySnapshotStore implements IRegistrySnapshotStore {
     const tmp = `${filePath}.tmp-${crypto.randomUUID()}`;
     await fs.writeFile(tmp, bytes);
     await fs.rename(tmp, filePath);
+    await this.pruneOldest(filePath);
 
     return {
       registryDigest,

@@ -31,12 +31,12 @@ export function matchesQuery(
   announcement: CapabilityAnnouncement,
   query: CapabilityQuery,
 ): boolean {
-  const caps = announcement.capabilities;
+  const caps: CapabilitySummary[] = Array.isArray(announcement?.capabilities) ? announcement.capabilities : [];
 
   // ── Type filter ──────────────────────────────────────────────────
   if (query.type) {
     const hasType = caps.some(
-      (c) => c.type.toLowerCase() === query.type!.toLowerCase(),
+      (c) => typeof c?.type === "string" && c.type.toLowerCase() === query.type!.toLowerCase(),
     );
     if (!hasType) return false;
   }
@@ -45,7 +45,7 @@ export function matchesQuery(
   if (query.materials && query.materials.length > 0) {
     const queryMats = new Set(query.materials.map((m) => m.toLowerCase()));
     const hasMaterial = caps.some((c) =>
-      c.materials?.some((m) => queryMats.has(m.toLowerCase())),
+      Array.isArray(c?.materials) && c.materials.some((m) => typeof m === "string" && queryMats.has(m.toLowerCase())),
     );
     if (!hasMaterial) return false;
   }
@@ -53,7 +53,7 @@ export function matchesQuery(
   // ── Max price filter ─────────────────────────────────────────────
   if (query.maxPrice !== undefined) {
     const withinBudget = caps.some(
-      (c) => c.priceRange && c.priceRange.min <= query.maxPrice!,
+      (c) => !!c?.priceRange && typeof c.priceRange.min === "number" && c.priceRange.min <= query.maxPrice!,
     );
     if (!withinBudget) return false;
   }
@@ -106,7 +106,7 @@ function scoreAnnouncement(
 ): number {
   let score = 0;
 
-  for (const cap of announcement.capabilities) {
+  for (const cap of Array.isArray(announcement?.capabilities) ? announcement.capabilities : []) {
     // Queue depth penalty
     if (cap.queueDepth !== undefined) {
       score += cap.queueDepth * 10;

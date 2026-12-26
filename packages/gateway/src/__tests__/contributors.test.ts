@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createHash } from "node:crypto";
 import { contributorRoutes } from "../routes/contributors.js";
+import { actAsAdministrator } from "./act-as-administrator.js";
 import { initStore, closeStore } from "../db.js";
 import { computeScheduleHash, type RateSegment } from "@pcc/spec";
 
@@ -32,7 +33,7 @@ async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(contributorRoutes);
   await app.ready();
-  return app;
+  return actAsAdministrator(app);
 }
 
 // ---------------------------------------------------------------------------

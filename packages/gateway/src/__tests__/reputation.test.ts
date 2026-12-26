@@ -30,6 +30,7 @@ import {
   _clearReputationForTests,
   _seedReputationForTests,
 } from "../routes/reputation.js";
+import { actAsAdministrator } from "./act-as-administrator.js";
 
 // ---------------------------------------------------------------------------
 // App + fixtures
@@ -39,6 +40,7 @@ async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(reputationRoutes);
   await app.ready();
+  actAsAdministrator(app);
   return app;
 }
 

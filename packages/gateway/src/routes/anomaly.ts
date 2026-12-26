@@ -9,8 +9,11 @@
  * POST /api/anomaly/protocol-failure    — Specialized endpoint for protocol failures
  */
 
-import type { FastifyInstance } from "fastify";
+import { MEMORY_BOUND_SETTINGS, anomalyStoreBytes } from "../config/memory-bounds.js";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { randomBytes } from "node:crypto";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -40,6 +43,8 @@ export interface AnomalyReport {
   resolution?: string;
   createdAt: string;
   resolvedAt?: string;
+  /** The principal that filed it (never serialized). */
+  reporterId?: string;
   /** For protocol-failure reports */
   protocolFailureDetails?: {
     protocol: string;
@@ -56,6 +61,138 @@ export interface AnomalyReport {
 // ---------------------------------------------------------------------------
 
 const anomalyStore = new Map<string, AnomalyReport>();
+/** Each kept report's size (its JSON length), and their sum. */
+const anomalyBytes = new Map<string, number>();
+let heldBytes = 0;
+
+/**
+ * Most reports kept in all (the oldest resolved one gives way to a new report), and most
+ * unresolved reports one reporter may have open.
+ */
+export const ANOMALY_STORE_LIMIT = 10_000;
+export const ANOMALY_OPEN_PER_REPORTER = 100;
+/**
+ * Most bytes all kept reports hold together (their JSON length) when PCC_ANOMALY_STORE_MB is not
+ * set; the setting is read when the routes register (config/memory-bounds.ts).
+ */
+export const ANOMALY_STORE_BYTES = MEMORY_BOUND_SETTINGS.anomalyStoreMb.fallback * 1024 * 1024;
+
+const ANOMALY_STORE_FULL = {
+  error: "anomaly_store_full",
+  message: "The anomaly store has no room for this report until some reports are resolved.",
+} as const;
+
+function dropReport(id: string): void {
+  heldBytes -= anomalyBytes.get(id) ?? 0;
+  anomalyBytes.delete(id);
+  anomalyStore.delete(id);
+}
+
+/**
+ * Keeps the report when its bytes fit beside the others, dropping the oldest resolved reports
+ * to make room; open reports stay. Otherwise sends the refusal, changes nothing and answers false.
+ */
+function keepReport(reply: FastifyReply, report: AnomalyReport): boolean {
+  const bytes = Buffer.byteLength(JSON.stringify(report), "utf8");
+  const others = heldBytes - (anomalyBytes.get(report.anomalyId) ?? 0);
+  let freeable = 0;
+  for (const [id, r] of anomalyStore) if (r.resolved && id !== report.anomalyId) freeable += anomalyBytes.get(id) ?? 0;
+  if (others - freeable + bytes > bytesLimit) {
+    void reply.status(429).send(ANOMALY_STORE_FULL);
+    return false;
+  }
+  for (const [id, r] of anomalyStore) {
+    if (heldBytes - (anomalyBytes.get(report.anomalyId) ?? 0) + bytes <= bytesLimit) break;
+    if (r.resolved && id !== report.anomalyId) dropReport(id);
+  }
+  heldBytes += bytes - (anomalyBytes.get(report.anomalyId) ?? 0);
+  anomalyBytes.set(report.anomalyId, bytes);
+  anomalyStore.set(report.anomalyId, report);
+  return true;
+}
+
+const ANOMALY_AUTH_REQUIRED = {
+  error: "authentication_required",
+  message: "Anomaly reports need an API key or a signed-in wallet.",
+} as const;
+
+/**
+ * A report concerns its reporter, the agent it names when that name is the caller's proven
+ * wallet, and the administrator. Only they see its evidence; mayResolve says who resolves it.
+ */
+function concerns(req: FastifyRequest, report: AnomalyReport): boolean {
+  if (isAdminCaller(req)) return true;
+  const caller = gateCaller(req);
+  if (!caller) return false;
+  if (report.reporterId !== undefined && report.reporterId === caller.principal) return true;
+  const wallet = caller.authority.provenWallet?.toLowerCase();
+  const involved = [report.targetAgentId, ...(report.protocolFailureDetails?.involvedAgents ?? [])];
+  return !!wallet && involved.some((a) => typeof a === "string" && a.toLowerCase() === wallet);
+}
+
+/** Who resolves a report: its reporter and the administrator, never the agent it accuses. */
+function mayResolve(req: FastifyRequest, report: AnomalyReport): boolean {
+  if (isAdminCaller(req)) return true;
+  const caller = gateCaller(req);
+  return !!caller && report.reporterId !== undefined && report.reporterId === caller.principal;
+}
+
+/** What a caller sees: never the reporter; the evidence only when the report concerns them. */
+function view(req: FastifyRequest, report: AnomalyReport): Omit<AnomalyReport, "reporterId"> {
+  const { reporterId: _reporter, ...rest } = report;
+  if (concerns(req, report)) return rest;
+  const { evidence: _evidence, ...shown } = rest;
+  return shown;
+}
+
+/** The reporter's principal, or a sent refusal: no caller, or the store is at its bound. */
+function admitReport(req: FastifyRequest, reply: FastifyReply): string | null {
+  const reporter = gateCaller(req)?.principal ?? null;
+  if (!reporter) {
+    void reply.status(401).send(ANOMALY_AUTH_REQUIRED);
+    return null;
+  }
+  let open = 0;
+  for (const r of anomalyStore.values()) if (!r.resolved && r.reporterId === reporter) open++;
+  // A full store makes room by dropping its oldest resolved report; open reports stay.
+  if (open < ANOMALY_OPEN_PER_REPORTER && anomalyStore.size >= storeLimit) {
+    for (const [id, r] of anomalyStore) {
+      if (r.resolved) { dropReport(id); break; }
+    }
+  }
+  if (open >= ANOMALY_OPEN_PER_REPORTER || anomalyStore.size >= storeLimit) {
+    void reply.status(429).send({
+      error: "anomaly_limit",
+      message: "The anomaly store holds no more reports from this caller until some are resolved.",
+    });
+    return null;
+  }
+  return reporter;
+}
+
+let storeLimit = ANOMALY_STORE_LIMIT;
+/** Test helper: change the bound of the whole store. */
+export function _setAnomalyStoreLimitForTests(limit: number): void {
+  storeLimit = limit;
+}
+
+let bytesLimit = ANOMALY_STORE_BYTES;
+/** Test helper: change the byte bound of the whole store. */
+export function _setAnomalyStoreBytesForTests(limit: number): void {
+  bytesLimit = limit;
+}
+
+/** Test helper: the bytes all kept reports hold. */
+export function _anomalyHeldBytesForTests(): number {
+  return heldBytes;
+}
+
+/** Test helper: empty the store. */
+export function _clearAnomaliesForTests(): void {
+  anomalyStore.clear();
+  anomalyBytes.clear();
+  heldBytes = 0;
+}
 
 function generateAnomalyId(): string {
   return `anomaly_${randomBytes(10).toString("hex")}`;
@@ -83,6 +220,7 @@ function canAutoRecover(
 // ---------------------------------------------------------------------------
 
 export async function anomalyRoutes(app: FastifyInstance) {
+  bytesLimit = anomalyStoreBytes();
   /**
    * POST /api/anomaly/report
    *
@@ -92,6 +230,8 @@ export async function anomalyRoutes(app: FastifyInstance) {
    * Returns: { anomalyId, received: true }
    */
   app.post("/api/anomaly/report", async (req, reply) => {
+    const reporterId = admitReport(req, reply);
+    if (!reporterId) return reply;
     const body = req.body as {
       severity?: string;
       category?: string;
@@ -144,9 +284,10 @@ export async function anomalyRoutes(app: FastifyInstance) {
       evidence: body.evidence,
       resolved: false,
       createdAt: now,
+      reporterId,
     };
 
-    anomalyStore.set(anomalyId, report);
+    if (!keepReport(reply, report)) return reply;
 
     return { anomalyId, received: true };
   });
@@ -179,7 +320,7 @@ export async function anomalyRoutes(app: FastifyInstance) {
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
 
-    return { anomalies: results, count: results.length };
+    return { anomalies: results.map((r) => view(req, r)), count: results.length };
   });
 
   /**
@@ -218,7 +359,7 @@ export async function anomalyRoutes(app: FastifyInstance) {
       const shouldDowngrade = unresolvedCritical >= 1 || unresolvedWarning >= 3;
 
       return {
-        anomalies,
+        anomalies: anomalies.map((r) => view(req, r)),
         trustImpact: {
           anomalyCount: anomalies.length,
           unresolvedCount: anomalies.filter((a) => !a.resolved).length,
@@ -262,9 +403,14 @@ export async function anomalyRoutes(app: FastifyInstance) {
         });
       }
 
+      // Those it doesn't concern get the answer of a report that doesn't exist; the agent it
+      // accuses reads it but does not resolve it.
       const report = anomalyStore.get(anomalyId);
-      if (!report) {
+      if (!report || !concerns(req, report)) {
         return reply.status(404).send({ error: "not_found", anomalyId });
+      }
+      if (!mayResolve(req, report)) {
+        return reply.status(403).send({ error: "not_reporter", message: `Anomaly ${anomalyId} is resolved by its reporter or the administrator.` });
       }
 
       if (report.resolved) {
@@ -276,10 +422,7 @@ export async function anomalyRoutes(app: FastifyInstance) {
       }
 
       const now = new Date().toISOString();
-      report.resolved = true;
-      report.resolution = body.resolution;
-      report.resolvedAt = now;
-      anomalyStore.set(anomalyId, report);
+      if (!keepReport(reply, { ...report, resolved: true, resolution: body.resolution, resolvedAt: now })) return reply;
 
       return { resolved: true, anomalyId, resolvedAt: now };
     },
@@ -336,6 +479,8 @@ export async function anomalyRoutes(app: FastifyInstance) {
    * Returns: { anomalyId, autoRecovery: boolean }
    */
   app.post("/api/anomaly/protocol-failure", async (req, reply) => {
+    const reporterId = admitReport(req, reply);
+    if (!reporterId) return reply;
     const body = req.body as {
       protocol?: string;
       errorCode?: string;
@@ -355,6 +500,13 @@ export async function anomalyRoutes(app: FastifyInstance) {
         error: "missing_required_fields",
         message:
           "protocol, errorCode, errorMessage, and involvedAgents are required",
+      });
+    }
+
+    if (!Array.isArray(body.involvedAgents) || !body.involvedAgents.every((a) => typeof a === "string")) {
+      return reply.status(400).send({
+        error: "invalid_involved_agents",
+        message: "involvedAgents must be a list of agent ids",
       });
     }
 
@@ -414,6 +566,7 @@ export async function anomalyRoutes(app: FastifyInstance) {
       jobId: body.jobId,
       resolved: false,
       createdAt: now,
+      reporterId,
       protocolFailureDetails: {
         protocol: body.protocol,
         errorCode: body.errorCode,
@@ -424,7 +577,7 @@ export async function anomalyRoutes(app: FastifyInstance) {
       },
     };
 
-    anomalyStore.set(anomalyId, report);
+    if (!keepReport(reply, report)) return reply;
 
     return { anomalyId, autoRecovery, severity, createdAt: now };
   });
