@@ -100,58 +100,12 @@
     ]
   }
   </script>
-
-  <!-- ── Analytics: PostHog ───────────────────────────────────────────────
-       __PCC_POSTHOG_KEY is a PUBLIC client-side project key (starts with
-       "phc_") — safe to commit: it is write-only ingest and cannot read data.
-       Get it from PostHog -> Settings -> Project -> "Project API Key" (project
-       350545, US cloud). Until a real phc_ key is filled in, analytics stays
-       OFF and the page still works (PCC.capture falls back to console.debug).
-       Events flow to the same PostHog project the capability.network report
-       reads, so landing-page traffic shows up in scripts/daily-report.mjs. ── -->
-  <script>
-    window.__PCC_POSTHOG_KEY  = 'phc_HyYMiiJIEpF8X7W4OFmxN8bvzMWli2ovupgmAQgmUFn';
-    window.__PCC_POSTHOG_HOST = 'https://us.i.posthog.com';
-  </script>
-  <script>
-    (function () {
-      var key = window.__PCC_POSTHOG_KEY || '';
-      if (!/^phc_/.test(key) || key.indexOf('REPLACE') !== -1) {
-        console.debug('[pcc] PostHog key not set — analytics disabled.');
-        return;
-      }
-      !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug getPageViewId".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
-      posthog.init(key, {
-        api_host: window.__PCC_POSTHOG_HOST,
-        person_profiles: 'identified_only',
-        capture_pageview: true,
-        capture_pageleave: true
-      });
-    })();
-  </script>
-
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@300;400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
-
-  <!-- ── Hero shard-assemble enhancement: three.js + GSAP/ScrollTrigger ──────
-       Progressive enhancement only. If any of this fails to load, the hero's
-       existing fact.jpg duotone image shows exactly as before — see
-       .hero-canvas-mount (empty by default) and the module script before
-       </body>. Same CDN pinning + non-defer load order as the proven
-       compose-reality.html preview (GSAP must be classic + non-defer/async,
-       loaded BEFORE the module script, so window.gsap/ScrollTrigger are
-       guaranteed to exist when it runs). ── -->
-  <script type="importmap">
-  {
-    "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
-    }
-  }
-  </script>
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>
+  <link rel="stylesheet" href="/fonts/space-grotesk/400.css" />
+  <link rel="stylesheet" href="/fonts/space-grotesk/700.css" />
+  <link rel="stylesheet" href="/fonts/inter/400.css" />
+  <link rel="stylesheet" href="/fonts/inter/700.css" />
+  <link rel="stylesheet" href="/fonts/space-mono/400.css" />
+  <link rel="stylesheet" href="/fonts/space-mono/700.css" />
 
   <style>
     /* ============================================================
@@ -224,10 +178,6 @@
         radial-gradient(120% 95% at 50% 50%, transparent 30%, rgba(19,10,29,.82) 100%),
         linear-gradient(0deg, var(--bg), transparent 22%), linear-gradient(180deg, rgba(19,10,29,.5), transparent 26%); }
 
-    /* ---- hero shard-assemble canvas (enhancement layer, empty until three.js renders into it) ---- */
-    .hero-canvas-mount { position: absolute; inset: 0; z-index: -2; overflow: hidden; pointer-events: none; }
-    .hero-canvas-mount canvas { width: 100% !important; height: 100% !important; display: block; }
-
     /* ---- TOP BAR ---- */
     .topbar { display: flex; align-items: center; justify-content: space-between; padding: var(--sp-m) var(--gutter);
       position: absolute; top: 0; left: 0; right: 0; z-index: 100; }
@@ -255,9 +205,6 @@
     .btn--offer:hover { transform: translateY(-3px); background: rgba(246,238,223,.14); border-color: var(--cream); }
     .scrollcue { margin-top: var(--sp-xl); font-family: var(--mono); font-size: var(--t-label); letter-spacing: .2em; text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: .8rem; }
     .scrollcue::before { content:''; width: 34px; height: 1px; background: linear-gradient(90deg, var(--yellow), transparent); }
-    .scrollcue.live::before { width: 72px; background: linear-gradient(90deg, var(--yellow) calc(var(--p,0)*100%), rgba(246,238,223,.14) calc(var(--p,0)*100%)); }
-    .scrollcue.live { transition: opacity .5s var(--ease); }
-    .scrollcue.live.done { opacity: 0; }
 
     /* ---- dark sections ---- */
     .wrap { max-width: var(--maxw); margin-inline: auto; padding: var(--sp-xl) var(--gutter); }
@@ -411,7 +358,6 @@
       *,*::before,*::after { animation:none!important; transition-duration:.01ms!important; }
       html { scroll-behavior: auto; }
       .reveal { opacity:1; transform:none; } .shot.kb .shot-bg { animation: none; }
-      .hero-canvas-mount { display:none!important; } /* belt-and-suspenders: JS also skips init under reduced motion */
     }
     /* ---- feedback & contact ---- */
     .contact .contact-lead { font-family: var(--mono); font-size: var(--t-label); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); max-width: 24ch; text-align: right; align-self: flex-end; }
@@ -467,7 +413,6 @@
     <img class="shot-bg" src="/landing/fact.jpg" alt="" />
     <div class="shot-tint"></div>
     <div class="shot-veil"></div>
-    <div class="hero-canvas-mount" id="hero-canvas-mount" aria-hidden="true"></div>
     <header class="topbar">
       <span class="brand">PCC<i>.</i></span>
       <nav class="nav" aria-label="Primary">
@@ -826,7 +771,7 @@
         if (document.fonts) document.fonts.ready.then(connectComposition);
       }
     }
-    const PCC={capture(ev,p){window.posthog?window.posthog.capture(ev,p):console.debug('[pcc:event]',ev,p||{});}};
+    const PCC={capture(ev,p){console.debug('[pcc:event]',ev,p||{});}}; /* local only: the page sends no analytics */
     document.querySelectorAll('.doors .btn').forEach(b=>b.addEventListener('click',()=>PCC.capture('door_click',{door:b.dataset.door})));
     const proofCta=document.querySelector('.verify .btn');
     if(proofCta) proofCta.addEventListener('click',()=>PCC.capture('cta_click',{cta:'see_it_live'}));
@@ -862,206 +807,6 @@
           .catch(function () { setStatus('Couldn’t send right now — reach us on Discord and we’ll get it.', 'err'); btn.disabled = false; });
       });
     })();
-  </script>
-
-  <script type="module">
-    /* ============================================================
-       Hero shard-assemble — adapted + re-tinted from compose-reality.html's
-       proven scatter->cluster instanced-shard mechanic (icosa+tetra InstancedMesh,
-       key/rim/bloom, ScrollTrigger scrub). Self-contained: no vendor/web-fx import,
-       only the hero mechanic is reused here, not the other compose-reality demos.
-       Progressive enhancement: a no-op unless WebGL is available and the user has
-       not requested reduced motion — the existing fact.jpg image hero is the
-       fallback in both cases, and needs no JS-driven hide/show: the canvas mount
-       (.hero-canvas-mount) is simply empty until this successfully renders into it.
-       ============================================================ */
-    function prefersReducedMotion() {
-      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-    }
-    function hasWebGL() {
-      try {
-        const c = document.createElement('canvas');
-        return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl')));
-      } catch (e) { return false; }
-    }
-
-    async function initHeroShards() {
-      if (prefersReducedMotion() || !hasWebGL()) return; // fallback: image hero shows, unchanged
-
-      const mount = document.getElementById('hero-canvas-mount');
-      const heroEl = document.querySelector('.hero');
-      const h1 = document.querySelector('.hero h1');
-      if (!mount || !heroEl) return;
-
-      let THREE;
-      try {
-        THREE = await import('three');
-      } catch (e) {
-        console.warn('[hero-shards] three.js failed to load — image fallback stays.', e);
-        return;
-      }
-
-      function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }
-      function rand(min, max) { return min + Math.random() * (max - min); }
-      function randomDirection() {
-        const u = Math.random(), v = Math.random();
-        const theta = 2 * Math.PI * u, phi = Math.acos(2 * v - 1);
-        return new THREE.Vector3(Math.sin(phi) * Math.cos(theta), Math.sin(phi) * Math.sin(theta), Math.cos(phi));
-      }
-      function randomInShell(minR, maxR) { return randomDirection().multiplyScalar(rand(minR, maxR)); }
-      // JS stand-in for cubic-bezier(0.16,1,0.3,1) — the page's own --ease, same approximation
-      // compose-reality.html uses for the identical curve.
-      function easeOutExpo(t) { return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t); }
-
-      function makeShardGroup(geometry, count, shardColors) {
-        const material = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.9, roughness: 0.18, flatShading: true });
-        const mesh = new THREE.InstancedMesh(geometry, material, count);
-        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-        const dummy = new THREE.Object3D();
-        const instances = [];
-        for (let i = 0; i < count; i++) {
-          const scatterPos = randomInShell(8, 12);
-          const clusterPos = randomInShell(1, 2);
-          const scatterQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rand(0, Math.PI * 2), rand(0, Math.PI * 2), rand(0, Math.PI * 2)));
-          const clusterQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rand(-0.08, 0.08), rand(-0.08, 0.08), rand(-0.08, 0.08)));
-          mesh.setColorAt(i, new THREE.Color(shardColors[Math.floor(Math.random() * shardColors.length)]));
-          instances.push({
-            scatterPos, clusterPos, scatterQuat, clusterQuat,
-            scale: rand(0.3, 1.4), delay: rand(0, 0.35),
-            driftAxis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(),
-            driftSpeed: rand(0.02, 0.05), driftAngle: 0,
-          });
-        }
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-        return { mesh, instances, dummy };
-      }
-
-      function updateShardGroup(group, p, dt) {
-        const { mesh, instances, dummy } = group;
-        for (let i = 0; i < instances.length; i++) {
-          const inst = instances[i];
-          const lp = clamp((p - inst.delay) / (1 - inst.delay), 0, 1);
-          const eased = easeOutExpo(lp);
-          const pos = inst.scatterPos.clone().lerp(inst.clusterPos, eased);
-          const quat = inst.scatterQuat.clone().slerp(inst.clusterQuat, eased);
-          inst.driftAngle += inst.driftSpeed * dt;
-          quat.multiply(new THREE.Quaternion().setFromAxisAngle(inst.driftAxis, inst.driftAngle));
-          dummy.position.copy(pos); dummy.quaternion.copy(quat); dummy.scale.setScalar(inst.scale); dummy.updateMatrix();
-          mesh.setMatrixAt(i, dummy.matrix);
-        }
-        mesh.instanceMatrix.needsUpdate = true;
-      }
-
-      async function setupBloom(renderer, scene, camera, w, h) {
-        try {
-          const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }] = await Promise.all([
-            import('three/addons/postprocessing/EffectComposer.js'),
-            import('three/addons/postprocessing/RenderPass.js'),
-            import('three/addons/postprocessing/UnrealBloomPass.js'),
-            import('three/addons/postprocessing/OutputPass.js'),
-          ]);
-          const composer = new EffectComposer(renderer);
-          composer.setSize(w, h);
-          composer.addPass(new RenderPass(scene, camera));
-          // threshold 0.6 / strength 0.4 / radius 0.3 per the tinted-shard hero spec
-          composer.addPass(new UnrealBloomPass(new THREE.Vector2(w, h), 0.4, 0.3, 0.6));
-          composer.addPass(new OutputPass());
-          return composer;
-        } catch (err) {
-          console.warn('[hero-shards] bloom unavailable, using plain renderer.', err);
-          return null;
-        }
-      }
-
-      let renderer;
-      try {
-        renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-      } catch (e) {
-        console.warn('[hero-shards] WebGLRenderer failed — image fallback stays.', e);
-        return;
-      }
-
-      const scene = new THREE.Scene();
-      scene.background = new THREE.Color(0x130a1d); // --bg jacaranda-black ground
-
-      const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
-      camera.position.set(0, 0, 15);
-
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      mount.appendChild(renderer.domElement);
-
-      // lighting.shard.key-rim-bloom, retinted: marigold key (~2.5) + purple rim (~1.5) + low ambient
-      const key = new THREE.DirectionalLight(0xF2A90E, 2.5); key.position.set(3, 4, 5);
-      const rim = new THREE.DirectionalLight(0x9B6FD0, 1.5); rim.position.set(-4, 2, -3);
-      const ambient = new THREE.AmbientLight(0xffffff, 0.1);
-      scene.add(key, rim, ambient);
-
-      // shard material pulled toward --purple (dark->light ramp, base weighted); marigold
-      // comes from the key light above, not the material, per the spec's split of the two.
-      const shardColors = [0x2E1543, 0x4A2270, 0x5B2A86, 0x5B2A86, 0x7A4CAE, 0x9B6FD0];
-      const icoGroup = makeShardGroup(new THREE.IcosahedronGeometry(0.55, 0), 46, shardColors);
-      const tetraGroup = makeShardGroup(new THREE.TetrahedronGeometry(0.65, 0), 44, shardColors);
-      scene.add(icoGroup.mesh, tetraGroup.mesh);
-
-      let composer = null;
-      function sizeToMount() {
-        const w = mount.clientWidth || 1, h = mount.clientHeight || 1;
-        camera.aspect = w / h; camera.updateProjectionMatrix();
-        renderer.setSize(w, h);
-        if (composer) composer.setSize(w, h);
-      }
-      sizeToMount();
-      setupBloom(renderer, scene, camera, mount.clientWidth || 1, mount.clientHeight || 1).then((c) => { composer = c; sizeToMount(); });
-
-      if (typeof ResizeObserver !== 'undefined') new ResizeObserver(sizeToMount).observe(mount);
-      else window.addEventListener('resize', sizeToMount);
-
-      let p = 0;
-      function updateResolve(progress) {
-        if (!h1) return;
-        // type.display: the headline "resolves crisply" as the shards lock — a marigold glow
-        // ramps in, additive to the existing shadow. At progress 0 this is a 0px/0-alpha no-op,
-        // i.e. visually identical to the unmodified CSS. Page's own type system is untouched.
-        const eased = easeOutExpo(clamp(progress, 0, 1));
-        h1.style.textShadow = '0 6px 40px rgba(0,0,0,.55), 0 0 ' + (eased * 26).toFixed(0) + 'px rgba(242,169,14,' + (eased * .5).toFixed(2) + ')';
-      }
-
-      if (window.gsap && window.ScrollTrigger) {
-        gsap.registerPlugin(ScrollTrigger);
-        ScrollTrigger.config({ ignoreMobileResize: true }); // no refresh/jump on mobile URL-bar collapse
-        const cue = document.querySelector('.scrollcue');
-        if (cue) cue.classList.add('live');
-        const setCue = () => { if (cue) { cue.style.setProperty('--p', p.toFixed(3)); cue.classList.toggle('done', p >= 0.9); } };
-        ScrollTrigger.create({
-          trigger: heroEl,
-          start: 'top top',
-          end: () => '+=' + (window.innerHeight * 2), // 200vh pinned runway — the assemble scrubs across THIS scroll, then releases
-          pin: true,
-          pinSpacing: true,      // the spacer IS the runway = real document height (honest anchors/scrollbar/momentum)
-          scrub: 1,              // smoothing layer; NOT true (shards are a pure function of p and would strobe)
-          anticipatePin: 1,      // kills the 1-frame unpinned flash on fast scroll
-          invalidateOnRefresh: true,
-          onUpdate(self) { p = self.progress; updateResolve(p); setCue(); },
-          onRefresh(self) { p = self.progress; updateResolve(p); setCue(); }, // deep-link / reload mid-runway: keep p honest
-          onLeave() { p = 1; updateResolve(1); setCue(); },                   // deterministic assembled end-state
-        });
-      } else {
-        p = 1; updateResolve(1); // GSAP unavailable for some reason -> settle at rest rather than stay scattered
-      }
-
-      let last = performance.now();
-      function animate(now) {
-        const dt = Math.min((now - last) / 1000, 0.05);
-        last = now;
-        updateShardGroup(icoGroup, p, dt);
-        updateShardGroup(tetraGroup, p, dt);
-        if (composer) composer.render(); else renderer.render(scene, camera);
-        requestAnimationFrame(animate);
-      }
-      requestAnimationFrame(animate);
-    }
-
-    initHeroShards();
   </script>
 </body>
 </html>

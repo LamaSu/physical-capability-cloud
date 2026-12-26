@@ -118,6 +118,8 @@ const MANIFEST: Manifest = {
   "/agent-package.json": [["apps/dashboard/public/agent-package.json"]],
   "/landing/og-image.jpg": [["apps/dashboard/public/landing/og-image.jpg"]],
   "/landing/fact.jpg": [["apps/dashboard/public/landing/fact.jpg"]],
+  ...Object.fromEntries(["space-grotesk/400", "space-grotesk/700", "inter/400", "inter/700",
+    "space-mono/400", "space-mono/700"].map((face) => [`/fonts/${face}.css`, [[`apps/dashboard/public/fonts/${face}.css`]]])),
   "/landing/robot.jpg": [["apps/dashboard/public/landing/robot.jpg"]],
   "/landing/p3d.jpg": [["apps/dashboard/public/landing/p3d.jpg"]],
   "/landing/chip.jpg": [["apps/dashboard/public/landing/chip.jpg"]],
@@ -132,8 +134,7 @@ const MANIFEST: Manifest = {
     ["packages/gateway/src/middleware/api-gate.ts", 'path: "/api/feedback"'],
   ],
 };
-const HOSTS = new Set(["github.com", "discord.gg", "fonts.googleapis.com", "fonts.gstatic.com",
-  "cdn.jsdelivr.net", "us.i.posthog.com", "schema.org", "www.w3.org"]);
+const HOSTS = new Set(["github.com", "discord.gg", "schema.org", "www.w3.org"]);
 type Deps = { exists(path: string): boolean; read(path: string): string };
 const deps: Deps = { exists: (path) => existsSync(join(REPO_ROOT, path)), read };
 const decode = (value: string) => value.replace(/&(#x[\da-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (entity, ref: string) => {
@@ -214,10 +215,10 @@ function checkLinks(html: string, io: Deps, manifest: Manifest = MANIFEST): stri
     if (host !== "capability.network" && !HOSTS.has(host)) messages.push(`outside host: ${host}`);
   }
   const scriptOrigin = (value: string) => {
-    if (!/^(?:\/(?!\/)|https:\/\/cdn\.jsdelivr\.net(?:[/?#]|$))/i.test(value)) messages.push(`script origin: ${value}`);
+    if (!/^\/(?!\/)/.test(value)) messages.push(`script origin: ${value}`);
   };
   const styleOrigin = (value: string) => {
-    if (!/^https:\/\/(fonts\.googleapis\.com|fonts\.gstatic\.com)(?:[/?#]|$)/i.test(value)) messages.push(`style origin: ${value}`);
+    if (!/^\/(?!\/)/.test(value)) messages.push(`style origin: ${value}`);
   };
   for (const tag of tags(html)) {
     const a = attrs(tag);
@@ -392,11 +393,11 @@ describe("static landing HTML", () => {
     expect(checkLinks(add('<a href="tel:0"></a><a href="javascript:void(0)"></a><img src="data:," alt="">'), deps)).toEqual([]);
   });
   it("detects an importmap entry from another origin", () => {
-    expect(checkLinks(change(/"three"\s*:\s*"[^"]*"/, () => '"three": "https://github.com/three.module.js"'), deps))
+    expect(checkLinks(add('<script type="importmap">{"imports":{"three":"https://github.com/three.module.js"}}</script>'), deps))
       .toContain("script origin: https://github.com/three.module.js");
   });
   it("detects a protocol-relative importmap entry", () => {
-    expect(checkLinks(change(/"three"\s*:\s*"[^"]*"/, () => '"three": "//evil.example/three.module.js"'), deps))
+    expect(checkLinks(add('<script type="importmap">{"imports":{"three":"//evil.example/three.module.js"}}</script>'), deps))
       .toContain("script origin: //evil.example/three.module.js");
   });
   it("detects a modulepreload from another origin", () => {
@@ -404,6 +405,12 @@ describe("static landing HTML", () => {
   });
   it("detects a style preload from another origin", () => {
     expect(checkLinks(add('<link rel="preload" as="style" href="https://cdn.jsdelivr.net/x.css">'), deps)).toContain("style origin: https://cdn.jsdelivr.net/x.css");
+  });
+  it("detects a script from a CDN", () => {
+    expect(checkLinks(add('<script src="https://cdn.jsdelivr.net/npm/x.min.js"></script>'), deps)).toContain("script origin: https://cdn.jsdelivr.net/npm/x.min.js");
+  });
+  it("detects a preconnect to another server", () => {
+    expect(checkLinks(add('<link rel="preconnect" href="https://fonts.googleapis.com">'), deps)).toContain("style origin: https://fonts.googleapis.com");
   });
   it("detects the root route moved in the gateway", () => {
     const changed: Deps = { ...deps, read: (path) => path === "packages/gateway/src/server.ts"
