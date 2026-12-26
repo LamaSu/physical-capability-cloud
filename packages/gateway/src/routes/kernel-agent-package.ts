@@ -15,6 +15,7 @@
  *   Returns SDK snippet for this kernel in the requested language.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { getStore } from "../db.js";
 import { schema, eq } from "@pcc/store";
@@ -94,7 +95,7 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
         const tools = applyOperatorToolConfig(suggestions, toolConfig);
 
         // Build system prompt tailored to this kernel
-        const baseUrl = `${req.protocol}://${req.hostname}`;
+        const baseUrl = publicOrigin().origin;
         const systemPrompt = buildSystemPrompt(kernel, devices, caps, policy, baseUrl, stop === null);
 
         // N68: the package shows the kernel's location as every other read does.
@@ -279,7 +280,7 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
       if (!isValidKernelId(kernelId) || /["'`\\${}]/.test(kernelId)) {
         return reply.status(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
       }
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      const baseUrl = publicOrigin().origin;
 
       const snippets: Record<string, string> = {
         python: `"""PCC SDK — ${kernelId}"""
@@ -402,7 +403,7 @@ curl -s -X POST $BASE/negotiate/session/$SID/commit | jq '.jobId'
     "/api/onboard/wizard-prompt",
     async (req) => {
       const { deviceType, adapterType } = req.query as { deviceType?: string; adapterType?: string };
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      const baseUrl = publicOrigin().origin;
 
       const prompt = generateWizardPrompt({
         baseUrl,

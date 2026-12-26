@@ -47,6 +47,7 @@
  * lifecycle is small enough to implement directly per the spec (clean-room).
  */
 
+import { rawHostIs } from "../services/public-origin.js";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
@@ -1859,8 +1860,7 @@ export function enrichOnRampToolResult(
 export function mcpAppMirrorRefusal(host: string | undefined): { status: number; message: string } | null {
   if (process.env.NODE_ENV !== "production") return null;
   if (!isMcpAppSurfaceAvailable()) return { status: 503, message: MCP_APP_SURFACE_UNAVAILABLE_MESSAGE };
-  const expected = new URL(resolveMcpAppDomain()).host.toLowerCase();
-  if (typeof host === "string" && host.trim().toLowerCase() === expected) return null;
+  if (rawHostIs(host, new URL(resolveMcpAppDomain()).host)) return null;
   return { status: 404, message: "Not found: this MCP App view is served only on its own origin." };
 }
 

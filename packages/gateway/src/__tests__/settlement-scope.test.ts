@@ -15,6 +15,7 @@ import { closeStore, getRepos, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker, SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
 import { provisionRoutes } from "../routes/provision.js";
+import { publicOrigin } from "../services/public-origin.js";
 import { SCOPE_COVERED_ROUTES } from "./helpers/scope-covered-routes.js";
 
 vi.mock("../services/posthog-service.js", () => ({ trackServerEvent: function STAND_IN_track() {} }));
@@ -101,7 +102,7 @@ function provenOwnerKey(stored: string): string {
 }
 
 async function signIn(account = OWNER): Promise<string> {
-  const host = "localhost:80", origin = "http://localhost:80";
+  const { host, origin } = publicOrigin();
   const nonce = await app.inject({ method: "GET", url: "/api/auth/nonce" });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [

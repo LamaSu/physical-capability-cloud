@@ -17,6 +17,8 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { verifyEvmMessageSignature } from "./evm-signature.js";
+import { MAX_AS_OF_SKEW_MS } from "@pcc/spec";
+import { publicOrigin, type PublicOrigin } from "../services/public-origin.js";
 import { eq, schema } from "@pcc/store";
 import { getRepos, getStore } from "../db.js";
 import { classifyProvisionError, provisionApiKey } from "./api-key-auth.js";
@@ -110,6 +112,7 @@ function cleanExpired() {
 // ---------------------------------------------------------------------------
 
 interface ParsedSiweMessage {
+  scheme?: string;
   domain: string;
   address: string;
   statement?: string;
@@ -119,86 +122,95 @@ interface ParsedSiweMessage {
   nonce: string;
   issuedAt: string;
   expirationTime?: string;
+  notBefore?: string;
+  requestId?: string;
   resources?: string[];
 }
 
 /**
- * Parse an EIP-4361 SIWE message string into structured fields.
- * This is a minimal parser — handles the standard format without
- * requiring the full `siwe` npm package.
+ * Parse an EIP-4361 SIWE message positionally. Every field is read once, from its own line,
+ * in the order the standard fixes; a repeated, misplaced or unknown line refuses the message.
+ * A missing statement, and the single blank line some libraries write after it, are both read.
  *
  * EIP-4361 format:
- *   ${domain} wants you to sign in with your Ethereum account:
+ *   [${scheme}://]${domain} wants you to sign in with your Ethereum account:
  *   ${address}
  *
- *   ${statement}
+ *   [${statement}]
  *
  *   URI: ${uri}
- *   Version: ${version}
+ *   Version: 1
  *   Chain ID: ${chainId}
  *   Nonce: ${nonce}
  *   Issued At: ${issuedAt}
  *   [Expiration Time: ${expirationTime}]
+ *   [Not Before: ${notBefore}]
+ *   [Request ID: ${requestId}]
  *   [Resources:
  *   - ${resource1}
  *   - ${resource2}]
  */
-function parseSiweMessage(message: string): ParsedSiweMessage | null {
-  // Line 1: "<domain> wants you to sign in with your Ethereum account:"
-  const domainMatch = message.match(
-    /^(.+?) wants you to sign in with your Ethereum account:\n(0x[a-fA-F0-9]{40})/,
-  );
-  if (!domainMatch) return null;
+export function parseSiweMessage(message: string): ParsedSiweMessage | null {
+  const lines = message.split("\n");
+  let at = 0;
+  const header = /^(?:([a-zA-Z][a-zA-Z0-9+.-]*):\/\/)?([^\s/?#@]+) wants you to sign in with your Ethereum account:$/
+    .exec(lines[at++] ?? "");
+  if (!header) return null;
+  const address = lines[at++];
+  if (!address || !/^0x[a-fA-F0-9]{40}$/.test(address)) return null;
+  if (lines[at++] !== "") return null;
 
-  const domain = domainMatch[1];
-  const address = domainMatch[2];
-
-  // Extract fields from the structured part
-  const fieldExtract = (label: string): string | undefined => {
-    const re = new RegExp(`${label}: (.+)`, "m");
-    const m = message.match(re);
-    return m?.[1]?.trim();
-  };
-
-  const uri = fieldExtract("URI");
-  const version = fieldExtract("Version");
-  const chainIdStr = fieldExtract("Chain ID");
-  const nonce = fieldExtract("Nonce");
-  const issuedAt = fieldExtract("Issued At");
-
-  if (!uri || !version || !chainIdStr || !nonce || !issuedAt) return null;
-
-  const chainId = parseInt(chainIdStr, 10);
-  if (isNaN(chainId)) return null;
-
-  // Optional: statement (between address line and "URI:" line)
-  const afterAddress = message.indexOf(address) + address.length;
-  const uriPos = message.indexOf("\nURI:");
   let statement: string | undefined;
-  if (uriPos > afterAddress) {
-    const block = message.slice(afterAddress, uriPos).trim();
-    if (block.length > 0) {
-      statement = block;
-    }
+  const next = lines[at];
+  if (next === "") {
+    at++;
+  } else if (next !== undefined && !next.startsWith("URI: ")) {
+    statement = next;
+    at++;
+    if (lines[at] === "") at++;
   }
 
-  // Optional fields
-  const expirationTime = fieldExtract("Expiration Time");
+  const field = (label: string, required: boolean): string | undefined | null => {
+    const line = lines[at];
+    if (line === undefined || !line.startsWith(`${label}: `)) return required ? null : undefined;
+    at++;
+    const value = line.slice(label.length + 2);
+    return value.length > 0 && value === value.trim() ? value : null;
+  };
 
-  // Resources
+  const uri = field("URI", true);
+  const version = field("Version", true);
+  const chainIdText = field("Chain ID", true);
+  const nonce = field("Nonce", true);
+  const issuedAt = field("Issued At", true);
+  if (!uri || !version || !chainIdText || !nonce || !issuedAt) return null;
+  if (version !== "1" || !/^[1-9][0-9]{0,15}$/.test(chainIdText)) return null;
+  const chainId = Number(chainIdText);
+  if (!Number.isSafeInteger(chainId)) return null;
+
+  const expirationTime = field("Expiration Time", false);
+  const notBefore = field("Not Before", false);
+  const requestId = field("Request ID", false);
+  if (expirationTime === null || notBefore === null || requestId === null) return null;
+
   let resources: string[] | undefined;
-  const resourcesIdx = message.indexOf("Resources:");
-  if (resourcesIdx !== -1) {
-    const resourceBlock = message.slice(resourcesIdx + "Resources:".length);
-    resources = resourceBlock
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("- "))
-      .map((l) => l.slice(2).trim());
+  if (lines[at] === "Resources:") {
+    at++;
+    resources = [];
+    while (at < lines.length && lines[at].startsWith("- ") && lines[at].length > 2) {
+      resources.push(lines[at++].slice(2));
+    }
+  }
+  // Anything left over is a second copy of a field, a misplaced field or an unknown line.
+  if (at !== lines.length) return null;
+
+  for (const time of [issuedAt, expirationTime, notBefore]) {
+    if (time !== undefined && !Number.isFinite(new Date(time).getTime())) return null;
   }
 
   return {
-    domain,
+    scheme: header[1]?.toLowerCase(),
+    domain: header[2],
     address,
     statement,
     uri,
@@ -207,6 +219,8 @@ function parseSiweMessage(message: string): ParsedSiweMessage | null {
     nonce,
     issuedAt,
     expirationTime,
+    notBefore,
+    requestId,
     resources,
   };
 }
@@ -396,21 +410,39 @@ export async function siweAuthPlugin(app: FastifyInstance) {
         .send({ error: "Invalid SIWE message format" });
     }
 
-    // Validate domain matches this server (prevents cross-site SIWE replay attacks)
-    const expectedHost = req.hostname;
-    if (parsed.domain !== expectedHost) {
+    // The message must name this installation's configured public origin, never a request header.
+    let site: PublicOrigin;
+    try {
+      site = publicOrigin();
+    } catch {
+      return reply.status(503).send({ error: "public_origin_unconfigured" });
+    }
+    let uriOrigin: string | null = null;
+    try { uriOrigin = new URL(parsed.uri).origin; } catch { /* refused below */ }
+    const schemeOk = parsed.scheme === undefined || `${parsed.scheme}:` === new URL(site.origin).protocol;
+    if (parsed.domain.toLowerCase() !== site.host || !schemeOk || uriOrigin !== site.origin) {
       return reply.status(401).send({
         error: "Domain mismatch",
-        message: `SIWE message domain '${parsed.domain}' does not match server '${expectedHost}'`,
+        message: `SIWE message must name the domain '${site.host}' and a URI on '${site.origin}'`,
       });
     }
 
-    // Validate issuedAt freshness (must be within last 5 minutes)
-    if (parsed.issuedAt) {
-      const issuedMs = new Date(parsed.issuedAt).getTime();
-      if (!isNaN(issuedMs) && Date.now() - issuedMs > 5 * 60 * 1000) {
-        return reply.status(401).send({ error: "SIWE message too old (>5 minutes)" });
-      }
+    // The Chain ID line is present and numeric (the parser refuses it otherwise). A plain wallet's
+    // signature binds to no chain, so its number is not compared; a contract wallet's signature is
+    // checked on the configured sign-in chain only, and verifyEvmMessageSignature refuses any other.
+
+    // The issue time lies within the last five minutes; a client clock may run ahead of this one
+    // by the allowance the project uses for other clocks. The one-time nonce still refuses repeats.
+    const checkedAt = Date.now();
+    const issuedMs = new Date(parsed.issuedAt).getTime();
+    if (issuedMs > checkedAt + MAX_AS_OF_SKEW_MS) {
+      return reply.status(401).send({ error: "SIWE message issued in the future" });
+    }
+    if (checkedAt - issuedMs > 5 * 60 * 1000) {
+      return reply.status(401).send({ error: "SIWE message too old (>5 minutes)" });
+    }
+    if (parsed.notBefore && new Date(parsed.notBefore).getTime() > checkedAt) {
+      return reply.status(401).send({ error: "SIWE message not yet valid" });
     }
 
     // Validate nonce
@@ -422,11 +454,8 @@ export async function siweAuthPlugin(app: FastifyInstance) {
     nonces.delete(parsed.nonce);
 
     // Validate expiration time if present
-    if (parsed.expirationTime) {
-      const expires = new Date(parsed.expirationTime).getTime();
-      if (!isNaN(expires) && expires < Date.now()) {
-        return reply.status(401).send({ error: "SIWE message expired" });
-      }
+    if (parsed.expirationTime && new Date(parsed.expirationTime).getTime() < Date.now()) {
+      return reply.status(401).send({ error: "SIWE message expired" });
     }
 
     // Verify EOA, deployed smart-account and counterfactual smart-account signatures.

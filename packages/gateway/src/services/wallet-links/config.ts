@@ -1,4 +1,5 @@
 import { deploymentEnvName } from "../../mcp/mcp-api-base.js";
+import { publicOrigin, PublicOriginUnconfiguredError } from "../public-origin.js";
 
 /** Current server settings are read at proof/approval time, never from a request. */
 export interface WalletLinkConfig {
@@ -10,14 +11,12 @@ export interface WalletLinkConfig {
 }
 
 export function walletLinkConfig(): WalletLinkConfig {
-  const configured = process.env.PCC_PUBLIC_URL || process.env.PCC_GATEWAY_URL || "https://capability.network";
+  // A missing origin in production refuses as public_origin_unconfigured; an unusable one keeps its own name.
   let origin: URL;
   try {
-    origin = new URL(configured);
-  } catch {
-    throw new Error("invalid_wallet_public_origin");
-  }
-  if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) {
+    origin = new URL(publicOrigin().origin);
+  } catch (error) {
+    if (error instanceof PublicOriginUnconfiguredError && error.reason === "missing") throw error;
     throw new Error("invalid_wallet_public_origin");
   }
   const env = deploymentEnvName() || process.env.NODE_ENV || "development";

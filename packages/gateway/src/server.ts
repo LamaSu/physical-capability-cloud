@@ -184,6 +184,7 @@ import { adminPostureRoutes } from "./routes/admin-posture.js";
 import { adminKeyAuditRoutes } from "./routes/admin-key-audit.js";
 import { adminFeatureRoutes } from "./routes/admin-features.js";
 import { logBootPosture } from "./services/posture.js";
+import { publicOrigin } from "./services/public-origin.js";
 import { setSessionStore } from "@pcc/orchestrator-sdk";
 import { OrchestratorSessionStore } from "./services/orchestrator-session-store.js";
 import { startEventBusOtelBridge } from "./services/event-bus-otel-bridge.js";
@@ -1097,6 +1098,9 @@ export async function createGateway(port = 3200) {
     app,
     routes,
     start: async () => {
+      // Sign-in, passkeys and generated links name this origin; production refuses to start without it.
+      publicOrigin();
+
       // Initialize agent bridge in background (non-blocking)
       initAgentBridge().catch((err) =>
         console.warn("[gateway] Agent bridge init failed:", err),

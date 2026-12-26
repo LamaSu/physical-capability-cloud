@@ -9,6 +9,7 @@ beforeEach(() => {
 
 describe("wallet-link server config", () => {
   it("uses deployment identity ahead of NODE_ENV with Railway fallback", () => {
+    vi.stubEnv("PCC_PUBLIC_URL", "http://127.0.0.1:3200");
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("RAILWAY_ENVIRONMENT_NAME", " Preview ");
     expect(walletLinkConfig().env).toBe("preview");
@@ -37,5 +38,15 @@ describe("wallet-link server config", () => {
     expect(walletLinkConfig().publicOrigin).toBe("https://gateway.example:8443");
     vi.stubEnv("PCC_PUBLIC_URL", "https://user:password@gateway.example");
     expect(() => walletLinkConfig()).toThrow("invalid_wallet_public_origin");
+  });
+
+  it("refuses by name in production without a configured public origin", () => {
+    vi.stubEnv("PCC_PUBLIC_URL", "");
+    vi.stubEnv("PCC_GATEWAY_URL", "");
+    vi.stubEnv("NODE_ENV", "production");
+    expect(() => walletLinkConfig()).toThrow(/public_origin_unconfigured/);
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("PORT", "3200");
+    expect(walletLinkConfig().publicOrigin).toBe("http://localhost:3200");
   });
 });

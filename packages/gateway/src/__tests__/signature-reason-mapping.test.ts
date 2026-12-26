@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { createSiweMessage } from "viem/siwe";
@@ -91,7 +92,7 @@ describe("non-ok signature reason mappings", () => {
     const app = await buildSiweApp();
     const nonceResponse = await app.inject({ method: "GET", url: "/api/auth/nonce", remoteAddress });
     expect(nonceResponse.statusCode).toBe(200);
-    const message = createSiweMessage({ address, domain: "localhost", uri: "http://localhost", version: "1",
+    const message = createSiweMessage({ address, domain: publicOrigin().host, uri: publicOrigin().origin, version: "1",
       chainId: 84532, nonce: nonceResponse.json().nonce, issuedAt: new Date(), statement: "Sign in to PCC" });
     const sessionsBefore = getRepos().sessions.countActive();
     const request = { method: "POST" as const, url: "/api/auth/verify", headers: { host: "localhost" },

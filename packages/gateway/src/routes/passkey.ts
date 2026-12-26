@@ -29,6 +29,7 @@
  * garbage attestations if the SDK ever regresses.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { randomBytes } from "node:crypto";
 import { verifyRegistrationResponse } from "@simplewebauthn/server";
@@ -85,15 +86,12 @@ function resolveRpId(fromBody: string | undefined, hostname: string): string {
   return hostname;
 }
 
-function resolveExpectedOrigin(fromBody: string | undefined, req: {
-  protocol: string;
-  hostname: string;
-}): string {
+function resolveExpectedOrigin(fromBody: string | undefined): string {
   const explicit = fromBody ?? process.env.PCC_PASSKEY_EXPECTED_ORIGIN;
   if (explicit && /^https?:\/\//.test(explicit)) {
     if (expectedOriginAllowlist().includes(explicit)) return explicit;
   }
-  return `${req.protocol}://${req.hostname}`;
+  return publicOrigin().origin;
 }
 
 // -- Per-IP rate limit (in-memory sliding window; mirrors canProvision) ----
@@ -162,8 +160,8 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
       const now = Date.now();
       const sessionId = randomBytes(16).toString("hex");
       const challenge = randomBytes(32).toString("base64url");
-      const rpId = resolveRpId(body.rpId, req.hostname);
-      const expectedOrigin = resolveExpectedOrigin(body.expectedOrigin, req);
+      const rpId = resolveRpId(body.rpId, publicOrigin().hostname);
+      const expectedOrigin = resolveExpectedOrigin(body.expectedOrigin);
 
       // ── Auth check on operatorId binding (vet finding High-1) ───────
       // A body-supplied operatorId is ONLY honored when the request also

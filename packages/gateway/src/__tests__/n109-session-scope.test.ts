@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -196,7 +197,7 @@ describe("a wallet session holds no scopes", () => {
 
   it("SIWE authentication routes remain open through the real login and session flow", async () => {
     const app = await buildApp("siwe");
-    const hostname = "localhost";
+    const { host: hostname } = publicOrigin();
     const nonceResponse = await app.inject({
       method: "GET", url: "/api/auth/nonce", headers: { host: hostname },
     });
@@ -204,7 +205,7 @@ describe("a wallet session holds no scopes", () => {
     const account = privateKeyToAccount(generatePrivateKey());
     const message = [
       `${hostname} wants you to sign in with your Ethereum account:`, account.address,
-      "", "Sign in to PCC.", "", `URI: http://${hostname}`, "Version: 1", "Chain ID: 8453",
+      "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
       `Nonce: ${nonceResponse.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
     ].join("\n");
     const signature = await account.signMessage({ message });

@@ -75,7 +75,13 @@ describe("snippetRoutes", () => {
       expect(json.version).toBe(SNIPPET_VERSION);
       expect(json.gateway).toBe("https://capability.network");
       expect(json.body).toBe(SNIPPET_BODY);
-      expect(json.npx).toBe("npx @pcc/onboard");
+    });
+
+    it("names no package to install, and says the snippet is pasted or fetched from /snippet.md", async () => {
+      const json = (await app.inject({ method: "GET", url: "/onboard/snippet.json" })).json() as Record<string, unknown>;
+      expect(json).not.toHaveProperty("npx");
+      expect(JSON.stringify(json)).not.toMatch(/npx|npm i|@pcc\/onboard/);
+      expect(json.use).toContain("/snippet.md");
     });
 
     it("sets CORS to *", async () => {

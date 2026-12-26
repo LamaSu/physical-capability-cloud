@@ -1,4 +1,5 @@
 import { createPrivateKey, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
+import { publicOrigin } from "../services/public-origin.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -51,12 +52,12 @@ function ed25519Key(seed = randomBytes(32).toString("hex")) {
 }
 
 async function sessionKey(app: FastifyInstance, account: ReturnType<typeof wallet>) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ method: "GET", url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address,
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const verified = await app.inject({

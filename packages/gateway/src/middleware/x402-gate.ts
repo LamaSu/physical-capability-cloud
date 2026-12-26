@@ -11,6 +11,7 @@
  *
  * @deprecated x402 path — activate with PCC_X402_LEGACY=true
  */
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { X402Middleware, type RoutePaymentMap, type X402Config } from "@pcc/payments";
 import { MppMiddleware } from "@pcc/payments";
@@ -189,7 +190,7 @@ export async function paymentGate(app: FastifyInstance) {
       }
 
       const webRequest = new Request(
-        `${req.protocol}://${req.hostname}${req.url}`,
+        `${publicOrigin().origin}${req.url}`,
         {
           method: req.method,
           headers,

@@ -192,11 +192,17 @@ describe("kernel registration challenges", () => {
     expect((await fixture.register("empty-url", { ...signerFields(EVM_SIGNER), registrationProof: { challengeId: challenge.challengeId, signature } })).statusCode).toBe(201);
   });
 
-  it("uses W1's public default when both configured URLs are empty", async () => {
+  it("uses the local listen address outside production when both configured URLs are empty", async () => {
     process.env.PCC_PUBLIC_URL = "";
     process.env.PCC_GATEWAY_URL = "";
-    const challenge = await fixture.issue("empty-urls", EVM_SIGNER);
-    expect(challenge.message).toContain("URI: https://capability.network/kernels/register\n");
+    const port = process.env.PORT;
+    process.env.PORT = "3200";
+    try {
+      const challenge = await fixture.issue("empty-urls", EVM_SIGNER);
+      expect(challenge.message).toContain("URI: http://localhost:3200/kernels/register\n");
+    } finally {
+      if (port === undefined) delete process.env.PORT; else process.env.PORT = port;
+    }
   });
 
   it("registers an Ed25519 signer with a fresh proof", async () => {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { privateKeyToAccount } from "viem/accounts";
@@ -97,12 +98,12 @@ async function selfLinkedOwner(): Promise<Headers> {
 }
 
 async function sessionOwnerKey(): Promise<Headers> {
-  const hostname = "localhost";
+  const { host: hostname } = publicOrigin();
   const nonce = await app.inject({ method: "GET", url: "/api/auth/nonce", headers: { host: hostname } });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [
     `${hostname} wants you to sign in with your Ethereum account:`, OWNER.address,
-    "", "Sign in to PCC.", "", `URI: http://${hostname}`, "Version: 1", "Chain ID: 84532",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const session = await app.inject({

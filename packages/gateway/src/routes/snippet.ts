@@ -9,7 +9,8 @@
  * Routes:
  *   GET /snippet.md           → text/markdown body, CORS *
  *   GET /onboard/snippet      → same body, also no-auth (alias)
- *   GET /onboard/snippet.json → JSON wrapper for the dashboard `Copy` tile
+ *   GET /onboard/snippet.json → JSON wrapper for the dashboard `Copy` tile; its `use` field says
+ *                               how the snippet is used (pasted, or fetched from /snippet.md)
  *
  * All endpoints are PUBLIC — no auth, no API key, no rate limit beyond
  * the platform default. The snippet is intentionally short and stable so
@@ -59,7 +60,7 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
       version: SNIPPET_VERSION,
       gateway: "https://capability.network",
       body: SNIPPET_BODY,
-      npx: "npx @pcc/onboard",
+      use: "Paste body into a tool-using AI chat, or fetch it with curl from /snippet.md. There is no package to install.",
       docs: "https://capability.network",
     };
   });

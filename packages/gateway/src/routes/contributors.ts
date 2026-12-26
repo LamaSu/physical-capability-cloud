@@ -30,12 +30,13 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * surface against an in-memory better-sqlite3 store.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { gateCaller } from "../auth/ws-principal.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { z } from "zod";
 import { getRepos } from "../db.js";
-import { provisionApiKey } from "../auth/api-key-auth.js";
+import { newSignupHandle, provisionApiKey } from "../auth/api-key-auth.js";
 import { getEmbeddedWalletAdapter } from "../auth/embedded-wallet.js";
 import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
 import {
@@ -597,7 +598,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
     let keyId: string;
     try {
       const result = provisionApiKey({
-        operatorId: body.email,
+        operatorId: newSignupHandle(), // the e-mail is not proven here; it stays in the key's name
         name: body.name ?? body.email,
         description: `Contributor quickstart (${body.role})`,
         scopes: [
@@ -699,7 +700,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const baseUrl = `${req.protocol}://${req.hostname}`;
+    const baseUrl = publicOrigin().origin;
 
     return reply.code(201).send({
       apiKey,

@@ -8,6 +8,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * DELETE /api/auth/keys/:id — revoke a key (requires auth)
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { eq, or, schema, sql } from "@pcc/store";
 import {
@@ -276,7 +277,7 @@ export async function provisionRoutes(app: FastifyInstance) {
         usage: {
           header: `Authorization: Bearer ${rawKey}`,
           trace_header: `x-pcc-trace-id: ${trace_id ?? "<trace_id>"}`,
-          example: `curl -H "Authorization: Bearer ${rawKey}" -H "x-pcc-trace-id: ${trace_id ?? "<trace_id>"}" ${req.protocol}://${req.hostname}/api/capabilities/types`,
+          example: `curl -H "Authorization: Bearer ${rawKey}" -H "x-pcc-trace-id: ${trace_id ?? "<trace_id>"}" ${publicOrigin().origin}/api/capabilities/types`,
           trace_hint:
             "Echo `x-pcc-trace-id` on every subsequent request so PCC can correlate your onboarding journey. Quote it when filing `pcc_report` feedback.",
         },

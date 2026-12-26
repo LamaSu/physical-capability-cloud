@@ -8,6 +8,7 @@
  * It contains everything: API endpoints, data types, workflow templates, and role definitions.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 
 // ---------------------------------------------------------------------------
@@ -576,15 +577,9 @@ function buildStructuredPack(baseUrl: string): {
 // ---------------------------------------------------------------------------
 
 export async function contextPackRoutes(app: FastifyInstance) {
-  // Determine base URL from request or environment
-  function getBaseUrl(req: { protocol: string; hostname: string; headers: Record<string, string | string[] | undefined> }): string {
-    // Prefer environment variable if set
-    if (process.env.PCC_PUBLIC_URL) return process.env.PCC_PUBLIC_URL.replace(/\/$/, "");
-
-    // Use x-forwarded-host / x-forwarded-proto (Railway, Cloudflare, etc.)
-    const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
-    const host = (req.headers["x-forwarded-host"] as string) || req.hostname;
-    return `${proto}://${host}`;
+  // Links name the configured public origin, never a request header.
+  function getBaseUrl(_req?: unknown): string {
+    return publicOrigin().baseUrl;
   }
 
   // GET /agent-context-pack — markdown

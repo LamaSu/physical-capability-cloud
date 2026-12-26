@@ -2,6 +2,39 @@
 
 PCC uses an artifact-promotion model: every merge to `master` produces **one** Docker image that is then retagged through `staging` → `prod` without rebuilding. Deploy time drops from ~10 min (rebuild-per-env) to seconds (manifest retag).
 
+## Settings to set before this release runs, in order
+
+The same list for the person who runs the server, with how to check each setting and how to take the update back, is in [`OPERATOR_UPDATE.md`](./OPERATOR_UPDATE.md).
+
+Set these in the environment first, then deploy. Each line says what the server does without the setting.
+
+1. `PCC_PUBLIC_URL` — the public origin of this installation, e.g. `https://<public host>`. Sign-in messages must name its host. Production without it (or with a value that is not an origin) refuses to start (`public_origin_unconfigured`).
+2. `PCC_TRUSTED_PROXY_HOPS` — how many proxies sit in front of the gateway, a whole number from 0 to 8. The caller's address for limits is read that many hops back. Production without it refuses to start; outside production it is 0.
+3. `PCC_TREASURY_ADDRESS` (and `TEMPO_RECIPIENT` for the Tempo network) — the address paid routes are paid to, a checksummed address the owner controls. There is no default recipient any more: without a usable address (or with a zero-range, repeated-digit or public test account) paid routes answer 503 `payments_not_configured`.
+4. `PCC_SERVER_SPEND_PER_CALLER`, `PCC_SERVER_SPEND_ALL`, `PCC_SERVER_SPEND_WINDOW_MS` — how many spends of the server's own account (letters, labels, Lit usage keys, faucet, …) one caller and everybody together may start in one window, whole numbers above zero chosen by the owner (the window in milliseconds). Without all three, those spends answer 503 `server_spend_limits_unset`.
+5. `PCC_STORAGE_QUOTA_PER_CALLER_MB`, `PCC_STORAGE_QUOTA_TOTAL_MB` — space one owner and all owners together may store, whole numbers of MB chosen by the owner. Without them, uploads answer 503 `storage_space_not_configured`; reads of stored files go on.
+6. `PCC_DIAGNOSTIC_BUNDLES_PER_OWNER`, `PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS` — diagnostic bundles one owner may hold, and retrieval-code guesses per bundle, whole numbers above zero chosen by the owner. Without them, upload or retrieval answers 503 naming the missing setting.
+7. `PCC_CAPTURE_MODELS`, `PCC_CAPTURE_RUNNER_TIMEOUT_MS` — the capture models the 3D runner may load, and how long one run may take (milliseconds). Without them, a 3D capture run is refused by name; other captures go on.
+8. `BASE_RPC_URL` — the Base RPC the gasless status reads, a URL the owner chooses. Without it the gasless status names no address.
+9. `PCC_X402_ENABLED`, `PCC_X402_CHAIN`, `PCC_AGGREGATOR_TREASURY` — the payment gate of the aggregator's paid tools: `true` to turn it on, the chain (`base-mainnet`, `base` or `base-sepolia`; unset is `base-sepolia`), and the payee address the owner controls. With the gate off, paid tools are called free as before. With the gate on and a chain or payee that is not usable, paid tools answer 503 `payment_gate_misconfigured` and are not called; free tools go on.
+10. Optional, each with a built-in value: `PCC_WRITE_AUDIT_MAX_AGE_DAYS` (days write-audit rows are kept; unset keeps them all; a value that is not a whole number of days refuses the start), `PCC_FEEDBACK_GLOBAL_RATE_MAX` (feedback reports per minute for everybody, default 600), `PCC_REGISTRY_SNAPSHOT_KEEP` (registry snapshot files kept, default 500).
+11. Optional bounds that protect the server's memory, each with a default: `PCC_ANOMALY_STORE_MB` (16), `PCC_RELAY_MAX_CONVERSATIONS` (10,000), `PCC_RELAY_MAX_QUEUED_AGENTS` (10,000), `PCC_RELAY_MAX_HELD_MB` (64). A value that is not a whole number above zero stops the start and names the setting.
+12. `WAITLIST_ADMIN_TOKEN` is unchanged; it is now compared in constant time. After 10 wrong tokens in an hour from one address (an IPv6 address by its /64), or 50 from everybody, the review routes answer 429 `review_token_locked` for an hour to that address, or to everybody, and the log says so.
+
+What a current user notices after this release:
+- A key that only names a wallet (a key made with an e-mail or a wallet it never proved) keeps running its own machine: heartbeats, announcements, polls, claims and job status updates, and support messages. Evidence pushed to `POST /api/operator/evidence` needs the operator's proven wallet, as before this release. Such a key reads or decides nothing else: support thread reads, storage of another owner, operator decisions and paid spends need a signed-in wallet or a key proven for it.
+- Someone with no right to a record gets the answer for a record that does not exist (404), also for kernels, stored files and offers.
+- Kernel answers show the operator only when it is a wallet address.
+- Changing, decomposing or publishing a request, verifying a marketplace listing, and server-paid orders are the administrator's.
+- Lists, streams and stores have an end: a full store refuses a new entry by name instead of dropping an old one. The anomaly store also holds a bounded number of bytes (429 `anomaly_store_full` until reports are resolved), and the agent relay keeps a bounded history and bounded queues.
+- `GET /api/aggregator/agntcy/status` is the administrator's (403 for everybody else).
+- Telemetry stats count `eventsPerMinute` over the kept events of the last ten minutes, for every caller alike, and list the jobs whose oldest events were dropped as `cutOffJobs`; a job's timeline says `cutOff: true` when that is so.
+- MCP sessions at `/mcp` are counted per network: an IPv4 address, or an IPv6 address by its /64.
+- An anomaly report is resolved by its reporter or the administrator; the agent it accuses reads it and gets 403 `not_reporter` when it tries to resolve it.
+- An operator registered under a sign-up handle reads and edits its notification channels with the key that holds the handle.
+- While sign-ups are paused, the wizard's machine onboarding writes no registration, like `POST /api/onboard/register`.
+- On the agent relay, a registered kernel's id is a name only for whoever runs that kernel, and a wallet address is a name only for a caller who proved that wallet; other names go to the first caller as before.
+
 ## Contract source-vs-deployed divergence — V3 Mode-A (2026-07-09)
 
 `approveAndRelease` (V3 Mode-A: the oracle-free, fee-free payer-approval release) and its `PayerApprovedRelease` event were **removed from the contract source** (`packages/contracts/src/MilestoneEscrowV3.sol`, plus its V3 test coverage) on 2026-07-09, per the standing settlement directive — everything settles through the oracle; income is oracle-attested Mode-B only (see `ai/research/pcc-wiki/settlement-decisions.md` D1–D3).
@@ -174,6 +207,36 @@ docker buildx imagetools create \
 ```
 
 Railway sees the manifest digest change and redeploys in seconds. No git revert, no rebuild.
+
+## The right to settle (`PCC_SETTLEMENT_OPERATORS`)
+
+Writes under `/api/escrow/` and `/api/fiat-ramp/` need a key with the `settlement` scope or the administrator's; the `operator` scope and keys with `"*"` get 403 there (a `"*"` key with `reason: "wildcard_not_settlement"`) and keep every other route, so machines keep their heartbeats, announcements, polls, claims and results. `PCC_SETTLEMENT_OPERATORS` is a comma-separated list of wallet addresses chosen by the owner: `POST /api/auth/provision` adds `settlement` to a new key only when the call proves one of them by a wallet sign-in (the answer's `settlement` field says whether it was granted and why not). Unset or empty, nobody receives it; with an entry that is not an address, nobody does either (`setting_malformed`). An e-mail sign-up, a wallet that is only named, a session key and an existing key never receive it; the administrator's key keeps working. A key holds the right only while its wallet stays on the list: taking the wallet off, or clearing the setting, ends it on the next request without revoking the key. The scope opens the routes and nothing more: the escrow writes that sign on chain still need the gateway admin secret. The scope checker judges the key a request carries, so a request that sends the admin secret together with an `operator` or `"*"` key gets 403 at these writes, as at `/api/admin/`; send the secret without a key. `GET /api/admin/keys/wildcard-audit` lists the unrevoked `"*"` keys by id for the administrator, to narrow or revoke them. The first step of a sign-in, `GET /api/auth/nonce`, now answers 429 `nonce_rate_limited` after 60 nonces a minute from one address (read through `PCC_TRUSTED_PROXY_HOPS`) and 503 `nonce_capacity` while 10,000 nonces are live.
+
+## Public address of the gateway (`PCC_PUBLIC_URL`)
+
+**Required in production.** `PCC_PUBLIC_URL` names the one address at which people and agents reach this installation: the scheme, host and port they type, plus a base path if the gateway is served under one. The gateway reads it from the setting and never from a request header (`Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
+
+```
+PCC_PUBLIC_URL=https://gateway.example
+```
+
+What it is for:
+
+- **Wallet sign-in.** The signed message's domain and URI must name this host and origin, so a message signed for another site is refused (`401 Domain mismatch`).
+- **Passkeys.** The WebAuthn relying-party id is its host name, and the expected origin is its origin.
+- **Links the gateway hands out**: agent packages, onboarding replies, context packs, contributor links, the URL of a paid request that the payment gate checks, and the wallet-link proofs.
+
+`PCC_GATEWAY_URL` is the older name and is read when `PCC_PUBLIC_URL` is empty. Provisioning also writes `PCC_GATEWAY_URL`, when set, on chain as the gateway's address.
+
+**Without it.** With `NODE_ENV=production` (the image's default) the gateway refuses to start: `start()` throws `public_origin_unconfigured: PCC_PUBLIC_URL must name this installation's public origin in production`, and nothing listens. A value that is not an `http(s)` URL without credentials refuses the start too, with `public_origin_unconfigured: PCC_PUBLIC_URL is not an http(s) origin without credentials`. Outside production the default is `http://localhost:$PORT`.
+
+**A second host name.** The gateway answers for exactly one host. If the same deployment is also reachable under another name (the hosting platform's own host name next to the public domain, or a `www.` alias), then:
+
+- a wallet sign-in made on the other name is refused with `401 Domain mismatch`, because the dashboard signs for the host in the address bar;
+- a passkey registered on one name does not work on the other;
+- links still point at the configured name.
+
+So set `PCC_PUBLIC_URL` to the name users actually open, and redirect every other name to it at the edge. If it names the platform's host instead of the public domain, every sign-in from the public domain is refused. Check the value in each environment (staging and production) before promoting an image.
 
 ## Workflow runtime SQLite path
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import { randomBytes } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -69,7 +70,7 @@ async function makeMessage(app: FastifyInstance, address: Hex, chainId = 84532) 
   const nonceResponse = await app.inject({ method: "GET", url: "/api/auth/nonce", remoteAddress });
   expect(nonceResponse.statusCode).toBe(200);
   return createSiweMessage({
-    address, domain: "localhost", uri: "http://localhost", version: "1", chainId,
+    address, domain: publicOrigin().host, uri: publicOrigin().origin, version: "1", chainId,
     nonce: nonceResponse.json().nonce, issuedAt: new Date(), statement: "Sign in to PCC",
   });
 }

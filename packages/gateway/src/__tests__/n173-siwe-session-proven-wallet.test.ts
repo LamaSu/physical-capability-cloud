@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -100,12 +101,12 @@ async function buildApp(opts: {
 }
 
 async function signIn(app: FastifyInstance, account = OWNER) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ method: "GET", url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address,
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({

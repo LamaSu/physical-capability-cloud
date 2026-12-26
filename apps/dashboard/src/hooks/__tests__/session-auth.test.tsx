@@ -6,6 +6,7 @@ import { useAuth } from "../use-auth.js";
 import { adoptApiKey, useAuthStore } from "../../stores/auth-store.js";
 import { authorizedFetch, hasStoredApiKey } from "../../lib/authorized-fetch.js";
 import { LoginPage } from "../../pages/LoginPage.js";
+import { buildSiweMessage } from "../../lib/siwe-message.js";
 
 const wallet = vi.hoisted(() => ({
   address: "0xAbCd12345678901234567890123456789012345678" as `0x${string}`,
@@ -91,6 +92,19 @@ async function request(path = "/api/jobs/submit") {
 }
 
 describe("wallet session credentials", () => {
+  it("signs the message for the wallet's current chain and sends exactly that message", async () => {
+    await signIn();
+    const verifyCall = calls.find((call) => call.path === "/api/auth/verify")!;
+    const sent = JSON.parse(String(verifyCall.init.body)) as { message: string; signature: string };
+    const issuedAt = /^Issued At: (.+)$/m.exec(sent.message)![1]!;
+    expect(sent.message).toBe(buildSiweMessage({
+      domain: window.location.host, address: wallet.address, statement: "Sign in to Physical Capability Cloud",
+      uri: window.location.origin, version: "1", chainId: 1, nonce: "nonce", issuedAt,
+    }));
+    expect(wallet.signMessageAsync).toHaveBeenCalledWith({ message: sent.message });
+    expect(sent.signature).toBe("signed");
+  });
+
   it("mints once after verification with the bearer and adopts volatile metadata", async () => {
     const writes = vi.spyOn(Storage.prototype, "setItem");
     await signIn();

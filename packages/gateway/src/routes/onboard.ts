@@ -1,4 +1,5 @@
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
 import type { Address, MachineRegistration, OperatorProfile } from "@pcc/spec";
@@ -687,7 +688,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         message: string;
       };
 
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      const baseUrl = publicOrigin().origin;
 
       // Generate unified keychain — one mnemonic derives all chain keys
       const kc = new UnifiedKeychain();
@@ -813,7 +814,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         user: meRes.ok ? await meRes.json() : null,
         wallet: walletRes.ok ? await walletRes.json() : null,
         credentials: credsRes.ok ? await credsRes.json() : null,
-        pcc_tools: `${req.protocol}://${req.hostname}/agent-package.json`,
+        pcc_tools: `${publicOrigin().origin}/agent-package.json`,
         ready: meRes.ok,
       });
     } catch {

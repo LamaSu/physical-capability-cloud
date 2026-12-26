@@ -114,6 +114,24 @@ describe("POST /api/onboard/passkey/register-challenge", () => {
     expect(res.statusCode).toBe(201);
     expect(res.json().rpId).toBe("capability.network");
   });
+
+  it("takes the default rpId from the configured public origin, not the Host header", async () => {
+    const previous = process.env.PCC_PUBLIC_URL;
+    process.env.PCC_PUBLIC_URL = "http://127.0.0.1:3200";
+    try {
+      const app = await buildApp();
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/onboard/passkey/register-challenge",
+        headers: { host: "TEST_other.invalid", "x-forwarded-host": "TEST_other.invalid" },
+        payload: {},
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json().rpId).toBe("127.0.0.1");
+    } finally {
+      if (previous === undefined) delete process.env.PCC_PUBLIC_URL; else process.env.PCC_PUBLIC_URL = previous;
+    }
+  });
 });
 
 describe("POST /api/onboard/passkey/verify-attestation", () => {

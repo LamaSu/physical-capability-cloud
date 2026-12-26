@@ -560,12 +560,23 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
     const { createServer } = await import("node:http");
     const upstream = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    // A source is a public address: the guard refuses loopback. The stand-in resolver gives a public answer that is
+    // never dialed, and the stand-in transport hands the exchange to the local source.
+    const { _setOutboundDepsForTests } = await import("../services/outbound-url-guard.js");
     try {
       const port = (upstream.address() as { port: number }).port;
+      _setOutboundDepsForTests({
+        resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+        transport: async (req) => {
+          const res = await globalThis.fetch(`http://127.0.0.1:${port}${req.url.pathname}`, { method: req.method, redirect: "manual" });
+          const bytes = Buffer.from(await res.arrayBuffer());
+          return { status: res.status, headers: Object.fromEntries(res.headers.entries()), bytesRead: bytes.length, truncated: false, ...(req.keepBody ? { body: bytes } : {}) };
+        },
+      });
       const created = await app.inject({
         method: "POST", url: "/api/job-offers", headers: { authorization: `Bearer ${posterKey}` },
         payload: { capabilityType: "pizza.order", requirements: { shopId: "shop-2", externalRef: "order-9" },
-          pricing: { amount: 18.5, currency: "USD", model: "fixed" }, sourceVerifyUrl: `http://127.0.0.1:${port}/orders/9` },
+          pricing: { amount: 18.5, currency: "USD", model: "fixed" }, sourceVerifyUrl: "http://source.example.com/orders/9" },
       });
       expect(created.statusCode, created.body).toBeLessThan(300);
       const body = created.json() as { id?: string; offer?: { id: string } };
@@ -575,6 +586,7 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
       expect(offer.verified).toBe(true);
       expect(offer.status).toBe("open");
     } finally {
+      _setOutboundDepsForTests(null);
       upstream.close();
     }
   });
@@ -779,7 +791,10 @@ describe("verdict 102g: offers are claims, the report schema is contract v1, and
     expect(rows()).toBe(before);
     const listed = await app.inject({ method: "GET", url: `/api/capabilities/by-kernel/${kernelId}`, headers: auth });
     expect(JSON.stringify(listed.json())).not.toContain("lab.absorbance");
-    // create_capability's route stores a capability that can be read back.
+    // create_capability's route stores a capability that can be read back, on a kernel its caller registered.
+    const registered = await app.inject({ method: "POST", url: "/api/kernels", headers: auth,
+      payload: { id: "kernel_create_probe", name: "probe kernel", location: { lat: 1, lng: 1 }, physicalAddress: "TEST_address" } });
+    expect(registered.statusCode, registered.body).toBe(201);
     const created = await app.inject({ method: "POST", url: tool("create_capability").endpoint.path, headers: auth,
       payload: { kernelId: "kernel_create_probe", type: "lab.absorbance", name: "probe capability" } });
     expect(created.statusCode, created.body).toBeLessThan(300);
