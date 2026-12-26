@@ -20,8 +20,9 @@ import { getStore } from "../db.js";
 import { schema, eq } from "@pcc/store";
 import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
 import { emergencyStopState } from "./device-relay.js";
+import { writeKernelPolicy } from "../services/kernel-policy-write.js";
 import type { OperatorPolicy } from "@pcc/spec";
-import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
+import { DEFAULT_OPERATOR_POLICY, isValidKernelId } from "@pcc/spec";
 import { locationVisibilityOf, publicLocation, type PublicLocation } from "../facades/populators/public-location.js";
 import {
   suggestTools,
@@ -238,24 +239,24 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
 
       try {
         const { db } = getStore();
-
-        // Load current policy
-        const row = db.select().from(operatorPolicies)
-          .where(eq(operatorPolicies.kernelId, kernelId))
-          .get();
-        const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as any;
-
-        // Save tool config into policy
-        policy.toolConfig = config;
         const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({ kernelId, policy, updatedAt: now, updatedBy: "tool-config" })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy, updatedAt: now, updatedBy: "tool-config" },
-          })
-          .run();
+        // Read and write in one transaction that holds the write lock from the start: a stop
+        // written by another connection lands before the read or after the write, never between.
+        writeKernelPolicy(kernelId, () => {
+          const row = db.select().from(operatorPolicies)
+            .where(eq(operatorPolicies.kernelId, kernelId))
+            .get();
+          const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as any;
+          policy.toolConfig = config;
+          db.insert(operatorPolicies)
+            .values({ kernelId, policy, updatedAt: now, updatedBy: "tool-config" })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy, updatedAt: now, updatedBy: "tool-config" },
+            })
+            .run();
+        });
 
         return { configured: true, toolConfig: config, updatedAt: now };
       } catch {
@@ -273,6 +274,11 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
     "/api/kernels/:kernelId/sdk/:language",
     async (req, reply) => {
       const { kernelId, language } = req.params;
+      // The id is written into code: only an id of the kernel-id form with no quote, backslash,
+      // backtick, dollar or brace, so it can never end the string literal it sits in.
+      if (!isValidKernelId(kernelId) || /["'`\\${}]/.test(kernelId)) {
+        return reply.status(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+      }
       const baseUrl = `${req.protocol}://${req.hostname}`;
 
       const snippets: Record<string, string> = {
@@ -439,7 +445,15 @@ function buildSystemPrompt(
   const capList = caps.map((c) => `- ${c.type}: ${c.name}`).join("\n");
   const materials = [...new Set(caps.flatMap((c) => {
     const m = c.materials;
-    return Array.isArray(m) ? m : typeof m === "string" ? JSON.parse(m) : [];
+    if (Array.isArray(m)) return m;
+    if (typeof m !== "string") return [];
+    // A stored string that is not a JSON list names no materials; it never fails the package.
+    try {
+      const parsed: unknown = JSON.parse(m);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }))].join(", ");
 
   return `You are an AI agent operating on the Physical Capability Cloud (PCC) network.

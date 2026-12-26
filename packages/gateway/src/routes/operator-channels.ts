@@ -32,10 +32,14 @@
  * Toast operator gets a head-start by reusing that recipe.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { randomBytes, createHmac } from "node:crypto";
 import { getEmailTransport } from "../services/email-transport.js";
 import { checkOutboundUrl, guardedFetch, OutboundError } from "../services/outbound-url-guard.js";
+import { schema, sql } from "@pcc/store";
+import { getStore } from "../db.js";
+import { AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, mayDecide, ownerOf, provenByCookieOnly } from "../auth/kernel-authority.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 /**
  * The transport is "what wire does the message go over." It stays small and
@@ -239,6 +243,8 @@ interface ChannelDispatchResult {
 // interface above is what survives the migration.
 const channels = new Map<string, ChannelRecord>();
 const byOperator = new Map<string, Set<string>>();
+/** A wallet slug keys its channels in lower case, so one wallet is one operator however it is spelled. */
+const slugKey = (slug: string): string => (/^0x[0-9a-fA-F]{40}$/.test(slug.trim()) ? slug.trim().toLowerCase() : slug);
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -398,9 +404,15 @@ export function attachChannel(operatorSlug: string, input: ChannelInput): Channe
   }
   assertWebhookUrlAllowed(input.transport, input.endpoint);
   assertCredentialRefAllowed(operatorSlug, input.credentialRef);
+  if ((byOperator.get(slugKey(operatorSlug))?.size ?? 0) >= MAX_CHANNELS_PER_OPERATOR) {
+    throw codedError(
+      "channel_limit_reached",
+      `This operator already has ${MAX_CHANNELS_PER_OPERATOR} channels; remove one before adding another.`,
+    );
+  }
   const ch: ChannelRecord = {
     id: newId(),
-    operatorSlug,
+    operatorSlug: slugKey(operatorSlug),
     label: input.label,
     transport: input.transport,
     direction: input.direction ?? "out",
@@ -413,15 +425,15 @@ export function attachChannel(operatorSlug: string, input: ChannelInput): Channe
     updatedAt: nowIso(),
   };
   channels.set(ch.id, ch);
-  let set = byOperator.get(operatorSlug);
-  if (!set) { set = new Set(); byOperator.set(operatorSlug, set); }
+  let set = byOperator.get(slugKey(operatorSlug));
+  if (!set) { set = new Set(); byOperator.set(slugKey(operatorSlug), set); }
   set.add(ch.id);
   return ch;
 }
 
 /** List all channels for an operator. */
 export function getChannelsByOperator(operatorSlug: string): ChannelRecord[] {
-  const ids = byOperator.get(operatorSlug);
+  const ids = byOperator.get(slugKey(operatorSlug));
   if (!ids) return [];
   return Array.from(ids).map((i) => channels.get(i)).filter((c): c is ChannelRecord => !!c);
 }
@@ -440,7 +452,7 @@ export async function dispatchToChannels(
   operatorSlug: string,
   payload: ChannelDispatchPayload,
 ): Promise<ChannelDispatchResult[]> {
-  const ids = byOperator.get(operatorSlug);
+  const ids = byOperator.get(slugKey(operatorSlug));
   if (!ids || ids.size === 0) {
     return [{ channelId: "", transport: "manual", delivered: true, ref: "no-channels-attached" }];
   }
@@ -680,6 +692,90 @@ function resolveChannelSecret(operatorSlug: string, ref: string): string | undef
   return secret ? secret : undefined;
 }
 
+// ── Who may see and change an operator's channels ──────────────────────────
+
+/** Channels one operator may keep. attachChannel refuses the next one. */
+export const MAX_CHANNELS_PER_OPERATOR = 20;
+/** Test dispatches one operator may start per window. */
+export const MAX_CHANNEL_TESTS_PER_WINDOW = 10;
+export const CHANNEL_TEST_WINDOW_MS = 3_600_000;
+const channelTests = new Map<string, { count: number; windowStart: number }>();
+
+/** Counts one test dispatch for the operator; false once the window's tests are used up. */
+function mayTestChannels(operatorSlug: string, now = Date.now()): boolean {
+  const key = operatorSlug.trim().toLowerCase();
+  const entry = channelTests.get(key);
+  if (!entry || now - entry.windowStart > CHANNEL_TEST_WINDOW_MS) {
+    channelTests.set(key, { count: 1, windowStart: now });
+    return true;
+  }
+  if (entry.count >= MAX_CHANNEL_TESTS_PER_WINDOW) return false;
+  entry.count++;
+  return true;
+}
+
+export interface ChannelRefusal { status: 401 | 403 | 404 | 503; body: Record<string, string> }
+
+export const OPERATOR_NOT_FOUND = {
+  error: "operator_not_found",
+  message: "No operator with this id has a machine registered here.",
+};
+const CHANNEL_NOT_FOUND = { error: "not_found", message: "No channel with this id exists." };
+
+/**
+ * Null when the caller may read and change the channels of `operatorSlug`; otherwise the refusal.
+ * The operator slug is a kernel's operatorAddress. Allowed: the gateway admin, or a wallet the
+ * caller proved that equals the slug and operates at least one registered kernel. A claimed
+ * identity (an API key's operator id) is not proof. Everybody else gets the answer an operator
+ * without machines gets, so the answer never tells whether the operator exists.
+ */
+export function refuseChannelAccess(req: FastifyRequest, operatorSlug: string, write = false): ChannelRefusal | null {
+  const a = authorityOf(req);
+  if (a.admin || isAdminCaller(req)) return null;
+  if (isAnonymous(a)) return { status: 401, body: AUTHENTICATION_REQUIRED };
+  const owner = ownerOf(operatorSlug);
+  if (owner === null) return { status: 404, body: OPERATOR_NOT_FOUND };
+  let kernel: { operatorAddress: string } | undefined;
+  try {
+    const { shopKernels } = schema;
+    kernel = getStore().db
+      .select({ operatorAddress: shopKernels.operatorAddress })
+      .from(shopKernels)
+      .where(sql`lower(trim(${shopKernels.operatorAddress})) = ${owner}`)
+      .limit(1)
+      .get();
+  } catch (err) {
+    req.log.warn({ err }, "kernel read for an operator channel check failed");
+    return { status: 503, body: { error: "read_failed", message: "The operator's kernels could not be read to check who operates them. Try again shortly." } };
+  }
+  if (!kernel || !mayDecide(a, kernel.operatorAddress)) return { status: 404, body: OPERATOR_NOT_FOUND };
+  // Writing endpoints and sending test messages needs a key or bearer session, not the cookie alone.
+  if (write && provenByCookieOnly(a)) return { status: 403, body: EXPLICIT_CREDENTIAL_REQUIRED };
+  return null;
+}
+
+/**
+ * The same rule for callers that carry no request, such as the A2A channel skills: the admin, or a
+ * proven wallet equal to the slug that operates a registered kernel. A failed kernel read refuses.
+ */
+export function mayAttachChannelAs(admin: boolean, provenWallet: string | null, operatorSlug: unknown): boolean {
+  if (admin) return true;
+  const owner = ownerOf(operatorSlug);
+  if (owner === null || provenWallet === null || provenWallet.toLowerCase() !== owner) return false;
+  try {
+    const { shopKernels } = schema;
+    const kernel = getStore().db
+      .select({ operatorAddress: shopKernels.operatorAddress })
+      .from(shopKernels)
+      .where(sql`lower(trim(${shopKernels.operatorAddress})) = ${owner}`)
+      .limit(1)
+      .get();
+    return kernel !== undefined && mayDecide({ admin: false, provenWallet, claimed: null } as Parameters<typeof mayDecide>[0], kernel.operatorAddress);
+  } catch {
+    return false;
+  }
+}
+
 // ── HTTP routes ────────────────────────────────────────────────────────────
 
 export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void> {
@@ -693,6 +789,8 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
     Params: { slug: string };
     Body: ChannelInput;
   }>("/api/operators/:slug/channels", async (req, reply) => {
+    const refused = refuseChannelAccess(req, req.params.slug, true);
+    if (refused) return reply.status(refused.status).send(refused.body);
     try {
       const ch = attachChannel(req.params.slug, req.body ?? ({} as ChannelInput));
       return reply.status(201).send({ channel: ch });
@@ -708,7 +806,9 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
   app.get<{ Params: { slug: string } }>(
     "/api/operators/:slug/channels",
     async (req, reply) => {
-      const ids = byOperator.get(req.params.slug);
+      const refused = refuseChannelAccess(req, req.params.slug);
+      if (refused) return reply.status(refused.status).send(refused.body);
+      const ids = byOperator.get(slugKey(req.params.slug));
       const list = ids ? Array.from(ids).map((i) => channels.get(i)).filter(Boolean) : [];
       return reply.status(200).send({ channels: list });
     },
@@ -719,7 +819,9 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
     Body: Partial<ChannelRecord>;
   }>("/api/operators/channels/:id", async (req, reply) => {
     const ch = channels.get(req.params.id);
-    if (!ch) return reply.status(404).send({ error: "not_found" });
+    if (!ch) return reply.status(404).send(CHANNEL_NOT_FOUND);
+    const refused = refuseChannelAccess(req, ch.operatorSlug, true);
+    if (refused) return reply.status(refused.status).send(refused.status === 404 ? CHANNEL_NOT_FOUND : refused.body);
     const patch: Partial<ChannelRecord> = req.body && typeof req.body === "object" ? req.body : {};
     const merged: ChannelRecord = {
       ...ch,
@@ -753,9 +855,11 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
     "/api/operators/channels/:id",
     async (req, reply) => {
       const ch = channels.get(req.params.id);
-      if (!ch) return reply.status(404).send({ error: "not_found" });
+      if (!ch) return reply.status(404).send(CHANNEL_NOT_FOUND);
+      const refused = refuseChannelAccess(req, ch.operatorSlug, true);
+      if (refused) return reply.status(refused.status).send(refused.status === 404 ? CHANNEL_NOT_FOUND : refused.body);
       channels.delete(ch.id);
-      byOperator.get(ch.operatorSlug)?.delete(ch.id);
+      byOperator.get(slugKey(ch.operatorSlug))?.delete(ch.id);
       return reply.status(200).send({ deleted: true });
     },
   );
@@ -768,6 +872,14 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
   app.post<{ Params: { slug: string } }>(
     "/api/operators/:slug/channels/test",
     async (req, reply) => {
+      const refused = refuseChannelAccess(req, req.params.slug, true);
+      if (refused) return reply.status(refused.status).send(refused.body);
+      if (!mayTestChannels(req.params.slug)) {
+        return reply.status(429).send({
+          error: "channel_test_limit_reached",
+          message: `This operator has used its ${MAX_CHANNEL_TESTS_PER_WINDOW} test dispatches for this hour. Try again later.`,
+        });
+      }
       const results = await dispatchToChannels(req.params.slug, {
         jobId: "test_" + randomBytes(4).toString("hex"),
         contextRef: "synthetic",
@@ -782,4 +894,5 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
 export function _clearOperatorChannelsForTests(): void {
   channels.clear();
   byOperator.clear();
+  channelTests.clear();
 }

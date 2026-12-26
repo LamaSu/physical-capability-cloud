@@ -34,6 +34,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { actAsAdmin } from "./helpers/act-as-admin.js";
 import http from "node:http";
 import { createHmac, randomBytes } from "node:crypto";
 import type { AddressInfo, LookupFunction } from "node:net";
@@ -127,6 +128,7 @@ describe("N84 repro (default code path, real listener on 127.0.0.1)", () => {
 
   beforeEach(async () => {
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorChannelsRoutes);
     await app.ready();
   });
@@ -622,6 +624,7 @@ describe("attach-time refusal (HTTP route and programmatic attach)", () => {
 
   beforeEach(async () => {
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorChannelsRoutes);
     await app.ready();
   });
@@ -1585,6 +1588,7 @@ describe("credentialRef allowlist (PCC_CHANNEL_CREDENTIALS)", () => {
       transport: t.transport,
     });
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorChannelsRoutes);
     await app.ready();
   });

@@ -70,7 +70,7 @@ import { authorityOf, type KernelAuthority } from "../auth/kernel-authority.js";
 import { bindBuyer, type BuyerBinding } from "../auth/buyer-identity.js";
 import { canAnonA2aDiscover } from "../middleware/security-hardening.js";
 import {
-  attachChannel,
+  attachChannel, mayAttachChannelAs, OPERATOR_NOT_FOUND,
   getChannelsByOperator,
   serializeAvailability,
   type ChannelInput,
@@ -1126,6 +1126,7 @@ async function dispatchTasksSend(
           const paused = featurePaused("signups");
           return rpcError(rpcId, -32001, paused.message, { skill, error: paused.error, feature: paused.feature });
         }
+        if (Array.isArray(skillParams.channels) && skillParams.channels.length > 0 && !mayAttachChannelAs(admin, principal.proven, skillParams.operatorSlug ?? slugify(String(skillParams.name ?? "")))) return rpcError(rpcId, -32001, OPERATOR_NOT_FOUND.message, { skill, error: OPERATOR_NOT_FOUND.error });
         const artifacts = await handlePccAuthorIntegration(skillParams as PccAuthorIntegrationParams, caller);
         const task: A2ATask = {
           ...baseTask,
@@ -1138,6 +1139,7 @@ async function dispatchTasksSend(
       }
 
       case "pcc-attach-channel": {
+        if (skillParams.operatorSlug && !mayAttachChannelAs(admin, principal.proven, skillParams.operatorSlug)) return rpcError(rpcId, -32001, OPERATOR_NOT_FOUND.message, { skill, error: OPERATOR_NOT_FOUND.error });
         const artifacts = await handlePccAttachChannel(skillParams as PccAttachChannelParams);
         const task: A2ATask = {
           ...baseTask,

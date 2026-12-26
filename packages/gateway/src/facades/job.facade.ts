@@ -9,6 +9,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { type Result, ok, err, Errors } from "@pcc/spec";
 import { BaseFacade } from "./base.facade.js";
+import { deviceRowWithoutSettings, populateDeviceStatusDTO, withoutDeviceSettings } from "./populators/kernel.populator.js";
 import type {
   JobDTO,
   JobDetailDTO,
@@ -475,7 +476,8 @@ export class JobFacade extends BaseFacade {
         healthStatus: "healthy",
       });
 
-      return { device };
+      // The settings are stored for the machine's runner; the answer says only that they are.
+      return { device: device ? deviceRowWithoutSettings(device) : device };
     });
   }
 
@@ -485,7 +487,8 @@ export class JobFacade extends BaseFacade {
    */
   async getDevicesForKernel(kernelId: string): Promise<Result<unknown[]>> {
     return this.execute("getDevicesForKernel", async () => {
-      return this.repos.kernels.findDevicesByKernel(kernelId);
+      // The fields of GET /api/kernels/:kernelId/devices: never the device's settings.
+      return this.repos.kernels.findDevicesByKernel(kernelId).map(populateDeviceStatusDTO);
     });
   }
 
@@ -544,7 +547,8 @@ export class JobFacade extends BaseFacade {
         /* funnel tracking must never break a health-check response */
       }
 
-      return { healthy: result.healthy, details: result.details ?? null };
+      // The adapter's error text can repeat its address or a key; the answer carries neither.
+      return { healthy: result.healthy, details: withoutDeviceSettings(result.details, (before as { adapterConfig?: unknown } | undefined)?.adapterConfig) };
     });
   }
 

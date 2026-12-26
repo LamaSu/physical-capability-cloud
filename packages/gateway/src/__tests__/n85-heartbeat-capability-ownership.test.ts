@@ -25,12 +25,21 @@ beforeEach(async () => {
   await app.ready();
   for (const operator of ["A", "B"] as const) {
     keys[operator] = provisionApiKey({ operatorId: `n85-heartbeat-${operator}`, scopes: ["*"] }).rawKey;
-    const registered = await app.inject({
-      method: "POST", url: "/api/kernels", headers: bearer(operator),
-      payload: { id: KERNELS[operator], name: `N85 heartbeat ${operator}`, location: { lat: 1, lng: 1 } },
-    });
-    expect(registered.statusCode).toBe(201);
   }
+  // B's row stands for a kernel registered before new ids that share announcement ids with a
+  // registered kernel were refused; registration now refuses "kp-a-x" next to "kp-a".
+  const registered = await app.inject({
+    method: "POST", url: "/api/kernels", headers: bearer("A"),
+    payload: { id: KERNELS.A, name: "heartbeat A", location: { lat: 1, lng: 1 } },
+  });
+  expect(registered.statusCode).toBe(201);
+  const refused = await app.inject({
+    method: "POST", url: "/api/kernels", headers: bearer("B"),
+    payload: { id: KERNELS.B, name: "heartbeat B", location: { lat: 1, lng: 1 } },
+  });
+  expect(refused.statusCode).toBe(400);
+  const { id: _id, ...rowOfA } = getRepos().kernels.findById(KERNELS.A) as Record<string, unknown>;
+  getRepos().kernels.insert({ ...rowOfA, id: KERNELS.B, name: "heartbeat B", operatorAddress: "n85-heartbeat-B" } as never);
 });
 
 afterEach(async () => {

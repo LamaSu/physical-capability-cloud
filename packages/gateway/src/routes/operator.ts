@@ -181,26 +181,31 @@ export async function operatorRoutes(app: FastifyInstance) {
 
       try {
         const { db } = getStore();
-        const row = db.select().from(operatorPolicies)
-          .where(eq(operatorPolicies.kernelId, req.params.kernelId))
-          .get();
+        // The read and the write are one transaction that takes the write lock first, so a write by
+        // another connection (an emergency stop) lands before the read or after the write.
+        const merged = db.transaction(() => {
+          const row = db.select().from(operatorPolicies)
+            .where(eq(operatorPolicies.kernelId, req.params.kernelId))
+            .get();
 
-        const existing = (row?.policy ?? DEFAULT_OPERATOR_POLICY) as unknown as OperatorPolicy;
-        const merged = { ...existing, ...patch, version: 1 } as OperatorPolicy;
-        const now = new Date().toISOString();
+          const existing = (row?.policy ?? DEFAULT_OPERATOR_POLICY) as unknown as OperatorPolicy;
+          const next = { ...existing, ...patch, version: 1 } as OperatorPolicy;
+          const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({
-            kernelId: req.params.kernelId,
-            policy: merged as any,
-            updatedAt: now,
-            updatedBy: "api",
-          })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy: merged as any, updatedAt: now, updatedBy: "api" },
-          })
-          .run();
+          db.insert(operatorPolicies)
+            .values({
+              kernelId: req.params.kernelId,
+              policy: next as any,
+              updatedAt: now,
+              updatedBy: "api",
+            })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy: next as any, updatedAt: now, updatedBy: "api" },
+            })
+            .run();
+          return next;
+        }, { behavior: "immediate" });
 
         return { policy: merged, updated: true };
       } catch {
@@ -225,46 +230,50 @@ export async function operatorRoutes(app: FastifyInstance) {
 
     try {
       const { db } = getStore();
-      const row = db.select().from(operatorPolicies)
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .get();
-
-      const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as unknown as OperatorPolicy;
-      policy.emergencyStop = true;
       const now = new Date().toISOString();
+      // The policy's read, its write and the rejections are one transaction that takes the write lock
+      // first, so a write by another connection lands before the read or after the stop.
+      db.transaction(() => {
+        const row = db.select().from(operatorPolicies)
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .get();
 
-      db.insert(operatorPolicies)
-        .values({ kernelId, policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" })
-        .onConflictDoUpdate({
-          target: operatorPolicies.kernelId,
-          set: { policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" },
-        })
-        .run();
+        const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as unknown as OperatorPolicy;
+        policy.emergencyStop = true;
 
-      // Cancel all pending approvals for this kernel
-      db.update(pendingApprovals)
-        .set({
-          status: "rejected",
-          decidedAt: now,
-          rejectionReason: `Emergency stop: ${reason ?? "operator activated"}`,
-        })
-        .where(and(
-          eq(pendingApprovals.kernelId, kernelId),
-          eq(pendingApprovals.status, "pending"),
-        ))
-        .run();
+        db.insert(operatorPolicies)
+          .values({ kernelId, policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" })
+          .onConflictDoUpdate({
+            target: operatorPolicies.kernelId,
+            set: { policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" },
+          })
+          .run();
 
-      // Reject the relay calls still queued for this kernel. A reset must not
-      // restart motion (ISO 13850): a command queued before a stop must not run
-      // after the resume, even if the node never polled during the stop. Calls
-      // the node has already claimed are the operator node's to stop.
-      db.update(toolCallRelay)
-        .set({ status: "rejected", error: "emergency_stopped", completedAt: now })
-        .where(and(
-          eq(toolCallRelay.kernelId, kernelId),
-          eq(toolCallRelay.status, "pending"),
-        ))
-        .run();
+        // Cancel all pending approvals for this kernel
+        db.update(pendingApprovals)
+          .set({
+            status: "rejected",
+            decidedAt: now,
+            rejectionReason: `Emergency stop: ${reason ?? "operator activated"}`,
+          })
+          .where(and(
+            eq(pendingApprovals.kernelId, kernelId),
+            eq(pendingApprovals.status, "pending"),
+          ))
+          .run();
+
+        // Reject the relay calls still queued for this kernel. A reset must not
+        // restart motion (ISO 13850): a command queued before a stop must not run
+        // after the resume, even if the node never polled during the stop. Calls
+        // the node has already claimed are the operator node's to stop.
+        db.update(toolCallRelay)
+          .set({ status: "rejected", error: "emergency_stopped", completedAt: now })
+          .where(and(
+            eq(toolCallRelay.kernelId, kernelId),
+            eq(toolCallRelay.status, "pending"),
+          ))
+          .run();
+      }, { behavior: "immediate" });
 
       return { stopped: true, kernelId, reason, timestamp: now };
     } catch {
@@ -284,21 +293,25 @@ export async function operatorRoutes(app: FastifyInstance) {
 
     try {
       const { db } = getStore();
-      const row = db.select().from(operatorPolicies)
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .get();
-
-      if (!row) return reply.status(404).send({ error: "No policy found for kernel" });
-
-      const policy = row.policy as unknown as OperatorPolicy;
-      policy.emergencyStop = false;
       const now = new Date().toISOString();
+      // The read and the write are one transaction that takes the write lock first, so a write by
+      // another connection lands before the read or after the resume.
+      const found = db.transaction(() => {
+        const row = db.select().from(operatorPolicies)
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .get();
+        if (!row) return false;
 
-      db.update(operatorPolicies)
-        .set({ policy: policy as any, updatedAt: now, updatedBy: "emergency-resume" })
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .run();
+        const policy = row.policy as unknown as OperatorPolicy;
+        policy.emergencyStop = false;
+        db.update(operatorPolicies)
+          .set({ policy: policy as any, updatedAt: now, updatedBy: "emergency-resume" })
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .run();
+        return true;
+      }, { behavior: "immediate" });
 
+      if (!found) return reply.status(404).send({ error: "No policy found for kernel" });
       return { resumed: true, kernelId, timestamp: now };
     } catch {
       return reply.status(500).send({ error: "Failed to resume" });
@@ -389,6 +402,25 @@ export async function operatorRoutes(app: FastifyInstance) {
     }
     const kernelId = query.kernelId as string | undefined;
     const status = query.status as string | undefined;
+
+    // A list names one kernel and needs the right to read its approvals (the admin, or a wallet
+    // proven to be its operator). The list across every kernel is the admin's alone. A kernel
+    // the caller may not read answers like a kernel that is not registered.
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    if (!kernelId && !authority.admin) {
+      return reply.code(400).send({
+        error: "kernel_id_required",
+        message: "Name the kernel whose approvals you want: GET /api/operator/approvals?kernelId=<your kernel id>. The list across every kernel is for the gateway admin.",
+      });
+    }
+    if (kernelId) {
+      const refused = refuseKernelAction(req, authority, kernelId, "read");
+      if (refused?.status === 403) {
+        return reply.code(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+      }
+      if (refused) return reply.code(refused.status).send(refused.body);
+    }
 
     try {
       const { db } = getStore();

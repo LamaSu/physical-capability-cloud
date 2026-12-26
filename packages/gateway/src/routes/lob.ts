@@ -34,6 +34,7 @@ import {
   type LobLetterStatus,
 } from "../services/lob-letter-store.js";
 import { getJobFacade, getKernelFacade } from "../facades/index.js";
+import { recordedKernelOperator } from "../auth/kernel-authority.js";
 
 // NOTE: must agree with routes/carrier.ts's identical augmentation — TS merges
 // these declarations and rejects conflicting types (that exact conflict broke
@@ -368,7 +369,8 @@ export async function lobRoutes(app: FastifyInstance) {
         .code(kernelRes.error.httpStatus === 404 ? 404 : 502)
         .send({ error: kernelRes.error.httpStatus === 404 ? "kernel_not_found" : "kernel_lookup_failed" });
     }
-    const owner = (kernelRes.data as { operatorAddress?: string }).operatorAddress;
+    // The recorded operator, not the kernel's public answer, which shows only a wallet operator.
+    const owner = recordedKernelOperator(b.kernelId!)?.operatorAddress;
     if (!owner || owner === ZERO_ADDRESS) {
       return reply.code(403).send({ error: "kernel_unowned" }); // no principal to authorize — fail closed
     }

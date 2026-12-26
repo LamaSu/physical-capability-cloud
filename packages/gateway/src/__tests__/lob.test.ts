@@ -36,7 +36,7 @@ beforeAll(async () => {
     OWNER,
   );
   if (!k.success) throw new Error(`kernel register failed: ${JSON.stringify(k.error)}`);
-  const j = await getJobFacade().submit({ jobId: "job-print-mail-1", stepId: "step-print-mail", kernelId: "kernel-hp-printer", capabilityId: "cap-test-print-mail" }, OWNER);
+  const j = await getJobFacade().submit({ jobId: "job-print-mail-1", stepId: "step-print-mail", kernelId: "kernel-hp-printer", capabilityId: "cap-test-print-mail" }, "decide");
   if (!j.success) throw new Error(`job submit failed: ${JSON.stringify(j.error)}`);
 });
 

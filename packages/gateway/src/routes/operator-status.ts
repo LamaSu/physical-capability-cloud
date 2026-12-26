@@ -56,7 +56,7 @@ import type { FastifyInstance } from "fastify";
 import { listRegisteredMachineAdapters } from "@pcc/kernel";
 import { getStore } from "../db.js";
 import { schema, eq, and, desc, sql } from "@pcc/store";
-import { getChannelsByOperator } from "./operator-channels.js";
+import { getChannelsByOperator, refuseChannelAccess } from "./operator-channels.js";
 import { getJobOffersStore } from "../services/job-offers-store.js";
 import type { KernelSignerColumns } from "../services/device-evidence-settlement.js";
 import {
@@ -317,6 +317,9 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
       }
 
       const channels = getChannelsByOperator(slug);
+      // Channel records (endpoints, addresses, credential refs) go only to the
+      // people who may manage them; everybody else sees the counts alone.
+      const showChannels = channels.length > 0 && refuseChannelAccess(req, slug) === null;
       const enabledChannels = channels.filter((c) => c.enabled);
 
       const humanLaneCount = caps.filter((c) => c.sla != null).length;
@@ -374,7 +377,7 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
         operatorSlug: slug,
         kernels,
         capabilities: caps,
-        channels,
+        channels: showChannels ? channels : [],
         totals: {
           kernelCount: kernels.length,
           capabilityCount: caps.length,
@@ -391,7 +394,7 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
 
       return reply
         .status(200)
-        .header("cache-control", "public, max-age=15")
+        .header("cache-control", "private, max-age=15")
         .send(body);
     },
   );

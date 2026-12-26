@@ -550,9 +550,13 @@ describe("A10 E24 claimed kernel owner needs wallet proof", () => {
 });
 
 describe("A11 E24b capability creator and admin act for the recorded operator", () => {
-  it("STRANGER creates C2 on the owner's kernel; OWNER_KEY and ADMIN act for EVM_A", async () => {
+  it("ADMIN creates C2 on the owner's kernel (a stranger cannot); OWNER_KEY and ADMIN act for EVM_A", async () => {
     const f = await owned();
-    const c2 = await capability(f.app, f.headers.STRANGER, f.k, "n10a-c2");
+    const refused = await f.app.inject({ method: "POST", url: "/api/capabilities", headers: f.headers.STRANGER, payload: { id: "n10a-c2", kernelId: f.k, type: "fdm" } });
+    // A stranger gets the answer for a kernel that is not registered.
+    expect(refused.statusCode, refused.body).toBe(404);
+    expect(refused.json().error).toBe("kernel_not_found");
+    const c2 = await capability(f.app, f.headers.ADMIN, f.k, "n10a-c2");
     for (const designer of [OTHER, OWNER]) await refuse(f, "STRANGER", "register-capability", "not_kernel_operator", 403, { url: "/api/ip/register-capability", payload: capBody(c2, designer) });
     const ip = await register(f.app, f.headers.OWNER_KEY, c2);
     const spy = vi.spyOn(StoryIPService.prototype, "registerCapabilityAsIP");

@@ -428,7 +428,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const app = await buildApp();
     const owner = await registerOwner(app);
     seedScope("n176-read-scope", FOREIGN.address.toLowerCase());
-    for (const url of [PROOF_URL, `/api/operator/policy/${KERNEL}`, "/api/operator/approvals",
+    for (const url of [PROOF_URL, `/api/operator/policy/${KERNEL}`, `/api/operator/approvals?kernelId=${KERNEL}`,
       `/api/relay/${KERNEL}/manifest`, `/api/relay/${KERNEL}/chat/messages`,
       `/api/relay/${KERNEL}/scope/n176-read-scope`, `/api/relay/${KERNEL}/scope/n176-read-scope/audit`]) {
       const response = await app.inject({ url, headers: owner.cookie });

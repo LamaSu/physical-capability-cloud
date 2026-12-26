@@ -8,6 +8,7 @@ import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker } from "../middleware/scope-checker.js";
 import { capabilityRoutes } from "../routes/capabilities.js";
 import { kernelRoutes } from "../routes/kernels.js";
+import { recordedKernelOperator } from "../auth/kernel-authority.js";
 
 it("a newly published capability reaches /discover for visitors and signed-in callers", async () => {
   const app = Fastify({ logger: false });
@@ -42,7 +43,9 @@ it("a newly published capability reaches /discover for visitors and signed-in ca
     });
     expect(registration.statusCode).toBe(201);
     const { kernel } = registration.json<{ kernel: KernelDTO }>();
-    expect(kernel.operatorAddress).toBe(operator.record.operatorId);
+    // The public answer shows only a wallet operator; the row records the key's operator id.
+    expect(kernel.operatorAddress).toBeNull();
+    expect(recordedKernelOperator(kernel.id)?.operatorAddress).toBe(operator.record.operatorId);
 
     async function readDiscover(headers?: Record<string, string>) {
       const capabilities = await app.inject({

@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { actAsAdmin } from "./helpers/act-as-admin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { getRegisteredTypes } from "@pcc/contract-builder";
 import { capabilityRoutes } from "../routes/capabilities.js";
@@ -22,6 +23,7 @@ async function buildApp(): Promise<FastifyInstance> {
   process.env.PCC_DB_PATH = ":memory:";
   initStore({ seed: true });
   const app = Fastify({ logger: false });
+  actAsAdmin(app);
   await app.register(capabilityRoutes);
   await app.ready();
   return app;
@@ -101,6 +103,7 @@ describe("GET /api/capabilities/types -- fail-safe (never 500)", () => {
     process.env.PCC_DB_PATH = ":memory:";
     initStore({ seed: true });
     const app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(capabilityRoutes);
     await app.ready();
 

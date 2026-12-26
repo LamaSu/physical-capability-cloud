@@ -180,7 +180,7 @@ export interface JobDetailDTO extends JobDTO {
 export interface KernelDTO {
   id: Id;
   name: string;
-  operatorAddress: string;
+  operatorAddress: string | null;
   /**
    * The site as `locationPrecision` describes it: the operator's exact coordinates only when
    * they opted in, otherwise the centre of the site's ~5 km cell; null when none is known.

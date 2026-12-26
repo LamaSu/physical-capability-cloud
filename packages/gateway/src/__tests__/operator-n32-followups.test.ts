@@ -66,19 +66,19 @@ describe("N32 follow-up M1: GET /api/operator/approvals empty named filters", ()
 
     // Verdict's cheapest reproduction: approved records for two kernels; this must be 400,
     // not both records.
-    const res = await app.inject({ method: "GET", url: "/api/operator/approvals?kernelId=&status=approved" });
+    const res = await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: "/api/operator/approvals?kernelId=&status=approved" });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "invalid_query" });
   });
 
   it("reproduction: a whitespace-only kernelId is also rejected, not treated as absent or as a literal filter", async () => {
-    const res = await app.inject({ method: "GET", url: "/api/operator/approvals?kernelId=%20%20&status=approved" });
+    const res = await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: "/api/operator/approvals?kernelId=%20%20&status=approved" });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "invalid_query" });
   });
 
   it("reproduction: an explicitly empty status alone must not broaden the list to every status", async () => {
-    const res = await app.inject({ method: "GET", url: "/api/operator/approvals?status=" });
+    const res = await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: "/api/operator/approvals?status=" });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "invalid_query" });
   });
@@ -180,7 +180,7 @@ describe("N32 follow-up M3: POST /api/operator/approvals body type validation", 
   });
 
   it("reproduction (r1 of #513, M3): an explicit capabilityType null is refused as 400, and nothing is stored", async () => {
-    const before = (await app.inject({ method: "GET", url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
+    const before = (await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
     const res = await app.inject({
       method: "POST",
       headers: ADMIN_HEADERS,
@@ -188,12 +188,12 @@ describe("N32 follow-up M3: POST /api/operator/approvals body type validation", 
       payload: { kernelId: KERNEL, agentId: "agent-m3-captype-null", capabilityType: null },
     });
     expect(res.statusCode).toBe(400);
-    const after = (await app.inject({ method: "GET", url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
+    const after = (await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
     expect(after).toBe(before);
   });
 
   it("reproduction: a rejected capabilityType must not be stored", async () => {
-    const before = (await app.inject({ method: "GET", url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
+    const before = (await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
     const create = await app.inject({
       method: "POST",
       headers: ADMIN_HEADERS,
@@ -203,7 +203,7 @@ describe("N32 follow-up M3: POST /api/operator/approvals body type validation", 
     if (create.statusCode === 200) {
       expect(storedRow(create.json().approval.id)).not.toHaveProperty("jobSummary.capabilityType.unexpected");
     }
-    const after = (await app.inject({ method: "GET", url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
+    const after = (await app.inject({ method: "GET", headers: ADMIN_HEADERS, url: `/api/operator/approvals?kernelId=${KERNEL}` })).json().approvals.length;
     expect(after).toBe(before);
   });
 

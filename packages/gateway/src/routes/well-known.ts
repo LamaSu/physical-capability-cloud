@@ -1,3 +1,4 @@
+import { publicOperatorAddress } from "../facades/populators/kernel.populator.js";
 import type { FastifyInstance } from "fastify";
 import { getStore } from "../db.js";
 import { filterListedCapabilities } from "../facades/capability.facade.js";
@@ -554,7 +555,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
 
         "x-pcc-kernel-id": kernelRow.id,
         "x-pcc-kernel-status": kernelRow.status,
-        "x-pcc-kernel-operator": kernelRow.operatorAddress,
+        "x-pcc-kernel-operator": publicOperatorAddress(kernelRow.operatorAddress),
         "x-pcc-capability-types": capTypes,
         "x-pcc-agent-package": `${GATEWAY_URL}/api/kernels/${kernelRow.id}/agent-package`,
       };

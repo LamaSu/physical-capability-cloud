@@ -1,13 +1,20 @@
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 /**
- * Ephemeral Session Key Routes -- Issue, verify, and revoke session keys.
+ * Ephemeral Session Key Routes -- a STAND-IN for issuing, verifying and revoking session keys.
  *
  * POST /api/identity/session          — Issue a new session key
  * POST /api/identity/session/verify   — Verify a SessionSignedEvent
- * POST /api/identity/session/revoke   — Revoke a session key
+ * POST /api/identity/session/revoke   — Revoke a session key (only the caller that issued it)
+ *
+ * These routes are a stand-in, not an identity: the "principal" signing key is derived from the
+ * principalAgentId the caller names, so a session key issued here proves nothing about who holds
+ * it. Settlement does not read them; it checks a kernel's registered signer. Every answer says
+ * so (standIn: true), and with NODE_ENV=production every route answers 501.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { AUTHENTICATION_REQUIRED } from "../auth/kernel-authority.js";
 import nacl from "tweetnacl";
 import { SessionKeyService } from "@pcc/verifier";
 import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
@@ -41,6 +48,26 @@ const sessionKeyService = new SessionKeyService();
 
 const revokedSessionIds = new Set<string>();
 
+/** Who issued each session id here: the caller's proven identity (offerCaller). */
+const sessionOwners = new Map<string, string>();
+
+const STAND_IN_NOTICE =
+  "Stand-in: the principal key is derived from the principalAgentId you name, so this session key proves no identity. Not served in production.";
+
+/** 501 in production; null elsewhere. */
+function refuseInProduction(reply: FastifyReply): FastifyReply | null {
+  if (process.env.NODE_ENV !== "production") return null;
+  return reply.status(501).send({
+    error: "not_available",
+    message: "The session-key routes are a stand-in and are not served in production. Use a wallet sign-in session key: POST /api/auth/session-key.",
+  });
+}
+
+/** The identity that owns sessions issued to this caller: a proven wallet, or the API key. */
+function sessionOwnerOf(req: FastifyRequest): string | null {
+  return offerCaller(req as unknown as { provenWallet?: unknown; provenWalletVia?: unknown; apiKeyId?: unknown })?.identity ?? null;
+}
+
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 export async function identitySessionRoutes(app: FastifyInstance) {
@@ -63,9 +90,12 @@ export async function identitySessionRoutes(app: FastifyInstance) {
    * The private key is returned exactly ONCE and never stored by the gateway.
    */
   app.post("/api/identity/session", async (req, reply) => {
+    if (refuseInProduction(reply)) return reply;
     if (!isFeatureEnabled("key_minting")) return reply.code(409).send(featurePaused("key_minting"));
     const refusal = refuseCookieCredentialWrite(req);
     if (refusal) return reply.code(401).send(refusal);
+    const owner = sessionOwnerOf(req);
+    if (owner === null) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const body = req.body as {
       principalAgentId: string;
       scope?: {
@@ -117,7 +147,10 @@ export async function identitySessionRoutes(app: FastifyInstance) {
         ttlSeconds: body.ttlSeconds,
       });
 
+      sessionOwners.set(sessionKey.sessionId, owner);
       return {
+        standIn: true,
+        notice: STAND_IN_NOTICE,
         sessionKey: {
           sessionId: sessionKey.sessionId,
           parentAgentId: sessionKey.parentAgentId,
@@ -158,6 +191,7 @@ export async function identitySessionRoutes(app: FastifyInstance) {
    * Returns: { valid: boolean, failures: string[], principalAgentId?: string }
    */
   app.post("/api/identity/session/verify", async (req, reply) => {
+    if (refuseInProduction(reply)) return reply;
     const body = req.body as {
       event: {
         eventData: string;
@@ -215,7 +249,7 @@ export async function identitySessionRoutes(app: FastifyInstance) {
         revokedSessionIds,
       });
 
-      return result;
+      return { ...result, standIn: true, notice: STAND_IN_NOTICE };
     } catch (err) {
       return reply.status(500).send({
         error: "verification_failed",
@@ -233,11 +267,13 @@ export async function identitySessionRoutes(app: FastifyInstance) {
    *
    * Returns: { revoked: true, sessionId: string }
    *
-   * In production, the revocation would require the principal's signature.
-   * For the gateway API, we accept authenticated requests and add the
-   * session ID to the revocation set.
+   * Only the caller that issued the session (the same proven wallet or API key) revokes it;
+   * anybody else gets the answer of a session that was never issued here.
    */
   app.post("/api/identity/session/revoke", async (req, reply) => {
+    if (refuseInProduction(reply)) return reply;
+    const owner = sessionOwnerOf(req);
+    if (owner === null) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const body = req.body as {
       sessionId: string;
       reason?: string;
@@ -249,9 +285,13 @@ export async function identitySessionRoutes(app: FastifyInstance) {
       });
     }
 
+    if (sessionOwners.get(body.sessionId) !== owner) {
+      return reply.status(404).send({ error: "session_not_found", message: "No session with this id was issued to you here." });
+    }
     revokedSessionIds.add(body.sessionId);
 
     return {
+      standIn: true,
       revoked: true,
       sessionId: body.sessionId,
       reason: body.reason ?? "Revoked via gateway API",

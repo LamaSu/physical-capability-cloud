@@ -1041,7 +1041,8 @@ describe("POST /api/compose — CapabilityFacade-backed provider (production wir
     expect(body.steps).toHaveLength(1);
     expect(body.steps[0].capabilityId).toBe("cap-facade-print");
     // operatorAddress resolved via KernelFacade, not present on CapabilityDTO.
-    expect(body.steps[0].operatorAddress).toBe("op-facade-1@example.com");
+    // The kernel records an e-mail address as its operator; a plan never shows it.
+    expect(body.steps[0].operatorAddress).toBe("");
     expect(body.steps[0].estimatedPriceUSD).toBe(18);
     expect(body.totalPriceUSD).toBe(18);
   });
@@ -1090,8 +1091,9 @@ describe("POST /api/compose — CapabilityFacade-backed provider (production wir
     expect(body.steps[0].dependsOn).toEqual([]);
     expect(body.steps[1].dependsOn).toEqual([0]);
     // Operators resolved per step via KernelFacade.
-    expect(body.steps[0].operatorAddress).toBe("op-pizzeria@example.com");
-    expect(body.steps[1].operatorAddress).toBe("op-courier@example.com");
+    // The kernel records an e-mail address as its operator; a plan never shows it.
+    expect(body.steps[0].operatorAddress).toBe("");
+    expect(body.steps[1].operatorAddress).toBe("");
     expect(body.totalPriceUSD).toBe(19);
   });
 

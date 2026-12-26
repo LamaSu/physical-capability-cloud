@@ -24,6 +24,7 @@ import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
 import { recordOperatorStage } from "../services/funnel-tracker.js";
 import { isExecutingAdapter } from "../facades/job.facade.js";
+import { deviceRowWithoutSettings } from "../facades/populators/kernel.populator.js";
 import type { KernelConfig, DeviceConfig, AdapterType, DeviceRole } from "@pcc/kernel";
 import { z } from "zod";
 import { EmitterDeclSchema, type EmitterDecl } from "@pcc/spec";
@@ -786,7 +787,8 @@ export async function setupRoutes(app: FastifyInstance) {
         }
 
         return reply.code(!existing || existing.kernelId !== kernelId ? 201 : 200).send({
-          device,
+          // The settings are stored for the machine's runner; the answer says only that they are.
+          device: deviceRowWithoutSettings(device),
           registered: true,
           action,
         });

@@ -6,7 +6,7 @@
  * standardized populator-based DTOs.
  */
 
-import { type Result, ok, Errors, ID_PATTERN } from "@pcc/spec";
+import { type Result, ok, Errors, ID_PATTERN, isValidKernelId } from "@pcc/spec";
 import type { ShopKernel } from "@pcc/spec";
 import { BaseFacade } from "./base.facade.js";
 import type {
@@ -341,7 +341,22 @@ export class CapabilityFacade extends BaseFacade {
       if (!kernelId || !type) {
         throw Object.assign(new Error("kernelId and type required"), { name: "BadRequestError" });
       }
-      const id = body.id || `cap-${kernelId}-${type}`;
+      // Kernel and capability ids take the kernel-id form (printable ASCII, no space, 1-128).
+      if (!isValidKernelId(kernelId)) {
+        throw Object.assign(new Error("kernelId is not a valid kernel id: 1-128 printable ASCII characters, no space."), { name: "BadRequestError", code: "invalid_kernel_id" });
+      }
+      const announcedId = `cap-${kernelId}-${type}`;
+      const id = body.id || announcedId;
+      if (!isValidKernelId(id)) {
+        throw Object.assign(new Error("The capability id is not valid: 1-128 printable ASCII characters, no space (the type is part of the default id)."), { name: "BadRequestError", code: "invalid_capability_id" });
+      }
+      // "cap-<kernel>-<type>" is the id a kernel's own heartbeat announcement uses, and a heartbeat
+      // never refreshes a row of another kernel. So no id that another registered kernel's
+      // announcement would produce may be taken here. When two kernels' announcements make the
+      // same id (kernel "a-b" type "c" and kernel "a" type "b-c"), it is the longer kernel id's.
+      if (this.otherKernelAnnounces(id, kernelId, id === announcedId)) {
+        throw Object.assign(new Error("This capability id is the one another kernel's own announcement uses. Leave id out, or choose another id."), { name: "BadRequestError", code: "reserved_capability_id" });
+      }
       const context = this.defaultContext();
 
       const existing = this.repos.capabilities.findById(id);
@@ -365,7 +380,7 @@ export class CapabilityFacade extends BaseFacade {
         description: body.description || "",
         location: body.location || { lat: 0, lng: 0 },
         pricing: body.pricing || { currency: "USDC", baseCost: "0", minimum: "0" },
-        materials: body.materials || [],
+        materials: Array.isArray(body.materials) ? body.materials : [],
         assuranceTiers: body.assuranceTiers || [0, 1],
         availability: body.availability ?? {},
         sla: body.sla ?? null,
@@ -379,6 +394,19 @@ export class CapabilityFacade extends BaseFacade {
   }
 
   // ── Private Helpers ────────────────────────────────────────────────────
+
+  /**
+   * True when a registered kernel other than `kernelId` would announce some type under `capId`.
+   * `ownAnnouncement`: capId is also `kernelId`'s own announcement id; then a kernel with a
+   * shorter id does not count.
+   */
+  private otherKernelAnnounces(capId: string, kernelId: string, ownAnnouncement: boolean): boolean {
+    return this.repos.kernels.findAll().some((k: { id: string }) => {
+      const prefix = `cap-${k.id}-`;
+      if (k.id === kernelId || !capId.startsWith(prefix) || capId.length === prefix.length) return false;
+      return !(ownAnnouncement && kernelId.length > k.id.length);
+    });
+  }
 
   private loadKernelMap(kernelIds: string[]): Map<string, any> {
     const map = new Map<string, any>();

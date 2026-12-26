@@ -36,7 +36,7 @@ const OPERATOR = "0xA11cE00000000000000000000000000000000031";
 const STRANGER = "0xBAD0000000000000000000000000000000000031";
 const ZERO = "0x0000000000000000000000000000000000000000";
 const KERNEL = "kernel-n31";
-const LEGACY = "kernel-n31-unowned";
+const LEGACY = "legacy-n31-unowned";
 
 let app: FastifyInstance;
 const keys = { operator: "", operatorLower: "", stranger: "", zero: "" };

@@ -340,7 +340,7 @@ const facadeProvider: CapabilityProvider = {
     const opEntries = await Promise.all(
       kernelIds.map(async (kid) => {
         const k = await kernelFacade.getById(kid);
-        return [kid, k.success ? k.data.operatorAddress : ""] as const;
+        return [kid, k.success ? (k.data.operatorAddress ?? "") : ""] as const;
       }),
     );
     const operatorByKernel = new Map<string, string>(opEntries);
