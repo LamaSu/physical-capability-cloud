@@ -14,10 +14,11 @@ const { operatorPolicies, pendingApprovals, toolCallRelay, executionScopes } = s
 
 /*
  * Board N31: every write here checks who may act on the kernel through auth/kernel-authority.ts
- * ("decide" for approve, reject, resume and policy writes; "stop_or_submit" for the e-stop and a
- * pending approval). GET policy checks "read": the admin and the kernel's proven owner read the
- * whole policy, and any other caller reads the emergency-stop bit alone. GET approvals is
- * unchanged here.
+ * ("decide" for approve, reject, resume and policy writes; "stop" for the e-stop; "stop_or_submit"
+ * for a pending approval). GET policy checks "read": the admin and the kernel's proven owner read the
+ * whole policy, and any other caller reads the emergency-stop bit alone. GET approvals names one
+ * kernel and checks "read" for it; the list across every kernel is the admin's. Consuming an
+ * approved approval checks "read" too, the right of the listing that hands out its id.
  */
 
 /**
@@ -224,8 +225,9 @@ export async function operatorRoutes(app: FastifyInstance) {
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { kernelId, reason } = (req.body ?? {}) as { kernelId?: unknown; reason?: string };
     if (typeof kernelId !== "string" || !kernelId) return reply.status(400).send({ error: "kernelId required" });
-    // N31: the kernel's own operator may always stop it, even by a claimed identity (fail-safe).
-    const refusal = refuseKernelAction(req, authority, kernelId, "stop_or_submit");
+    // The kernel's proven operator (any credential, the sign-in cookie included) or the admin may stop it,
+    // and so may the API key that made the kernel's signed registration (registeringKeyOf): stopping is safe.
+    const refusal = refuseKernelAction(req, authority, kernelId, "stop");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
     try {
@@ -287,7 +289,7 @@ export async function operatorRoutes(app: FastifyInstance) {
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { kernelId } = (req.body ?? {}) as { kernelId?: unknown };
     if (typeof kernelId !== "string" || !kernelId) return reply.status(400).send({ error: "kernelId required" });
-    // N31: undoing a stop is a decision; a claimed identity may stop but never resume.
+    // Undoing a stop is a decision, which needs the proof carried by a key or bearer session.
     const refusal = refuseKernelAction(req, authority, kernelId, "decide");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
@@ -350,7 +352,7 @@ export async function operatorRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "invalid_body", message: "parameters must be a plain object." });
     }
     // N31: a pre-approved submission is an approval decision; a pending one is a request the
-    // kernel's own principal may queue.
+    // kernel's proven operator may queue.
     const refusal = refuseKernelAction(req, authority, kernelId, preApproved ? "decide" : "stop_or_submit");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
     try {

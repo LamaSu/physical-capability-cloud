@@ -37,7 +37,7 @@ import { verifyRegistrationResponse } from "@simplewebauthn/server";
 // the shape at runtime.
 type RegistrationResponseJSON = Parameters<typeof verifyRegistrationResponse>[0]["response"];
 import { getRepos } from "../db.js";
-import { resolveApiKey } from "../auth/api-key-auth.js";
+import { keysHoldingIdentity, ownIdentityOfKey, resolveApiKey } from "../auth/api-key-auth.js";
 
 /**
  * Allowlist of PCC-known rpId + origin values. Client-supplied values must
@@ -175,11 +175,13 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
               "Omit operatorId for an anonymous challenge (verify will succeed but not persist).",
           });
         }
-        if (keyRecord.operatorId !== body.operatorId) {
+        // The key must hold that identity by proof (routes/provision.ts); one that only names it binds nothing.
+        // Identities that differ only in capital letters are one operator.
+        if (ownIdentityOfKey(keyRecord)?.toLowerCase() !== body.operatorId.trim().toLowerCase()) {
           return reply.status(403).send({
             error: "operator_mismatch",
             message:
-              "The Bearer API key does not belong to the requested operatorId.",
+              "The Bearer API key does not hold the requested operatorId by proof. Use a key minted from a wallet sign-in, or the key's own operator id.",
           });
         }
         resolvedOperatorId = keyRecord.operatorId;
@@ -308,8 +310,13 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
       let persisted = false;
       if (stored.operatorId) {
         try {
-          const keys = repos.apiKeys.findByOperator(stored.operatorId);
-          const key = keys[0];
+          // Only a key that holds the challenge's identity by proof receives the credential: the key
+          // presented now if it does, else the first such key (the dashboard sends verify without a
+          // key). A key that only names the same operator id never does.
+          const holds = (k: ReturnType<typeof resolveApiKey>) =>
+            k != null && ownIdentityOfKey(k)?.toLowerCase() === stored.operatorId!.toLowerCase();
+          const bearer = resolveApiKey(req);
+          const key = holds(bearer) ? bearer! : keysHoldingIdentity(stored.operatorId)[0];
           if (key) {
             repos.apiKeys.setPasskeyCredential(key.id, {
               credentialId: credentialIdB64u,

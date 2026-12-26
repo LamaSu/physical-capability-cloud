@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { privateKeyToAccount } from "viem/accounts";
 import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { provisionApiKey } from "../auth/api-key-auth.js";
 import { closeStore, getRepos, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker, SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
@@ -60,15 +61,17 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+/**
+ * A key whose operatorId names the owner's wallet without proof. Sign-up no longer makes these (a
+ * named wallet stays a remark), so this writes one as sign-up wrote it before that change.
+ */
 async function claimedOwnerKey(): Promise<string> {
-  const provisioned = await app.inject({
-    method: "POST", url: "/api/auth/provision", remoteAddress,
-    payload: { walletAddress: OWNER.address },
+  const { rawKey, record } = provisionApiKey({
+    operatorId: OWNER.address, scopes: [...SELF_SERVICE_KEY_SCOPES], metadata: { source: "landing-page" },
   });
-  expect(provisioned.statusCode, provisioned.body).toBe(201);
-  expect(provisioned.json().operator_id).toBe(OWNER.address);
-  expect(provisioned.json().scopes).toEqual(SELF_SERVICE_KEY_SCOPES);
-  return provisioned.json().api_key;
+  expect(record!.operatorId).toBe(OWNER.address);
+  expect(JSON.parse(record!.scopes)).toEqual(SELF_SERVICE_KEY_SCOPES);
+  return rawKey;
 }
 
 async function selfLinkedOwner(): Promise<Headers> {
@@ -199,16 +202,163 @@ describe("W5 wallet-only owner emergency stop (steward #8754 and #8783)", () => 
     });
   });
 
-  it("lets a key only claiming the owner's wallet ENGAGE (stop_or_submit), but refuses RESUME without proof", async () => {
+  it("a key only claiming the owner's wallet can neither ENGAGE nor RESUME without proof", async () => {
     const ownerHeaders = await selfLinkedOwner();
     await registerKernel(ownerHeaders);
     const headers = bearer(await claimedOwnerKey());
-    await engage(headers);
+    const stop = await app.inject({
+      method: "POST", url: "/api/operator/emergency-stop", headers, payload: { kernelId: KERNEL, reason: "a stop from a key that only names the owner" },
+    });
+    expect(stop.statusCode, stop.body).toBe(403);
+    expect(stop.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    await expectRelayState(ownerHeaders, false);
+    await engage(ownerHeaders);
     const response = await app.inject({
       method: "POST", url: "/api/operator/emergency-resume", headers, payload: { kernelId: KERNEL },
     });
     expect(response.statusCode, response.body).toBe(403);
     expect(response.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
     await expectRelayState(headers, true);
+  });
+});
+
+/** The node's own signing key (local chain 31337 test account #1); the operator holds no wallet proof. */
+const NODE = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+const EMAIL_OPERATOR = "TEST_operator_signed_up_by_email";
+
+/** A key as an email sign-up made it before sign-up handles: its operator id proves nothing. */
+function emailOperatorKey(): string {
+  const { rawKey } = provisionApiKey({ operatorId: EMAIL_OPERATOR, scopes: [...SELF_SERVICE_KEY_SCOPES], metadata: { source: "landing-page" } });
+  return rawKey;
+}
+
+async function registerSignedByNode(headers: Headers, signer = NODE) {
+  const challenge = await app.inject({
+    method: "POST", url: "/api/kernels/registration-challenges", headers,
+    payload: { kernelId: KERNEL, signer: { algorithm: "secp256k1", address: signer.address } },
+  });
+  expect(challenge.statusCode, challenge.body).toBe(201);
+  const registered = await app.inject({
+    method: "POST", url: "/api/kernels", headers,
+    payload: {
+      id: KERNEL, name: "Email operator kernel", signingKeyAlgorithm: "secp256k1", signingAddress: signer.address,
+      registrationProof: { challengeId: challenge.json().challengeId, signature: await signer.signMessage({ message: challenge.json().message }) },
+    },
+  });
+  expect(registered.statusCode, registered.body).toBe(201);
+  expect(getRepos().kernels.findById(KERNEL)).toMatchObject({ operatorAddress: EMAIL_OPERATOR, signingAddress: signer.address });
+}
+
+async function stopWith(headers: Headers) {
+  return app.inject({ method: "POST", url: "/api/operator/emergency-stop", headers, payload: { kernelId: KERNEL, reason: "TEST_stop" } });
+}
+
+describe("the key that made a kernel's signed registration keeps the emergency stop, and only the stop", () => {
+  it("stops the kernel; resume, policy writes and approvals still need this version's proof", async () => {
+    const headers = bearer(emailOperatorKey());
+    await registerSignedByNode(headers);
+    const stop = await stopWith(headers);
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(stop.json()).toMatchObject({ stopped: true, kernelId: KERNEL });
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+
+    for (const [url, payload, method] of [
+      ["/api/operator/emergency-resume", { kernelId: KERNEL }, "POST"],
+      [`/api/operator/policy/${KERNEL}`, { emergencyStop: false }, "PATCH"],
+      ["/api/operator/approvals", { kernelId: KERNEL, agentId: "TEST_agent", capabilityType: "fdm_printing" }, "POST"],
+    ] as const) {
+      const refused = await app.inject({ method, url, headers, payload });
+      expect(refused.statusCode, `${method} ${url}: ${refused.body}`).toBe(403);
+      expect(refused.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    }
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+  });
+
+  it("a different key that names the same operator gets nothing", async () => {
+    await registerSignedByNode(bearer(emailOperatorKey()));
+    const stop = await stopWith(bearer(emailOperatorKey()));
+    expect(stop.statusCode, stop.body).toBe(403);
+    expect(stop.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    expect(stop.json().message).toContain("the API key that made the kernel's signed registration");
+    expect(stop.body).not.toContain(EMAIL_OPERATOR);
+    expect(emergencyStopState(KERNEL)).toBe("clear");
+  });
+
+  it("a different key that asks for a challenge and signs with a new key neither rebinds the kernel nor gains the stop", async () => {
+    const first = bearer(emailOperatorKey());
+    await registerSignedByNode(first);
+    const second = bearer(emailOperatorKey());
+    const rotated = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
+    const challenge = await app.inject({
+      method: "POST", url: "/api/kernels/registration-challenges", headers: second,
+      payload: { kernelId: KERNEL, signer: { algorithm: "secp256k1", address: rotated.address } },
+    });
+    expect(challenge.statusCode, challenge.body).toBe(201);
+    const again = await app.inject({
+      method: "POST", url: "/api/kernels", headers: second,
+      payload: {
+        id: KERNEL, name: "Email operator kernel", signingKeyAlgorithm: "secp256k1", signingAddress: rotated.address,
+        registrationProof: { challengeId: challenge.json().challengeId, signature: await rotated.signMessage({ message: challenge.json().message }) },
+      },
+    });
+    expect(again.statusCode, again.body).toBe(403);
+    expect((await stopWith(second)).statusCode).toBe(403);
+    expect(emergencyStopState(KERNEL)).toBe("clear");
+    expect((await stopWith(first)).statusCode).toBe(200);
+  });
+});
+
+describe("the registration record that proves the stop outlives the challenge's time limit", () => {
+  async function laterChallengeForAnotherKernel() {
+    const other = privateKeyToAccount("0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6");
+    const res = await app.inject({
+      method: "POST", url: "/api/kernels/registration-challenges", headers: bearer(emailOperatorKey()),
+      payload: { kernelId: "TEST_another_kernel", signer: { algorithm: "secp256k1", address: other.address } },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+  }
+
+  it("the registering key still stops the kernel after the time limit, when another caller's challenge has pruned expired ones", async () => {
+    const headers = bearer(emailOperatorKey());
+    await registerSignedByNode(headers);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+      await laterChallengeForAnotherKernel();
+      const stop = await stopWith(headers);
+      expect(stop.statusCode, stop.body).toBe(200);
+      expect(emergencyStopState(KERNEL)).toBe("stopped");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a refused rebind burnt later does not erase the record once both expire", async () => {
+    const first = bearer(emailOperatorKey());
+    await registerSignedByNode(first);
+    const second = bearer(emailOperatorKey());
+    const rotated = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
+    const challenge = await app.inject({
+      method: "POST", url: "/api/kernels/registration-challenges", headers: second,
+      payload: { kernelId: KERNEL, signer: { algorithm: "secp256k1", address: rotated.address } },
+    });
+    const again = await app.inject({
+      method: "POST", url: "/api/kernels", headers: second,
+      payload: {
+        id: KERNEL, name: "Email operator kernel", signingKeyAlgorithm: "secp256k1", signingAddress: rotated.address,
+        registrationProof: { challengeId: challenge.json().challengeId, signature: await rotated.signMessage({ message: challenge.json().message }) },
+      },
+    });
+    expect(again.statusCode, again.body).toBe(403);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+      await laterChallengeForAnotherKernel();
+      expect((await stopWith(second)).statusCode).toBe(403);
+      const stop = await stopWith(first);
+      expect(stop.statusCode, stop.body).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

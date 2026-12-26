@@ -26,7 +26,8 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
-import { resolveApiKey } from "../auth/api-key-auth.js";
+import { isSignupHandle, ownIdentityOfKey, resolveApiKey } from "../auth/api-key-auth.js";
+import { getRepos } from "../db.js";
 import { resolveSession } from "../auth/siwe-auth.js";
 
 declare module "fastify" {
@@ -35,7 +36,7 @@ declare module "fastify" {
      * Tenant identity for the authenticated request, OR null for anonymous
      * /api/* routes declared public in PUBLIC_ROUTES.
      *
-     * Source priority: API key operatorId > SIWE wallet address > null.
+     * Source priority: API key's proven identity (else a tenant of the key's own) > SIWE wallet address > null.
      */
     tenantId: string | null;
   }
@@ -72,17 +73,24 @@ async function tenantContextImpl(app: FastifyInstance) {
     // Default to null. apiGate sets req.apiKeyId / req.userId BEFORE this hook
     // when registered ahead of tenantContext in the plugin chain; if not, we
     // re-resolve here so the field is always populated for downstream code.
-    if (req.apiKeyId && req.operatorId) {
+    // A key's tenant is the identity it holds by proof (a proven wallet, or its own sign-up handle).
+    // A key that only names a wallet or an e-mail address is a tenant of its own, never that name's.
+    // The API key is read directly when apiGate did not run (a public route that still wants to know
+    // the tenant if the request happens to be authenticated).
+    if (req.apiKeyId && isSignupHandle(req.operatorId)) {
       req.tenantId = req.operatorId;
       return;
     }
-
-    // Try API key directly (covers cases where this plugin is mounted
-    // before apiGate or where apiGate is bypassed for a public route that
-    // still wants to know the tenant if the request happens to be auth'd).
-    const apiKey = resolveApiKey(req);
+    let apiKey: ReturnType<typeof resolveApiKey> | undefined;
+    try {
+      apiKey = req.apiKeyId ? getRepos().apiKeys.findById(req.apiKeyId) : resolveApiKey(req);
+    } catch {
+      // The key could not be read, so no identity is known: no tenant, never a guessed one.
+      req.tenantId = null;
+      return;
+    }
     if (apiKey) {
-      req.tenantId = apiKey.operatorId;
+      req.tenantId = ownIdentityOfKey(apiKey) ?? `apikey:${apiKey.id}`;
       return;
     }
 

@@ -30,7 +30,7 @@ All endpoints are under `https://capability.network`. All require `Authorization
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/auth/provision` | Create API key (PUBLIC). Body: `{email?, walletAddress?, name?, capability?}`. Returns `api_key`. |
+| POST | `/api/auth/provision` | Create API key (PUBLIC). Body: `{email?, walletAddress?, name?, capability?}`. Returns `api_key`. The key's `operator_id` is the wallet only when a wallet sign-in (SIWE) in the same call proves it; otherwise it is a sign-up handle of its own, and the named wallet or e-mail is kept as an unproven remark. |
 | GET | `/api/auth/validate` | Validate current API key. Returns `{valid, operatorId}`. |
 | GET | `/api/auth/keys` | List your active API keys with usage stats. |
 | DELETE | `/api/auth/keys/:keyId` | Revoke an API key permanently. |

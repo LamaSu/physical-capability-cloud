@@ -7,7 +7,7 @@ import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 import { schema, sql } from "@pcc/store";
 import { provisionApiKey } from "../auth/api-key-auth.js";
 import { authorityOf } from "../auth/kernel-authority.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { __resetNonceLimitsForTests, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker } from "../middleware/scope-checker.js";
@@ -46,6 +46,7 @@ const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 let apps: FastifyInstance[];
 
 beforeEach(() => {
+  __resetNonceLimitsForTests(); // each test signs in many times from one address
   vi.stubEnv("PCC_DB_PATH", ":memory:");
   vi.stubEnv("PCC_PUBLIC_URL", "https://capability.network");
   vi.stubEnv("PCC_ADMIN_KEY", ADMIN);

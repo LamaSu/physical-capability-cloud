@@ -50,13 +50,17 @@ function makeApp(options: {
   operatorId?: string | null;
   userId?: string;
   useDefaultRoot?: boolean;
+  /** False models a caller whose operatorId/userId is only named, with nothing proven. */
+  proven?: boolean;
 } = {}) {
   const app = Fastify({ logger: false });
-  app.addHook("onRequest", async (req) => {
-    const identity = req as typeof req & { operatorId?: string; userId?: string };
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
+    const identity = req as typeof req & { operatorId?: string; userId?: string; provenWallet?: string };
     const operatorId = options.operatorId === undefined ? OWNER : options.operatorId;
     if (operatorId !== null) identity.operatorId = operatorId;
     if (options.userId !== undefined) identity.userId = options.userId;
+    const proven = operatorId ?? options.userId;
+    if (options.proven !== false && proven) identity.provenWallet = proven;
   });
   void app.register(toolCatalogRoutes, options.useDefaultRoot ? {} : { rootDir });
   apps.push(app);
@@ -180,7 +184,16 @@ describe("durable tool catalog routes", () => {
     expect(await fs.readdir(tempDir)).toEqual([]);
   });
 
-  it("uses operatorId before userId, and accepts userId when there is no operatorId", async () => {
+  it("an operatorId or userId that is only named owns nothing: the write needs a proven identity", async () => {
+    for (const app of [makeApp({ operatorId: OWNER, proven: false }), makeApp({ operatorId: null, userId: OWNER, proven: false })]) {
+      const response = await register(app);
+      expect(response.statusCode).toBe(401);
+      expect(response.json().error).toBe("missing_identity");
+    }
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it("the owner is the proven wallet, carried by a key or by a session", async () => {
     const first = await register(makeApp({ operatorId: OWNER, userId: OTHER }));
     expect(first.statusCode).toBe(201);
     const second = makeApp({ operatorId: null, userId: OWNER });

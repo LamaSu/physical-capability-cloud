@@ -26,22 +26,24 @@ const FIXTURE_PATH = resolvePath(
   "agent-package-fixture.json",
 );
 
-const ADMIN_OPERATOR = "operator@admin.example.com";
-const NON_ADMIN_OPERATOR = "operator@other.example.com";
+const ADMIN_OPERATOR = "0x00000000000000000000000000000000000ad111";
+const NON_ADMIN_OPERATOR = "0x00000000000000000000000000000000000b0222";
 
 /**
  * Build a bare Fastify app with the tool-search routes. Decorates the
  * request with a fixed operatorId so we can test auth gates without
  * standing up the full apiGate / siwe stack.
  */
-async function buildApp(opts: { operatorId?: string } = {}): Promise<FastifyInstance> {
+async function buildApp(opts: { operatorId?: string; proven?: boolean } = {}): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   // Decorate request with operatorId so the reload allowlist check can see it.
   app.decorateRequest("operatorId", null);
-  app.addHook("onRequest", async (req) => {
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
     if (opts.operatorId !== undefined) {
       (req as unknown as { operatorId: string | null }).operatorId =
         opts.operatorId;
+      // A proven caller is a wallet sign-in (or a key minted from one); proven:false only names it.
+      if (opts.proven !== false) (req as unknown as { provenWallet: string }).provenWallet = opts.operatorId;
     }
   });
   await app.register(toolSearchRoutes);
@@ -261,6 +263,13 @@ describe("POST /api/tools/reload", () => {
       method: "POST",
       url: "/api/tools/reload",
     });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("403s a caller whose operator id only names an allowlisted wallet", async () => {
+    process.env.PCC_TOOL_INDEX_ADMINS = ADMIN_OPERATOR;
+    app = await buildApp({ operatorId: ADMIN_OPERATOR, proven: false });
+    const res = await app.inject({ method: "POST", url: "/api/tools/reload" });
     expect(res.statusCode).toBe(403);
   });
 

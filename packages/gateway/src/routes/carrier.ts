@@ -71,6 +71,7 @@ import {
 import { gatewayCommitmentKeyResolver, verifyCommitmentSignature } from "../services/commitment-signer.js";
 import { getActiveSigningKey } from "../signing-key.js";
 import { getJobFacade, getKernelFacade } from "../facades/index.js";
+import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED, mayDecide, provenByCookieOnly, recordedKernelOperator } from "../auth/kernel-authority.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -640,12 +641,21 @@ export async function carrierRoutes(app: FastifyInstance) {
         .code(kernelRes.error.httpStatus === 404 ? 404 : 502)
         .send({ error: kernelRes.error.httpStatus === 404 ? "kernel_not_found" : "kernel_lookup_failed" });
     }
-    const owner = (kernelRes.data as { operatorAddress?: string }).operatorAddress;
+    // The recorded operator, not the kernel's public answer, which shows only a wallet operator.
+    const owner = recordedKernelOperator(kernelId)?.operatorAddress;
     if (!owner || owner === ZERO_ADDRESS) {
       return reply.code(403).send({ error: "kernel_unowned" }); // no principal to authorize — fail closed
     }
-    if (owner.toLowerCase() !== caller.toLowerCase()) {
-      return reply.code(403).send({ error: "not_kernel_operator" });
+    // Buying postage spends on the gateway's carrier account, so it needs the proven operator wallet
+    // (or the admin) carried by a key or bearer session, or the key holding the sign-up handle the
+    // kernel is registered under (mayDecide); an operator id that only names a wallet proves nothing.
+    const authority = authorityOf(req);
+    if (provenByCookieOnly(authority)) return reply.code(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
+    if (!mayDecide(authority, owner)) {
+      return reply.code(403).send({
+        error: "not_kernel_operator",
+        message: "Buying a label needs proof that you control this kernel's operator wallet (wallet sign-in), the key of the sign-up the kernel is registered under, or the gateway admin secret.",
+      });
     }
 
     const existing = store.getByJobId(jobId);

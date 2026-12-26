@@ -14,6 +14,8 @@ export const COMPUTED_READS: { names: string[]; prefixes: string[] } = {
     "PCC_CHANNEL_CREDENTIALS",
     // config/memory-bounds.ts: env[name], the MEMORY_BOUND_SETTINGS names
     "PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB",
+    // middleware/scope-checker.ts: process.env[SETTLEMENT_OPERATORS_SETTING]
+    "PCC_SETTLEMENT_OPERATORS",
     // routes/setup.ts: process.env[v.name], the ENV_VAR_CHECKS keys
     "PCC_NETWORK", "PCC_GATEWAY_PRIVATE_KEY", "ESCROW_CONTRACT_ADDRESS",
     "ENTRY_POINT_ADDRESS", "KERNEL_FACTORY_ADDRESS", "PAYMASTER_ADDRESS",

@@ -145,13 +145,18 @@ async function ownerCredentials(account = OWNER) {
     cookie: { cookie: `pcc_session=${app.signCookie(session.token)}` }, keyId: key.key_id };
 }
 
+/**
+ * A self-service key whose operatorId names the owner's wallet without proof. Sign-up no longer
+ * makes these (a named wallet stays a remark), so this writes one as sign-up wrote it before.
+ */
 async function selfProvision() {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision",
-    payload: { walletAddress: OWNER.address.toLowerCase(), name: "claimed owner" } });
-  expect(response.statusCode).toBe(201);
-  expect(response.json().operator_id).toBe(OWNER.address.toLowerCase());
-  expect(response.json().scopes).toEqual(["operator:basic"]);
-  return bearer(response.json<{ api_key: string }>().api_key);
+  const { rawKey, record } = provisionApiKey({
+    operatorId: OWNER.address.toLowerCase(), name: "claimed owner", scopes: ["operator:basic"],
+    metadata: { source: "landing-page" },
+  });
+  expect(record!.operatorId).toBe(OWNER.address.toLowerCase());
+  expect(JSON.parse(record!.scopes)).toEqual(["operator:basic"]);
+  return bearer(rawKey);
 }
 
 const bind = (headers: Headers, kernelId = KERNEL, capabilityId = CAPABILITY) => app.inject({

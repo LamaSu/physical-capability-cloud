@@ -12,7 +12,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
 import { PCC_API_KEY_LIVE_PREFIX } from "@pcc/spec";
-import { getRepos } from "../db.js";
+import { and, schema, sql } from "@pcc/store";
+import { getRepos, getStore } from "../db.js";
 import { normalizePublicKeyHex } from "./ed25519.js";
 
 // Note: FastifyRequest augmentation for apiKeyId/operatorId lives in
@@ -106,6 +107,74 @@ export function siweSessionKeyAddress(key: ReturnType<typeof resolveApiKey>): st
 }
 
 /**
+ * A sign-up that proves no wallet gets an identity of its own: an opaque handle that matches no
+ * wallet and no e-mail address, so the key can act only for what it registers itself. Whatever
+ * the caller named is kept in the key's metadata as `namedIdentity`, a remark that no check reads.
+ */
+const SIGNUP_HANDLE_PREFIX = "signup_";
+const SIGNUP_HANDLE_RE = /^signup_[0-9a-f]{32}$/;
+const WALLET_RE = /^0x[0-9a-fA-F]{40}$/;
+
+export function newSignupHandle(): string {
+  return `${SIGNUP_HANDLE_PREFIX}${randomBytes(16).toString("hex")}`;
+}
+
+export function isSignupHandle(id: unknown): id is string {
+  return typeof id === "string" && SIGNUP_HANDLE_RE.test(id);
+}
+
+/** Metadata value a key carries when its wallet was proven by a SIWE session in the call that made it. */
+export const PROVEN_AT_MINT = "siwe-session";
+
+/**
+ * The identity this key holds by proof, or null: the wallet of a live SIWE session key, the wallet a
+ * SIWE session proved when the key was made (metadata.identityProof), or the key's own sign-up handle.
+ * A key made before sign-up recorded proof, whose operatorId only names a wallet or an e-mail
+ * address, holds none: it keeps its machine's own routes ("operate"), and nothing a named identity opens.
+ */
+export function ownIdentityOfKey(key: ReturnType<typeof resolveApiKey>): string | null {
+  if (!key || key.revokedAt || (key.expiresAt != null && !(Date.parse(key.expiresAt) > Date.now()))) return null;
+  if (isSignupHandle(key.operatorId)) return key.operatorId;
+  const sessionWallet = siweSessionKeyAddress(key);
+  if (sessionWallet) return key.operatorId;
+  try {
+    const meta = JSON.parse(key.metadata ?? "null");
+    if (meta?.identityProof === PROVEN_AT_MINT && WALLET_RE.test(key.operatorId)) return key.operatorId;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * The caller's proven identity on this request: the wallet apiGate proved (a SIWE session, or a key
+ * minted from one), else the identity its API key holds by proof. Never the operatorId a key only names.
+ */
+export function provenIdentityOf(req: FastifyRequest): string | null {
+  const r = req as unknown as { provenWallet?: unknown; apiKeyId?: unknown };
+  if (typeof r.provenWallet === "string" && r.provenWallet.length > 0) return r.provenWallet;
+  if (typeof r.apiKeyId !== "string" || r.apiKeyId.length === 0) return null;
+  try {
+    return ownIdentityOfKey(getRepos().apiKeys.findById(r.apiKeyId) ?? null);
+  } catch {
+    return null;
+  }
+}
+
+/** Active keys that hold `owner` by proof, compared without regard to capital letters. */
+export function keysHoldingIdentity(owner: string) {
+  const lower = owner.trim().toLowerCase();
+  return getStore().db.select().from(schema.apiKeys)
+    .where(and(sql`lower(${schema.apiKeys.operatorId}) = ${lower}`, sql`${schema.apiKeys.revokedAt} is null`))
+    .all()
+    .filter((k) => ownIdentityOfKey(k)?.toLowerCase() === lower);
+}
+
+function countOwnedKeys(owner: string): number {
+  return keysHoldingIdentity(owner).length;
+}
+
+/**
  * Provision a new API key for an operator.
  * Returns the raw key (shown once) + key record.
  */
@@ -163,19 +232,21 @@ export function provisionApiKey(opts: {
   publicKey?: string;
 }): ProvisionResult {
   // Serialize provisioning per operator to prevent race condition (VULN-05 fix)
-  if (provisioningLocks.has(opts.operatorId)) {
+  const lockKey = opts.operatorId.toLowerCase();
+  if (provisioningLocks.has(lockKey)) {
     throw Object.assign(
       new Error("Key provisioning in progress — try again in a moment"),
       { code: "provision_in_progress" as const },
     );
   }
-  provisioningLocks.add(opts.operatorId);
+  provisioningLocks.add(lockKey);
 
   try {
     const repo = getRepos().apiKeys;
 
-    // Limit keys per operator (max 5 active)
-    const activeCount = repo.countByOperator(opts.operatorId);
+    // Limit keys per proven owner (max 5 active). Only keys that hold the identity by proof count,
+    // so a key somebody else made naming this wallet never fills its places.
+    const activeCount = countOwnedKeys(opts.operatorId);
     if (activeCount >= 5) {
       throw Object.assign(
         new Error("Maximum 5 active API keys per operator"),
@@ -219,6 +290,6 @@ export function provisionApiKey(opts: {
 
     return { rawKey, record };
   } finally {
-    provisioningLocks.delete(opts.operatorId);
+    provisioningLocks.delete(lockKey);
   }
 }

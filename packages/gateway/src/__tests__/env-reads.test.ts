@@ -47,6 +47,7 @@ describe("env-read scanner", () => {
     const expected: Record<string, { names: string[]; prefixes: string[] }> = {
       "config/memory-bounds.ts:env[name]": { names: ["PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB"], prefixes: [] },
       "mcp/mcp-api-base.ts:process.env[MCP_API_BASE_ENV]": { names: ["PCC_API_BASE_URL"], prefixes: [] },
+      "middleware/scope-checker.ts:process.env[SETTLEMENT_OPERATORS_SETTING]": { names: ["PCC_SETTLEMENT_OPERATORS"], prefixes: [] },
       "mcp/mcp-app-view.ts:process.env[MCP_APP_DOMAIN_ENV]": { names: ["PCC_MCP_APP_DOMAIN"], prefixes: [] },
       "mcp/mcp-app-view.ts:process.env[envVarOverride]": { names: ["PCC_UI_KIT_PATH", "PCC_IR_KIT_PATH", "PCC_DASHBOARD_SCHEMA_PATH", "PCC_DOC_AGENT_GUIDE_PATH", "PCC_DOC_QUICKSTART_PATH"], prefixes: [] },
       "routes/operator-channels.ts:process.env[CHANNEL_CREDENTIALS_ENV]": { names: ["PCC_CHANNEL_CREDENTIALS"], prefixes: [] },

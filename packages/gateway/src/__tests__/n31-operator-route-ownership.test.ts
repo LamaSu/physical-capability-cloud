@@ -140,7 +140,7 @@ afterAll(async () => {
   else process.env.PCC_ADMIN_KEY = PREV_ADMIN;
 });
 
-describe("N31 POST /api/operator/emergency-stop: the kernel's operator (even by claim) or the admin", () => {
+describe("POST /api/operator/emergency-stop: the kernel's proven operator or the admin", () => {
   const stop = (headers: Record<string, string>, kernelId = KERNEL) =>
     app.inject({ method: "POST", url: "/api/operator/emergency-stop", headers, payload: { kernelId, reason: "n31" } });
 
@@ -157,17 +157,22 @@ describe("N31 POST /api/operator/emergency-stop: the kernel's operator (even by 
     expect(approvalRow(pending)?.status).toBe("pending");
   });
 
-  it("a key whose claimed identity is the kernel's operator stops it (an operator never loses their e-stop)", async () => {
+  it("a key whose operator id only names the kernel's operator is refused, and nothing is written", async () => {
     await setStop(false);
-    const res = await stop(asOperator());
+    for (const headers of [asOperator(), bearer(keys.operatorLower)]) {
+      const res = await stop(headers);
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    }
+    expect((policyRow(KERNEL)?.policy as { emergencyStop?: boolean } | undefined)?.emergencyStop ?? false).toBe(false);
+  });
+
+  it("the operator's proven wallet stops it (an operator who has signed in never loses their e-stop)", async () => {
+    await setStop(false);
+    const res = await stop(asProvenOperator());
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ stopped: true, kernelId: KERNEL });
     expect((policyRow(KERNEL)?.policy as { emergencyStop?: boolean }).emergencyStop).toBe(true);
-  });
-
-  it("the operator's other key with a lower-cased wallet stops it too", async () => {
-    await setStop(false);
-    expect((await stop(bearer(keys.operatorLower))).statusCode).toBe(200);
   });
 
   it("the admin stops it", async () => {
@@ -308,8 +313,16 @@ describe("N31 POST /api/operator/approvals: the kernel's operator or the admin; 
     expect(approvalCount()).toBe(before);
   });
 
-  it("the kernel's own (claimed) principal may queue a PENDING approval", async () => {
+  it("a key whose operator id only names the kernel's operator may not queue a PENDING approval", async () => {
+    const before = approvalCount();
     const res = await submit(asOperator());
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    expect(approvalCount()).toBe(before);
+  });
+
+  it("the operator's proven wallet may queue a PENDING approval", async () => {
+    const res = await submit(asProvenOperator());
     expect(res.statusCode).toBe(200);
     expect(res.json().approval.status).toBe("pending");
   });

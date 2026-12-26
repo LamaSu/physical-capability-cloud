@@ -62,6 +62,11 @@ beforeAll(async () => {
   app.decorateRequest("userId", null);
   app.decorateRequest("apiKeyId", null);
   app.decorateRequest("operatorId", null);
+  // A stand-in for apiGate's proof: a SIWE session proves its wallet (req.provenWallet).
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
+    const session = mockSession(req) as { address?: string } | null | undefined;
+    if (session?.address) (req as unknown as { provenWallet: string }).provenWallet = session.address.toLowerCase();
+  });
   await app.register(storageRoutes);
   await app.ready();
 });

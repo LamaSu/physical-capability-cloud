@@ -10,7 +10,8 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { EXPLICIT_CREDENTIAL_REQUIRED, provenByCookieOnly, refuseKernelAction, type KernelAuthority } from "../auth/kernel-authority.js";
 import { operatorRoutes } from "../routes/operator.js";
 import { kernelAgentPackageRoutes } from "../routes/kernel-agent-package.js";
-import { initStore, closeStore } from "../db.js";
+import { sql } from "@pcc/store";
+import { initStore, closeStore, getStore } from "../db.js";
 
 const PREV_DB = process.env.PCC_DB_PATH;
 const WALLET = "0x1111111111111111111111111111111111111111"; // seeded kernel-nyc's operator
@@ -59,12 +60,29 @@ describe("N31 a kernel read that fails is 503, never a pass", () => {
   const req = { headers: {}, log: { warn: () => undefined } } as never;
   const proven: KernelAuthority = { admin: false, provenWallet: WALLET, provenWalletCarrier: "key", claimed: WALLET };
 
-  it("for a decision and for a stop, while the store cannot be read", () => {
+  it("for a decision, a stop and its registration record, while the store cannot be read", () => {
     closeStore(); // getStore() now throws, as a failed read would
-    for (const action of ["decide", "stop_or_submit"] as const) {
+    for (const action of ["decide", "stop_or_submit", "stop"] as const) {
       const refusal = refuseKernelAction(req, proven, "kernel-nyc", action);
       expect(refusal?.status, action).toBe(503);
       expect(refusal?.body).toMatchObject({ error: "read_failed" });
+    }
+  });
+
+  it("for a stop by a key, while the kernel reads but its registration record cannot", () => {
+    process.env.PCC_DB_PATH = ":memory:";
+    closeStore();
+    initStore({ seed: true });
+    try {
+      getStore().db.run(sql`DROP TABLE kernel_registration_challenges`);
+      const key: KernelAuthority = { admin: false, provenWallet: null, claimed: null, apiKeyId: "TEST_key" };
+      const refusal = refuseKernelAction(req, key, "kernel-nyc", "stop");
+      expect(refusal?.status).toBe(503);
+      expect(refusal?.body).toMatchObject({ error: "read_failed", message: expect.stringContaining("registration record") });
+    } finally {
+      closeStore();
+      if (PREV_DB === undefined) delete process.env.PCC_DB_PATH;
+      else process.env.PCC_DB_PATH = PREV_DB;
     }
   });
 

@@ -75,10 +75,15 @@ describe("API key scope decisions are unchanged", () => {
   });
 
   describe.each(callers)("$label", (caller) => {
-    it.each(cases)("$method $path preserves the master's decision", async (route) => {
+    it.each(cases)("$method $path keeps its decision, except that a key holding only narrow scopes has no rule on an unscoped route and \"*\" does not open a money write", async (route) => {
       // apiGate leaves public routes without a principal even when they carry credentials.
       const publicRoute = route.url === "/api/admin/feedback";
-      const allowed = publicRoute || route.unscoped || caller.scopes.includes("*") || (
+      // A key that holds scopes, none of them a broad role, reaches only routes whose rules name its scopes.
+      const broad = ["*", "admin", "operator", "operator:basic", "requestor", "agent"];
+      const narrowKey = caller.scopes.length > 0 && !caller.scopes.some((scope) => broad.includes(scope));
+      // "*" opens every route except a write under /api/escrow or /api/fiat-ramp, which needs settlement or admin.
+      const settlementWrite = route.method !== "GET" && /^\/api\/(escrow|fiat-ramp)\//.test(route.path);
+      const allowed = publicRoute || (route.unscoped && !narrowKey) || (caller.scopes.includes("*") && !settlementWrite) || (
         route.requirement !== "money-default-deny" && route.requirement.some((scope) => caller.scopes.includes(scope))
       );
       const response = await app.inject({

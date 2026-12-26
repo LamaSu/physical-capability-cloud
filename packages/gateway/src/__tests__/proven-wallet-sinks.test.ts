@@ -129,9 +129,11 @@ describe("wallet header preserves normal telemetry sinks", () => {
       actor: "anonymous", ip: "192.0.2.15", userAgent: "w1b-public-client", action: "post",
       metadata: { method: "POST", url: "/api/auth/provision", statusCode: 201 },
     });
+    // The actor is the key's own identity; the e-mail it named is not proven, so it is not the actor.
     expect(getRepos().auditLog.query({ eventType: "auth.key_provisioned" })[0]).toMatchObject({
-      actor: "w1b-public@example.test", ip: "192.0.2.15", userAgent: "w1b-public-client",
+      actor: response.json().operator_id, ip: "192.0.2.15", userAgent: "w1b-public-client",
     });
+    expect(response.json().operator_id).toMatch(/^signup_[0-9a-f]{32}$/);
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "api_key_provisioned" });
     expect(JSON.stringify([getRepos().auditLog.query({ limit: 100 }), sdk.capture.mock.calls])).not.toContain(selected);

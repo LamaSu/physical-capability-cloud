@@ -43,9 +43,11 @@ function storePolicy(policy: unknown, operator: Operator = "A") {
   storePolicyJSON(JSON.stringify(policy), operator);
 }
 
+// Stopping needs proof (the admin here, as resume below); the operator's key made before
+// sign-up recorded proof keeps polling its own kernel.
 async function stop(operator: Operator = "A") {
   const res = await app.inject({
-    method: "POST", url: "/api/operator/emergency-stop", headers: bearer(operator),
+    method: "POST", url: "/api/operator/emergency-stop", headers: { ...bearer(operator), "x-admin-key": ADMIN },
     payload: { kernelId: KERNELS[operator], reason: "poll contract test" },
   });
   expect(res.statusCode).toBe(200);

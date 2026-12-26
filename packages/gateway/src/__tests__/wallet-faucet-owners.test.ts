@@ -9,7 +9,7 @@ import { apiGate } from "../middleware/api-gate.js";
 import { tenantContext } from "../middleware/tenant-context.js";
 import { scopeChecker, __resetScopeCacheForTests } from "../middleware/scope-checker.js";
 import { rateLimiter, __resetRateLimitState } from "../middleware/rate-limiter.js";
-import { hashApiKey } from "../auth/api-key-auth.js";
+import { hashApiKey, provisionApiKey } from "../auth/api-key-auth.js";
 import { siweAuthPlugin } from "../auth/siwe-auth.js";
 import { provisionRoutes } from "../routes/provision.js";
 import { walletsRoutes } from "../routes/wallets.js";
@@ -32,7 +32,6 @@ type PublicClaim = { token: Token; amount: string; status: string; txHash?: stri
 type FundingBody = { status: string; claims: PublicClaim[] };
 let app: FastifyInstance;
 let now: number;
-let provisioningIp = 1;
 let creationIp: number;
 let calls: { address: string; token: Token }[];
 const fake = {
@@ -148,12 +147,14 @@ async function mintSessionKey(headers: Headers) {
   return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
 }
 
+/**
+ * A key whose operatorId only names `address`: sign-up no longer makes these (it records a named
+ * wallet as a remark), so this is a key made before that, written as sign-up wrote it then.
+ */
 async function provisionClaimedKey(address: string) {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision", remoteAddress: `198.51.100.${provisioningIp++}`,
-    payload: { walletAddress: address, metadata: { source: "siwe-session", sessionId: "forged" } } });
-  expect(response.statusCode).toBe(201);
-  expect(JSON.parse(getRepos().apiKeys.findById(response.json().key_id)!.metadata!)).toMatchObject({ source: "landing-page" });
-  return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
+  const { rawKey, record } = provisionApiKey({ operatorId: address, metadata: { source: "landing-page" } });
+  expect(JSON.parse(getRepos().apiKeys.findById(record!.id)!.metadata!)).toMatchObject({ source: "landing-page" });
+  return { headers: { authorization: `Bearer ${rawKey}` }, id: record!.id as string };
 }
 
 async function revoke(linkId: string, headers: Headers) {

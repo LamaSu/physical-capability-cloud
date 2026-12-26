@@ -6,7 +6,7 @@ import { Writable } from "node:stream";
 import { schema, sql } from "@pcc/store";
 import { getLicensingEngine, resetStoryIPService, StoryIPService } from "@pcc/contracts";
 import { provisionApiKey } from "../auth/api-key-auth.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { __resetNonceLimitsForTests, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker } from "../middleware/scope-checker.js";
@@ -57,6 +57,7 @@ let apps: FastifyInstance[];
 let logs: { level: number; msg: string; err?: { message?: string } }[];
 
 beforeEach(() => {
+  __resetNonceLimitsForTests(); // each test signs in many times from one address
   vi.stubEnv("PCC_DB_PATH", ":memory:");
   vi.stubEnv("PCC_PUBLIC_URL", "https://capability.network");
   vi.stubEnv("PCC_ADMIN_KEY", ADMIN_SECRET);

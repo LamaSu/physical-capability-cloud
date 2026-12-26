@@ -13,7 +13,7 @@ import { getStore } from "../db.js";
 import { normalizePublicKeyHex, verifyEd25519Signature } from "./ed25519.js";
 import { resolveBundlerConfig } from "../config/bundler-config.js";
 import { walletLinkConfig } from "../services/wallet-links/config.js";
-import type { KernelAuthority } from "./kernel-authority.js";
+import { registeringChallengeId, type KernelAuthority } from "./kernel-authority.js";
 
 const TTL_MS = 10 * 60 * 1000;
 const OPEN_CHALLENGE_LIMIT = 5;
@@ -104,7 +104,10 @@ export function issueKernelRegistrationChallenge(
 
   const db = getStore().db;
   const issued = db.transaction(() => {
-    db.run(sql`DELETE FROM kernel_registration_challenges WHERE expires_at <= ${issuedAt}`);
+    // An expired challenge goes, except the consumed one that proves who registered a kernel's current signing key
+    // (registeringKeyOf): that record keeps the registering key's stop after the time limit.
+    db.run(sql`DELETE FROM kernel_registration_challenges WHERE expires_at <= ${issuedAt}
+      AND id IS NOT (${registeringChallengeId(sql.raw("kernel_registration_challenges.kernel_id"))})`);
     const principalCount = db.get<{ count: number }>(sql`SELECT count(*) AS count FROM kernel_registration_challenges
       WHERE consumed_at IS NULL AND expires_at > ${issuedAt} AND
         ((${createdByKeyId} IS NOT NULL AND created_by_key_id = ${createdByKeyId}) OR

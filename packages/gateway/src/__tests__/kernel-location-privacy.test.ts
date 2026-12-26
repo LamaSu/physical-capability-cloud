@@ -267,9 +267,9 @@ describe("exact only by explicit opt-in, which needs the admin key or a proven w
     expect((await kernelIn("kernel-n68-a")).locationPrecision).toBe("approximate");
   });
 
-  it("nor can a second key provisioned for the owner's email, which is how an impersonator would try", async () => {
+  it("nor can a second sign-up naming the owner's email: it gets an identity of its own, not the owner's", async () => {
     const twin = await provision("n68-owner@example.invalid");
-    expect(twin.operatorId).toBe(ownerId);
+    expect(twin.operatorId).not.toBe(ownerId);
     const res = await register({ id: "kernel-n68-a", locationVisibility: "exact" }, bearer(twin.key));
     expect(res.statusCode).toBe(403);
     expect(res.json().message).toBe(ownerRefusal("kernel-n68-a"));

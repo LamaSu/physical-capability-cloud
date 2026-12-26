@@ -164,8 +164,9 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
 
   it("the real key limit throws a typed code", async () => {
     const actual = await vi.importActual<typeof import("../auth/api-key-auth.js")>("../auth/api-key-auth.js");
-    for (let i = 0; i < 5; i++) actual.provisionApiKey({ operatorId: "limit@example.com" });
-    expect(() => actual.provisionApiKey({ operatorId: "limit@example.com" })).toThrowError(
+    const handle = actual.newSignupHandle();
+    for (let i = 0; i < 5; i++) actual.provisionApiKey({ operatorId: handle });
+    expect(() => actual.provisionApiKey({ operatorId: handle })).toThrowError(
       expect.objectContaining({ code: "too_many_keys" }),
     );
   });
@@ -173,12 +174,15 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
   it("the real reentrant provisioning lock throws a typed code", async () => {
     const actual = await vi.importActual<typeof import("../auth/api-key-auth.js")>("../auth/api-key-auth.js");
     const repo = getRepos().apiKeys;
-    vi.spyOn(repo, "countByOperator").mockImplementationOnce(() => {
+    // The insert runs inside the lock, after the key count; a second provisioning there must be refused.
+    const realInsert = repo.insert.bind(repo);
+    const insert = vi.spyOn(repo, "insert").mockImplementationOnce((row) => {
       expect(() => actual.provisionApiKey({ operatorId: "lock@example.com" })).toThrowError(
         expect.objectContaining({ code: "provision_in_progress" }),
       );
-      return 0;
+      return realInsert(row);
     });
     actual.provisionApiKey({ operatorId: "lock@example.com" });
+    expect(insert).toHaveBeenCalledTimes(1);
   });
 });

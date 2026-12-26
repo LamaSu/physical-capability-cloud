@@ -181,6 +181,7 @@ import { agentFeedbackRoutes } from "./routes/agent-feedback.js";
 import { funnelTrackerPlugin } from "./services/funnel-tracker.js";
 import { adminObservabilityRoutes } from "./routes/admin-observability.js";
 import { adminPostureRoutes } from "./routes/admin-posture.js";
+import { adminKeyAuditRoutes } from "./routes/admin-key-audit.js";
 import { adminFeatureRoutes } from "./routes/admin-features.js";
 import { logBootPosture } from "./services/posture.js";
 import { setSessionStore } from "@pcc/orchestrator-sdk";
@@ -357,13 +358,13 @@ export async function createGateway(port = 3200) {
   // Rate limiter — token bucket per API key with weighted endpoint costs
   await app.register(rateLimiter);
   // HMAC-sign session cookies to detect tampering (red team #52)
-  // COOKIE_SECRET must be set in production; falls back to a randomized value in dev.
+  // COOKIE_SECRET must be set in production; without it the secret is random per process (never a fixed text).
   const cookieSecret =
     process.env.COOKIE_SECRET ||
     (process.env.NODE_ENV === "production"
       ? (() => {
-          app.log.error("[security] COOKIE_SECRET env var is not set in production. Cookies will not be signed.");
-          return "insecure-default-do-not-use";
+          app.log.error("[security] COOKIE_SECRET is not set in production: sign-in cookies use a random per-process secret and end at each restart.");
+          return randomBytes(32).toString("hex");
         })()
       : randomBytes(32).toString("hex"));
   await app.register(cookie, { secret: cookieSecret });
@@ -684,6 +685,7 @@ export async function createGateway(port = 3200) {
   // PCC_FUNNEL_ENABLED=true.
   await app.register(adminObservabilityRoutes);
   await app.register(adminPostureRoutes);
+  await app.register(adminKeyAuditRoutes);
   await app.register(adminFeatureRoutes);
 
   // REST routes

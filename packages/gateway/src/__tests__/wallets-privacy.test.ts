@@ -115,9 +115,11 @@ describe("wallet ceremony global privacy", () => {
 
   it("tenant context is available to later onRequest hooks on wallet owner routes", async () => {
     app = Fastify({ logger: false });
+    // The key's own sign-up handle: an identity the key holds, so it is the tenant.
+    const handle = "signup_00000000000000000000000000000abc";
     app.addHook("onRequest", async (req) => {
       req.apiKeyId = "key-privacy-owner";
-      req.operatorId = OWNER;
+      req.operatorId = handle;
     });
     await app.register(tenantContext);
     let earlyTenant: string | null | undefined;
@@ -125,7 +127,7 @@ describe("wallet ceremony global privacy", () => {
     app.post("/api/wallets/link-requests/lookup", async () => ({ ok: true }));
     const response = await app.inject({ method: "POST", url: "/api/wallets/link-requests/lookup", payload: { userCode: CODE } });
     expect(response.statusCode).toBe(200);
-    expect(earlyTenant).toBe(OWNER);
+    expect(earlyTenant).toBe(handle);
   });
 
   it("wallet lookalikes have a fixed 404 without raw request values", async () => {

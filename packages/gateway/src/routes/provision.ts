@@ -9,10 +9,12 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { eq, or, schema, sql } from "@pcc/store";
-import { classifyProvisionError, provisionApiKey, resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
+import {
+  classifyProvisionError, newSignupHandle, PROVEN_AT_MINT, provisionApiKey, resolveApiKey, siweSessionKeyAddress,
+} from "../auth/api-key-auth.js";
 import { authorityOf } from "../auth/kernel-authority.js";
 import { resolveSession } from "../auth/siwe-auth.js";
-import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
+import { SELF_SERVICE_KEY_SCOPES, SETTLEMENT_SCOPE, settlementGrantFor, type SettlementGrant } from "../middleware/scope-checker.js";
 import { getRepos, getStore } from "../db.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
@@ -68,7 +70,7 @@ export async function provisionRoutes(app: FastifyInstance) {
       publicKey?: string;
     };
 
-    let operatorId: string;
+    let named: { walletAddress?: string; email?: string };
 
     // Type guards — prevent object/array/number injection (red team #14, #15)
     if (body.walletAddress !== undefined && typeof body.walletAddress !== "string") {
@@ -95,7 +97,7 @@ export async function provisionRoutes(app: FastifyInstance) {
           message: "walletAddress must be a valid EVM address (0x + 40 hex chars)",
         });
       }
-      operatorId = body.walletAddress;
+      named = { walletAddress: body.walletAddress };
     } else if (body.email) {
       // Email path — RFC 5321 max total length is 254
       if (body.email.length > 254) {
@@ -110,13 +112,26 @@ export async function provisionRoutes(app: FastifyInstance) {
           message: "Please provide a valid email address",
         });
       }
-      operatorId = body.email;
+      named = { email: body.email };
     } else {
       return reply.status(400).send({
         error: "identifier_required",
         message: "Either email or walletAddress is required to provision an API key",
       });
     }
+
+    // Only a wallet this call proves becomes the key's identity: a SIWE session (cookie or bearer)
+    // or a live session key for the same address. Anything else the caller only named, so the key
+    // gets a sign-up handle of its own and the name stays an unproven remark in its metadata.
+    const proven = provenOwnerAddress(req);
+    const identityProven = named.walletAddress !== undefined && proven !== null
+      && named.walletAddress.toLowerCase() === proven;
+    const operatorId = identityProven ? proven! : newSignupHandle();
+    // The right to settle goes only with a wallet this call proved and that stands on
+    // PCC_SETTLEMENT_OPERATORS; a named wallet or an e-mail address never receives it.
+    const settlement: SettlementGrant = identityProven
+      ? settlementGrantFor(proven)
+      : { granted: false, reason: "wallet_not_proven" };
 
     try {
       const { rawKey, record } = provisionApiKey({
@@ -125,11 +140,12 @@ export async function provisionRoutes(app: FastifyInstance) {
         description: body.capability
           ? `Operator capability: ${body.capability}`
           : undefined,
-        scopes: [...SELF_SERVICE_KEY_SCOPES],
+        scopes: settlement.granted ? [...SELF_SERVICE_KEY_SCOPES, SETTLEMENT_SCOPE] : [...SELF_SERVICE_KEY_SCOPES],
         metadata: {
           capability: body.capability,
           provisionedAt: new Date().toISOString(),
           source: "landing-page",
+          ...(identityProven ? { identityProof: PROVEN_AT_MINT } : { namedIdentity: named }),
         },
         publicKey: body.publicKey,
       });
@@ -145,6 +161,7 @@ export async function provisionRoutes(app: FastifyInstance) {
           name: body.name,
           capability: body.capability,
           ed25519_keypair_source: record.publicKey ? "byok" : "none",
+          settlement_granted: settlement.granted,
         },
         ip: req.ip,
         userAgent: req.headers["user-agent"],
@@ -239,7 +256,14 @@ export async function provisionRoutes(app: FastifyInstance) {
         api_key: rawKey,
         key_id: record.id,
         operator_id: operatorId,
+        identity: identityProven
+          ? { proven: true }
+          : {
+            proven: false,
+            message: "The wallet or e-mail address you named is kept as a remark and not proven, so this key acts only for what it registers itself. Sign in with your wallet (SIWE) and provision again to make the key act for that wallet.",
+          },
         scopes: JSON.parse(record.scopes),
+        settlement,
         rate_limit: record.rateLimit,
         expires_at: record.expiresAt,
         created_at: record.createdAt,

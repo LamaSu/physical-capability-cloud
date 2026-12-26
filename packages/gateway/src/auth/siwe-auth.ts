@@ -15,7 +15,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { verifyEvmMessageSignature } from "./evm-signature.js";
 import { eq, schema } from "@pcc/store";
 import { getRepos, getStore } from "../db.js";
@@ -32,6 +32,66 @@ const nonces = new Map<string, number>(); // nonce -> expiry timestamp
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const NONCE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+// GET /api/auth/nonce is open to anybody, because a caller with no credential starts there. It has two
+// limits: nonces per network address (req.ip, which honours PCC_TRUSTED_PROXY_HOPS) per minute, and
+// nonces live at once across all callers. An honest sign-in takes one nonce. Per process, like the
+// nonce store itself.
+const NONCE_LIMIT_PER_ADDRESS = 60;
+const NONCE_LIMIT_WINDOW_MS = 60_000;
+const NONCE_LIVE_CAP = 10_000;
+let nonceLimitPerAddress = NONCE_LIMIT_PER_ADDRESS;
+let nonceLiveCap = NONCE_LIVE_CAP;
+// Fixed windows per network address, the same shape as the gateway's other limiters
+// (canSiweVerify in middleware/security-hardening.ts). Once as many windows as the live cap are kept,
+// a new address sweeps out the expired ones, at most once a window.
+const nonceWindows = new Map<string, { count: number; windowStart: number }>();
+let lastWindowSweep = Number.NEGATIVE_INFINITY;
+let windowSweeps = 0;
+
+/** Counts one nonce for `address`; false when its window is already full. */
+function takeNonceWindow(address: string, now: number): boolean {
+  const entry = nonceWindows.get(address);
+  if (entry && now - entry.windowStart <= NONCE_LIMIT_WINDOW_MS) {
+    if (entry.count >= nonceLimitPerAddress) return false;
+    entry.count++;
+    return true;
+  }
+  if (!entry && nonceWindows.size >= nonceLiveCap && now - lastWindowSweep > NONCE_LIMIT_WINDOW_MS) {
+    lastWindowSweep = now;
+    windowSweeps++;
+    for (const [key, window] of nonceWindows) {
+      if (now - window.windowStart > NONCE_LIMIT_WINDOW_MS) nonceWindows.delete(key);
+    }
+  }
+  nonceWindows.set(address, { count: 1, windowStart: now });
+  return true;
+}
+
+/** Test hook: clears the live nonces and the windows, and sets the two nonce limits (the defaults when omitted). */
+export function __resetNonceLimitsForTests(limits?: { perAddress?: number; liveCap?: number }): void {
+  nonces.clear();
+  nonceWindows.clear();
+  lastWindowSweep = Number.NEGATIVE_INFINITY;
+  windowSweeps = 0;
+  nonceLimitPerAddress = limits?.perAddress ?? NONCE_LIMIT_PER_ADDRESS;
+  nonceLiveCap = limits?.liveCap ?? NONCE_LIVE_CAP;
+}
+
+/** Test hook: how many address windows are kept. */
+export function __nonceWindowCountForTests(): number {
+  return nonceWindows.size;
+}
+
+/** Test hook: how many times the full address windows were swept since the last reset. */
+export function __nonceWindowSweepsForTests(): number {
+  return windowSweeps;
+}
+
+/** Test hook: how many nonces are live. */
+export function __liveNonceCountForTests(): number {
+  return nonces.size;
+}
 
 /** Remove expired sessions (DB) and nonces (in-memory) */
 function cleanExpired() {
@@ -154,11 +214,31 @@ function parseSiweMessage(message: string): ParsedSiweMessage | null {
 // Session helpers (exported for use by require-auth and other modules)
 // ---------------------------------------------------------------------------
 
+/** Prefix of a stored session token: the SHA-256 of the token the client holds, never the token. */
+const SESSION_HASH_PREFIX = "sha256:";
+
+/** What the sessions table stores for a session token. */
+export function storedSessionToken(token: string): string {
+  return SESSION_HASH_PREFIX + createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+/**
+ * The session row for a token a client presents. Sessions are stored by the hash of their token;
+ * a session stored before hashing holds the token itself and keeps working until it expires
+ * (24 hours at most). A presented value shaped like a stored hash is never looked up as itself, so
+ * a copy of the table opens no session issued since.
+ */
+export function findSessionByToken(token: string) {
+  if (!token || token.startsWith(SESSION_HASH_PREFIX)) return undefined;
+  const repo = getRepos().sessions;
+  return repo.findByToken(storedSessionToken(token)) ?? repo.findByToken(token);
+}
+
 /** End a session and its own keys atomically, preserving keys from other sessions. */
 function deleteSessionAndRevokeKeys(token: string) {
   const repos = getRepos();
   getStore().db.transaction(() => {
-    const session = repos.sessions.findByToken(token);
+    const session = findSessionByToken(token);
     if (!session) return;
 
     // Minting preserves the stored session address, including its casing.
@@ -170,7 +250,7 @@ function deleteSessionAndRevokeKeys(token: string) {
         repos.apiKeys.revoke(key.id);
       }
     }
-    repos.sessions.deleteByToken(token);
+    repos.sessions.deleteByToken(session.token);
   });
 }
 
@@ -212,11 +292,11 @@ export function resolveSession(
     }
 
     if (cookieToken) {
-      const session = repo.findByToken(cookieToken);
+      const session = findSessionByToken(cookieToken);
       if (session && new Date(session.expiresAt).getTime() > Date.now()) {
         return { address: session.walletAddress as `0x${string}`, token: cookieToken };
       }
-      if (session) repo.deleteByToken(cookieToken);
+      if (session) repo.deleteByToken(session.token);
     }
   }
 
@@ -224,11 +304,11 @@ export function resolveSession(
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith("Bearer ")) {
     const bearerToken = authHeader.slice(7);
-    const session = repo.findByToken(bearerToken);
+    const session = findSessionByToken(bearerToken);
     if (session && new Date(session.expiresAt).getTime() > Date.now()) {
       return { address: session.walletAddress as `0x${string}`, token: bearerToken };
     }
-    if (session) repo.deleteByToken(bearerToken);
+    if (session) repo.deleteByToken(session.token);
   }
 
   return null;
@@ -265,8 +345,21 @@ export function listSessions(): Array<{
 
 export async function siweAuthPlugin(app: FastifyInstance) {
   // ----- GET /api/auth/nonce -----
-  app.get("/api/auth/nonce", async (_req, reply) => {
+  app.get("/api/auth/nonce", async (req, reply) => {
+    // The per-address limit comes before any cleanup or write, so a refused call costs no database work.
+    if (!takeNonceWindow(req.ip, Date.now())) {
+      return reply.header("Retry-After", "60").status(429).send({
+        error: "nonce_rate_limited",
+        message: "Too many sign-in nonces were requested from this network address in the last minute. Try again in a minute.",
+      });
+    }
     cleanExpired();
+    if (nonces.size >= nonceLiveCap) {
+      return reply.header("Retry-After", "5").status(503).send({
+        error: "nonce_capacity",
+        message: "Too many sign-ins are open at once. Try again in a few seconds.",
+      });
+    }
     const nonce = randomBytes(16).toString("hex");
     nonces.set(nonce, Date.now() + NONCE_TTL_MS);
     return reply.send({ nonce });
@@ -377,7 +470,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
     getRepos().sessions.insert({
       id: randomUUID(),
       walletAddress: parsed.address,
-      token,
+      token: storedSessionToken(token),
       createdAt,
       expiresAt,
       lastActiveAt: createdAt,
@@ -412,7 +505,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
     try {
       const repos = getRepos();
       const session = resolveSession(req);
-      const sessionRow = session ? repos.sessions.findByToken(session.token) : undefined;
+      const sessionRow = session ? findSessionByToken(session.token) : undefined;
       const now = new Date();
       const sessionExpiry = sessionRow ? new Date(sessionRow.expiresAt).getTime() : NaN;
       if (!session || !sessionRow || !(sessionExpiry > now.getTime())) {
@@ -524,19 +617,20 @@ export async function siweAuthPlugin(app: FastifyInstance) {
   // ----- GET /api/auth/sessions (scoped to caller only) -----
   // Only returns the caller's own sessions, not all sessions globally.
   app.get("/api/auth/sessions", async (req, reply) => {
-    const { resolveApiKey } = await import("./api-key-auth.js");
+    const { ownIdentityOfKey, resolveApiKey } = await import("./api-key-auth.js");
     const keyRecord = resolveApiKey(req);
     const session = resolveSession(req);
     if (!keyRecord && !session) {
       return reply.status(401).send({ error: "Authentication required" });
     }
 
-    // Only show the caller's own session (not global list)
-    const callerAddress = session?.address ?? keyRecord?.operatorId;
+    // Only the caller's own sessions: its session's wallet, or the wallet its key holds by proof (a key
+    // that only names a wallet lists none). Addresses that differ only in capital letters are one wallet.
+    const callerAddress = (session?.address ?? ownIdentityOfKey(keyRecord ?? null))?.toLowerCase();
     if (callerAddress) {
       const allSessions = listSessions();
       const mySessions = allSessions.filter(
-        (s: any) => s.walletAddress === callerAddress || s.address === callerAddress,
+        (s: any) => String(s.walletAddress ?? s.address ?? "").toLowerCase() === callerAddress,
       );
       return { count: mySessions.length, sessions: mySessions };
     }

@@ -10,8 +10,8 @@ import { apiGate } from "../middleware/api-gate.js";
 import { scopeChecker, __resetScopeCacheForTests } from "../middleware/scope-checker.js";
 import { tenantContext } from "../middleware/tenant-context.js";
 import { rateLimiter, __resetRateLimitState } from "../middleware/rate-limiter.js";
-import { hashApiKey } from "../auth/api-key-auth.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { hashApiKey, provisionApiKey } from "../auth/api-key-auth.js";
+import { findSessionByToken, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { provisionRoutes } from "../routes/provision.js";
 import { walletsRoutes } from "../routes/wallets.js";
 import { decideLinkRequest, getLinkRequest, resolveActiveWalletLink } from "../services/wallet-links/repository.js";
@@ -27,7 +27,6 @@ let app: FastifyInstance;
 let logLines: string[];
 let clockNow: number;
 let bodyStreamIterations: number;
-let provisioningIp = 1;
 
 async function buildApp() {
   const instance = Fastify({ logger: { level: "info", stream: { write: (s: string) => { logLines.push(s); } } }, disableRequestLogging: true });
@@ -133,12 +132,14 @@ async function mintSessionKey(headers: Record<string, string>, context?: string)
   return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
 }
 
+/**
+ * A key whose operatorId only names `address`: sign-up no longer makes these (it records a named
+ * wallet as a remark), so this is a key made before that, written as sign-up wrote it then.
+ */
 async function provisionClaimedKey(address: string) {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision", remoteAddress: `198.51.100.${provisioningIp++}`,
-    payload: { walletAddress: address, metadata: { source: "siwe-session", sessionId: "forged" } } });
-  expect(response.statusCode).toBe(201);
-  expect(JSON.parse(getRepos().apiKeys.findById(response.json().key_id)!.metadata!)).toMatchObject({ source: "landing-page" });
-  return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
+  const { rawKey, record } = provisionApiKey({ operatorId: address, metadata: { source: "landing-page" } });
+  expect(JSON.parse(getRepos().apiKeys.findById(record!.id)!.metadata!)).toMatchObject({ source: "landing-page" });
+  return { headers: { authorization: `Bearer ${rawKey}` }, id: record!.id as string };
 }
 
 async function revoke(linkId: string, headers: Record<string, string>, payload: Record<string, unknown> = {}) {
@@ -794,7 +795,7 @@ describe("W1 wallet ceremony", () => {
     const approval = await approve(request, approving.headers);
     expect(approval.statusCode).toBe(200);
     const claimant = await provisionClaimedKey(session.account.address);
-    const sessionRow = getRepos().sessions.findByToken(session.token)!;
+    const sessionRow = findSessionByToken(session.token)!;
     const metadata = mismatch === "malformed" ? "{malformed" : JSON.stringify({ source: "siwe-session",
       sessionId: mismatch === "missing-session" ? "not-a-session" : sessionRow.id });
     getStore().db.run(sql`UPDATE api_keys SET metadata = ${metadata} WHERE id = ${claimant.id}`);

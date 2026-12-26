@@ -138,9 +138,10 @@ describe("POST /api/auth/provision — ERC-8004 wire-up", () => {
     expect(stored?.onchainStatus).toBe("written");
     expect(stored?.onchainChainId).toBe(84532);
 
-    // The helper should have been called with a did:pcc:<wallet> DID
+    // The named wallet is not proven in this call, so the on-chain identity names the key, never the wallet
     const call = mockRegisterAgentOnChain.mock.calls[0][0];
-    expect(call.agentDid).toMatch(/^did:pcc:0x61b4e2/);
+    expect(call.agentDid).toBe(`did:pcc:${body.key_id}`);
+    expect(call.agentDid).not.toMatch(/0x61b4e2/i);
   });
 
   it("returns 201 with onchain='pending' when chain write throws", async () => {

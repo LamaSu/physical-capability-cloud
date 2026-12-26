@@ -12,7 +12,7 @@ import { toCoinbaseSmartAccount } from "viem/account-abstraction";
 import { baseSepolia } from "viem/chains";
 import { createSiweMessage } from "viem/siwe";
 import { __resetSignatureVerifierForTests, setSignatureVerifierTransportForTests } from "../auth/evm-signature.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { siweAuthPlugin, storedSessionToken } from "../auth/siwe-auth.js";
 import { closeStore, getRepos, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import * as sc from "../middleware/scope-checker.js";
@@ -176,7 +176,9 @@ describe("SIWE smart-account signatures", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().address).toBe(account.address);
     expect(response.headers["set-cookie"]).toContain("pcc_session=");
-    expect(getRepos().sessions.findByToken(response.json().token)?.walletAddress).toBe(account.address);
+    // The table holds the token's hash, never the token.
+    expect(getRepos().sessions.findByToken(response.json().token)).toBeUndefined();
+    expect(getRepos().sessions.findByToken(storedSessionToken(response.json().token))?.walletAddress).toBe(account.address);
     const minted = await app.inject({
       method: "POST", url: "/api/auth/session-key", remoteAddress,
       headers: { authorization: `Bearer ${response.json().token}` },

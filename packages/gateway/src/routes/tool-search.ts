@@ -33,6 +33,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { authorityOf } from "../auth/kernel-authority.js";
 import { existsSync } from "node:fs";
 import { resolve as resolvePath, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,18 +75,19 @@ function requireToolIndexAdmin(
   req: FastifyRequest,
   reply: FastifyReply,
 ): string | null {
-  const callerId =
-    (req as unknown as { operatorId?: string }).operatorId ??
-    (req as unknown as { userId?: string }).userId;
-  if (!callerId) {
+  const r = req as unknown as { operatorId?: string; userId?: string };
+  if (!r.operatorId && !r.userId) {
     void reply.status(401).send({ error: "authentication_required" });
     return null;
   }
-  if (!isToolIndexAdmin(callerId)) {
+  // The allowlist names wallets, so only a wallet the caller proved (a SIWE session, or a key
+  // minted from one) is compared with it; an API key's operator id only names a wallet.
+  const callerId = authorityOf(req).provenWallet;
+  if (!callerId || !isToolIndexAdmin(callerId)) {
     void reply.status(403).send({
       error: "forbidden",
       message:
-        "Tool-index reload requires operator on PCC_TOOL_INDEX_ADMINS allowlist.",
+        "Tool-index reload requires operator on PCC_TOOL_INDEX_ADMINS allowlist, proven by wallet sign-in.",
     });
     return null;
   }
@@ -402,7 +404,7 @@ export async function toolSearchRoutes(app: FastifyInstance) {
   // ── POST /api/tools/reload ─────────────────────────────────────────────
   // Auth-gated: only operators on PCC_TOOL_INDEX_ADMINS may rebuild.
   app.post("/api/tools/reload", async (req, reply) => {
-    if (!requireToolIndexAdmin(req, reply)) return;
+    if (!requireToolIndexAdmin(req, reply)) return reply;
     const built = buildIndex({
       info: (m) => app.log.info(m),
       warn: (m) => app.log.warn(m),

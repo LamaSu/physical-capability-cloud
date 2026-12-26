@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { upgradeSeededGovernanceRows } from "./seed/governance.js";
 
 /**
  * Creates all tables using raw SQL via better-sqlite3.
@@ -2406,6 +2407,7 @@ export function migrateDatabase(sqlite: Database.Database): void {
         SELECT RAISE(ABORT, 'machine_registrations_creator_key_set_once');
       END;
   `);
+  upgradeSeededGovernanceRows(sqlite);
   scrubOperatorWalletPrivateKeys(sqlite);
 }
 
