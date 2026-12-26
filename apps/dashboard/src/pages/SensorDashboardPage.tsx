@@ -49,8 +49,9 @@ export function SensorDashboardPage() {
   });
 
   // Stream sensor readings via SSE
-  const sseUrl = selectedChannels.length > 0
-    ? `/sse/stream/kernel/${kernelId ?? "kernel-nyc"}`
+  // A stream belongs to one machine: none is opened without the machine's id in the address.
+  const sseUrl = selectedChannels.length > 0 && kernelId
+    ? `/sse/stream/kernel/${encodeURIComponent(kernelId)}`
     : null;
 
   const handleSSEEvent = React.useCallback(

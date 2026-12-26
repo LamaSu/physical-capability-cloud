@@ -4,7 +4,7 @@ import { classifySettlementRead, executionPhaseOf, statusPillText } from "@pcc/s
 import { AmountDisplay, DataCell, EmptyState, GlassPanel, GlowBadge, LoadingShell, ProgressArc, StatusChip } from "@pcc/ui";
 import { useEscrows, useGatewayHealth, useJobs, useKernels, useProductHome } from "../api/hooks/use-pcc-data.js";
 import { EscrowAmount } from "../components/EscrowAmount.js";
-import { SKIPPED_ESCROWS_NOTICE, UnavailableState } from "../components/ReadState.js";
+import { ESCROWS_SCOPE, SKIPPED_ESCROWS_NOTICE, UnavailableState } from "../components/ReadState.js";
 import { PHASE_VIEW } from "../lib/job-execution-view.js";
 import { formatCount, isActiveJob, isKernelOnline, JOBS_PAGE_SIZE, mayBeTruncated } from "../lib/live-list.js";
 import { moneyToneColor } from "../lib/money-badge.js";
@@ -97,7 +97,7 @@ export function DashboardPage() {
         <HeldInEscrow />
         <GlassPanel padding="lg" hover onClick={() => navigate("/escrow")}>
           <DataCell label="Escrows" value={escrows ? formatCount(escrows.length, skipped > 0) : <UnavailableFigure />} sub={escrows ? "open the list for each escrow's state" : "unavailable"} mono />
-          <p className="text-xs text-white/30">Every account's escrows, as the gateway records them.</p>
+          <p className="text-xs text-white/30">{ESCROWS_SCOPE}</p>
         </GlassPanel>
       </div>
       {empty ? (
@@ -131,7 +131,7 @@ export function DashboardPage() {
             )}
           </GlassPanel>
           <GlassPanel padding="lg">
-            <p className="text-xs text-white/30">Every account's escrows, as the gateway records them.</p>
+            <p className="text-xs text-white/30">{ESCROWS_SCOPE}</p>
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-sm font-semibold text-white/60 uppercase tracking-wider">Escrows</h2>
               <button className="text-xs text-teal-400/60 hover:text-teal-400/90" onClick={() => navigate("/escrow")}>View all</button>

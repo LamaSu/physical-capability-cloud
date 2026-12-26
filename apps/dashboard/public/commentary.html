@@ -479,6 +479,12 @@
       typeof body.message === "string" && body.message.length > 0 ? body.message : null;
   }
 
+  function refusalMessage(body) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    if (typeof body.message === "string" && body.message.trim()) return body.message;
+    return typeof body.error === "string" && body.error.trim() ? body.error : null;
+  }
+
   function showPaused(message) {
     ensurePlaceholderHidden();
     const div = document.createElement("div");
@@ -575,11 +581,17 @@
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         let body;
-        if (res.status === 409) {
+        if (res.status === 409 || res.status === 401 || res.status === 403) {
           try { body = JSON.parse(text); } catch (_) {}
         }
         const message = pausedMessage(body);
-        if (message !== null) {
+        const refusal = (res.status === 401 || res.status === 403) ? refusalMessage(body) : null;
+        if (refusal !== null) {
+          // A refusal of the caller says what is missing; the narration key advice doesn't apply.
+          stopStream();
+          setLive("error", "refused");
+          showPaused(refusal);
+        } else if (message !== null) {
           stopStream();
           setLive("error", "paused");
           showPaused(message);

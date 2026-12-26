@@ -137,7 +137,7 @@ export function mayWriteKernelAsOwner(a: KernelAuthority, operatorAddress: unkno
 }
 
 /** Anyone who may decide, or the caller whose key's identity is the kernel's recorded operator. */
-function mayOperate(a: KernelAuthority, operatorAddress: unknown): boolean {
+export function mayOperate(a: KernelAuthority, operatorAddress: unknown): boolean {
   if (mayDecide(a, operatorAddress)) return true;
   const owner = ownerOf(operatorAddress);
   return owner !== null && a.claimed !== null && a.claimed.toLowerCase() === owner;

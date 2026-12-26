@@ -249,7 +249,10 @@ it.each(["off", "missing", "dropped", "two", "text"])("T5: open commentary close
   const session = narrator.startCommentarySession({ windowMs: narrator.COMMENTARY_MIN_WINDOW_MS, keep: () => true }, (chunk) => { chunks.push(chunk); });
   try {
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2));
+    // The session starts its timers once the SDK, imported at its first use, has loaded.
+    expect(narrator._anthropicLoadForTests()).not.toBeNull();
+    await narrator._anthropicLoadForTests();
+    await vi.advanceTimersByTimeAsync(0);
     const timerCount = vi.getTimerCount();
     expect(timerCount).toBeGreaterThanOrEqual(2);
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-event-1", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-job" } });
@@ -352,12 +355,17 @@ it.each(["off", "missing", "dropped", "two", "text"])("R5: an open stream ends a
   void session.done.then(() => { done = true; });
   try {
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2));
-    const timerCount = vi.getTimerCount();
-    expect(timerCount).toBeGreaterThanOrEqual(2);
+    // The session starts its timers once the SDK, imported at its first use, has loaded.
+    expect(narrator._anthropicLoadForTests()).not.toBeNull();
+    await narrator._anthropicLoadForTests();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-inflight-event", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-inflight-job" } });
     await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(models.stream).toHaveBeenCalledTimes(1);
+    // Counted after a whole window, when the session's two timers are the ones it started.
+    const timerCount = vi.getTimerCount();
+    expect(timerCount).toBeGreaterThanOrEqual(2);
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'commentary'`);
     else setRaw("commentary", state === "two" ? 2 : state === "text" ? "yes" : 0);

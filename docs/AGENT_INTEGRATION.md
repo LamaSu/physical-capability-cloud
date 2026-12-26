@@ -222,7 +222,7 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET/POST | `/api/swf/*` | Sovereign Wealth Fund governance, proposals, participant dashboard. |
 | GET/POST | `/api/csd/*` | Capability StructureDefinition CRUD (FHIR-inspired schemas). |
 | GET/POST | `/api/bounty/*` | Demand signals, bounties, leaderboard. |
-| GET/POST | `/api/pool/*` | Investment pools, staking, earnings. |
+| GET/POST | `/api/pool/*` | Investment pools: not available on this server (501 `not_available`); no stake moves any funds. |
 
 ### Agent Network
 
@@ -686,6 +686,8 @@ MPP is the default payment rail. Milestone escrow with automatic release when ev
 ## 7. MCP Server (63 Tools)
 
 Connect the PCC MCP server to Claude Code or any MCP-compatible client.
+
+**Sessions on the hosted `/mcp`.** The hosted server keeps a bounded number of sessions. When it is full, a new session ends the session that was idle the longest (on a full server, one of the address that holds the most; at one address's own limit, one of that address's), and a session with a call in flight or an open event stream (`GET /mcp`) ends only when its address has no other: keeping the stream open protects the session from being ended first. A client whose call answers 404 for its `Mcp-Session-Id` starts a new session with `initialize`. A call that answers 503 naming a missing setting is the server owner's to fix: the `[settings]` line the server writes at its start names every such setting.
 
 **Configuration** (add to Claude Code settings or `~/.claude/settings.json`):
 ```json

@@ -754,7 +754,7 @@ function expectScope(label: string, count = 1) {
   expect(line.parentElement?.firstElementChild).toBe(line);
 }
 it("Command Center shows the escrow account scope once when loaded and when the read fails", async () => {
-  const label = "Every account's escrows, as the gateway records them.";
+  const label = "The escrows your sign-in pays, or whose jobs it may read, as the gateway records them.";
   liveRoutes(escrowRows([escrow()]));
   const client = newClient();
   expect(await renderPage(<DashboardPage />, client)).toContain("escrow-a");
@@ -769,7 +769,7 @@ it("Command Center shows the escrow account scope once when loaded and when the 
 it.each([
   { tile: "Active Jobs", label: "Your account's jobs, as the gateway records them.", route: "/api/jobs", rows: jobRows([{ id: "job-a", status: "queued" }]) },
   { tile: "Kernels Online", label: "Every account's kernels, as the gateway records them.", route: "/api/kernels", rows: kernelRows([{ id: "kernel-a", status: "online", isStale: false }]) },
-  { tile: "Escrows", label: "Every account's escrows, as the gateway records them.", route: "/api/escrow", rows: escrowRows([escrow()]) },
+  { tile: "Escrows", label: "The escrows your sign-in pays, or whose jobs it may read, as the gateway records them.", route: "/api/escrow", rows: escrowRows([escrow()]) },
 ])("Command Center $tile tile shows its scope line once when loaded and when its read fails", async ({ tile, label, route, rows }) => {
   function expectTileScope() {
     const panel = elementWithText(tile).closest(".rounded-xl")!;
@@ -790,8 +790,8 @@ it.each([
   expectTileScope();
 });
 const scopePages = [
-  { id: "escrow", path: "/escrow", label: "Every account's escrows, as the gateway records them." },
-  { id: "revenue", path: "/operator/revenue", label: "Your jobs, and escrows across the network (earnings need settled income, not yet served)" },
+  { id: "escrow", path: "/escrow", label: "The escrows your sign-in pays, or whose jobs it may read, as the gateway records them." },
+  { id: "revenue", path: "/operator/revenue", label: "The escrows your sign-in pays, or whose jobs it may read, as the gateway records them." },
 ];
 describe.each(scopePages)("$id account scope in both shells", ({ id, path, label }) => {
   for (const failure of [false, true]) {

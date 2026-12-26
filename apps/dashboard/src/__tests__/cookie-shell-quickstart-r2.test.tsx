@@ -120,7 +120,12 @@ beforeEach(() => {
       case "/api/auth/session-key": return json({ api_key: KEY, key_id: "session-key-1", operator_id: wallet.address, expires_at: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString() }, 201);
       case "/api/agent/me": return json({ ok: true, kernels: { count: 1, items: [MACHINE] } });
       case "/api/operator/emergency-stop": return json({ stopped: true, kernelId: MACHINE.id });
-      case "/api/operator/approvals?status=pending": return json({ approvals: [{ id: "approval-1", agentId: "agent-1", capabilityType: "fdm", estimatedCost: 2, submittedAt: new Date().toISOString(), status: "pending" }] });
+      // The Approvals tab reads the caller's pending approvals from the Inbox's own list.
+      case "/api/operator/work?limit=200": return json({
+        schemaId: "pcc.operator-work/v1", kernels: [], sources: {}, truncated: false,
+        items: [{ id: "approval:approval-1", source: "approval", capabilityType: "fdm", phase: "awaiting_me", postedAt: new Date().toISOString(), kernelId: null,
+          actions: ["approve", "reject"].map((op) => ({ op, allowed: true, reasonIfNot: null, route: { method: "POST", path: `/api/operator/approvals/approval-1/${op}` } })) }],
+      });
       case "/api/operator/approvals/approval-1/approve": return json({ ok: true });
       case "/api/contributors/quickstart": return json({ error: quickstartError }, 401);
       default: throw new Error(`Unexpected request: ${path}`);

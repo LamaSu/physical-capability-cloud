@@ -398,7 +398,7 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET/POST | `/api/swf/*` | Sovereign Wealth Fund governance, proposals, participant dashboard. |
 | GET/POST | `/api/csd/*` | Capability StructureDefinition CRUD (FHIR-inspired schemas). |
 | GET/POST | `/api/bounty/*` | Demand signals, bounties, leaderboard. |
-| GET/POST | `/api/pool/*` | Investment pools, staking, earnings. |
+| GET/POST | `/api/pool/*` | Investment pools: not available on this server (501 `not_available`); no stake moves any funds. |
 
 ### Agent Network
 

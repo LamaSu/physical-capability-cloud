@@ -5,8 +5,8 @@ import { authorizedFetch } from "../../lib/authorized-fetch.js";
 /**
  * T2.7 — buyer-side rate-submit form.
  * Posts to /api/operators/:id/rate with auth header. The backend keys the
- * row by (jobId, buyerId) and returns 409 on duplicate so this form is
- * naturally idempotent for the same buyer + job pair.
+ * row by (jobId, buyerId) and returns 409 already_rated on duplicate so this form is
+ * naturally idempotent for the same buyer + job pair; any other 409 shows the server's sentence.
  */
 export function RateSubmitForm({
   operatorId,
@@ -46,7 +46,7 @@ export function RateSubmitForm({
       } else {
         const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
         const msg =
-          res.status === 409
+          res.status === 409 && body.error === "already_rated"
             ? "You've already rated this job."
             : res.status === 401
             ? "Sign in to rate this operator."

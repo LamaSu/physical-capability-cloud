@@ -213,6 +213,11 @@ async function loadAnthropicConstructor(): Promise<{ ctor: any | null; reason?: 
   return cachedLoad;
 }
 
+/** The SDK import a session with a key waits for before it starts its timers; null before one began. For tests only. */
+export function _anthropicLoadForTests(): Promise<unknown> | null {
+  return cachedLoad;
+}
+
 /** Reset the cached SDK import — for tests only. */
 export function _resetAnthropicCache(): void {
   cachedLoad = null;

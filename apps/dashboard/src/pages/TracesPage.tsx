@@ -5,10 +5,18 @@
  * Connects to /api/traces/stream via SSE for live updates.
  */
 
-import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { GlassPanel, GlowBadge } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
+import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { openRetryingStream } from "../lib/sse-retry.js";
+import { refusalText } from "../lib/refusal-text.js";
+
+/** Why the page shows no live traces, when it cannot show them. */
+type TraceStreamProblem = "sign_in" | "unreachable" | { refused: string } | null;
+
+
 
 // ---------------------------------------------------------------------------
 // Types (mirror gateway trace-collector.ts)
@@ -57,95 +65,6 @@ const DEFAULT_COLOR = { bg: "bg-slate-500/20", border: "border-slate-500/40", te
 
 function serviceColor(service: string) {
   return SERVICE_COLORS[service] ?? DEFAULT_COLOR;
-}
-
-// ---------------------------------------------------------------------------
-// Mock data for when gateway is offline
-// ---------------------------------------------------------------------------
-
-function makeMockTraces(): Trace[] {
-  const now = Date.now();
-
-  const makeTrace = (
-    traceId: string,
-    rootOp: string,
-    service: string,
-    status: Trace["status"],
-    spans: { op: string; svc: string; start: number; dur?: number; parent?: string; status: TraceSpan["status"] }[],
-  ): Trace => {
-    const rootId = "root-" + traceId;
-    const rootSpan: TraceSpan = {
-      traceId,
-      spanId: rootId,
-      operation: rootOp,
-      service,
-      status: status === "in_progress" ? "in_progress" : status,
-      startTime: now - spans[0].start,
-      endTime: status !== "in_progress" ? now - spans[0].start + (spans[0].dur ?? 4200) : undefined,
-      duration_ms: status !== "in_progress" ? (spans[0].dur ?? 4200) : undefined,
-      attributes: { "job.id": traceId },
-      children: [],
-    };
-
-    const allSpans: TraceSpan[] = [rootSpan];
-    const idMap: Record<string, string> = { root: rootId };
-
-    for (const s of spans.slice(1)) {
-      const spanId = `span-${traceId}-${s.op}`;
-      idMap[s.op] = spanId;
-      allSpans.push({
-        traceId,
-        spanId,
-        parentSpanId: s.parent ? (idMap[s.parent] ?? rootId) : rootId,
-        operation: s.op,
-        service: s.svc,
-        status: s.status,
-        startTime: now - s.start,
-        endTime: s.dur !== undefined ? now - s.start + s.dur : undefined,
-        duration_ms: s.dur,
-        attributes: {},
-        children: [],
-      });
-    }
-
-    return {
-      traceId,
-      rootSpan,
-      spans: allSpans,
-      startTime: rootSpan.startTime,
-      endTime: rootSpan.endTime,
-      duration_ms: rootSpan.duration_ms,
-      status,
-    };
-  };
-
-  return [
-    makeTrace("trace-abc123", "job.lifecycle", "kernel", "ok", [
-      { op: "job.lifecycle", svc: "kernel", start: 5000, dur: 4200, status: "ok" },
-      { op: "job.load_gcode", svc: "kernel", start: 4900, dur: 320, status: "ok" },
-      { op: "job.start_sensors", svc: "kernel", start: 4580, dur: 180, status: "ok" },
-      { op: "job.start_execution", svc: "kernel", start: 4400, dur: 1200, status: "ok" },
-      { op: "job.wait_for_completion", svc: "kernel", start: 3200, dur: 2100, status: "ok" },
-      { op: "evidence.finalize_bundle", svc: "kernel", start: 1100, dur: 850, status: "ok" },
-      { op: "settlement.ipfs_archive", svc: "storage", start: 950, dur: 620, parent: "evidence.finalize_bundle", status: "ok" },
-      { op: "settlement.pipeline", svc: "settlement", start: 500, dur: 1100, status: "ok" },
-      { op: "settlement.db_persist", svc: "db", start: 450, dur: 120, parent: "settlement.pipeline", status: "ok" },
-      { op: "settlement.onchain_submit", svc: "blockchain", start: 330, dur: 350, parent: "settlement.pipeline", status: "ok" },
-      { op: "settlement.onchain_release", svc: "blockchain", start: 100, dur: 150, parent: "settlement.pipeline", status: "ok" },
-    ]),
-    makeTrace("trace-def456", "job.lifecycle", "kernel", "in_progress", [
-      { op: "job.lifecycle", svc: "kernel", start: 2100, status: "in_progress" },
-      { op: "job.load_gcode", svc: "kernel", start: 2000, dur: 200, status: "ok" },
-      { op: "job.start_sensors", svc: "kernel", start: 1800, dur: 150, status: "ok" },
-      { op: "job.start_execution", svc: "kernel", start: 1650, status: "in_progress" },
-    ]),
-    makeTrace("trace-ghi789", "settlement.pipeline", "settlement", "error", [
-      { op: "settlement.pipeline", svc: "settlement", start: 1500, dur: 800, status: "error" },
-      { op: "settlement.ipfs_archive", svc: "storage", start: 1400, dur: 350, status: "ok" },
-      { op: "settlement.db_persist", svc: "db", start: 1050, dur: 100, status: "ok" },
-      { op: "settlement.onchain_submit", svc: "blockchain", start: 950, dur: 400, status: "error" },
-    ]),
-  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +342,12 @@ function SummaryCards({ traces }: { traces: Trace[] }) {
   );
 }
 
+function problemText(problem: Exclude<TraceStreamProblem, null>): string {
+  if (problem === "sign_in") return "Sign in to see your traces.";
+  if (problem === "unreachable") return "The server can't be reached.";
+  return problem.refused;
+}
+
 // ---------------------------------------------------------------------------
 // Main page
 // ---------------------------------------------------------------------------
@@ -432,9 +357,7 @@ export function TracesPage() {
   const [traces, setTraces] = useState<Trace[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const [usingMock, setUsingMock] = useState(false);
-  const esRef = useRef<EventSource | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [problem, setProblem] = useState<TraceStreamProblem>(null);
 
   useEffect(() => {
     setPageMeta("Traces", "Real-time span waterfall viewer");
@@ -461,49 +384,43 @@ export function TracesPage() {
     }
   }, [traces, selectedTraceId]);
 
-  // SSE connection
+  // SSE connection. A refused stream stops (lib/sse-retry.ts); one read of /api/traces then
+  // says why: not signed in, no server, or the server's own refusal.
   useEffect(() => {
     let cancelled = false;
-
-    function connect() {
-      if (cancelled) return;
-      const es = new EventSource("/api/traces/stream");
-      esRef.current = es;
-
-      es.addEventListener("connected", () => {
-        if (!cancelled) setConnected(true);
-      });
-
-      es.addEventListener("trace_update", (e: MessageEvent) => {
+    const explainRefusal = async () => {
+      try {
+        const res = await authorizedFetch("/api/traces?limit=1");
         if (cancelled) return;
-        try {
-          const trace = JSON.parse(e.data) as Trace;
-          mergeTrace(trace);
-          setUsingMock(false);
-        } catch {
-          // malformed JSON — ignore
-        }
-      });
-
-      es.onerror = () => {
-        es.close();
-        if (!cancelled) {
-          setConnected(false);
-          // Fallback to mock data
-          setTraces(makeMockTraces());
-          setUsingMock(true);
-          // Retry after 5 seconds
-          reconnectTimer.current = setTimeout(connect, 5000);
-        }
-      };
-    }
-
-    connect();
-
+        if (res.status === 401) { setProblem("sign_in"); return; }
+        if (res.ok) { setProblem({ refused: "The server refused the trace stream." }); return; }
+        const body = await res.json().catch(() => null);
+        if (!cancelled) setProblem({ refused: refusalText(body) ?? `The server refused the trace stream (${res.status}).` });
+      } catch {
+        if (!cancelled) setProblem("unreachable");
+      }
+    };
+    const stream = openRetryingStream({
+      url: "/api/traces/stream",
+      events: {
+        connected: () => { setConnected(true); setProblem(null); },
+        trace_update: (e: MessageEvent) => {
+          try {
+            mergeTrace(JSON.parse(e.data) as Trace);
+          } catch {
+            // malformed JSON — ignore
+          }
+        },
+      },
+      onState: (state) => {
+        if (state === "open") setProblem(null);
+        if (state !== "open") setConnected(false);
+        if (state === "refused") void explainRefusal();
+      },
+    });
     return () => {
       cancelled = true;
-      esRef.current?.close();
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+      stream.close();
     };
   }, [mergeTrace]);
 
@@ -518,9 +435,9 @@ export function TracesPage() {
           <p className="text-xs text-white/40 mt-0.5">Sentry-style distributed trace waterfall</p>
         </div>
         <div className="flex items-center gap-2">
-          {usingMock && (
-            <span className="text-[11px] font-mono text-amber-400/70 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded">
-              mock data (gateway offline)
+          {problem !== null && (
+            <span role="status" className="text-[11px] font-mono text-amber-400/70 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded">
+              {problemText(problem)}
             </span>
           )}
           <span className={`flex items-center gap-1.5 text-xs ${connected ? "text-emerald-400" : "text-white/30"}`}>
@@ -556,7 +473,11 @@ export function TracesPage() {
             <AnimatePresence initial={false}>
               {traces.length === 0 ? (
                 <div className="text-center py-12 text-white/20 text-sm">
-                  No traces yet. Submit a job to see traces.
+                  {problem !== null
+                    ? problemText(problem)
+                    : connected
+                      ? "No traces yet. Traces that belong to no job are shown to the administrator only."
+                      : "Connecting…"}
                 </div>
               ) : (
                 traces.map((trace) => (

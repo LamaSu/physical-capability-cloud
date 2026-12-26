@@ -843,3 +843,27 @@ describe("renewal requires the sign-in bearer", () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe("a refused sign-in says why", () => {
+  const refuse = (path: string, status: number, body: unknown) => {
+    const inner = (globalThis.fetch as unknown as { getMockImplementation(): (i: RequestInfo | URL, init?: RequestInit) => Promise<Response> }).getMockImplementation();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (pathOf(input) === path) { calls.push({ path, init }); return reply(status, body); }
+      return inner(input, init);
+    }));
+  };
+
+  it.each([
+    ["/api/auth/nonce", 429, { error: "TEST_busy", message: "TEST wait a minute and try again." }, "TEST wait a minute and try again."],
+    ["/api/auth/nonce", 503, { error: "TEST_nonce_store_full" }, "TEST_nonce_store_full"],
+    ["/api/auth/nonce", 500, "not json", "Failed to get nonce"],
+    ["/api/auth/verify", 401, { error: "Domain mismatch", message: "TEST sign in at the address the server names." }, "TEST sign in at the address the server names."],
+    ["/api/auth/verify", 401, { error: "TEST_expired" }, "TEST_expired"],
+    ["/api/auth/verify", 401, {}, "Verification failed"],
+  ])("%s %s shows the server's message, else its error, else its own sentence", async (path, status, body, shown) => {
+    refuse(path, status, body);
+    await signIn();
+    expect(auth.error).toBe(shown);
+    expect(auth.isAuthenticated).toBe(false);
+  });
+});

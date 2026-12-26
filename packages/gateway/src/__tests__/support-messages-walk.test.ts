@@ -81,7 +81,7 @@ describe("support threads belong to their kernel's operator", () => {
     expect(after.json().thread).toHaveProperty("operatorIp");
   });
 
-  it("a key that only names the operator's wallet creates a thread, but reads and answers none; on its own list it learns what is missing", async () => {
+  it("a key that may run the kernel but hasn't proven its operator answers its own thread; reading it or changing its state tells what is missing", async () => {
     // Anyone can get a key that names a wallet; the operator's wallet is public.
     const mine = await app.inject({ method: "GET", url: `/api/operator/support/mine?kernelId=${K}`, headers: CLAIMED(OWNER) });
     expect(mine.statusCode, mine.body).toBe(403);
@@ -89,14 +89,30 @@ describe("support threads belong to their kernel's operator", () => {
     expect(mine.json().message).toContain("proof that you control the kernel's operator wallet");
     expect(mine.body).not.toContain(CODE);
     expect(mine.body).not.toContain(OWNER);
+    const replied = await app.inject({ method: "POST", url: `/api/operator/support/${threadId}/reply`, payload: { message: "TEST_ claimed reply", from: "admin" }, headers: CLAIMED(OWNER) });
+    expect(replied.statusCode, replied.body).toBe(200);
+    expect(replied.body).not.toContain(CODE);
     const asClaimed = [
       { method: "GET" as const, url: `/api/operator/support/${threadId}` },
-      { method: "POST" as const, url: `/api/operator/support/${threadId}/reply`, payload: { message: "TEST_ claimed reply" } },
+      { method: "PATCH" as const, url: `/api/operator/support/${threadId}`, payload: { status: "closed" } },
     ];
     for (const r of asClaimed) {
       const res = await app.inject({ ...r, headers: CLAIMED(OWNER) });
+      expect(res.statusCode, `${r.method} ${r.url}: ${res.body}`).toBe(403);
+      expect(res.json()).toEqual(mine.json());
+    }
+    const thread = await app.inject({ method: "GET", url: `/api/operator/support/${threadId}`, headers: ADMIN });
+    expect(thread.json().thread.messages).toHaveLength(2);
+    expect(thread.json().thread.messages[1].from).toBe("operator");
+    expect(thread.json().thread.status).toBe("open");
+  });
+
+  it("a key that may not run the kernel gets the answer of a missing thread on the thread's routes", async () => {
+    const missing = await app.inject({ method: "GET", url: "/api/operator/support/thread-TEST-none", headers: CLAIMED(STRANGER) });
+    for (const r of routes().slice(3)) {
+      const res = await app.inject({ ...r, headers: CLAIMED(STRANGER) });
       expect(res.statusCode, `${r.method} ${r.url}: ${res.body}`).toBe(404);
-      expect(res.body).not.toContain(CODE);
+      expect(res.json()).toEqual(missing.json());
     }
     const thread = await app.inject({ method: "GET", url: `/api/operator/support/${threadId}`, headers: ADMIN });
     expect(thread.json().thread.messages).toHaveLength(1);

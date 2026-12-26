@@ -38,7 +38,7 @@ import { getEmailTransport } from "../services/email-transport.js";
 import { checkOutboundUrl, guardedFetch, OutboundError } from "../services/outbound-url-guard.js";
 import { schema, sql } from "@pcc/store";
 import { getStore } from "../db.js";
-import { AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, mayDecide, ownerOf, provenByCookieOnly } from "../auth/kernel-authority.js";
+import { AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, mayDecide, mayOperate, ownerOf, provenByCookieOnly } from "../auth/kernel-authority.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 
 /**
@@ -721,13 +721,22 @@ export const OPERATOR_NOT_FOUND = {
   message: "No operator with this id has a machine registered here.",
 };
 const CHANNEL_NOT_FOUND = { error: "not_found", message: "No channel with this id exists." };
+/** The refusal to a caller whose key may run the operator's machines but who hasn't proven the operator's wallet. */
+export const CHANNELS_NEED_OPERATOR_PROOF = {
+  error: "forbidden",
+  reason: "operator_proof_required",
+  message:
+    "Your key may run this operator's machines, but its notification channels need more: the sign-up key the operator was registered with, proof that you control the operator's wallet (wallet sign-in, or a key or session of that signed-in wallet), or the gateway admin secret. A key's operator id that only names the operator is not that proof.",
+};
 
 /**
  * Null when the caller may read and change the channels of `operatorSlug`; otherwise the refusal.
  * The operator slug is a kernel's operatorAddress. Allowed: the gateway admin, or a wallet the
  * caller proved that equals the slug and operates at least one registered kernel. A claimed
- * identity (an API key's operator id) is not proof. Everybody else gets the answer an operator
- * without machines gets, so the answer never tells whether the operator exists.
+ * identity (an API key's operator id) is not proof: a caller whose key may run the operator's machines
+ * gets 403 with CHANNELS_NEED_OPERATOR_PROOF, so its program can say what is missing (the rule
+ * refuseKernelRead has for a kernel's records). Everybody else gets the answer an operator without
+ * machines gets, so the answer never tells whether the operator exists.
  */
 export function refuseChannelAccess(req: FastifyRequest, operatorSlug: string, write = false): ChannelRefusal | null {
   const a = authorityOf(req);
@@ -748,7 +757,12 @@ export function refuseChannelAccess(req: FastifyRequest, operatorSlug: string, w
     req.log.warn({ err }, "kernel read for an operator channel check failed");
     return { status: 503, body: { error: "read_failed", message: "The operator's kernels could not be read to check who operates them. Try again shortly." } };
   }
-  if (!kernel || !mayDecide(a, kernel.operatorAddress)) return { status: 404, body: OPERATOR_NOT_FOUND };
+  if (!kernel) return { status: 404, body: OPERATOR_NOT_FOUND };
+  if (!mayDecide(a, kernel.operatorAddress)) {
+    return mayOperate(a, kernel.operatorAddress)
+      ? { status: 403, body: CHANNELS_NEED_OPERATOR_PROOF }
+      : { status: 404, body: OPERATOR_NOT_FOUND };
+  }
   // Writing endpoints and sending test messages needs a key or bearer session, not the cookie alone.
   if (write && provenByCookieOnly(a)) return { status: 403, body: EXPLICIT_CREDENTIAL_REQUIRED };
   return null;

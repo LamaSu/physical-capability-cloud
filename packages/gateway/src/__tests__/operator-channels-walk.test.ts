@@ -47,11 +47,24 @@ describe("notification channels belong to the wallet that operates the operator'
     expect(foreignChannel.json()).toEqual(unknownChannel.json());
   });
 
-  it("a key that only names the operator's wallet is refused like a stranger", async () => {
+  it("a key that may run the operator's machine but hasn't proven its wallet is told what is missing on every route", async () => {
     for (const r of routes()) {
       const res = await app.inject({ ...r, headers: CLAIMED(OWNER) });
-      expect(res.statusCode, `${r.method} ${r.url}`).toBe(404);
+      expect(res.statusCode, `${r.method} ${r.url}`).toBe(403);
+      expect(res.json(), `${r.method} ${r.url}`).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+      expect(res.json().message).toMatch(/operator's wallet/);
+      expect(res.json().message).toMatch(/sign-up key the operator was registered with/);
+      expect(res.body).not.toContain("TEST_owner@example.invalid");
+      expect(res.body.toLowerCase()).not.toContain(OWNER.toLowerCase());
     }
+    const list = await app.inject({ method: "GET", url: `/api/operators/${OWNER}/channels`, headers: PROVEN(OWNER) });
+    expect(list.json().channels).toHaveLength(1);
+  });
+
+  it("a key that names an operator with no machine here keeps the answer of an operator that does not exist", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/operators/${STRANGER}/channels`, headers: CLAIMED(STRANGER) });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toBe("operator_not_found");
   });
 
   it("an operator registered under a sign-up handle reads its own channels with the key that holds the handle", async () => {

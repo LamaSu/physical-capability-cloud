@@ -1,5 +1,6 @@
 import type { OperatorWorkDTO, OperatorWorkItem, OperatorWorkAction } from "@pcc/spec";
 import { authorizedFetch } from "../authorized-fetch.js";
+import { OPERATOR_WORK_PATH, readOperatorWork, staleOperatorWork } from "../operator-work-read.js";
 import { clampText, isAllowedActionRoute, type ActOutcome, type InboxAction, type InboxItem, type InboxNotice, type InboxSource } from "./inbox-model.js";
 
 const SOURCE_LABEL: Readonly<Record<keyof OperatorWorkDTO["sources"], string>> = {
@@ -49,6 +50,8 @@ function inboxItem(item: OperatorWorkItem): InboxItem {
 
 export function createOperatorWorkSource(deps: { fetch?: (path: string, init?: RequestInit) => Promise<{ status: number; json(): Promise<unknown> }> } = {}): InboxSource {
   const fetch = deps.fetch ?? authorizedFetch;
+  // The list read is shared with the Approvals tab (lib/operator-work-read.ts): one call for both.
+  const readList = deps.fetch ? (signal: AbortSignal) => deps.fetch!(OPERATOR_WORK_PATH, { signal }) : () => readOperatorWork();
   return {
     id: "operator-work",
     async load(signal) {
@@ -70,7 +73,7 @@ export function createOperatorWorkSource(deps: { fetch?: (path: string, init?: R
       signal?.addEventListener("abort", cancel, { once: true });
       const read = async (): ReturnType<InboxSource["load"]> => {
         try {
-          const res = await fetch("/api/operator/work?limit=200", { signal: controller.signal });
+          const res = await readList(controller.signal);
           if (res.status === 401) return { ok: false, error: "sign_in" };
           if (res.status === 503) return { ok: false, error: "unavailable" };
           if (res.status === 403) {
@@ -120,6 +123,7 @@ export function createOperatorWorkSource(deps: { fetch?: (path: string, init?: R
       if (!action.allowed || !isAllowedActionRoute(action)) return "not_allowed";
       try {
         const res = await fetch(action.route.path, { method: "POST" });
+        staleOperatorWork();
         if (res.status >= 200 && res.status < 300) {
           if (!action.route.path.endsWith("/accept")) return "done";
           const body = await res.json();

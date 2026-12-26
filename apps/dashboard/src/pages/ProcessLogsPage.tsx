@@ -2,7 +2,10 @@ import React from "react";
 import { GlassPanel, GlowBadge } from "@pcc/ui";
 import type { ProcessLogEntry } from "@pcc/spec";
 import { useUIStore } from "../stores/ui-store.js";
+import { useQuery } from "@tanstack/react-query";
 import { useSSEStream } from "../hooks/use-sse-stream.js";
+import { useAuthStore } from "../stores/auth-store.js";
+import { readOperatorWork, refusalText, workKernelsOf } from "../lib/operator-work-read.js";
 
 const LEVEL_COLORS: Record<ProcessLogEntry["level"], string> = {
   trace: "text-white/20",
@@ -22,41 +25,6 @@ const LEVEL_BADGE_COLORS: Record<ProcessLogEntry["level"], "green" | "gold" | "r
   fatal: "red",
 };
 
-// Mock log generation
-function generateMockLogs(count: number): ProcessLogEntry[] {
-  const phases = ["layer_print", "gradient_elution", "heating", "cooling", "inspection", "calibration"];
-  const levels: ProcessLogEntry["level"][] = ["info", "info", "info", "debug", "warn", "info", "info", "trace"];
-  const messages = [
-    "Layer completed successfully",
-    "Temperature target reached",
-    "Gradient step 3/10 — 45% B",
-    "Power consumption within expected range",
-    "Vibration level slightly elevated",
-    "Camera snapshot captured",
-    "Waiting for bed temperature stabilization",
-    "G-code line 4521 executed",
-    "Extrusion rate adjusted to 105%",
-    "Retraction detected at Z=12.4mm",
-  ];
-
-  const now = Date.now();
-  return Array.from({ length: count }, (_, i) => ({
-    id: `plog_${i}`,
-    timestamp: new Date(now - (count - i) * 2000).toISOString(),
-    kernelId: "kernel-nyc",
-    deviceId: "dev-001",
-    jobId: i % 3 === 0 ? "job-001" : i % 3 === 1 ? "job-002" : "job-003",
-    stepId: "step-1",
-    level: levels[i % levels.length],
-    phase: phases[i % phases.length],
-    phaseProgress: Math.min(100, Math.floor((i / count) * 100)),
-    message: messages[i % messages.length],
-    data: {},
-    sequence: i,
-    hash: `sha256:${"0".repeat(64)}` as const,
-  }));
-}
-
 export function ProcessLogsPage() {
   const setPageMeta = useUIStore((s) => s.setPageMeta);
   const [logs, setLogs] = React.useState<ProcessLogEntry[]>([]);
@@ -69,10 +37,26 @@ export function ProcessLogsPage() {
     setPageMeta("Process Logs", "Real-time log streaming");
   }, [setPageMeta]);
 
-  // Initialize with seed history
-  React.useEffect(() => {
-    setLogs(generateMockLogs(40));
-  }, []);
+  // The machines the signed-in person operates (the same read as the operator Inbox). Only
+  // their streams can be read; with none, no stream is opened.
+  const keyEpoch = useAuthStore((state) => state.keyEpoch);
+  const sessionEpoch = useAuthStore((state) => state.sessionEpoch);
+  const machines = useQuery({
+    queryKey: ["process-log-machines", keyEpoch, sessionEpoch],
+    queryFn: async () => {
+      const res = await readOperatorWork().catch(() => { throw new Error("The server can't be reached."); });
+      const body = await res.json();
+      if (!res.ok) throw new Error(refusalText(body) ?? `The server refused the list of your machines (${res.status}).`);
+      const kernels = workKernelsOf(body);
+      if (!kernels) throw new Error("The server's answer could not be read.");
+      return kernels;
+    },
+    retry: false,
+  });
+  const [chosenKernel, setChosenKernel] = React.useState<string | null>(null);
+  const kernels = machines.data ?? [];
+  const kernelId = kernels.some((k) => k.kernelId === chosenKernel) ? chosenKernel : kernels[0]?.kernelId ?? null;
+  React.useEffect(() => { setLogs([]); }, [kernelId]);
 
   // Stream process logs via SSE
   const handleSSEEvent = React.useCallback(
@@ -84,10 +68,20 @@ export function ProcessLogsPage() {
     [],
   );
 
-  useSSEStream({
-    url: "/sse/stream/kernel/kernel-nyc",
+  const stream = useSSEStream({
+    url: kernelId ? `/sse/stream/kernel/${encodeURIComponent(kernelId)}` : null,
     onEvent: handleSSEEvent,
   });
+  const shownName = kernels.find((k) => k.kernelId === kernelId)?.name;
+  const sourceLine = machines.isPending
+    ? "Looking up your machines..."
+    : machines.isError
+      ? machines.error.message
+      : !kernelId
+        ? "You operate no machine yet, so there is no log to show."
+        : stream.state === "refused"
+          ? `The server refused the log stream of ${kernelId}.`
+          : `Showing the logs of ${shownName ? `${shownName} (${kernelId})` : kernelId}.`;
 
   // Auto-scroll
   React.useEffect(() => {
@@ -106,6 +100,31 @@ export function ProcessLogsPage() {
 
   return (
     <div className="space-y-4">
+      {/* Which machine */}
+      <GlassPanel padding="sm">
+        <div className="flex items-center gap-4">
+          <span role="status" className="text-xs text-white/40">{sourceLine}</span>
+          {kernels.length > 1 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-white/40">Machine:</span>
+              {kernels.map((k) => (
+                <button
+                  key={k.kernelId}
+                  onClick={() => setChosenKernel(k.kernelId)}
+                  className={`px-2 py-0.5 rounded text-[10px] border font-mono transition-all ${
+                    kernelId === k.kernelId
+                      ? "bg-green-500/15 border-green-500/30 text-green-400"
+                      : "bg-white/[0.03] border-white/[0.06] text-white/40"
+                  }`}
+                >
+                  {k.name ?? k.kernelId}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </GlassPanel>
+
       {/* Filters */}
       <GlassPanel padding="sm">
         <div className="flex items-center gap-4">

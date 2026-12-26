@@ -12,7 +12,9 @@ export const ESCROW_EVENTS_DESCRIPTION =
   "Get the on-chain event log for an escrow contract by address (Funded, MilestoneReleased, Disputed, EvidenceSubmitted, etc.). " +
   "The gateway answers bounded block ranges; this tool reads back piece by piece from the newest block (or from toBlock), " +
   `at most ${MAX_EVENT_PIECES} pieces, down to fromBlock or the escrow's creation. ` +
-  "`complete` says whether the whole requested history was read; when it is false, `nextToBlock` is where to continue. Read-only chain query.";
+  "`complete` says whether the whole requested history was read. " +
+  "To read on backwards when it is false, ask again with toBlock=nextToBlock and the same fromBlock, if you gave one. " +
+  "To read on forwards past the newest block read, ask again with fromBlock=nextFromBlock (null when the newest block was read). Read-only chain query.";
 
 interface EventPiece {
   events: unknown[];
@@ -21,6 +23,7 @@ interface EventPiece {
   complete: boolean;
   earlierMayExist?: boolean;
   nextToBlock: string | null;
+  nextFromBlock?: string | null;
 }
 
 export interface EscrowHistory {
@@ -32,6 +35,8 @@ export interface EscrowHistory {
   pieces: number;
   /** Where to continue when the reading stopped before the beginning; null when complete. */
   nextToBlock: string | null;
+  /** Where the next later piece begins, past the newest block read; null when the newest block was read. */
+  nextFromBlock: string | null;
   note?: string;
 }
 
@@ -96,6 +101,7 @@ export async function readEscrowHistory(
     complete,
     pieces: pieces.length,
     nextToBlock: complete ? null : last.nextToBlock,
+    nextFromBlock: typeof pieces[0].nextFromBlock === "string" ? pieces[0].nextFromBlock : null,
     ...(complete ? {} : refusedAt !== null ? {
       note: `Stopped after ${pieces.length} pieces before the beginning of the history because the gateway refused the next one (${refusedAt}); earlier events may exist. Ask again with toBlock=${last.nextToBlock} to continue.`,
     } : {

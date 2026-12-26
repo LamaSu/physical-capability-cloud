@@ -4,6 +4,9 @@ import { useUIStore } from "../stores/ui-store.js";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/gateway.js";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { isRefusalStatus, refusalText } from "../lib/refusal-text.js";
+import { StaleNotice, UnavailableState } from "../components/ReadState.js";
+import { openRetryingStream, type StreamState } from "../lib/sse-retry.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -129,22 +132,29 @@ const PHASE_LABELS: Record<PipelinePhase, string> = {
 // API helpers
 // ---------------------------------------------------------------------------
 
-async function fetchTelemetryActive(): Promise<{ active: ActiveJobSummary[]; count: number }> {
-  const res = await authorizedFetch("/api/telemetry/active");
-  if (!res.ok) return { active: [], count: 0 };
+/** A telemetry read the server refused. Its message is the server's own sentence, never a stand-in number. */
+class TelemetryReadRefused extends Error {}
+
+async function readTelemetry<T>(path: string, what: string): Promise<T> {
+  const res = await authorizedFetch(path);
+  if (!res.ok) {
+    if (!isRefusalStatus(res.status)) throw new Error(`The server couldn't answer the ${what} (${res.status}).`);
+    const body = await res.json().catch(() => null);
+    throw new TelemetryReadRefused(refusalText(body) ?? `The server refused the ${what} (${res.status}).`);
+  }
   return res.json();
 }
 
-async function fetchTelemetryStats(): Promise<{ stats: TelemetryStats }> {
-  const res = await authorizedFetch("/api/telemetry/stats");
-  if (!res.ok) return { stats: { totalJobs: 0, activeJobs: 0, avgDuration_ms: 0, successRate: 0, totalEvents: 0, byPhase: {} as TelemetryStats["byPhase"], eventsPerMinute: 0 } };
-  return res.json();
+function fetchTelemetryActive(): Promise<{ active: ActiveJobSummary[]; count: number }> {
+  return readTelemetry("/api/telemetry/active", "list of active jobs");
 }
 
-async function fetchTelemetryTimeline(jobId: string): Promise<{ timeline: TelemetryEvent[] }> {
-  const res = await authorizedFetch(`/api/telemetry/pipeline/${jobId}`);
-  if (!res.ok) return { timeline: [] };
-  return res.json();
+function fetchTelemetryStats(): Promise<{ stats: TelemetryStats }> {
+  return readTelemetry("/api/telemetry/stats", "telemetry totals");
+}
+
+function fetchTelemetryTimeline(jobId: string): Promise<{ timeline: TelemetryEvent[] }> {
+  return readTelemetry(`/api/telemetry/pipeline/${jobId}`, "job's timeline");
 }
 
 async function fetchLogs(params: { level?: string; source?: string; search?: string; limit?: number }): Promise<{ entries: LogEntry[]; sources: string[] }> {
@@ -153,58 +163,19 @@ async function fetchLogs(params: { level?: string; source?: string; search?: str
   if (params.source && params.source !== "all") qs.set("source", params.source);
   if (params.search) qs.set("search", params.search);
   if (params.limit) qs.set("limit", String(params.limit));
-  const res = await authorizedFetch(`/api/telemetry/logs?${qs}`);
-  if (!res.ok) return { entries: [], sources: [] };
-  return res.json();
+  return readTelemetry(`/api/telemetry/logs?${qs}`, "logs");
 }
 
-// ---------------------------------------------------------------------------
-// Mock data (used when gateway is offline)
-// ---------------------------------------------------------------------------
-
-function makeMockTimeline(jobId: string): TelemetryEvent[] {
-  const phases: PipelinePhase[] = ["discovery", "quote_request", "quote_response", "negotiation", "contract_build", "escrow_fund", "job_submit", "job_accepted", "job_started"];
-  const statuses: TelemetryStatus[] = ["completed", "completed", "completed", "completed", "completed", "completed", "completed", "completed", "started"];
-  const now = Date.now();
-  return phases.map((phase, i) => ({
-    id: `evt-${i}`,
-    jobId,
-    timestamp: new Date(now - (phases.length - i) * 45_000).toISOString(),
-    phase,
-    status: statuses[i],
-    duration_ms: i < statuses.length - 1 ? Math.floor(Math.random() * 3000 + 500) : undefined,
-    metadata: {},
-    level: "info" as const,
-    source: "mock",
-  }));
+/**
+ * What stands in place of a section whose read failed with nothing earlier to show: the server's
+ * sentence for a refusal, the short error otherwise. Null when there is data (or no read yet).
+ */
+function failedRead(query: { isError: boolean; data: unknown; error: unknown; refetch: () => unknown }, what: string): React.ReactNode {
+  if (!query.isError || query.data !== undefined) return null;
+  const refusal = query.error instanceof TelemetryReadRefused ? query.error.message : undefined;
+  return <UnavailableState what={what} error={query.error} refusal={refusal} onRetry={() => void query.refetch()} />;
 }
 
-const MOCK_LOGS: LogEntry[] = Array.from({ length: 20 }, (_, i) => {
-  const levels: LogLevel[] = ["info", "info", "info", "debug", "warn", "info", "error", "info"];
-  const sources = ["gateway", "kernel", "agent-broker", "verifier", "agent-user"];
-  const messages = [
-    "Job submitted to kernel queue",
-    "Quote request dispatched to 3 kernels",
-    "Evidence bundle encrypted and archived to IPFS",
-    "Merkle commitment computed for batch",
-    "Settlement milestone release triggered on-chain",
-    "Bittensor verification result received: quality=0.92",
-    "Escrow fund confirmation timeout — retrying",
-    "Agent negotiation completed in 2 rounds",
-    "ZK proof generated for evidence bundle",
-    "DePIN epoch reward distribution initiated",
-  ];
-  const now = Date.now();
-  return {
-    id: `log-${i}`,
-    timestamp: new Date(now - (20 - i) * 8_000).toISOString(),
-    level: levels[i % levels.length],
-    message: messages[i % messages.length],
-    source: sources[i % sources.length],
-    jobId: i % 2 === 0 ? "job-001" : "job-002",
-    metadata: {},
-  };
-});
 
 // ---------------------------------------------------------------------------
 // Sub-components
@@ -427,9 +398,12 @@ interface LogViewerProps {
   onSourceChange: (v: string) => void;
   onSearchChange: (v: string) => void;
   liveEntries: LogEntry[];
+  /** The server refused the log read: no count and no "nothing matches" is claimed. */
+  refused?: boolean;
 }
 
 function LogViewer({
+  refused = false,
   logs,
   sources,
   levelFilter,
@@ -494,13 +468,13 @@ function LogViewer({
           className="flex-1 min-w-[160px] px-3 py-1 rounded bg-white/[0.04] border border-white/[0.08] text-xs text-white/70 placeholder-white/20 focus:outline-none focus:border-teal-400/40"
         />
 
-        <span className="text-xs text-white/20 ml-auto">{display.length} entries</span>
+        {!(refused && display.length === 0) && <span className="text-xs text-white/20 ml-auto">{display.length} entries</span>}
       </div>
 
       {/* Log table */}
       <div ref={containerRef} className="max-h-72 overflow-y-auto space-y-px">
         {display.length === 0 ? (
-          <div className="text-center py-6 text-white/20 text-sm">No log entries match your filters</div>
+          !refused && <div className="text-center py-6 text-white/20 text-sm">No log entries match your filters</div>
         ) : (
           display.map((entry) => (
             <div
@@ -586,6 +560,7 @@ export function TelemetryPage() {
   const [logSearch, setLogSearch] = React.useState("");
   const [liveLogEntries, setLiveLogEntries] = React.useState<LogEntry[]>([]);
   const [liveTelemetryEvents, setLiveTelemetryEvents] = React.useState<TelemetryEvent[]>([]);
+  const [streamState, setStreamState] = React.useState<StreamState>("connecting");
 
   // ── Queries ──────────────────────────────────────────────────────────────
 
@@ -622,29 +597,28 @@ export function TelemetryPage() {
   // ── SSE stream for live updates ──────────────────────────────────────────
 
   React.useEffect(() => {
-    const es = new EventSource("/api/telemetry/logs/stream");
-
-    es.addEventListener("log_entry", (e: MessageEvent) => {
-      try {
-        const entry = JSON.parse(e.data) as LogEntry;
-        setLiveLogEntries((prev) => [...prev.slice(-500), entry]);
-      } catch { /* ignore */ }
+    // Bounded reconnects, none after a refusal (lib/sse-retry.ts).
+    const stream = openRetryingStream({
+      url: "/api/telemetry/logs/stream",
+      onState: setStreamState,
+      events: {
+        log_entry: (e: MessageEvent) => {
+          try {
+            const entry = JSON.parse(e.data) as LogEntry;
+            setLiveLogEntries((prev) => [...prev.slice(-500), entry]);
+          } catch { /* ignore */ }
+        },
+        telemetry_event: (e: MessageEvent) => {
+          try {
+            const evt = JSON.parse(e.data) as TelemetryEvent;
+            setLiveTelemetryEvents((prev) => [...prev.slice(-500), evt]);
+            // Auto-select new job if none selected
+            setSelectedJobId((cur) => cur ?? evt.jobId);
+          } catch { /* ignore */ }
+        },
+      },
     });
-
-    es.addEventListener("telemetry_event", (e: MessageEvent) => {
-      try {
-        const evt = JSON.parse(e.data) as TelemetryEvent;
-        setLiveTelemetryEvents((prev) => [...prev.slice(-500), evt]);
-        // Auto-select new job if none selected
-        setSelectedJobId((cur) => cur ?? evt.jobId);
-      } catch { /* ignore */ }
-    });
-
-    es.onerror = () => {
-      es.close();
-    };
-
-    return () => es.close();
+    return () => stream.close();
   }, []);
 
   // ── Derived data ─────────────────────────────────────────────────────────
@@ -671,7 +645,7 @@ export function TelemetryPage() {
   }, [serverTimeline, liveForJob]);
 
   // Merge server logs with live SSE log entries
-  const serverLogs = logsQuery.data?.entries ?? MOCK_LOGS;
+  const serverLogs = logsQuery.data?.entries ?? [];
   const sources = logsQuery.data?.sources ?? ["gateway", "kernel", "agent-broker"];
 
   // Live log entries that pass current filters
@@ -684,19 +658,29 @@ export function TelemetryPage() {
 
   // ── Render ───────────────────────────────────────────────────────────────
 
-  const gatewayOffline = activeQuery.isError && statsQuery.isError;
+  // Unreachable only when neither read was answered; a refusal is an answer and says so itself.
+  const gatewayOffline = activeQuery.isError && statsQuery.isError
+    && !(activeQuery.error instanceof TelemetryReadRefused) && !(statsQuery.error instanceof TelemetryReadRefused);
+  const statsFailed = failedRead(statsQuery, "telemetry totals");
+  const activeFailed = failedRead(activeQuery, "active jobs");
+  const timelineFailed = selectedJobId ? failedRead(timelineQuery, "the job's timeline") : null;
+  const logsFailed = failedRead(logsQuery, "logs");
+  const stale = (query: { isError: boolean; data: unknown; dataUpdatedAt: number; refetch: () => unknown }, what: string) =>
+    query.isError && query.data !== undefined
+      ? <StaleNotice what={what} updatedAt={query.dataUpdatedAt} onRetry={() => void query.refetch()} />
+      : null;
 
   return (
     <div className="space-y-5">
       {gatewayOffline && (
         <div className="flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.03] border border-white/[0.06] text-xs text-white/30">
           <span className="inline-block w-2 h-2 rounded-full bg-white/20" />
-          Gateway offline — showing mock telemetry data
+          The server can't be reached.
         </div>
       )}
 
       {/* ── Stats Row ── */}
-      <StatsCards stats={stats} />
+      {statsFailed ? <GlassPanel padding="md">{statsFailed}</GlassPanel> : <>{stale(statsQuery, "telemetry totals")}<p className="text-xs text-white/30">The totals count only the jobs your sign-in may read; the administrator's count every job.</p><StatsCards stats={stats} /></>}
 
       {/* ── Pipeline Visualizer ── */}
       <GlassPanel padding="lg">
@@ -715,13 +699,15 @@ export function TelemetryPage() {
             )}
           </div>
 
-          <PipelineVisualizer
-            timeline={mergedTimeline}
-            onPhaseClick={(phase) =>
-              setSelectedPhase((cur) => (cur === phase ? null : phase))
-            }
-            selectedPhase={selectedPhase}
-          />
+          {timelineFailed ?? (
+            <PipelineVisualizer
+              timeline={mergedTimeline}
+              onPhaseClick={(phase) =>
+                setSelectedPhase((cur) => (cur === phase ? null : phase))
+              }
+              selectedPhase={selectedPhase}
+            />
+          )}
         </div>
       </GlassPanel>
 
@@ -746,17 +732,23 @@ export function TelemetryPage() {
           </div>
 
           {/* Job selector */}
-          <ActiveJobSelector
-            jobs={activeJobs}
-            selectedJobId={selectedJobId}
-            onSelect={setSelectedJobId}
-          />
+          {stale(activeQuery, "active jobs")}
+          {activeFailed ?? (
+            <ActiveJobSelector
+              jobs={activeJobs}
+              selectedJobId={selectedJobId}
+              onSelect={setSelectedJobId}
+            />
+          )}
 
           {/* Timeline events */}
-          <EventTimeline
-            events={mergedTimeline.length > 0 ? mergedTimeline : makeMockTimeline("job-demo")}
-            selectedPhase={selectedPhase}
-          />
+          {stale(timelineQuery, "the job's timeline")}
+          {timelineFailed ?? (
+            <EventTimeline
+              events={mergedTimeline}
+              selectedPhase={selectedPhase}
+            />
+          )}
         </div>
       </GlassPanel>
 
@@ -774,10 +766,16 @@ export function TelemetryPage() {
                   Streaming
                 </span>
               )}
+              {streamState === "refused" && (
+                <span>The live log stream was refused.</span>
+              )}
             </div>
           </div>
 
+          {stale(logsQuery, "logs")}
+          {logsFailed}
           <LogViewer
+            refused={logsFailed !== null}
             logs={serverLogs}
             sources={sources}
             levelFilter={levelFilter}

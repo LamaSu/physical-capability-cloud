@@ -173,6 +173,19 @@ describe("/commentary.html replies", () => {
     },
   );
 
+  it.each([401, 403])("C1-4: a %i refusal of the stream shows the server's sentence alone, not the narration key advice", async (status) => {
+    fetchMock.mockResolvedValue(reply(status, { error: "forbidden", message: "TEST sign in with your wallet" }));
+    boot("commentary.html");
+    $("#btn-start").click();
+    await settle();
+    const boxes = document.querySelectorAll("#narration .placeholder");
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].textContent).toBe("TEST sign in with your wallet");
+    expect(boxes[0].querySelector("code")).toBeNull();
+    expect($("#live-text").textContent).toBe("refused");
+    expect(($("#btn-start") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it.each(scenarios("commentary", STREAM_MESSAGE).filter(({ status }) => status === 409))(
     "C1-4: Start sends the stream request and its open error event shows $name", async ({ body, message }) => {
       vi.spyOn(console, "warn").mockImplementation(() => {});

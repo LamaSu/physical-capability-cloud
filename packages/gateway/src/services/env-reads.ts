@@ -25,6 +25,8 @@ export const COMPUTED_READS: { names: string[]; prefixes: string[] } = {
     "PCC_SETTLEMENT_OPERATORS",
     // services/server-spend.ts: process.env[name], LIMIT_NAMES
     "PCC_SERVER_SPEND_PER_CALLER", "PCC_SERVER_SPEND_ALL", "PCC_SERVER_SPEND_WINDOW_MS",
+    // services/missing-settings.ts: process.env[name], the settings named in missingSettingsThatRefuse
+    "LIT_API_KEY", "COINBASE_APP_ID", "EASYPOST_WEBHOOK_SECRET", "LOB_WEBHOOK_SECRET", "DEPLOYER_PRIVATE_KEY",
     // routes/setup.ts: process.env[v.name], the ENV_VAR_CHECKS keys
     "PCC_NETWORK", "PCC_GATEWAY_PRIVATE_KEY", "ESCROW_CONTRACT_ADDRESS",
     "ENTRY_POINT_ADDRESS", "KERNEL_FACTORY_ADDRESS", "PAYMASTER_ADDRESS",

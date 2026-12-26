@@ -1,4 +1,6 @@
-const FUNDS_NOTICE = "Moving funds needs a key issued by PCC; your wallet sign-in can do everything else.";
+// For now the server lets only the administrator move money: a key with "*", a cookie session
+// and a self-service key are all refused here, whatever `reason` the refusal gives.
+const FUNDS_NOTICE = "Moving money here is open to the administrator only for now.";
 const CONTRIBUTOR_NOTICE = "Publishing a rate schedule needs your contributor key with schedule:publish permission.";
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 

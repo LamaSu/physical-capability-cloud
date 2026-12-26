@@ -1,53 +1,43 @@
+import { openRetryingStream, type RetryingStream } from "../lib/sse-retry.js";
+
 export type SSEHandler = (event: string, data: unknown) => void;
 
+const NAMED_EVENTS = ["job_progress", "evidence", "milestone", "agent_message"] as const;
+
+/**
+ * A stream with bounded reconnects (lib/sse-retry.ts). Emits "connected" when it opens,
+ * "disconnected" when it waits to try again, and "refused" when it has stopped trying.
+ */
 export function createSSEClient(url: string, onEvent: SSEHandler) {
-  let eventSource: EventSource | null = null;
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let stream: RetryingStream | null = null;
+
+  const parsed = (event: string) => (e: MessageEvent) => {
+    try {
+      onEvent(event, JSON.parse(e.data));
+    } catch {
+      // Ignore parse errors
+    }
+  };
 
   function connect() {
-    eventSource = new EventSource(url);
-
-    eventSource.onmessage = (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        onEvent("message", data);
-      } catch {
-        // Ignore parse errors
-      }
-    };
-
-    eventSource.addEventListener("job_progress", (e) => {
-      try { onEvent("job_progress", JSON.parse((e as MessageEvent).data)); } catch {}
+    stream?.close();
+    const events: Record<string, (e: MessageEvent) => void> = {};
+    for (const name of NAMED_EVENTS) events[name] = parsed(name);
+    stream = openRetryingStream({
+      url,
+      onMessage: parsed("message"),
+      events,
+      onState: (state) => {
+        if (state === "open") onEvent("connected", null);
+        else if (state === "retrying") onEvent("disconnected", null);
+        else if (state === "refused") onEvent("refused", null);
+      },
     });
-
-    eventSource.addEventListener("evidence", (e) => {
-      try { onEvent("evidence", JSON.parse((e as MessageEvent).data)); } catch {}
-    });
-
-    eventSource.addEventListener("milestone", (e) => {
-      try { onEvent("milestone", JSON.parse((e as MessageEvent).data)); } catch {}
-    });
-
-    eventSource.addEventListener("agent_message", (e) => {
-      try { onEvent("agent_message", JSON.parse((e as MessageEvent).data)); } catch {}
-    });
-
-    eventSource.onerror = () => {
-      eventSource?.close();
-      onEvent("disconnected", null);
-      // Reconnect after 3 seconds
-      reconnectTimer = setTimeout(connect, 3000);
-    };
-
-    eventSource.onopen = () => {
-      onEvent("connected", null);
-    };
   }
 
   function disconnect() {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    eventSource?.close();
-    eventSource = null;
+    stream?.close();
+    stream = null;
   }
 
   return { connect, disconnect };

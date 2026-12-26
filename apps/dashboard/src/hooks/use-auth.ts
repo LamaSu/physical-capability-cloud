@@ -11,6 +11,7 @@ import { useAccount, useConnectionEffect, useSignMessage } from "wagmi";
 import { useAuthStore } from "../stores/auth-store.js";
 import { gatewayUrl } from "../lib/gateway-base.js";
 import { buildSiweMessage } from "../lib/siwe-message.js";
+import { refusalText } from "../lib/refusal-text.js";
 
 export function useAuth() {
   const { address, isConnected, chainId } = useAccount();
@@ -79,7 +80,8 @@ export function useAuth() {
       const nonceRes = await fetch(gatewayUrl("/api/auth/nonce"), {
         credentials: "include",
       });
-      if (!nonceRes.ok) throw new Error("Failed to get nonce");
+      // A refusal shows the server's words (its message, else its error), else this sentence.
+      if (!nonceRes.ok) throw new Error(refusalText(await nonceRes.json().catch(() => null)) ?? "Failed to get nonce");
       const { nonce } = await nonceRes.json();
 
       // 2. Build SIWE message (no siwe package needed)
@@ -107,7 +109,7 @@ export function useAuth() {
 
       if (!verifyRes.ok) {
         const err = await verifyRes.json().catch(() => ({}));
-        throw new Error(err.error ?? "Verification failed");
+        throw new Error(refusalText(err) ?? "Verification failed");
       }
 
       const data = await verifyRes.json();

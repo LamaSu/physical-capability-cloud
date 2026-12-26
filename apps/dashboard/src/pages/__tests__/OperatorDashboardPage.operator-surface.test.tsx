@@ -147,7 +147,8 @@ describe("operator overview from the caller's machines", () => {
   });
 
   it("T14 keeps exactly inbox, overview and approvals with no subtitle", async () => {
-    authorizedFetch.mockImplementation(async (path: string) => path === "/api/agent/me" ? json(me([])) : json({ approvals: [] }));
+    authorizedFetch.mockImplementation(async (path: string) => path === "/api/agent/me" ? json(me([]))
+      : json({ schemaId: "pcc.operator-work/v1", kernels: [], items: [], sources: {}, truncated: false }));
     useUIStore.setState({ currentPageSubtitle: "Previous page" });
     await renderPage();
     const tabBar = container.firstElementChild!.firstElementChild!;
@@ -161,6 +162,35 @@ describe("operator overview from the caller's machines", () => {
     await act(async () => approvals.click());
     await settle();
     expect(container.textContent).toContain("Pending Approvals");
-    expect(authorizedFetch).toHaveBeenCalledWith("/api/operator/approvals?status=pending");
+    expect(authorizedFetch).toHaveBeenCalledWith("/api/operator/work?limit=200", expect.anything());
+    expect(authorizedFetch.mock.calls.map(([path]) => path)).not.toContain("/api/operator/approvals?status=pending");
+    expect(container.textContent).toContain("No pending approvals.");
+  });
+
+  it("approvals: a refused list shows the server's message, never a bare status", async () => {
+    authorizedFetch.mockImplementation(async (path: string) => path === "/api/agent/me" ? json(me([]))
+      : json({ error: "TEST_identity_unverified", message: "TEST sign in with your wallet to see your machines' approvals." }, 403));
+    useOperatorStore.setState({ activeTab: "approvals" });
+    await renderPage();
+    expect(container.textContent).toContain("Error: TEST sign in with your wallet to see your machines' approvals.");
+    expect(container.textContent).not.toMatch(/\b40[03]\b/);
+  });
+
+  it("approvals: lists the pending approvals of the caller's machines from the work list, folded or alone", async () => {
+    const approve = (id: string) => ["approve", "reject"].map((op) => ({ op, allowed: true, reasonIfNot: null, route: { method: "POST", path: `/api/operator/approvals/${id}/${op}` } }));
+    authorizedFetch.mockImplementation(async (path: string) => path === "/api/agent/me" ? json(me([])) : json({
+      schemaId: "pcc.operator-work/v1", kernels: [{ kernelId: "TEST_k1", name: null }], sources: {}, truncated: false,
+      items: [
+        { id: "approval:TEST_a1", source: "approval", capabilityType: "TEST_cap_alone", phase: "awaiting_me", postedAt: null, kernelId: "TEST_k1", actions: approve("TEST_a1") },
+        { id: "kernel_job:TEST_j1", source: "kernel_job", capabilityType: "TEST_cap_folded", phase: "awaiting_me", postedAt: null, kernelId: "TEST_k1", actions: approve("TEST_a2") },
+        { id: "kernel_job:TEST_j2", source: "kernel_job", capabilityType: "TEST_cap_running", phase: "in_progress", postedAt: null, kernelId: "TEST_k1", actions: [] },
+      ],
+    }));
+    useOperatorStore.setState({ activeTab: "approvals" });
+    await renderPage();
+    expect(container.textContent).toContain("TEST_cap_alone");
+    expect(container.textContent).toContain("TEST_cap_folded");
+    expect(container.textContent).not.toContain("TEST_cap_running");
+    expect(container.textContent).toContain("Machine TEST_k1");
   });
 });

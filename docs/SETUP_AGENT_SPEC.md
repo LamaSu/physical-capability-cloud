@@ -708,7 +708,7 @@ The gateway has endpoints across these route files:
 | `escrow.ts` | `/api/escrow` | 15 | On-chain escrow |
 | `settlement.ts` | `/api/settlement`, `/api/evidence` | 6 | Batch settlement + evidence |
 | `evidence-encrypted.ts` | `/api/evidence` | 10 | Encrypted evidence + Lit Protocol |
-| `zk-proofs.ts` | `/api/zk`, `/api/verification` | 11 | ZK proofs + Bittensor + Starknet |
+| `zk-proofs.ts` | `/api/zk`, `/api/verification` | 11 | ZK proofs + Bittensor + Starknet; verifier assignments, answers and disputes are the administrator's (403 `admin_required` for everybody else) |
 | `sensors.ts` | `/api/sensors` | 5 | Sensor data |
 | `auth/siwe-auth.ts` | `/api/auth` | 5 | SIWE authentication |
 | `agents.ts` | `/api/agents` | 2 | Agent conversations |
@@ -725,7 +725,7 @@ The gateway has endpoints across these route files:
 | `onboard.ts` | `/api/onboard` | 6 | Onboarding registration |
 | `telemetry.ts` | `/api/telemetry` | 7 | Pipeline telemetry |
 | `bounty.ts` | `/api/bounty` | 7 | Bounties + demand signals |
-| `pool.ts` | `/api/pool` | 8 | Liquidity pools + staking |
+| `pool.ts` | `/api/pool` | 8 | Pools: not available on this server (501 `not_available`); no stake moves any funds |
 | `tmp-tasks.ts` | `/api/tmp` | 8 | Task management protocol |
 | `feedback.ts` | `/api/feedback` | 2 | Bug reports |
 | `pgtr-relay.ts` | `/api/pgtr` | 2 | Payment-gated relay (**disabled**: POST /api/pgtr/relay answers 501 PGTR_RELAY_DISABLED until the target and calldata are bound to the payer's signature) |

@@ -13,7 +13,7 @@ function STAND_IN_gateway(latest: number, beginning: number, eventEvery = 5_000)
     const events = [];
     for (let b = Math.ceil(from / eventEvery) * eventEvery; b <= to; b += eventEvery) events.push({ eventName: "TEST_event", blockNumber: b });
     const complete = from <= beginning;
-    return { events, fromBlock: String(from), toBlock: String(to), complete, earlierMayExist: !complete, nextToBlock: complete ? null : String(from - 1) };
+    return { events, fromBlock: String(from), toBlock: String(to), complete, earlierMayExist: !complete, nextToBlock: complete ? null : String(from - 1), nextFromBlock: to >= latest ? null : String(to + 1) };
   };
   return { asked, fetchPiece };
 }
@@ -39,6 +39,16 @@ describe("escrow event history pages back by itself", () => {
     expect(history.complete).toBe(false);
     expect(history.nextToBlock).not.toBeNull();
     expect(history.note).toMatch(/earlier events may exist/);
+  });
+
+  it("names where to read on forwards: past an earlier toBlock, and nowhere once the newest block was read", async () => {
+    const gw = STAND_IN_gateway(35_000, 0);
+    const earlier = await readEscrowHistory(gw.fetchPiece, { toBlock: "20000" });
+    expect(earlier.nextFromBlock).toBe("20001");
+    const later = await readEscrowHistory(gw.fetchPiece, { fromBlock: earlier.nextFromBlock! });
+    expect(later.nextFromBlock).toBeNull();
+    const blocks = later.events.map((e) => (e as { blockNumber: number }).blockNumber);
+    expect(blocks).toEqual([25_000, 30_000, 35_000]);
   });
 
   it("stops at the fromBlock asked for and drops what lies before it", async () => {

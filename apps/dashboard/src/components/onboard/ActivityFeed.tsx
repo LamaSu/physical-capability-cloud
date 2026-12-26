@@ -8,6 +8,7 @@ import {
   sponsorClass,
   type OnboardEvent,
 } from "./activity-feed-logic.js";
+import { isRefusalStatus, refusalText } from "../../lib/refusal-text.js";
 
 /**
  * Live integration feed (sidebar) for the onboard chat console.
@@ -59,6 +60,8 @@ export function ActivityFeed({
   title = "Live integration feed",
 }: ActivityFeedProps) {
   const [events, setEvents] = useState<OnboardEvent[]>(staticEvents ?? []);
+  // The server's sentence when it refuses the feed, so the panel doesn't look like a quiet feed.
+  const [refused, setRefused] = useState<string | null>(null);
   const cursorRef = useRef<number>(0);
   const isStatic = staticEvents !== undefined;
 
@@ -72,7 +75,14 @@ export function ActivityFeed({
         const res = await fetch(`${endpoint}?since=${cursorRef.current}`, {
           credentials: "same-origin",
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          const refusal = !isRefusalStatus(res.status)
+            ? `The event feed can't be reached (${res.status}).`
+            : refusalText(await res.json().catch(() => null)) ?? `The server refused the event feed (${res.status}).`;
+          if (!cancelled) setRefused(refusal);
+          return;
+        }
+        if (!cancelled) setRefused(null);
         const body = (await res.json()) as { events?: OnboardEvent[] };
         const incoming = body.events ?? [];
         if (cancelled) return;
@@ -114,10 +124,17 @@ export function ActivityFeed({
       </header>
 
       <div className="flex-1 overflow-y-auto px-3 py-1">
-        {events.length === 0 ? (
-          <div className="text-[11px] text-white/25 px-2 py-6 text-center">
-            Waiting for events…
+        {refused !== null && (
+          <div role="status" className="text-[11px] text-amber-200/70 px-2 py-3 text-center">
+            {refused}
           </div>
+        )}
+        {events.length === 0 ? (
+          refused === null && (
+            <div className="text-[11px] text-white/25 px-2 py-6 text-center">
+              Waiting for events…
+            </div>
+          )
         ) : (
           events.map((ev) => <FeedRow key={`${ev.t}-${ev.sponsor ?? ""}`} ev={ev} />)
         )}

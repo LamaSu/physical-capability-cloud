@@ -148,9 +148,9 @@ function isSupportAdmin(req: FastifyRequest): boolean {
 
 /**
  * Null when the caller may take `action` on the kernel; otherwise the refusal. Creating a thread
- * takes "operate" (the kernel's own key posts its diagnostics); reading and answering take "read"
- * (a proven operator wallet or the admin), because a key that only names a wallet proves nothing.
- * A kernel the caller may not act on answers like a kernel that is not registered.
+ * and answering in it take "operate" (the kernel's own key posts its diagnostics); reading a thread
+ * takes "read" (a proven operator wallet or the admin), because a key that only names a wallet
+ * proves nothing. A kernel the caller may not act on answers like a kernel that is not registered.
  */
 function refuseKernelOperator(req: FastifyRequest, kernelId: string, action: "operate" | "read"): { status: number; body: Record<string, string> } | null {
   const a = authorityOf(req);
@@ -158,6 +158,17 @@ function refuseKernelOperator(req: FastifyRequest, kernelId: string, action: "op
   const refused = refuseKernelAction(req, a, kernelId, action);
   if (!refused) return null;
   return refused.status === 403 ? { status: 404, body: KERNEL_NOT_FOUND } : refused;
+}
+
+/**
+ * Null when the caller may read the kernel's threads. A caller who may run the kernel but hasn't
+ * proven its operator learns what is missing (403); anybody else gets the answer of a thread
+ * that does not exist.
+ */
+function refuseThreadRead(req: FastifyRequest, kernelId: string): { status: number; body: Record<string, string> } | null {
+  const refused = refuseKernelRead(req, authorityOf(req), kernelId);
+  if (!refused) return null;
+  return refused.status === 404 ? { status: 404, body: THREAD_NOT_FOUND } : refused;
 }
 
 /** A thread as its operator sees it: everything but the sender's network address. */
@@ -377,8 +388,8 @@ export async function supportMessageRoutes(app: FastifyInstance) {
       return reply.code(404).send(THREAD_NOT_FOUND);
     }
     if (isSupportAdmin(req)) return { thread };
-    const refused = refuseKernelOperator(req, thread.kernelId, "read");
-    if (refused) return reply.code(refused.status).send(refused.status === 404 ? THREAD_NOT_FOUND : refused.body);
+    const refused = refuseThreadRead(req, thread.kernelId);
+    if (refused) return reply.code(refused.status).send(refused.body);
     return { thread: forOperator(thread) };
   });
 
@@ -413,9 +424,9 @@ export async function supportMessageRoutes(app: FastifyInstance) {
       return reply.code(404).send(THREAD_NOT_FOUND);
     }
 
-    // An operator replies only on a thread of a kernel it operates.
+    // A reply takes what opening the thread takes: a caller who may run the kernel.
     if (!isAdmin) {
-      const refused = refuseKernelOperator(req, thread.kernelId, "read");
+      const refused = refuseKernelOperator(req, thread.kernelId, "operate");
       if (refused) return reply.code(refused.status).send(refused.status === 404 ? THREAD_NOT_FOUND : refused.body);
     }
 
@@ -461,8 +472,8 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     // States and priorities are the admin's. The thread's operator learns that; anybody else
     // gets the answer of a thread that does not exist.
     if (!isSupportAdmin(req)) {
-      const refused = refuseKernelOperator(req, thread.kernelId, "read");
-      if (refused) return reply.code(refused.status).send(refused.status === 404 ? THREAD_NOT_FOUND : refused.body);
+      const refused = refuseThreadRead(req, thread.kernelId);
+      if (refused) return reply.code(refused.status).send(refused.body);
       return reply.code(403).send(ADMIN_REQUIRED);
     }
 

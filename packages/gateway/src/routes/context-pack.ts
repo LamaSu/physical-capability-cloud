@@ -102,7 +102,7 @@ All endpoints are relative to the base URL above. Most return JSON.
 | GET | /api/zk/commitments/:bundleId | Get ZK commitments for a bundle |
 | GET | /api/verification/subnet-status | Verification subnet status |
 | GET | /api/verification/miners | List verification miners |
-| GET | /api/verification/assignments | Verification assignments |
+| GET | /api/verification/assignments | Verification assignments: the administrator's (X-Admin-Key); everybody else gets 403 \`admin_required\` |
 | POST | /api/photo/upload | Upload a photo for verification (base64) |
 | POST | /api/photo/compare | Compare two photos (pHash + SSIM) |
 | GET | /api/photo/:cid | Get photo metadata by CID |
@@ -229,8 +229,8 @@ Story Protocol (now The DATA Foundation). These routes make no on-chain call: no
 | POST | /api/bounty/demand | Record a demand signal (unfunded; no bounty is auto-created) |
 | POST | /api/bounty/claim | Claim an open bounty (in-memory, unfunded) |
 | POST | /api/bounty/verify | Retired (410): verification is server-derived, never caller-supplied |
-| POST | /api/pool/create | Create a capability pool |
-| POST | /api/pool/stake | Stake into a pool |
+| POST | /api/pool/create | Not available on this server (501 \`not_available\`), like every /api/pool route |
+| POST | /api/pool/stake | Not available on this server (501 \`not_available\`); no stake moves any funds |
 
 ### Anomaly Detection
 | Method | Path | Description |
@@ -375,7 +375,8 @@ AssuranceTier -- evidence depth + liability
 7. The \`pcc-node\` daemon keeps the kernel online and takes no jobs: devices run only through the operating agent's typed operations
 
 ### For Verifiers: "I want to earn by verifying work"
-1. \`GET /api/verification/assignments\` -- see available verification tasks
+Verifiers can't prove themselves to this server yet: assignments, answers and disputes (\`/api/verification/assignments\`, \`/api/verification/:requestId/respond\`, \`/api/verification/:requestId/dispute\`) are the administrator's (X-Admin-Key), and everybody else gets 403 \`admin_required\`. A request's verification status (\`GET /api/verification/:requestId\`) is for its submitter and the administrator. What a verifier can do today:
+1. \`GET /api/verification/subnet-status\` -- see the verification subnet's state
 2. \`GET /api/evidence/encrypted/:bundleId\` -- review evidence
 3. \`POST /api/photo/compare\` -- compare before/after photos
 4. \`POST /api/zk/verify\` -- verify ZK proofs
