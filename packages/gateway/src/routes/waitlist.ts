@@ -117,6 +117,7 @@ function readCoalesced(file: string): Record<string, any>[] {
     }
     const merged = byKey.get(key)!;
     for (const k of Object.keys(row)) {
+      if (k === "ip") continue; // a caller address in a row stored before signups stopped recording one is not exported
       const v = row[k];
       if (v !== null && v !== undefined && v !== "") merged[k] = v;
     }
@@ -178,7 +179,6 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
       contactConsent: typeof b.contactConsent === "boolean" ? b.contactConsent : null,
       status: "new",
       createdAt: new Date().toISOString(),
-      ip: req.ip,
     };
     append(WAITLIST_FILE, rec);
     if (leadId) seenLeads.set(leadId, Date.now());

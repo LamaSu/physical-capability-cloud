@@ -464,7 +464,7 @@ export async function feedbackRoutes(app: FastifyInstance) {
         actor:
           (req as unknown as { operatorId?: string }).operatorId ??
           (req as unknown as { apiKeyId?: string }).apiKeyId ??
-          `anonymous:${req.ip}`,
+          "anonymous",
         resourceType: "agent_report",
         resourceId: rec.id,
         action: "create",
@@ -479,7 +479,6 @@ export async function feedbackRoutes(app: FastifyInstance) {
           severity: rec.severity,
           log_count: rec.logs?.length ?? 0,
         },
-        ip: req.ip,
         userAgent: req.headers["user-agent"] as string | undefined,
       });
     } catch {
@@ -529,6 +528,8 @@ export async function feedbackRoutes(app: FastifyInstance) {
       const sid = q.sessionId.toLowerCase();
       items = items.filter((r) => r.sessionId === sid);
     }
+    // A caller address in a report stored before reports stopped recording one is not exported.
+    items = items.map(({ ip: _ip, ...rest }) => rest);
     return { total: items.length, items };
   });
 }

@@ -365,7 +365,7 @@ export async function settlementReadRoutes(app: FastifyInstance) {
     "/api/settlement/units/:unitId/lifecycle",
     async (req, reply) => {
       const ctx = await prelude(req, reply, req.params.unitId, req.query.asOf);
-      if (!ctx) return;
+      if (!ctx) return reply;
       const { r, lifecycle, snap, binding } = ctx;
       const { chainId, escrow } = binding;
 
@@ -390,7 +390,7 @@ export async function settlementReadRoutes(app: FastifyInstance) {
     "/api/settlement/units/:unitId/receipt",
     async (req, reply) => {
       const ctx = await prelude(req, reply, req.params.unitId, req.query.asOf);
-      if (!ctx) return;
+      if (!ctx) return reply;
       const { r, lifecycle, snap, binding } = ctx;
       const unitId = req.params.unitId;
       const { chainId, escrow } = binding;
@@ -470,7 +470,7 @@ export async function settlementReadRoutes(app: FastifyInstance) {
     Querystring: { depth?: string; limit?: string; cursor?: string; asOf?: string };
   }>("/api/settlement/units/:unitId/provenance", async (req, reply) => {
     const ctx = await prelude(req, reply, req.params.unitId, req.query.asOf);
-    if (!ctx) return;
+    if (!ctx) return reply;
     const { r, snap, binding } = ctx;
     const unitId = req.params.unitId;
     const { chainId, escrow } = binding;

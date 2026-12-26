@@ -1,11 +1,11 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 
 /**
- * Privacy rules for the public, unauthenticated telemetry sink (`/api/feedback`)
- * in the gateway-wide sinks that see every request: the write-audit hook and the
- * Fastify request logger (#458 rounds 1-3).
+ * Privacy rules for the gateway-wide sinks that see every request: the write-audit
+ * hook and the Fastify request logger. The request logger records, for every route,
+ * the method, the route pattern, the status and the duration (requestLogSerializer).
  *
- * Anyone can post to the sink, and a query string, a path segment or a
+ * Anyone can post to the public telemetry sink (`/api/feedback`), and a query string, a path segment or a
  * User-Agent can carry a token or an email. So for a request that targets the
  * sink, or merely imitates it (`/api/feedback//token-abc`, `/api/%66eedback`),
  * these sinks record only the registered route path, or the canonical sink path
@@ -65,33 +65,74 @@ export function auditableUrl(rawUrl: string, routeUrl: string | undefined): stri
 interface LoggedRequest {
   method?: string;
   url?: string;
-  hostname?: string;
+  routeOptions?: { url?: string };
+  /** Present on a request and never logged. */
   ip?: string;
+  hostname?: string;
   headers?: Record<string, unknown>;
   socket?: { remotePort?: number } | null;
-  routeOptions?: { url?: string };
+}
+
+interface LoggedReply {
+  statusCode?: number;
+  request?: LoggedRequest;
+}
+
+/** What the request log names a request that matched no registered route: a fixed word, never its path. */
+export const UNROUTED = "(unrouted)";
+
+/**
+ * The route a request log line names: the registered route pattern (`/api/jobs/:id`), never
+ * the raw URL, so no query text and no record id from a path reaches the log. A request that
+ * matched no route is named by a fixed value: the sensitive prefix it imitates, or UNROUTED.
+ */
+export function loggedRoute(rawUrl: string, routeUrl: string | undefined): string {
+  if (routeUrl && routeUrl !== "*") return routeUrl;
+  if (isWalletRequest(rawUrl)) return "/api/wallets";
+  if (isTelemetrySinkRequest(rawUrl)) return TELEMETRY_SINK_PATH;
+  return UNROUTED;
 }
 
 /**
- * Sensitive telemetry and wallet routes carry only the method and route template.
+ * The request log keeps the method and the route pattern of every request. No query text,
+ * no caller address, port, host or header is logged. The rate limits read the caller's
+ * address from the request itself, so they are not affected.
  */
 export function requestLogSerializer(req: LoggedRequest): Record<string, unknown> {
-  const rawUrl = req.url ?? "";
-  if (isTelemetrySinkRequest(rawUrl) || isWalletRequest(rawUrl)) {
-    return { method: req.method, url: auditableUrl(rawUrl, req.routeOptions?.url) };
-  }
+  return { method: req.method, url: loggedRoute(req.url ?? "", req.routeOptions?.url) };
+}
+
+/** The "request completed" line: status, method and route pattern (Fastify adds responseTime, the duration). */
+export function replyLogSerializer(reply: LoggedReply): Record<string, unknown> {
+  const req = reply.request;
   return {
-    method: req.method,
-    url: rawUrl,
-    version: req.headers?.["accept-version"],
-    hostname: req.hostname,
-    remoteAddress: req.ip,
-    remotePort: req.socket ? req.socket.remotePort : undefined,
+    statusCode: reply.statusCode,
+    ...(req ? { method: req.method, url: loggedRoute(req.url ?? "", req.routeOptions?.url) } : {}),
   };
 }
 
-/** The gateway's logger options (server.ts): pino at its default level, with the sanitising request serializer. */
-export const GATEWAY_LOGGER_OPTIONS = { serializers: { req: requestLogSerializer } };
+/** Fastify's default not-found message, "Route GET:/raw/url?query not found". */
+const NOT_FOUND_MESSAGE = /^Route ([A-Z]+):.* not found$/s;
+
+/**
+ * pino logMethod hook: Fastify's default not-found handler writes the raw URL into its message.
+ * The message is rewritten to carry the method only.
+ */
+function logMethod(this: unknown, args: unknown[], method: (...a: unknown[]) => void): void {
+  const last = args.length - 1;
+  const message = args[last];
+  if (typeof message === "string") {
+    const match = NOT_FOUND_MESSAGE.exec(message);
+    if (match) args[last] = `Route ${match[1]}:${UNROUTED} not found`;
+  }
+  method.apply(this, args);
+}
+
+/** The gateway's logger options (server.ts): pino at its default level, with the route-only serializers. */
+export const GATEWAY_LOGGER_OPTIONS = {
+  serializers: { req: requestLogSerializer, res: replyLogSerializer },
+  hooks: { logMethod },
+};
 
 /**
  * onRequest hook: an unrouted sensitive-path lookalike gets a fixed 404

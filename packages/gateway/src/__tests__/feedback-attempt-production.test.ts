@@ -194,16 +194,16 @@ describe("attempt reports through the production wiring", () => {
     for (const leak of ["token-abc", "alice@example.com", "203.0.113.9", "secret-agent"]) expect(everything).not.toContain(leak);
   });
 
-  it("keep the sink's raw URL, IP and host out of the production request log, and leave other routes' log lines as they were (round 3)", async () => {
+  it("keep the sink's raw URL, IP and host out of the production request log, and log other routes by method and route pattern only", async () => {
     await app.inject({ method: "POST", url: "/api/feedback?token=abc123456789&email=alice@example.com", headers: { "x-forwarded-for": "203.0.113.9" }, payload: attempt() });
     await app.inject({ method: "POST", url: "/api/other-write?page=2", headers: { "x-forwarded-for": "198.51.100.4" }, payload: {} });
     const all = logLines.join("");
     expect(all).toContain("incoming request");
-    for (const leak of ["abc123456789", "alice@example.com", "203.0.113.9"]) expect(all).not.toContain(leak);
+    for (const leak of ["abc123456789", "alice@example.com", "203.0.113.9", "198.51.100.4", "page=2"]) expect(all).not.toContain(leak);
     const sinkLine = logLines.map((l) => JSON.parse(l)).find((l) => l.msg === "incoming request" && l.req?.url === "/api/feedback");
     expect(sinkLine?.req).toEqual({ method: "POST", url: "/api/feedback" });
     const otherLine = logLines.map((l) => JSON.parse(l)).find((l) => l.msg === "incoming request" && String(l.req?.url).startsWith("/api/other-write"));
-    expect(otherLine?.req).toMatchObject({ method: "POST", url: "/api/other-write?page=2", remoteAddress: "198.51.100.4" });
+    expect(otherLine?.req).toEqual({ method: "POST", url: "/api/other-write" });
   });
 });
 

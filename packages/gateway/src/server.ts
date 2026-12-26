@@ -205,12 +205,15 @@ export async function createGateway(port = 3200) {
   const kernelService = initKernelService();
 
   const app = Fastify({
-    // Default pino logger, with a request serializer that never logs the public
-    // telemetry sink's raw URL, IP or host details (#458 round 3).
+    // Default pino logger; each request is logged by method and route pattern only, never its query, IP or host.
     logger: GATEWAY_LOGGER_OPTIONS,
     bodyLimit: 1_048_576, // 1 MB body limit (prevents oversized payload attacks)
     trustProxy: true, // Trust Railway/Cloudflare proxy headers for real client IP
   });
+
+  // Every route this server registers, as registered (the route table's test walks this list).
+  const routes: Array<{ method: string | string[]; url: string }> = [];
+  app.addHook("onRoute", (route) => { routes.push({ method: route.method, url: route.url }); });
 
   app.log.info(isRelayGateOpen()
     ? "[relay] The device relay is open."
@@ -1087,6 +1090,7 @@ export async function createGateway(port = 3200) {
 
   return {
     app,
+    routes,
     start: async () => {
       // Initialize agent bridge in background (non-blocking)
       initAgentBridge().catch((err) =>

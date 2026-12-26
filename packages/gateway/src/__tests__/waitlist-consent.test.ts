@@ -70,7 +70,7 @@ function storedRows(): Record<string, unknown>[] {
 }
 
 describe("waitlist consent", () => {
-  it("records null consent for an email-only signup and leaves the other row fields unchanged", async () => {
+  it("records null consent for an email-only signup and stores no caller address", async () => {
     const response = await signup();
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
@@ -96,7 +96,6 @@ describe("waitlist consent", () => {
       contactConsent: null,
       status: "new",
       createdAt: expect.any(String),
-      ip: "192.0.2.10",
     }]);
   });
 

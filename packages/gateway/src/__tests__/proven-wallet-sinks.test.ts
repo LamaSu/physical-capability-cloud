@@ -78,8 +78,9 @@ describe("wallet header preserves normal telemetry sinks", () => {
     const audit = getRepos().auditLog.query({ limit: 100 });
     expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-private" })[0]).toMatchObject({ actor: OPERATOR, ip: "127.0.0.1" });
     expect(sdk.capture).toHaveBeenCalledOnce();
-    expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered",
-      properties: { kernelId: "kernel-w1b-private", operatorAddress: OPERATOR } });
+    expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered", distinctId: "pcc-gateway",
+      properties: { kernelId: "kernel-w1b-private" } });
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
     const sinks = JSON.stringify([audit, sdk.capture.mock.calls, sdk.identify.mock.calls]);
     expect(sinks.toLowerCase()).not.toContain(wallet.address.toLowerCase());
   });
@@ -92,14 +93,16 @@ describe("wallet header preserves normal telemetry sinks", () => {
     expect(sinks).not.toContain(selected);
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered",
-      properties: { operatorAddress: OPERATOR } });
+      properties: { kernelId: "kernel-w1b-malformed" } });
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
   });
 
   it("keeps ordinary audit and PostHog behavior without a header", async () => {
     expect((await register("kernel-w1b-ordinary")).statusCode).toBe(201);
     expect(sdk.capture).toHaveBeenCalledOnce();
     expect(sdk.capture.mock.calls[0]![0]).toMatchObject({ event: "kernel_registered",
-      properties: { operatorAddress: OPERATOR } });
+      properties: { kernelId: "kernel-w1b-ordinary" } });
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain(OPERATOR);
     expect(getRepos().auditLog.query({ resourceId: "kernel-w1b-ordinary" })[0]?.actor).toBe(OPERATOR);
   });
 

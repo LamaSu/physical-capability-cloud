@@ -29,12 +29,9 @@ describe("X-PCC-Wallet sink privacy", () => {
     const output = requestLogSerializer({
       method: "POST", url: "/api/operator/evidence", hostname: "gateway.test", ip: "127.0.0.1",
       headers: { "x-pcc-wallet": ADDRESS, "X-PCC-Wallet": MALFORMED, "accept-version": "1" },
-      socket: { remotePort: 12345 },
+      socket: { remotePort: 12345 }, routeOptions: { url: "/api/operator/evidence" },
     });
-    expect(output).toEqual({
-      method: "POST", url: "/api/operator/evidence", version: "1", hostname: "gateway.test",
-      remoteAddress: "127.0.0.1", remotePort: 12345,
-    });
+    expect(output).toEqual({ method: "POST", url: "/api/operator/evidence" });
     expect(JSON.stringify(output)).not.toContain(ADDRESS);
     expect(JSON.stringify(output)).not.toContain(MALFORMED);
   });

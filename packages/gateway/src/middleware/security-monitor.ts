@@ -394,7 +394,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         honeypotPath: path,
         severity: "high",
       });
-      app.log.warn({ msg: "HONEYPOT", ip: clientIpOf(req), path, uaClass: fp.uaClass });
+      app.log.warn({ msg: "HONEYPOT", clientId: fp.clientId, path, uaClass: fp.uaClass });
       // Add random delay (50-200ms) to match real 404 timing — prevents timing side-channel
       await new Promise((r) => setTimeout(r, 50 + Math.random() * 150));
       return reply.status(404).send({ error: "not_found" });
@@ -417,7 +417,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         ...attackSummary(req, urlAttack, "url", req.url),
         severity: "critical",
       });
-      app.log.warn({ msg: "ATTACK_DETECTED", type: urlAttack, ip: clientIpOf(req), source: "url", path: fp.path });
+      app.log.warn({ msg: "ATTACK_DETECTED", type: urlAttack, clientId: fp.clientId, source: "url", path: fp.path });
       // BLOCK known attacks — detection-only is insufficient for tonight
       return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
     }
@@ -429,7 +429,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         const attack = detectAttack(str);
         if (attack) {
           emitSecurityEvent("attack_detected", { ...fp, ...attackSummary(req, attack, "query", str), severity: "critical" });
-          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: "query", path: fp.path });
+          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: "query", path: fp.path });
           return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
         }
       }
@@ -442,7 +442,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         const attack = detectAttack(val);
         if (attack) {
           emitSecurityEvent("attack_detected", { ...fp, ...attackSummary(req, attack, `header:${h}`, val), severity: "critical" });
-          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: `header:${h}`, path: fp.path });
+          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: `header:${h}`, path: fp.path });
           return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
         }
       }
@@ -459,7 +459,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         severity: bot.confidence >= 0.8 ? "high" : "medium",
       });
       if (bot.confidence >= 0.7) {
-        app.log.warn({ msg: "BOT_DETECTED", type: bot.type, ip: clientIpOf(req), reason: bot.reason });
+        app.log.warn({ msg: "BOT_DETECTED", type: bot.type, clientId: fp.clientId, reason: bot.reason });
       }
     }
 
@@ -472,7 +472,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         windowMs: RATE_WINDOW_MS,
         severity: "medium",
       });
-      app.log.warn({ msg: "RATE_LIMIT", ip: clientIpOf(req), count: rate.count });
+      app.log.warn({ msg: "RATE_LIMIT", clientId: fp.clientId, count: rate.count });
     }
   });
 
@@ -495,7 +495,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         ...attackSummary(req, attack, "body", bodyStr),
         severity: "critical",
       });
-      app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: "body", path: fp.path });
+      app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: "body", path: fp.path });
       return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
     }
   });
