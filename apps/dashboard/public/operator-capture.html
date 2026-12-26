@@ -754,27 +754,42 @@ main{position:relative;z-index:1;max-width:560px;margin:0 auto;padding:24px 18px
   // Verdict UI
   // ────────────────────────────────────────────────────────────────────────
 
-  function renderVerdict(v, demoOk){
-    const wrap = $("#verdictWrap");
+  /** Text for HTML: the five characters that mark up are written as entities. */
+  function esc(value){
+    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  }
+
+  /** The verdict card's markup; every value from the server or the address is escaped. */
+  function verdictCardHtml(v, demoOk, backTo){
     const ok = v.verdict === "PASS";
-    wrap.style.display = "block";
-    wrap.innerHTML = `
+    const passed = Array.isArray(v.gatesPassed) ? v.gatesPassed : [];
+    const failed = Array.isArray(v.gatesFailed) ? v.gatesFailed : [];
+    const warnings = Array.isArray(v.warnings) ? v.warnings : [];
+    return `
       <div class="verdict-card ${ok?'':'fail'}">
         <div class="vbig">${ok?'✓ PASS':'✕ FAIL'}</div>
-        <div class="vsub">${v.verifiedClass || v.declaredClass} · ${(v.gatesPassed||[]).length} of ${((v.gatesPassed||[]).length+(v.gatesFailed||[]).length)} gates passed</div>
+        <div class="vsub">${esc(v.verifiedClass || v.declaredClass)} · ${passed.length} of ${passed.length + failed.length} gates passed</div>
         <div class="vmeta">
-          <div class="row"><span>verdictId</span><b>${(v.verdictId||"").slice(0,18)}…</b></div>
-          <div class="row"><span>captureHash</span><b>${(v.captureHash||"").slice(0,18)}…</b></div>
-          <div class="row"><span>manifestHash</span><b>${(v.manifestHash||"").slice(0,18)}…</b></div>
-          <div class="row"><span>gates failed</span><b>${(v.gatesFailed||[]).join(", ") || "(none)"}</b></div>
-          <div class="row"><span>warnings</span><b>${(v.warnings||[]).slice(0,2).join("; ") || "(none)"}</b></div>
+          <div class="row"><span>verdictId</span><b>${esc(String(v.verdictId||"").slice(0,18))}…</b></div>
+          <div class="row"><span>captureHash</span><b>${esc(String(v.captureHash||"").slice(0,18))}…</b></div>
+          <div class="row"><span>manifestHash</span><b>${esc(String(v.manifestHash||"").slice(0,18))}…</b></div>
+          <div class="row"><span>gates failed</span><b>${esc(failed.join(", ") || "(none)")}</b></div>
+          <div class="row"><span>warnings</span><b>${esc(warnings.slice(0,2).join("; ") || "(none)")}</b></div>
           ${demoOk ? `<div class="row"><span>demo /complete</span><b style="color:var(--lime)">posted</b></div>` : ""}
         </div>
         <div style="margin-top:14px">
-          <a class="btn primary" href="${BACK_TO}" style="display:inline-block;text-decoration:none">Back to dashboard →</a>
+          <a class="btn primary" href="${esc(backTo)}" style="display:inline-block;text-decoration:none">Back to dashboard →</a>
         </div>
       </div>
     `;
+  }
+  // The page's own tests call the card's markup directly.
+  window.pccCaptureVerdictHtml = verdictCardHtml;
+
+  function renderVerdict(v, demoOk){
+    const wrap = $("#verdictWrap");
+    wrap.style.display = "block";
+    wrap.innerHTML = verdictCardHtml(v, demoOk, BACK_TO);
   }
 
   // ────────────────────────────────────────────────────────────────────────

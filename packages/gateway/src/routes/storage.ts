@@ -34,7 +34,11 @@ import {
   getCidBlobStorage,
   isValidCid,
   detectMediaType,
+  computeCid,
+  reserveStorageSpace,
+  servedMediaType,
 } from "../services/cid-blob-storage.js";
+import { authorityOf } from "../auth/kernel-authority.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -44,7 +48,11 @@ const DEFAULT_MAX_UPLOAD_MB = 100;
 const MAX_UPLOAD_BYTES =
   Number(process.env["STORAGE_MAX_UPLOAD_MB"] ?? DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024;
 
-const BINARY_CT_PATTERN = /^(application\/(octet-stream|pdf|zip|json)|image\/.*|video\/.*|audio\/.*|model\/.*|text\/.*)/i;
+/**
+ * Every stored file is served under this policy: the browser runs nothing in it, loads nothing
+ * from it, and treats it as its own unique origin.
+ */
+const SERVED_FILE_POLICY = "sandbox; default-src 'none'";
 
 // ---------------------------------------------------------------------------
 // DB helpers (raw SQL — same pattern as device-relay.ts)
@@ -95,26 +103,63 @@ function insertBlobRow(row: Omit<StorageBlobRow, "deleted_at">): void {
   `);
 }
 
+/** Bytes stored for one owner and in all. Soft-deleted rows count: their bytes stay stored. */
+function storedBytes(owner: string): { owner: number; total: number } {
+  const db = getStore().db;
+  const mine = db.all(sql`SELECT COALESCE(SUM(size_bytes), 0) AS n FROM storage_blobs WHERE uploaded_by = ${owner}`) as Array<{ n: number }>;
+  const all = db.all(sql`SELECT COALESCE(SUM(size_bytes), 0) AS n FROM storage_blobs`) as Array<{ n: number }>;
+  return { owner: Number(mine[0]?.n ?? 0), total: Number(all[0]?.n ?? 0) };
+}
+
+/**
+ * May this caller delete a stored file? The admin secret; a wallet the caller proved (a SIWE
+ * session or a key minted from one) that is the recorded uploader; or the same API key that
+ * uploaded it. An identity a key merely names is not proof.
+ */
+function mayDeleteBlob(req: FastifyRequest, row: StorageBlobRow): boolean {
+  const a = authorityOf(req);
+  if (a.admin) return true;
+  const recorded = row.uploaded_by.trim().toLowerCase();
+  const wallet = (a.provenWallet ?? a.sessionIdentity ?? "").toLowerCase();
+  if (wallet !== "" && wallet === recorded) return true;
+  return a.apiKeyId !== null && a.apiKeyId !== undefined && row.uploaded_by_agent_id === a.apiKeyId;
+}
+
+/** The headers every served stored file carries. */
+function servedFileHeaders(reply: FastifyReply, type: string): FastifyReply {
+  reply
+    .header("Content-Type", type)
+    .header("X-Content-Type-Options", "nosniff")
+    .header("Content-Security-Policy", SERVED_FILE_POLICY);
+  if (type === "application/octet-stream") reply.header("Content-Disposition", "attachment");
+  return reply;
+}
+
 function softDeleteBlob(cid: string, when: string): void {
   const db = getStore().db;
   db.run(sql`UPDATE storage_blobs SET deleted_at = ${when} WHERE cid = ${cid}`);
+}
+
+/**
+ * The owner whose share an upload uses, from what the caller proved: a proven wallet, a signed-in
+ * session's wallet, or else the API key itself ("key:" and its record id). The identity a key only
+ * names never decides, so a key that names somebody's wallet uses its own share.
+ */
+function spaceOwner(req: FastifyRequest): string | null {
+  const a = authorityOf(req);
+  if (a.provenWallet) return a.provenWallet.toLowerCase();
+  if (a.sessionIdentity) return a.sessionIdentity;
+  if (a.apiKeyId) return "key:" + a.apiKeyId;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
 // Auth helper — figure out caller identity from req (Bearer + SIWE)
 // ---------------------------------------------------------------------------
 
-function callerIdentity(req: FastifyRequest): {
-  operatorId: string;
-  agentId: string | null;
-} {
-  // apiGate sets operatorId from API key; requireAuth sets userId from SIWE.
-  const operatorId =
-    (req as any).operatorId ??
-    (req.userId ? String(req.userId) : "") ??
-    "anonymous";
-  const agentId = (req as any).apiKeyId ?? null;
-  return { operatorId: operatorId || "anonymous", agentId };
+/** The API key record that uploaded a file, kept beside the owner. */
+function callerKeyId(req: FastifyRequest): string | null {
+  return authorityOf(req).apiKeyId ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +224,22 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
           ? declared
           : detectMediaType(bytes);
 
+      const agentId = callerKeyId(req);
+      const owner = spaceOwner(req);
+      if (owner === null) return reply.code(401).send({ error: "Authentication required" });
+
+      // Bytes already stored under this content address take no new space.
+      let release = () => {};
+      if (!findBlob(computeCid(bytes))) {
+        const space = reserveStorageSpace(owner, bytes.length, storedBytes(owner));
+        if (!space.ok) {
+          const status = space.refusal.error === "storage_space_not_configured" ? 503 : 507;
+          return reply.code(status).send(space.refusal);
+        }
+        release = space.release;
+      }
+
+      try {
       const storage = await getCidBlobStorage();
       let meta;
       try {
@@ -188,7 +249,6 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(500).send({ error: "storage_backend_error" });
       }
 
-      const { operatorId, agentId } = callerIdentity(req);
       const existing = findBlob(meta.cid);
       const isPublicFlag = req.query.public === "true" ? 1 : 0;
 
@@ -224,7 +284,7 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         size_bytes: meta.sizeBytes,
         media_type: mediaType,
         backend: meta.backend,
-        uploaded_by: operatorId,
+        uploaded_by: owner,
         uploaded_by_agent_id: agentId,
         related_offer_id: req.query.related_offer_id ?? null,
         label: req.query.label ?? null,
@@ -245,6 +305,9 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         public_read: !!isPublicFlag,
         idempotent: false,
       });
+      } finally {
+        release();
+      }
     },
   );
 
@@ -268,6 +331,7 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
     Querystring: { range?: string; public?: string };
   }>(
     "/api/storage/:cid",
+    { config: { cspOwnPolicy: true } },
     async (req, reply) => {
       const cid = req.params.cid;
       if (!isValidCid(cid)) {
@@ -294,6 +358,14 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
 
       const storage = await getCidBlobStorage();
       let bytes: Uint8Array;
+      let head: Uint8Array;
+      try {
+        head = await storage.getRange(cid, 0, Math.min(63, Math.max(0, row.size_bytes - 1)));
+      } catch (err) {
+        req.log.error({ err }, "[storage] backend getRange failed");
+        return reply.code(404).send({ error: "not_found_in_backend" });
+      }
+      const servedType = servedMediaType(row.media_type, head);
 
       // Range support — single contiguous range only.
       const rangeStr = req.query.range ?? (req.headers["range"] as string | undefined);
@@ -311,9 +383,7 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
             req.log.error({ err }, "[storage] backend getRange failed");
             return reply.code(500).send({ error: "storage_backend_error" });
           }
-          reply
-            .code(206)
-            .header("Content-Type", row.media_type)
+          servedFileHeaders(reply.code(206), servedType)
             .header("Content-Length", String(bytes.length))
             .header("Content-Range", `bytes ${start}-${end}/${row.size_bytes}`)
             .header("Accept-Ranges", "bytes");
@@ -328,8 +398,7 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(404).send({ error: "not_found_in_backend" });
       }
 
-      reply
-        .header("Content-Type", row.media_type)
+      servedFileHeaders(reply, servedType)
         .header("Content-Length", String(bytes.length))
         .header("Accept-Ranges", "bytes");
       return reply.send(Buffer.from(bytes));
@@ -368,7 +437,8 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // DELETE /api/storage/:cid — soft-delete (owner only)
+  // DELETE /api/storage/:cid — soft-delete (owner only). The bytes stay stored, so they keep
+  // counting toward the owner's allowance and the total (storedBytes); the answer says so.
   app.delete<{ Params: { cid: string } }>(
     "/api/storage/:cid",
     { preHandler: [requireAuth] },
@@ -379,17 +449,22 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const row = findBlob(cid);
-      if (!row) return reply.code(404).send({ error: "not_found" });
-      if (row.deleted_at) return reply.code(410).send({ error: "already_deleted" });
-
-      const { operatorId } = callerIdentity(req);
-      if (row.uploaded_by !== operatorId) {
-        return reply.code(403).send({ error: "forbidden", message: "Only the uploader may delete this blob." });
+      if (!row || !mayDeleteBlob(req, row)) {
+        // A stranger gets the answer for a file that is not stored, also for a removed one.
+        return reply.code(404).send({ error: "not_found" });
       }
+      if (row.deleted_at) return reply.code(410).send({ error: "already_deleted" });
 
       const nowIso = new Date().toISOString();
       softDeleteBlob(cid, nowIso);
-      return { status: "soft_deleted", cid, deleted_at: nowIso };
+      return {
+        status: "soft_deleted",
+        cid,
+        deleted_at: nowIso,
+        bytes_still_stored: row.size_bytes,
+        allowance_returned: false,
+        message: "The file is no longer served. Its bytes stay stored, so they still count toward your storage allowance and the server's total.",
+      };
     },
   );
 }

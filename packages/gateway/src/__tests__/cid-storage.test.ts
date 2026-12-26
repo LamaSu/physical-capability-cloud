@@ -53,6 +53,8 @@ function syntheticPng(): Buffer {
 
 beforeAll(async () => {
   process.env.DATABASE_URL = ":memory:";
+  process.env.PCC_STORAGE_QUOTA_PER_CALLER_MB = "500";
+  process.env.PCC_STORAGE_QUOTA_TOTAL_MB = "1000";
   initStore({ seed: false });
 
   tmpDir = mkdtempSync(path.join(tmpdir(), "pcc-blob-test-"));
@@ -354,7 +356,7 @@ describe("storage — delete", () => {
     expect(get.statusCode).toBe(410);
   });
 
-  it("non-owner gets 403 on DELETE", async () => {
+  it("non-owner gets the not-found answer on DELETE", async () => {
     mockSession.mockReturnValue({ address: OWNER });
     const up = await app.inject({
       method: "POST",
@@ -369,7 +371,8 @@ describe("storage — delete", () => {
       method: "DELETE",
       url: `/api/storage/${cid}`,
     });
-    expect(del.statusCode).toBe(403);
+    expect(del.statusCode).toBe(404);
+    expect(del.json()).toEqual({ error: "not_found" });
   });
 
   it("re-upload after soft-delete revives the row", async () => {

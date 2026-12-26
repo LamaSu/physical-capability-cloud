@@ -39,6 +39,8 @@ import {
 } from "@pcc/spec";
 import { requireAuth } from "../auth/require-auth.js";
 import { pipelineTelemetry } from "../telemetry.js";
+import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
+import { listedModelPath, runAlone, runnerErrorBody, runnerTimeoutMs } from "../services/capture-runner-guard.js";
 
 // ---------------------------------------------------------------------------
 // Inline adapter — spawn the Python runner and validate its JSON output.
@@ -65,7 +67,7 @@ export class GenesisAdapterError extends Error {
  * with a fake that writes a canned trace, bypassing Python entirely.
  */
 export interface GenesisSpawner {
-  (cmd: string, args: string[], outPath: string): Promise<{
+  (cmd: string, args: string[], outPath: string, signal?: AbortSignal): Promise<{
     code: number;
     stdout: string;
     stderr: string;
@@ -144,6 +146,8 @@ interface GenesisAdapterInput {
   modelPath?: string;
   /** Logical device id stamped into the trace */
   deviceId?: string;
+  /** Fires at the time limit; the started program is then ended. */
+  signal?: AbortSignal;
   /** Optional task identifier (records into trace.scene.taskId) */
   taskId?: string;
   /** Optional simulator identifier (records into trace.scene.simulator) */
@@ -206,7 +210,7 @@ async function runGenesisInference(
 
   let spawnRes: { code: number; stdout: string; stderr: string };
   try {
-    spawnRes = await spawnWithEnv(spawner, pythonBin, args, outPath, childEnv);
+    spawnRes = await spawnWithEnv(spawner, pythonBin, args, outPath, childEnv, input.signal);
   } catch (err) {
     safeUnlink(outPath);
     throw new GenesisAdapterError(
@@ -275,10 +279,11 @@ function spawnWithEnv(
   args: string[],
   outPath: string,
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   if (spawner === DEFAULT_SPAWNER) {
     return new Promise((resolve) => {
-      const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env });
+      const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env, signal, killSignal: "SIGKILL" });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (d: Buffer) => {
@@ -295,7 +300,7 @@ function spawnWithEnv(
       });
     });
   }
-  return spawner(cmd, args, outPath);
+  return spawner(cmd, args, outPath, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +373,17 @@ export async function captureSimRoutes(app: FastifyInstance): Promise<void> {
         expectedRolloutHash,
       } = parsed.data;
 
+      // A capture names a job only when the caller operates that job's machine, or is the admin.
+      if (jobId) {
+        const refusal = refuseJobMachineAction(req, jobId);
+        if (refusal) return reply.status(refusal.status).send(refusal.body);
+      }
+      // The model is a name on the server's list; its path comes from that list.
+      const model = listedModelPath(modelPath);
+      if (!model.ok) return reply.status(model.refusal.status).send(model.refusal.body);
+      const timeout = runnerTimeoutMs();
+      if (!timeout.ok) return reply.status(timeout.refusal.status).send(timeout.refusal.body);
+
       let artefactBytes: Buffer;
       try {
         artefactBytes = Buffer.from(rolloutBytesBase64, "base64");
@@ -410,23 +426,30 @@ export async function captureSimRoutes(app: FastifyInstance): Promise<void> {
       try {
         fs.writeFileSync(tempPath, artefactBytes);
       } catch (err) {
+        req.log.error({ err }, "capture_sim temp file write failed");
         return reply.status(500).send({
           error: "tempfile_write_failed",
-          message: (err as Error).message,
+          message: "The upload could not be prepared for the capture program.",
         });
       }
 
       try {
-        const result = await runGenesisInference({
-          artefactPath: tempPath,
-          fps,
-          maxFrames,
-          downsamplePoints,
-          modelPath,
-          deviceId,
-          taskId,
-          simulator,
-        });
+        // One run at a time, within the time limit; at the limit the program is ended.
+        const run = await runAlone("capture-sim", timeout.ms, (signal) =>
+          runGenesisInference({
+            artefactPath: tempPath,
+            fps,
+            maxFrames,
+            downsamplePoints,
+            modelPath: model.path,
+            deviceId,
+            taskId,
+            simulator,
+            signal,
+          }),
+        );
+        if (!run.ok) return reply.status(run.refusal.status).send(run.refusal.body);
+        const result = run.value;
 
         // Defense-in-depth: re-validate the returned trace against the spec
         // schema. The adapter already does this, but the gateway never trusts
@@ -479,23 +502,16 @@ export async function captureSimRoutes(app: FastifyInstance): Promise<void> {
               subphase: "capture_sim",
               jobId: jobId ?? null,
               error: err.code,
-              message: err.message,
             },
             level: "error",
           });
           // Map adapter errors to user-actionable HTTP shapes.
+          // The answer carries the code only; the message and detail stay in the server log.
           const status = err.code === "missing_artefact_path" ? 400 : 502;
-          return reply.status(status).send({
-            error: err.code,
-            message: err.message,
-            detail: err.detail,
-          });
+          return reply.status(status).send(runnerErrorBody(err.code));
         }
         req.log.error({ err }, "capture_sim threw");
-        return reply.status(500).send({
-          error: "internal_error",
-          message: (err as Error).message,
-        });
+        return reply.status(500).send(runnerErrorBody("internal_error"));
       } finally {
         safeUnlink(tempPath);
       }

@@ -26,6 +26,9 @@ import { withSignerLock } from "../contracts/signer-lock.js";
 import { getRepos, getStore } from "../db.js";
 import { isBuyerFundedEscrowRow, ESCROW_BUYER_FUNDED } from "../services/buyer-funded-escrow.js";
 import { authorityOf } from "../auth/kernel-authority.js";
+import { jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
+import { jobReadCallerOf } from "../readmodels/job-execution.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 /**
  * Look up an escrow row by its on-chain contract address. The single DB query
@@ -153,6 +156,44 @@ function sendResult<T>(reply: FastifyReply, result: Result<T>): unknown {
   });
 }
 
+// ── Who may read a stored escrow ──────────────────────────────────────────────
+
+type EscrowKey = { id: string; cwmId: string; contractAddress: string; payer: string };
+
+/**
+ * The stored escrows a caller may read: every one for the admin; for a proven wallet, those it
+ * pays (the recorded payer) and those tied to a job it may read by the job read rule (a job with
+ * the escrow's CWM, or a negotiation session that names the escrow's address or CWM). A caller
+ * with no proven wallet is refused as the job reads refuse it. An escrow given by its chain
+ * address is read from the public chain and is not filtered here.
+ */
+function escrowReaderOf(req: FastifyRequest):
+  | { ok: true; mayRead?: (escrow: EscrowKey) => boolean }
+  | { ok: false; refusal: Extract<ReturnType<typeof jobReadScopeOf>, { ok: false }> } {
+  if (isAdminCaller(req)) return { ok: true };
+  const scope = jobReadScopeOf(req);
+  if (!scope.ok) return { ok: false, refusal: scope };
+  if (scope.jobIds === null) return { ok: true };
+  const wallet = jobReadCallerOf(req as unknown as { headers: Record<string, unknown> }).provenWallet;
+  const readable = scope.jobIds;
+  return {
+    ok: true,
+    mayRead: (escrow) => {
+      if (wallet !== null && typeof escrow.payer === "string" && escrow.payer.trim().toLowerCase() === wallet) return true;
+      const { db } = getStore();
+      const byCwm = db.select({ id: schema.jobs.id }).from(schema.jobs).where(eq(schema.jobs.cwmId, escrow.cwmId)).all() as Array<{ id: string }>;
+      if (byCwm.some((j) => readable.has(j.id))) return true;
+      const ns = schema.negotiationSessions;
+      const sessions = db
+        .select({ jobId: ns.jobId })
+        .from(ns)
+        .where(or(eq(ns.escrowAddress, escrow.contractAddress), eq(ns.cwmId, escrow.cwmId)))
+        .all() as Array<{ jobId: string | null }>;
+      return sessions.some((s) => typeof s.jobId === "string" && readable.has(s.jobId));
+    },
+  };
+}
+
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 export async function escrowRoutes(app: FastifyInstance) {
@@ -168,7 +209,9 @@ export async function escrowRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { status?: string } }>(
     "/api/escrow",
     async (req, reply) => {
-      const result = await facade.listEscrows({ status: req.query.status });
+      const reader = escrowReaderOf(req);
+      if (!reader.ok) return refuseJobRead(reply, reader.refusal);
+      const result = await facade.listEscrows({ status: req.query.status }, undefined, reader.mayRead);
       if (result.success) return { escrows: result.data };
       return sendResult(reply, result);
     },
@@ -181,7 +224,9 @@ export async function escrowRoutes(app: FastifyInstance) {
    * Returns { escrow, source: "on-chain"|"db" }.
    */
   app.get<{ Params: { escrowId: string } }>("/api/escrow/:escrowId", async (req, reply) => {
-    const result = await facade.getEscrow(req.params.escrowId);
+    const reader = escrowReaderOf(req);
+    if (!reader.ok) return refuseJobRead(reply, reader.refusal);
+    const result = await facade.getEscrow(req.params.escrowId, undefined, reader.mayRead);
     return sendResult(reply, result);
   });
 

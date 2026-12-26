@@ -71,7 +71,7 @@ double-store happens.
 
 ### GET `/api/storage/:cid`
 
-Auth-gated by default. Returns the raw bytes with the original `Content-Type`.
+Auth-gated by default. Returns the raw bytes under `Content-Security-Policy: sandbox; default-src 'none'` and `nosniff`; a PNG, JPEG, GIF, WebP, PDF, plain-text or JSON file whose bytes agree with its recorded type keeps that type, and every other file is served as an `application/octet-stream` download (`Content-Disposition: attachment`).
 
 ```bash
 # Fetch a blob
@@ -119,6 +119,19 @@ from the backend — hard delete is a separate ops job (see "Operations" below).
 Subsequent GET returns 410 Gone. A re-upload of the same content will revive
 the row (delete the tombstone, write a fresh row).
 
+Deleting a file does **not** give its space back. Its bytes stay stored, so they
+keep counting toward the uploader's allowance (`PCC_STORAGE_QUOTA_PER_CALLER_MB`)
+and the server's total (`PCC_STORAGE_QUOTA_TOTAL_MB`). The answer says so:
+
+```json
+{ "status": "soft_deleted", "cid": "…", "deleted_at": "…",
+  "bytes_still_stored": 9, "allowance_returned": false,
+  "message": "The file is no longer served. Its bytes stay stored, so they still count toward your storage allowance and the server's total." }
+```
+
+The space comes back only when the bytes are removed from the backend and the
+row is removed (see "Hard delete" below); the server does not do that itself.
+
 ## CID Format
 
 CIDv1 with:
@@ -153,7 +166,7 @@ on disk or in the configured backend.
 | POST | Bearer required | none |
 | GET bytes | Bearer required | `public_read: true` + `related_offer_id` + `?public=true` query — unauth read OK |
 | GET meta | Bearer required | same as bytes |
-| DELETE | Bearer + owner match | none — non-owner always 403 |
+| DELETE | the uploader's proven wallet, the uploading API key, or the admin | none — anyone else gets the 404 an absent file gets |
 
 The public-read carve-out exists so the `@pcc/evidence-judge` VLM can fetch
 evidence linked to publicly-discoverable offers without holding a session
@@ -161,7 +174,7 @@ token. The uploader chooses at upload time by passing `?public=true&related_offe
 
 ## Max upload size
 
-`STORAGE_MAX_UPLOAD_MB` env var, default **100 MB** per request. For larger
+`STORAGE_MAX_UPLOAD_MB` env var, default **100 MB** per request; `PCC_STORAGE_QUOTA_PER_CALLER_MB` and `PCC_STORAGE_QUOTA_TOTAL_MB` bound each uploader's stored bytes and all stored bytes (soft-deleted files count; without both settings uploads answer 503 `storage_space_not_configured`). For larger
 files use chunked upload (TODO follow-up) or split client-side and upload as
 multiple CIDs.
 
@@ -288,7 +301,7 @@ Table `storage_blobs` (declared in `packages/db/src/migrate.ts`):
 | `size_bytes` | INTEGER NOT NULL | Original byte length |
 | `media_type` | TEXT NOT NULL | Final media type (detected or declared) |
 | `backend` | TEXT NOT NULL | `local` \| `helia` \| `storacha` |
-| `uploaded_by` | TEXT NOT NULL | Operator identifier (email / wallet) |
+| `uploaded_by` | TEXT NOT NULL | The uploader's proven identity: a proven or signed-in wallet, else `key:` and the API key's record id (older rows: the identity the key named) |
 | `uploaded_by_agent_id` | TEXT | Optional agent identifier |
 | `related_offer_id` | TEXT | Optional offer/job link for public-read gating |
 | `label` | TEXT | Caller-supplied label |

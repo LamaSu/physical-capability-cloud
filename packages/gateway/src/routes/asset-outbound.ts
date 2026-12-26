@@ -40,6 +40,38 @@ import {
 import { schema, eq } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
 import { planComposition } from "./compose.js";
+import { authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
+import type { FastifyRequest } from "fastify";
+
+// ---------------------------------------------------------------------------
+// Who owns a budget
+// ---------------------------------------------------------------------------
+
+const ADDRESS_AT_END = /(0x[0-9a-fA-F]{40})$/;
+
+/**
+ * The wallet an owner DID names: a bare address, did:pkh:eip155:<chain>:<address> or
+ * did:ethr:[<network>:]<address>. Any other DID names no wallet, so no caller can prove it.
+ */
+export function walletOfOwnerDid(did: string): string | null {
+  const text = did.trim();
+  if (/^0x[0-9a-fA-F]{40}$/.test(text)) return text.toLowerCase();
+  if (!/^did:(pkh:eip155:\d+|ethr(:[A-Za-z0-9_-]+)?):0x[0-9a-fA-F]{40}$/.test(text)) return null;
+  return ADDRESS_AT_END.exec(text)![1]!.toLowerCase();
+}
+
+/** The admin, or a caller whose proven wallet is the one `ownerDid` names. */
+function isOwner(req: FastifyRequest, ownerDid: string): boolean {
+  if (authorityOf(req).admin) return true;
+  const wallet = provenCallerWallet(req);
+  const owner = walletOfOwnerDid(ownerDid);
+  return wallet !== null && owner !== null && wallet === owner;
+}
+
+const budgetNotFound = (assetId: string) => ({
+  error: "budget_not_found",
+  message: `No budget set for asset ${assetId}`,
+});
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -240,6 +272,18 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
       const nowIso = new Date().toISOString();
       const existing = loadBudget(assetId);
 
+      // A later write needs the recorded owner; anyone else is told no budget is set.
+      if (existing && !isOwner(req, existing.ownerDid)) {
+        return reply.status(404).send(budgetNotFound(assetId));
+      }
+      // The first write needs proof of the owner it names.
+      if (!existing && !isOwner(req, parsed.data.ownerDid)) {
+        return reply.status(403).send({
+          error: "owner_proof_required",
+          message: "The first budget of an asset needs a signed-in wallet that is the owner it names (ownerDid), or the admin.",
+        });
+      }
+
       if (existing) {
         const updated: AssetAgentBudget = {
           ...existing,
@@ -277,11 +321,8 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
     "/api/assets/:id/budget",
     async (req, reply) => {
       const budget = loadBudget(req.params.id);
-      if (!budget) {
-        return reply.status(404).send({
-          error: "budget_not_found",
-          message: `No budget set for asset ${req.params.id}`,
-        });
+      if (!budget || !isOwner(req, budget.ownerDid)) {
+        return reply.status(404).send(budgetNotFound(req.params.id));
       }
       return reply.status(200).send(budget);
     },
@@ -306,7 +347,7 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
 
       const assetId = req.params.id;
       const budget = loadBudget(assetId);
-      if (!budget) {
+      if (!budget || !isOwner(req, budget.ownerDid)) {
         return reply.status(404).send({
           error: "budget_not_found",
           message: `No budget set for asset ${assetId}. Set one via PUT /api/assets/${assetId}/budget first.`,
@@ -433,7 +474,10 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
         });
       }
 
-      const demand = getDemand(req.params.demandId);
+      // Only the recorded owner of the demand's asset, or the admin, decides it.
+      const found = getDemand(req.params.demandId);
+      const owning = found ? loadBudget(found.assetId) : undefined;
+      const demand = found && found.assetId === req.params.id && owning && isOwner(req, owning.ownerDid) ? found : undefined;
       if (!demand) {
         return reply.status(404).send({
           error: "demand_not_found",
@@ -484,7 +528,10 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
       const assetId = req.params.id;
       const statusFilter = req.query.status;
 
-      let list = listDemandsForAsset(assetId);
+      // The recorded owner and the admin list an asset's demands; anyone else gets the empty list
+      // an asset without demands has.
+      const owning = loadBudget(assetId);
+      let list = owning && isOwner(req, owning.ownerDid) ? listDemandsForAsset(assetId) : [];
       if (statusFilter) {
         list = list.filter((d) => d.status === statusFilter);
       }
@@ -502,7 +549,9 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
   app.get<{ Params: { id: string; demandId: string } }>(
     "/api/assets/:id/outbound-demand/:demandId",
     async (req, reply) => {
-      const demand = getDemand(req.params.demandId);
+      const found = getDemand(req.params.demandId);
+      const owning = found ? loadBudget(found.assetId) : undefined;
+      const demand = found && found.assetId === req.params.id && owning && isOwner(req, owning.ownerDid) ? found : undefined;
       if (!demand) {
         return reply.status(404).send({
           error: "demand_not_found",

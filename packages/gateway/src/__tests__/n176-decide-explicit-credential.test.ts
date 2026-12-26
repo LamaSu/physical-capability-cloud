@@ -181,6 +181,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const embedded = vi.spyOn(embeddedWallet, "getEmbeddedWalletAdapter");
     const persistGrant = vi.spyOn(getRepos().encryption, "insertGrant").mockReturnValue(undefined);
     if (issuer === "evidence grant") {
+      vi.spyOn(getRepos().evidence, "findById").mockReturnValue({ id: "n176-bundle", jobId: "n176-job", kernelId: KERNEL } as never); vi.spyOn(getRepos().jobs, "findById").mockReturnValue({ id: "n176-job", kernelId: KERNEL } as never);
       vi.spyOn(getRepos().encryption, "findEncryptedByBundleId").mockReturnValue({
         id: "n176-encrypted", bundleId: "n176-bundle", bundleHash: "fixture", ciphertext: "fixture",
         iv: "fixture", authTag: "fixture", encryptedAt: new Date().toISOString(),
@@ -232,6 +233,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const owner = await registerOwner(app);
     vi.spyOn(getRepos().encryption, "insertGrant").mockReturnValue(undefined);
     if (issuer === "evidence grant") {
+      vi.spyOn(getRepos().evidence, "findById").mockReturnValue({ id: "n176-bundle", jobId: "n176-job", kernelId: KERNEL } as never); vi.spyOn(getRepos().jobs, "findById").mockReturnValue({ id: "n176-job", kernelId: KERNEL } as never);
       vi.spyOn(getRepos().encryption, "findEncryptedByBundleId").mockReturnValue({
         id: "n176-encrypted", bundleId: "n176-bundle", bundleHash: "fixture", ciphertext: "fixture",
         iv: "fixture", authTag: "fixture", encryptedAt: new Date().toISOString(),

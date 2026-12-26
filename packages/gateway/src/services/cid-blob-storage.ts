@@ -157,6 +157,122 @@ export function detectMediaType(bytes: Uint8Array): string {
 }
 
 // ---------------------------------------------------------------------------
+// Served media types
+// ---------------------------------------------------------------------------
+
+/**
+ * The stored types that are served with their own type. Each is a type a browser shows and
+ * never runs. Every other stored type is served as a download of unknown type.
+ */
+export const SERVED_AS_STORED: ReadonlySet<string> = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain", "application/json",
+]);
+
+/**
+ * The type a stored file is served with. The recorded type is kept only when it is on
+ * SERVED_AS_STORED and the file's first bytes agree with it (a JSON file must read as text);
+ * otherwise "application/octet-stream". The uploader's declared type never decides alone.
+ */
+export function servedMediaType(recorded: string, head: Uint8Array): string {
+  const type = recorded.split(";")[0]!.trim().toLowerCase();
+  if (!SERVED_AS_STORED.has(type)) return "application/octet-stream";
+  const detected = detectMediaType(head);
+  if (type === detected) return type;
+  if (type === "application/json" && detected === "text/plain") return type;
+  return "application/octet-stream";
+}
+
+// ---------------------------------------------------------------------------
+// Space: an owner's share and the total
+// ---------------------------------------------------------------------------
+
+/** The settings that bound stored space, in megabytes. Both must be set; nothing is stored without them. */
+export const STORAGE_SPACE_ENV = {
+  perCaller: "PCC_STORAGE_QUOTA_PER_CALLER_MB",
+  total: "PCC_STORAGE_QUOTA_TOTAL_MB",
+} as const;
+
+export type StorageSpaceLimits =
+  | { ok: true; perCallerBytes: number; totalBytes: number }
+  | { ok: false; missing: string[] };
+
+export function storageSpaceLimits(env: NodeJS.ProcessEnv = process.env): StorageSpaceLimits {
+  const read = (name: string): number | null => {
+    const raw = env[name];
+    if (typeof raw !== "string" || raw.trim() === "") return null;
+    const mb = Number(raw);
+    return Number.isFinite(mb) && mb >= 0 ? Math.floor(mb * 1024 * 1024) : null;
+  };
+  const perCaller = read(STORAGE_SPACE_ENV.perCaller);
+  const total = read(STORAGE_SPACE_ENV.total);
+  const missing = [
+    ...(perCaller === null ? [STORAGE_SPACE_ENV.perCaller] : []),
+    ...(total === null ? [STORAGE_SPACE_ENV.total] : []),
+  ];
+  return missing.length > 0 || perCaller === null || total === null
+    ? { ok: false, missing }
+    : { ok: true, perCallerBytes: perCaller, totalBytes: total };
+}
+
+export type SpaceRefusal =
+  | { error: "storage_space_not_configured"; message: string; missing: string[] }
+  | { error: "storage_quota_exceeded"; message: string }
+  | { error: "storage_space_full"; message: string };
+
+/**
+ * Bytes promised to uploads that are still being written, per owner and in all. An entry
+ * lives only while its upload runs, so the map holds at most one entry per running upload
+ * owner. Two uploads that arrive together cannot both pass the same last bytes of a share.
+ */
+const pendingByOwner = new Map<string, number>();
+let pendingTotal = 0;
+
+/**
+ * Reserve `bytes` for `owner`, given the bytes already stored for that owner and in all.
+ * Returns a release function, or the refusal to send. Uploaded files (`POST /api/storage`) go
+ * through here. The evidence archive routes do not: each copies one record the server already
+ * holds, under its content address, so they add at most one copy per stored record.
+ */
+export function reserveStorageSpace(
+  owner: string,
+  bytes: number,
+  used: { owner: number; total: number },
+  limits: StorageSpaceLimits = storageSpaceLimits(),
+): { ok: true; release: () => void } | { ok: false; refusal: SpaceRefusal } {
+  if (!limits.ok) {
+    return {
+      ok: false,
+      refusal: {
+        error: "storage_space_not_configured",
+        message: "This server stores no files until its space settings are set.",
+        missing: limits.missing,
+      },
+    };
+  }
+  const ownerPending = pendingByOwner.get(owner) ?? 0;
+  if (used.owner + ownerPending + bytes > limits.perCallerBytes) {
+    return { ok: false, refusal: { error: "storage_quota_exceeded", message: "This upload would pass the space this caller may use." } };
+  }
+  if (used.total + pendingTotal + bytes > limits.totalBytes) {
+    return { ok: false, refusal: { error: "storage_space_full", message: "This server's storage space is full." } };
+  }
+  pendingByOwner.set(owner, ownerPending + bytes);
+  pendingTotal += bytes;
+  let released = false;
+  return {
+    ok: true,
+    release: () => {
+      if (released) return;
+      released = true;
+      const left = (pendingByOwner.get(owner) ?? 0) - bytes;
+      if (left > 0) pendingByOwner.set(owner, left);
+      else pendingByOwner.delete(owner);
+      pendingTotal -= bytes;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Local Backend (filesystem)
 // ---------------------------------------------------------------------------
 
@@ -322,9 +438,18 @@ export class HeliaBlobBackend implements ICidBlobStorage {
 export class StorachaBlobBackend implements ICidBlobStorage {
   private mock: boolean;
   private memCache = new Map<string, Uint8Array>();
+  private memBytes = 0;
+  /** The most bytes the in-memory copy may hold; null when the total space setting is missing. */
+  private readonly maxBytes: number | null;
 
-  constructor(opts?: { mock?: boolean }) {
+  constructor(opts?: { mock?: boolean; maxBytes?: number }) {
     this.mock = opts?.mock ?? !process.env["STORACHA_PROOF"];
+    if (opts?.maxBytes !== undefined) {
+      this.maxBytes = opts.maxBytes;
+    } else {
+      const limits = storageSpaceLimits();
+      this.maxBytes = limits.ok ? limits.totalBytes : null;
+    }
   }
 
   async init(): Promise<void> {
@@ -337,7 +462,13 @@ export class StorachaBlobBackend implements ICidBlobStorage {
   async put(bytes: Uint8Array, opts?: PutBlobOptions): Promise<BlobMetadata> {
     const cid = computeCid(bytes);
     const mediaType = opts?.mediaType ?? detectMediaType(bytes);
-    this.memCache.set(cid, bytes);
+    if (!this.memCache.has(cid)) {
+      // The in-memory copy never grows past the total space setting; without it nothing is kept.
+      if (this.maxBytes === null) throw new Error(`storage_space_not_configured:${STORAGE_SPACE_ENV.total}`);
+      if (this.memBytes + bytes.length > this.maxBytes) throw new Error("storage_space_full");
+      this.memCache.set(cid, bytes);
+      this.memBytes += bytes.length;
+    }
     return {
       cid,
       sizeBytes: bytes.length,

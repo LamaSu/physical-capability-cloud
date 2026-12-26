@@ -26,6 +26,8 @@ import { auditService } from "../services/audit-service.js";
 import type { TelemetryStatus, PipelinePhase } from "../telemetry.js";
 import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
 import { asSent, gateJobRead, jobReadScopeOf, jobRecordFilterOf, keepAsSent, refuseJobRead, scopeAllows } from "../readmodels/job-read-gate.js";
+import { JOB_READ_REFUSAL, jobReadCallerOf, precheckJobRead } from "../readmodels/job-execution.js";
+import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
 
 // Active SSE clients for the live log stream, each with the records it may see
 const logStreamClients = new Map<FastifyReply, (record: unknown) => boolean>();
@@ -103,8 +105,14 @@ export async function telemetryRoutes(app: FastifyInstance) {
 
   // ── GET /api/telemetry/stats ───────────────────────────────────────────
 
-  app.get("/api/telemetry/stats", async () => {
-    const stats = pipelineTelemetry.getStats();
+  app.get("/api/telemetry/stats", async (req, reply) => {
+    // The stats count only the jobs this caller may read, the scope of /jobs and /active; the
+    // admin's count every job.
+    const scope = jobReadScopeOf(req);
+    if (!scope.ok) return refuseJobRead(reply, scope);
+    const stats = scope.jobIds === null
+      ? pipelineTelemetry.getStats()
+      : pipelineTelemetry.getStats(pipelineTelemetry.getAllJobIds().filter((jobId) => scopeAllows(scope, jobId)));
     return { stats, phases: PIPELINE_PHASES };
   });
 
@@ -234,8 +242,7 @@ export async function telemetryRoutes(app: FastifyInstance) {
 
   // ── GET /api/telemetry/audit ───────────────────────────────────────────
   //
-  // Returns recent audit log entries from the AuditService.
-  // Useful for hackathon judges to see all activity at a glance.
+  // Returns recent audit log entries from the AuditService, to the admin only.
   //
   // Query params:
   //   limit    — max entries to return (default 50, max 500)
@@ -252,7 +259,17 @@ export async function telemetryRoutes(app: FastifyInstance) {
       actor?: string;
       since?: string;
     };
-  }>("/api/telemetry/audit", async (req) => {
+  }>("/api/telemetry/audit", async (req, reply) => {
+    // The gateway-wide audit log names actors, their network addresses and resources, not jobs,
+    // so it is the admin's alone.
+    const pre = precheckJobRead(jobReadCallerOf(req as unknown as { headers: Record<string, unknown> }));
+    if (!pre.proceed) {
+      const refusal = JOB_READ_REFUSAL[pre.reason];
+      return reply.code(refusal.status).send(refusal.body);
+    }
+    if (pre.as !== "admin") {
+      return reply.code(403).send({ error: "forbidden", message: "The gateway audit log is readable only with the admin key." });
+    }
     const q = req.query;
     const limit = Math.min(q.limit ? parseInt(q.limit, 10) : 50, 500);
 
@@ -310,8 +327,16 @@ export async function telemetryRoutes(app: FastifyInstance) {
 
     const { jobId, phase, status, duration_ms, metadata, level, source } = req.body;
 
-    if (!jobId || !phase || !status) {
+    if (!jobId || !phase || !status || typeof jobId !== "string") {
       return reply.code(400).send({ error: "jobId, phase, status are required" });
+    }
+
+    // An emitted event becomes part of the pipeline the job's parties read, so only the admin, the
+    // operator of the job's machine (its own key, as for a capture), or a proven party of the job
+    // (the job read rule) emits for it. Anyone else is told the same as for a job not recorded.
+    if (refuseJobMachineAction(req, jobId) !== null) {
+      const gate = gateJobRead(req, jobId);
+      if (!gate.ok) return refuseJobRead(reply, gate, { error: "Job not found" });
     }
 
     // Sanitize metadata to prevent prompt injection in telemetry (AI-02 fix)

@@ -12,6 +12,12 @@ export const COMPUTED_READS: { names: string[]; prefixes: string[] } = {
     "PCC_DOC_AGENT_GUIDE_PATH", "PCC_DOC_QUICKSTART_PATH",
     // routes/operator-channels.ts: process.env[CHANNEL_CREDENTIALS_ENV]
     "PCC_CHANNEL_CREDENTIALS",
+    // routes/diagnostic-logs.ts: process.env[name], the DIAGNOSTIC_ENV values
+    "PCC_DIAGNOSTIC_BUNDLES_PER_OWNER", "PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS",
+    // services/capture-runner-guard.ts: process.env[CAPTURE_RUNNER_ENV.models | .timeoutMs]
+    "PCC_CAPTURE_MODELS", "PCC_CAPTURE_RUNNER_TIMEOUT_MS",
+    // services/cid-blob-storage.ts: env[name], the storage space settings
+    "PCC_STORAGE_QUOTA_PER_CALLER_MB", "PCC_STORAGE_QUOTA_TOTAL_MB",
     // config/memory-bounds.ts: env[name], the MEMORY_BOUND_SETTINGS names
     "PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB",
     // middleware/scope-checker.ts: process.env[SETTLEMENT_OPERATORS_SETTING]

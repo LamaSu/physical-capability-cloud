@@ -48,6 +48,8 @@ import type { CaptureNonceChallenge } from "@pcc/verifier";
 import { schema, eq, desc } from "@pcc/store";
 import { getStore } from "../db.js";
 import { requireAuth } from "../auth/require-auth.js";
+import { authorityOf } from "../auth/kernel-authority.js";
+import { refuseJobMachineAction, recordReaderOf, mayReadRecord } from "../auth/job-machine-gate.js";
 import { pipelineTelemetry } from "../telemetry.js";
 import {
   getCaptureVerifier,
@@ -55,6 +57,9 @@ import {
 } from "../capture/verifier-factory.js";
 
 const { captureVerdicts, captureAnchors } = schema;
+
+/** Verdicts whose anchor transaction is being sent now. An entry lives only for one call. */
+const anchorsInFlight = new Set<string>();
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -543,6 +548,18 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
         submittedAt,
       } = parsed.data;
 
+      // A capture names a job only when the caller operates that job's machine, or is the admin.
+      if (jobId) {
+        const refusal = refuseJobMachineAction(req, jobId);
+        if (refusal) return reply.status(refusal.status).send(refusal.body);
+      }
+      // The verdict is recorded under the caller's proven identity (a proven wallet, a signed-in
+      // session, or else the API key itself); only the admin may name another. The identity a key
+      // only names is never recorded.
+      const caller = authorityOf(req);
+      const proven = caller.provenWallet ?? caller.sessionIdentity ?? (caller.apiKeyId ? "key:" + caller.apiKeyId : null);
+      const writer = caller.admin && operatorId ? operatorId : (proven ?? "unknown");
+
       // Decode the uploaded bytes once — all downstream gates need them.
       let captureBytes: Uint8Array;
       let c2paManifestBytes: Uint8Array | undefined;
@@ -607,7 +624,7 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
       const row: VerdictRow = {
         id: verdictId,
         jobId: jobId ?? null,
-        operatorId: operatorId ?? String(req.userId ?? "unknown"),
+        operatorId: writer,
         captureHash: result.captureHash,
         manifestHash: result.manifestHash,
         declaredClass: captureClassOrdinal(result.declaredClass),
@@ -680,11 +697,18 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
       const { verdictId } = parsed.data;
 
       const verdict = selectVerdict(verdictId);
-      if (!verdict) {
-        return reply.status(404).send({
-          error: "verdict_not_found",
-          message: `No verdict with id=${verdictId}`,
-        });
+      const notFound = { error: "verdict_not_found", message: `No verdict with id=${verdictId}` };
+      if (!verdict) return reply.status(404).send(notFound);
+      // Only the admin, the operator of the verdict's job machine, or (for a verdict that names no
+      // job) the identity it was recorded under may anchor it. Anyone else: the not-found answer.
+      if (verdict.jobId) {
+        const refusal = refuseJobMachineAction(req, verdict.jobId);
+        if (refusal) return reply.status(refusal.status === 503 ? 503 : 404).send(refusal.status === 503 ? refusal.body : notFound);
+      } else {
+        const reader = recordReaderOf(req);
+        if (!reader.admin && !reader.identities.has(verdict.operatorId.trim().toLowerCase())) {
+          return reply.status(404).send(notFound);
+        }
       }
 
       // Gate A: only PASS verdicts with anchorCandidate:true are eligible.
@@ -703,7 +727,11 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      // Deduplicate — one anchor per verdict.
+      // One anchor per verdict, also when two calls arrive together: the second waits for none
+      // and is told the first is still being written.
+      if (anchorsInFlight.has(verdictId)) {
+        return reply.status(409).send({ error: "anchor_in_progress", message: "This verdict is being anchored now.", verdictId });
+      }
       const existingAnchor = selectAnchor(verdictId);
       if (existingAnchor) {
         return {
@@ -747,7 +775,10 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
         | CaptureVerifierResult
         | undefined;
 
-      const submittedBy = (req.userId ?? "0x0000000000000000000000000000000000000000") as
+      // The submitter is the caller's proven wallet; a claimed identity is never written on chain.
+      const proven = authorityOf(req);
+      const provenAddress = [proven.provenWallet, proven.sessionIdentity].find((w) => typeof w === "string" && /^0x[0-9a-fA-F]{40}$/.test(w));
+      const submittedBy = (provenAddress ?? "0x0000000000000000000000000000000000000000") as
         `0x${string}`;
 
       // Extract the challenge's block anchor if present in the stored result.
@@ -761,6 +792,7 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
       ) as `0x${string}`;
       const attesterCount = 0;
 
+      anchorsInFlight.add(verdictId);
       try {
         const chain = await getChainClient();
         const tx = await chain.anchorCapture({
@@ -829,6 +861,8 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
           error: "anchor_failed",
           message: (err as Error).message,
         });
+      } finally {
+        anchorsInFlight.delete(verdictId);
       }
     },
   );
@@ -842,7 +876,8 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [requireAuth] },
     async (req, reply) => {
       const { verdictId } = req.params;
-      const verdict = selectVerdict(verdictId);
+      const found = selectVerdict(verdictId);
+      const verdict = found && mayReadRecord(recordReaderOf(req), found.operatorId, found.jobId) ? found : undefined;
       if (!verdict) {
         return reply.status(404).send({
           error: "verdict_not_found",
@@ -920,21 +955,19 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
       const { jobId, limit } = parsed.data;
       const effectiveLimit = Math.min(limit ?? 50, 200);
 
+      // A caller sees their own verdicts and those of jobs they may read; the admin sees all.
+      const reader = recordReaderOf(req);
       const { db } = getStore();
-      const rows = jobId
-        ? db
-            .select()
-            .from(captureVerdicts)
-            .where(eq(captureVerdicts.jobId, jobId))
-            .orderBy(desc(captureVerdicts.createdAt))
-            .limit(effectiveLimit)
-            .all()
-        : db
-            .select()
-            .from(captureVerdicts)
-            .orderBy(desc(captureVerdicts.createdAt))
-            .limit(effectiveLimit)
-            .all();
+      const query = db.select().from(captureVerdicts);
+      const ordered = (jobId ? query.where(eq(captureVerdicts.jobId, jobId)) : query).orderBy(desc(captureVerdicts.createdAt));
+      let rows = reader.admin ? ordered.limit(effectiveLimit).all() : [];
+      if (!reader.admin) {
+        // Stops at the limit; each job is read once (recordReaderOf keeps its answers).
+        for (const r of ordered.all()) {
+          if (rows.length >= effectiveLimit) break;
+          if (mayReadRecord(reader, r.operatorId, r.jobId)) rows.push(r);
+        }
+      }
 
       pipelineTelemetry.emit(jobId ?? "capture-list", "evidence_capture", "completed", {
         metadata: {

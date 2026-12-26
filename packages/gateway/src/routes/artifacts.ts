@@ -257,6 +257,13 @@ function resolveCaller(req: FastifyRequest): string | null {
   return null;
 }
 
+/** What a reader sees of a dashboard: its owner is shown only to the owner. */
+function viewFor(a: UiArtifact, caller: string | null): UiArtifact | Omit<UiArtifact, "owner"> {
+  if (caller !== null && a.owner === caller) return a;
+  const { owner: _owner, ...rest } = a;
+  return rest;
+}
+
 /** Whether `caller` may read `a` given its visibility. */
 function canRead(a: UiArtifact, caller: string | null): boolean {
   if (a.visibility === "public" || a.visibility === "unlisted") return true;
@@ -668,7 +675,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     const offset = q.offset ?? 0;
     const limit = q.limit ?? DEFAULT_LIMIT;
     const total = list.length;
-    const entries = list.slice(offset, offset + limit);
+    // The public list never shows who owns a dashboard.
+    const entries = list.slice(offset, offset + limit).map((a) => viewFor(a, null));
     return { entries, total, offset, limit };
   });
 
@@ -698,7 +706,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
           a.updatedAt = new Date().toISOString();
           saveArtifact(a);
         }
-        return a;
+        return viewFor(a, caller);
       }
 
       // Miss (missing / retired / private-to-non-owner) — now subject to the
@@ -710,8 +718,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
           message: "Too many lookups. Please slow down and try again shortly.",
         });
       }
-      if (!a || a.status === "retired") return notFound(reply, req.params.idOrSlug);
-      return forbidden(reply, "This artifact is private.");
+      // A private dashboard is answered to a non-owner as one that does not exist.
+      return notFound(reply, req.params.idOrSlug);
     },
   );
 

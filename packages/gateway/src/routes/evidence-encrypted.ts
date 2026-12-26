@@ -8,6 +8,27 @@ import type { LitAuthSig } from "@pcc/kernel";
 import { kernelKeyStore, generateDecryptAction, executeDecryptAction, isRealLitEnabled } from "@pcc/kernel";
 import { getRepos } from "../db.js";
 import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
+import { gateJobRecordRead, refuseJobRead, type JobReadGate } from "../readmodels/job-read-gate.js";
+import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
+import { authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
+import { getStore } from "../db.js";
+import { schema, eq, or } from "@pcc/store";
+import type { FastifyRequest } from "fastify";
+
+const NOT_FOUND = { error: "not_found" };
+
+/**
+ * The read gate for an encrypted bundle: a party to the job of the evidence bundle it encrypts
+ * (its kernel's operator or its buyer, as a proven wallet), or the admin. Anyone else, and a
+ * bundle id that is not stored, get the same not-found answer.
+ */
+function gateEncryptedBundle(req: FastifyRequest, bundleId: string): JobReadGate {
+  return gateJobRecordRead(req, () => {
+    const repos = getRepos();
+    if (!repos.encryption.findEncryptedByBundleId(bundleId)) return null;
+    return repos.evidence.findById(bundleId) ?? null;
+  });
+}
 
 /**
  * Helper: fetch an encrypted bundle row from DB and attach its capsules,
@@ -30,23 +51,28 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   );
 
   // Get encrypted evidence bundle
-  app.get<{ Params: { bundleId: string } }>("/api/evidence/encrypted/:bundleId", async (req) => {
+  app.get<{ Params: { bundleId: string } }>("/api/evidence/encrypted/:bundleId", async (req, reply) => {
+    const gate = gateEncryptedBundle(req, req.params.bundleId);
+    if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
     const bundle = fetchBundleWithCapsules(req.params.bundleId);
-    if (!bundle) return { error: "not_found" };
+    if (!bundle) return reply.code(404).send(NOT_FOUND);
     return { bundle };
   });
 
   // Get key capsule for authenticated user
   app.get<{ Params: { bundleId: string }; Querystring: { address?: string } }>(
     "/api/evidence/encrypted/:bundleId/capsule",
-    async (req) => {
+    async (req, reply) => {
+      const gate = gateEncryptedBundle(req, req.params.bundleId);
+      if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
       const bundle = fetchBundleWithCapsules(req.params.bundleId);
-      if (!bundle) return { error: "not_found" };
+      if (!bundle) return reply.code(404).send(NOT_FOUND);
 
-      const address = req.query.address as Address | undefined;
+      // A party reads the capsule made for its own proven wallet; only the admin names another.
+      const address = gate.as === "admin" ? (req.query.address as Address | undefined) : provenCallerWallet(req);
       if (!address) return { error: "address_required" };
 
-      const capsule = bundle.capsules.find((c) => c.recipientAddress === address);
+      const capsule = bundle.capsules.find((c) => c.recipientAddress.toLowerCase() === address.toLowerCase());
       if (!capsule) return { error: "no_access" };
 
       return { capsule };
@@ -59,9 +85,12 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const refusal = refuseCookieCredentialWrite(req);
       if (refusal) return reply.code(401).send(refusal);
+      // Only a party to the evidence's job, or the admin, may pass it on.
+      const gate = gateEncryptedBundle(req, req.params.bundleId);
+      if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
       const repos = getRepos();
       const encBundle = repos.encryption.findEncryptedByBundleId(req.params.bundleId);
-      if (!encBundle) return reply.code(404).send({ error: "not_found" });
+      if (!encBundle) return reply.code(404).send(NOT_FOUND);
 
       const body = req.body as { recipientAddress: Address; accessLevel?: "full" | "selective" | "summary_only"; recipientPublicKey?: string };
 
@@ -93,7 +122,11 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   );
 
   // List all grants for an address
+  // A caller lists the grants of its own proven wallet; the admin lists any address's. For
+  // anyone else the answer is the same as for an address with no grants.
   app.get<{ Params: { address: string } }>("/api/evidence/grants/:address", async (req) => {
+    const own = provenCallerWallet(req);
+    if (!authorityOf(req).admin && (own === null || own !== req.params.address.toLowerCase())) return { grants: [] };
     const repos = getRepos();
     const filtered = repos.encryption.findGrantsByAddress(req.params.address);
     return { grants: filtered };
@@ -102,13 +135,22 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   // Archive an evidence bundle to IPFS
   app.post<{ Body: { bundle: any } }>("/api/evidence/archive", async (req, reply) => {
     try {
-      const { bundle } = req.body as { bundle: any };
-      if (!bundle) {
+      const { bundle: named } = (req.body ?? {}) as { bundle: any };
+      if (!named) {
         return reply.code(400).send({ error: "bundle_required", message: "Request body must include a bundle object" });
       }
+      // The archive is the server's stored copy of the named evidence bundle, and its job is the
+      // stored one; the caller must operate that job's machine, or be the admin. Nothing the
+      // body carries besides the bundle id is archived or recorded.
+      const stored = typeof named.id === "string" ? getRepos().evidence.findById(named.id) : undefined;
+      const evidenceNotFound = { error: "evidence_not_found", message: "No stored evidence bundle has this id." };
+      if (!stored) return reply.code(404).send(evidenceNotFound);
+      const refusal = refuseJobMachineAction(req, stored.jobId);
+      if (refusal) return reply.code(refusal.status).send(refusal.status === 503 ? refusal.body : evidenceNotFound);
+      const bundle = stored as any;
       const storage = await getEvidenceStorage();
       const result = await storage.archiveBundle(bundle);
-      pipelineTelemetry.emit(bundle.jobId ?? "pipeline-" + Date.now(), "evidence_archive", "completed", { metadata: { cid: result.cid } });
+      pipelineTelemetry.emit(bundle.jobId, "evidence_archive", "completed", { metadata: { cid: result.cid } });
       trackServerEvent("evidence_archived", { cid: result.cid, jobId: bundle.jobId }, (req as any).operatorId);
       auditService.log({
         eventType: "evidence.archived",
@@ -131,7 +173,12 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   app.post<{ Params: { bundleId: string } }>("/api/evidence/:bundleId/archive", async (req, reply) => {
     const repos = getRepos();
     const encBundle = repos.encryption.findEncryptedByBundleId(req.params.bundleId);
-    if (!encBundle) return reply.code(404).send({ error: "not_found" });
+    if (!encBundle) return reply.code(404).send(NOT_FOUND);
+    // The operator of the evidence's job machine, or the admin, archives it; anyone else is told
+    // the same as for a bundle that is not stored.
+    const evidence = repos.evidence.findById(req.params.bundleId);
+    const refusal = evidence ? refuseJobMachineAction(req, evidence.jobId) : { status: 404 as const, body: NOT_FOUND };
+    if (refusal) return reply.code(refusal.status).send(refusal.status === 503 ? refusal.body : NOT_FOUND);
 
     if (encBundle.ipfsCid) {
       return { archived: true, cid: encBundle.ipfsCid, metadataCid: encBundle.ipfsMetadataCid ?? null, alreadyArchived: true };
@@ -166,7 +213,18 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   });
 
   // Retrieve data from IPFS by CID
+  // A CID is fetched only for the admin, or when it is recorded on an encrypted bundle whose job
+  // the caller may read. The server never fetches a CID it has no record of for anyone else.
   app.get<{ Params: { cid: string } }>("/api/evidence/ipfs/:cid", async (req, reply) => {
+    if (!authorityOf(req).admin) {
+      const t = schema.encryptedEvidenceBundles;
+      const cid = req.params.cid;
+      const gate = gateJobRecordRead(req, () => {
+        const row = getStore().db.select({ bundleId: t.bundleId }).from(t).where(or(eq(t.ipfsCid, cid), eq(t.ipfsMetadataCid, cid))).get();
+        return row ? getRepos().evidence.findById(row.bundleId) ?? null : null;
+      });
+      if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
+    }
     try {
       const storage = await getEvidenceStorage();
       const data = await storage.retrieveBundle(req.params.cid);
@@ -179,6 +237,8 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
 
   // Get IPFS CIDs for a bundle
   app.get<{ Params: { bundleId: string } }>("/api/evidence/:bundleId/ipfs", async (req, reply) => {
+    const gate = gateEncryptedBundle(req, req.params.bundleId);
+    if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
     const repos = getRepos();
     const encBundle = repos.encryption.findEncryptedByBundleId(req.params.bundleId);
     if (!encBundle) return reply.code(404).send({ error: "not_found" });
@@ -207,6 +267,8 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
 
   // Get Lit access conditions for a bundle
   app.get<{ Params: { bundleId: string } }>("/api/evidence/:bundleId/lit-conditions", async (req, reply) => {
+    const gate = gateEncryptedBundle(req, req.params.bundleId);
+    if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
     const bundle = fetchBundleWithCapsules(req.params.bundleId);
     if (!bundle) return reply.code(404).send({ error: "not_found" });
 
@@ -232,6 +294,8 @@ export async function evidenceEncryptedRoutes(app: FastifyInstance) {
   app.post<{ Params: { bundleId: string }; Body: { authSig: LitAuthSig } }>(
     "/api/evidence/:bundleId/lit-decrypt",
     async (req, reply) => {
+      const gate = gateEncryptedBundle(req, req.params.bundleId);
+      if (!gate.ok) return refuseJobRead(reply, gate, NOT_FOUND);
       const bundle = fetchBundleWithCapsules(req.params.bundleId);
       if (!bundle) return reply.code(404).send({ error: "not_found" });
 

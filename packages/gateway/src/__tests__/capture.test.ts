@@ -36,7 +36,7 @@ vi.mock("../auth/siwe-auth.js", () => ({
 }));
 
 import { initStore, closeStore, getStore } from "../db.js";
-import { schema, sql } from "@pcc/store";
+import { schema, sql, eq } from "@pcc/store";
 import {
   captureRoutes,
   setCaptureChainClientForTests,
@@ -187,14 +187,50 @@ function makeFakeVerifier(result: ReturnType<typeof makeVerifierResult>): unknow
 
 let app: FastifyInstance;
 
+/** A kernel the signed-in test wallet operates, and jobs on it, so captures may name them. */
+function seedOwnJobs(jobIds: string[]): void {
+  const { db, repos } = getStore();
+  const now = new Date().toISOString();
+  repos.kernels.insert({
+    id: "kernel-capture-own",
+    name: "TEST capture kernel",
+    operatorAddress: AUTH_ADDRESS,
+    location: { lat: 0, lng: 0 },
+    physicalAddress: "TEST",
+    maxAssuranceTier: 0,
+    publicKey: "TEST_capture_key",
+    status: "online",
+    registeredAt: now,
+    lastHeartbeat: now,
+    validUntil: now,
+    version: "1.0.0",
+  } as never);
+  for (const id of jobIds) {
+    db.insert(schema.jobs)
+      .values({ id, stepId: "step-1", cwmId: "cwm-1", capabilityId: "cap-1", kernelId: "kernel-capture-own", status: "running", assignedDevices: [], progress: 0 } as never)
+      .run();
+  }
+}
+
 beforeAll(async () => {
   process.env.DATABASE_URL = ":memory:";
   initStore({ seed: false });
+  seedOwnJobs(["job-pass", "job-seed"]);
 
   app = Fastify({ logger: false });
   app.decorateRequest("userId", null);
   app.decorateRequest("apiKeyId", null);
   app.decorateRequest("operatorId", null);
+  // As apiGate does for an API key: the key's record, and the identity the key only names.
+  app.addHook("onRequest", async (req) => {
+    const key = req.headers["x-test-key"];
+    const named = req.headers["x-test-named"];
+    if (typeof key === "string" && typeof named === "string") {
+      (req as any).apiKeyId = key;
+      (req as any).operatorId = named;
+      req.userId = named as `0x${string}`;
+    }
+  });
   await app.register(captureRoutes);
   await app.register(operatorRoutes);
   await app.ready();
@@ -467,13 +503,58 @@ describe("POST /api/capture/upload", () => {
     expect(row.gatesFailed).toEqual([3]);
   });
 
-  it("uses operatorId from body when provided", async () => {
+  it("records the caller, not a body operatorId, for a caller who is not the admin", async () => {
     setCaptureVerifierForTests(
       makeFakeVerifier(makeVerifierResult({ verdict: "PASS" })) as never,
     );
     await app.inject({
       method: "POST",
       url: "/api/capture/upload",
+      payload: {
+        manifest: makeCC0Manifest(),
+        captureBytesBase64: Buffer.from(TEST_BYTES).toString("base64"),
+        operatorId: "explicit-operator",
+      },
+    });
+    const { db } = getStore();
+    const row = db.select().from(captureVerdicts).all()[0];
+    expect(row.operatorId).toBe(AUTH_ADDRESS);
+  });
+
+  it("records a key that only names a wallet under the key, never under that wallet", async () => {
+    setCaptureVerifierForTests(
+      makeFakeVerifier(makeVerifierResult({ verdict: "PASS" })) as never,
+    );
+    await app.inject({
+      method: "POST",
+      url: "/api/capture/upload",
+      headers: { "x-test-key": "TEST_key_names_wallet", "x-test-named": AUTH_ADDRESS },
+      payload: {
+        manifest: makeCC0Manifest(),
+        captureBytesBase64: Buffer.from(TEST_BYTES).toString("base64"),
+      },
+    });
+    const { db } = getStore();
+    const row = db.select().from(captureVerdicts).all()[0];
+    expect(row.operatorId).toBe("key:TEST_key_names_wallet");
+    const theirs = await app.inject({ method: "GET", url: "/api/capture/verdicts" });
+    expect(theirs.json().verdicts ?? theirs.json()).not.toContainEqual(expect.objectContaining({ id: row.id }));
+    const own = await app.inject({
+      method: "GET",
+      url: "/api/capture/verdicts",
+      headers: { "x-test-key": "TEST_key_names_wallet", "x-test-named": AUTH_ADDRESS },
+    });
+    expect(JSON.stringify(own.json())).toContain(row.id);
+  });
+
+  it("keeps a body operatorId sent by the admin", async () => {
+    setCaptureVerifierForTests(
+      makeFakeVerifier(makeVerifierResult({ verdict: "PASS" })) as never,
+    );
+    await app.inject({
+      method: "POST",
+      url: "/api/capture/upload",
+      headers: ADMIN_HEADERS,
       payload: {
         manifest: makeCC0Manifest(),
         captureBytesBase64: Buffer.from(TEST_BYTES).toString("base64"),
@@ -913,6 +994,21 @@ describe("GET /api/capture/verdicts", () => {
       url: "/api/capture/verdicts",
     });
     expect(res.statusCode).toBe(401);
+  });
+
+  it("reads each job once for a caller who is not the admin, however many verdicts name it", async () => {
+    for (let i = 0; i < 5; i++) {
+      const id = await seedVerdictRow({ jobId: "job-seed", createdAt: `2026-04-2${i}T00:00:00.000Z` });
+      getStore().db.update(captureVerdicts).set({ operatorId: "TEST_other_writer" }).where(eq(captureVerdicts.id, id)).run();
+    }
+    const reads = vi.spyOn(getStore().repos.jobs, "findById");
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/capture/verdicts?limit=3" });
+      expect(res.json().count).toBe(3);
+      expect(reads.mock.calls.filter(([id]) => id === "job-seed")).toHaveLength(1);
+    } finally {
+      reads.mockRestore();
+    }
   });
 
   it("returns recent verdicts newest-first without a jobId filter", async () => {

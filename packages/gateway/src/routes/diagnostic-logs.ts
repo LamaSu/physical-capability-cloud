@@ -11,8 +11,11 @@
  *   POST /api/operator/diagnostics/decrypt — decrypt a bundle with retrieval code
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { v4 as uuidv4 } from "uuid";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
 
 // In-memory store (backed by audit log for persistence across restarts).
 // For a production system you'd use the DB, but this keeps it simple
@@ -34,12 +37,49 @@ interface DiagnosticUpload {
   uploadedAt: string;
   expiresAt: string;
   ip: string;
+  /** The proven identity that uploaded it (a wallet, or an API key record); never from the body. */
+  owner: string;
+  /** Wrong retrieval codes tried so far. */
+  failedDecrypts: number;
 }
 
-// Store up to 100 diagnostic uploads in memory (FIFO eviction)
+// At most 100 diagnostic uploads are held in memory for all owners together.
 const MAX_UPLOADS = 100;
 const EXPIRY_HOURS = 72; // bundles expire after 72 hours
 const uploads: DiagnosticUpload[] = [];
+
+/** Settings that bound each owner's places and the retrieval-code guesses per bundle. */
+export const DIAGNOSTIC_ENV = {
+  perOwner: "PCC_DIAGNOSTIC_BUNDLES_PER_OWNER",
+  decryptAttempts: "PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS",
+} as const;
+
+function positiveSetting(name: string): number | null {
+  const raw = process.env[name];
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+const settingMissing = (name: string) => ({
+  error: "diagnostic_setting_missing",
+  message: `This server holds no diagnostic bundles until ${name} is set.`,
+  missing: [name],
+});
+
+/** The caller's proven identity: a proven wallet, or its API key record. Null for nobody. */
+function ownerOf(req: FastifyRequest): string | null {
+  return offerCaller(req as unknown as { provenWallet?: unknown; provenWalletVia?: unknown; apiKeyId?: unknown })?.identity ?? null;
+}
+
+const NOT_FOUND = { error: "diagnostic upload not found or expired" };
+
+/** The upload with this id, when this caller is its owner or the admin. */
+function uploadFor(req: FastifyRequest, id: string): DiagnosticUpload | undefined {
+  const upload = uploads.find((u) => u.id === id);
+  if (!upload) return undefined;
+  return isAdminCaller(req) || upload.owner === ownerOf(req) ? upload : undefined;
+}
 
 function pruneExpired(): void {
   const now = Date.now();
@@ -92,6 +132,23 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
       collectedAt,
     } = req.body ?? {};
 
+    const owner = ownerOf(req);
+    if (owner === null) {
+      return reply.code(401).send({ error: "authentication_required", message: "Uploading a diagnostic bundle needs an API key or a signed-in wallet." });
+    }
+    const perOwner = positiveSetting(DIAGNOSTIC_ENV.perOwner);
+    if (perOwner === null) return reply.code(503).send(settingMissing(DIAGNOSTIC_ENV.perOwner));
+
+    // A bundle that names a registered kernel is filed under that kernel, so it needs the kernel's
+    // operator ("operate": its own key, its proven wallet, or the admin). A bundle naming no kernel,
+    // or one not registered yet (a node whose setup has not finished), is filed as "unknown".
+    let filedKernel = "unknown";
+    if (kernelId !== undefined && kernelId !== "unknown") {
+      const refusal = refuseKernelAction(req, authorityOf(req), String(kernelId), "operate");
+      if (refusal === null) filedKernel = String(kernelId);
+      else if (refusal.status !== 404) return reply.code(refusal.status).send(refusal.body);
+    }
+
     if (!encrypted?.ciphertext_b64) {
       return reply.code(400).send({ error: "encrypted payload required" });
     }
@@ -114,9 +171,14 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
 
     pruneExpired();
 
-    // FIFO eviction if at capacity
-    if (uploads.length >= MAX_UPLOADS) {
-      uploads.shift();
+    // Each owner has places of their own: an owner at their share, or at a full store, gives up
+    // their own oldest bundle. Nobody's upload ever removes another owner's bundle.
+    const mine = uploads.filter((u) => u.owner === owner);
+    if (mine.length >= perOwner || uploads.length >= MAX_UPLOADS) {
+      if (mine.length === 0) {
+        return reply.code(507).send({ error: "diagnostic_space_full", message: "The diagnostic store is full. Try again after older bundles expire." });
+      }
+      uploads.splice(uploads.indexOf(mine[0]!), 1);
     }
 
     const now = new Date();
@@ -125,7 +187,7 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
 
     const upload: DiagnosticUpload = {
       id: uploadId,
-      kernelId: kernelId ?? "unknown",
+      kernelId: filedKernel,
       encrypted: encrypted as DiagnosticUpload["encrypted"],
       bundleHash: bundleHash ?? "",
       bundleSize: bundleSize ?? 0,
@@ -135,12 +197,14 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
       uploadedAt: now.toISOString(),
       expiresAt: expiresAt.toISOString(),
       ip: req.ip,
+      owner,
+      failedDecrypts: 0,
     };
 
     uploads.push(upload);
 
     app.log.info(
-      `diagnostic-logs: received bundle ${uploadId} from kernel ${kernelId ?? "?"} ` +
+      `diagnostic-logs: received bundle ${uploadId} from kernel ${filedKernel} ` +
       `(${bundleSize ?? 0} bytes, ${logLineCount ?? 0} lines)`
     );
 
@@ -160,14 +224,10 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
   app.get("/api/operator/diagnostics", async (req, _reply) => {
     pruneExpired();
 
-    // Scope to caller's kernels — prevent cross-operator log enumeration (R5 NEW-02)
-    const callerId = (req as any).operatorId ?? (req as any).userId;
-    const { isBrokerOperator } = await import("../middleware/security-hardening.js");
-    const isAdmin = callerId ? isBrokerOperator(callerId) : false;
-
-    const filtered = isAdmin
-      ? uploads
-      : uploads.filter((u) => !callerId || u.kernelId === callerId || (u as any).operatorId === callerId);
+    // The admin lists every upload; any other caller lists only the uploads it owns.
+    const isAdmin = isAdminCaller(req);
+    const owner = ownerOf(req);
+    const filtered = isAdmin ? uploads : uploads.filter((u) => owner !== null && u.owner === owner);
 
     return {
       uploads: filtered.map((u) => ({
@@ -199,10 +259,8 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
   }>("/api/operator/diagnostics/:id", async (req, reply) => {
     pruneExpired();
 
-    const upload = uploads.find((u) => u.id === req.params.id);
-    if (!upload) {
-      return reply.code(404).send({ error: "diagnostic upload not found or expired" });
-    }
+    const upload = uploadFor(req, req.params.id);
+    if (!upload) return reply.code(404).send(NOT_FOUND);
 
     return {
       id: upload.id,
@@ -240,10 +298,24 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
 
     pruneExpired();
 
-    const upload = uploads.find((u) => u.id === uploadId);
-    if (!upload) {
-      return reply.code(404).send({ error: "diagnostic upload not found or expired" });
+    const upload = uploadFor(req, uploadId);
+    if (!upload) return reply.code(404).send(NOT_FOUND);
+
+    // Wrong codes are counted per bundle; past the setting the bundle takes no more guesses.
+    const attempts = positiveSetting(DIAGNOSTIC_ENV.decryptAttempts);
+    if (attempts === null) return reply.code(503).send(settingMissing(DIAGNOSTIC_ENV.decryptAttempts));
+    if (upload.failedDecrypts >= attempts) {
+      return reply.code(429).send({ error: "retrieval_code_attempts_used", message: "This bundle takes no more retrieval-code attempts." });
     }
+    // The attempt is taken before the key is derived, so guesses sent together all count; a
+    // right code gives it back.
+    upload.failedDecrypts += 1;
+    const refuseWrongCode = () => {
+      return reply.code(403).send({
+        error: "invalid_retrieval_code",
+        message: "The retrieval code is incorrect or the bundle is corrupted.",
+      });
+    };
 
     try {
       const crypto = await import("node:crypto");
@@ -254,7 +326,9 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
       const tag = Buffer.from(upload.encrypted.tag_b64, "base64");
 
       // Derive key with PBKDF2 (must match Python side: sha256, 100k iterations)
-      const key = crypto.pbkdf2Sync(retrievalCode, salt, 100_000, 32, "sha256");
+      const key = await new Promise<Buffer>((resolve, reject) =>
+        crypto.pbkdf2(retrievalCode, salt, 100_000, 32, "sha256", (err, derived) => (err ? reject(err) : resolve(derived))),
+      );
 
       // Try AES-256-GCM first (matches Python `cryptography` path)
       try {
@@ -265,6 +339,7 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
           decipher.final(),
         ]);
         const bundle = JSON.parse(decrypted.toString("utf-8"));
+        upload.failedDecrypts -= 1;
         return { decrypted: true, bundle };
       } catch {
         // Try HMAC-XOR fallback (matches Python stdlib path)
@@ -274,11 +349,8 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
           .digest()
           .subarray(0, 16);
 
-        if (!crypto.timingSafeEqual(tag, expectedTag)) {
-          return reply.code(403).send({
-            error: "invalid_retrieval_code",
-            message: "The retrieval code is incorrect or the bundle is corrupted.",
-          });
+        if (tag.length !== expectedTag.length || !crypto.timingSafeEqual(tag, expectedTag)) {
+          return refuseWrongCode();
         }
 
         // XOR stream decryption
@@ -301,14 +373,19 @@ export async function diagnosticLogRoutes(app: FastifyInstance) {
         }
 
         const bundle = JSON.parse(plaintext.toString("utf-8"));
+        upload.failedDecrypts -= 1;
         return { decrypted: true, bundle };
       }
-    } catch (err) {
+    } catch {
       return reply.code(403).send({
         error: "decryption_failed",
-        message:
-          err instanceof Error ? err.message : "Invalid retrieval code or corrupted bundle.",
+        message: "Invalid retrieval code or corrupted bundle.",
       });
     }
   });
+}
+
+/** Empty the in-memory store. Test helper. */
+export function _clearDiagnosticUploadsForTests(): void {
+  uploads.length = 0;
 }
