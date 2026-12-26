@@ -432,8 +432,8 @@ Agents receive the gateway proxy URL in their onboard config:
 ```json
 {
   "agent_config": {
-    "unbrowse_skills": "https://pcc-gateway-production.up.railway.app/unbrowse-skills.json",
-    "unbrowse_api": "https://pcc-gateway-production.up.railway.app/api/unbrowse"
+    "unbrowse_skills": "https://capability.network/unbrowse-skills.json",
+    "unbrowse_api": "https://capability.network/api/unbrowse"
   }
 }
 ```
@@ -448,7 +448,7 @@ const direct = new UnbrowseClient({ serverUrl: "http://localhost:6969" });
 
 // Gateway mode (auto-detected)
 const gateway = new UnbrowseClient({
-  serverUrl: "https://pcc-gateway-production.up.railway.app/api/unbrowse"
+  serverUrl: "https://capability.network/api/unbrowse"
 });
 
 // Gateway mode (explicit)

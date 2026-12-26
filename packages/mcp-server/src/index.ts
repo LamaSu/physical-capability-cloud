@@ -8,7 +8,7 @@
  * directly over stdio.
  *
  * Usage:
- *   PCC_URL=https://pcc-gateway-production.up.railway.app node dist/index.js
+ *   PCC_URL=https://capability.network node dist/index.js
  *
  * Add to Claude Code settings:
  *   "pcc": { "command": "node", "args": ["packages/mcp-server/dist/index.js"] }

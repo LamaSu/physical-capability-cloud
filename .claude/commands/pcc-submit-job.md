@@ -7,7 +7,7 @@ Submit a manufacturing job to PCC with milestone escrow using the contract build
 - "Price a job" / "What parameters are available for HPLC?"
 
 ## Prerequisites
-- PCC gateway reachable at PCC_URL (default: https://pcc-gateway-production.up.railway.app)
+- PCC gateway reachable at PCC_URL (default: https://capability.network)
 - Build CLI: `cd packages/mcp-server && npx tsc`
 
 ## Commands

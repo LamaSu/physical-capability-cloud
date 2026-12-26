@@ -15,7 +15,7 @@ Fiat on/off ramps and wallet management: check balances, fund your agent wallet,
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 - For on/off ramps: your agent wallet address must be registered with the gateway
 
 ## Commands

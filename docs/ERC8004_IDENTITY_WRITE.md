@@ -91,7 +91,7 @@ Required for the write path:
 | Env var                     | Purpose                                                           |
 |-----------------------------|-------------------------------------------------------------------|
 | `PCC_GATEWAY_PRIVATE_KEY`   | 32-byte hex, gas-funded on Base Sepolia (only on the gateway host) |
-| `PCC_GATEWAY_URL`           | Public base URL of this gateway (used to construct the agentURI)  |
+| `PCC_PUBLIC_URL`            | Public base URL of this gateway, written on chain (`PCC_GATEWAY_URL` only when it is empty) |
 
 Optional overrides:
 

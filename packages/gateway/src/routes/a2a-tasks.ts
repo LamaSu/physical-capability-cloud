@@ -33,6 +33,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * demand-intel hook).
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getStore } from "../db.js";
@@ -746,8 +747,6 @@ function slugify(s: string): string {
     .slice(0, 64) || "operator";
 }
 
-const PCC_AAI_GATEWAY_URL = process.env.PCC_GATEWAY_URL ?? "https://capability.network";
-
 /**
  * Onboard an operator end-to-end from a description: register the kernel, publish
  * the capability (with the human-lane accept/deadline SLA), and return the live
@@ -830,7 +829,7 @@ async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams, caller:
     }
   }
 
-  const agentCardUrl = `${PCC_AAI_GATEWAY_URL}/api/kernels/${kernelId}/agent-card.json`;
+  const agentCardUrl = `${publicOrigin().baseUrl}/api/kernels/${kernelId}/agent-card.json`;
   return [{
     type: "pcc.author_integration",
     description: `Published "${p.type}" on kernel ${kernelId} — live as an A2A agent`,

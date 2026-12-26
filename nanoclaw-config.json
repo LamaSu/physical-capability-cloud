@@ -24,7 +24,7 @@
     "currency": "USDC"
   },
   "gateway": {
-    "url": "https://pcc-gateway-production.up.railway.app",
+    "url": "https://capability.network",
     "_local": "http://localhost:3200"
   },
   "deployment": {
@@ -52,11 +52,11 @@
     "how": "The kernel-agent registers capabilities on each network's message bus. Set 'networks' array to list all networks. The gateway routes discovery requests across all registered networks.",
     "biopunk": {
       "description": "BioPunk Lab network — your lab inventory and biotech equipment",
-      "gatewayUrl": "https://pcc-gateway-production.up.railway.app"
+      "gatewayUrl": "https://capability.network"
     },
     "frontier-devices": {
       "description": "Frontier Tower 4F Lab — shared lab equipment at Frontier",
-      "gatewayUrl": "https://pcc-gateway-production.up.railway.app"
+      "gatewayUrl": "https://capability.network"
     }
   },
   "fiatRamp": {

@@ -1,4 +1,5 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
 import { getAllTemplates, getRegisteredTypes, getTemplate } from "@pcc/contract-builder";
 import type { Result, ParamDef, CapabilityTemplate } from "@pcc/spec";
 import { getCapabilityFacade, type CreateCapabilityInput } from "../facades/index.js";
@@ -476,7 +477,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
       if (!result.success) return sendResult(reply, result);
 
       const cap = result.data;
-      const gatewayUrl = process.env.PCC_GATEWAY_URL ?? "https://capability.network";
+      const gatewayUrl = publicOrigin().baseUrl;
 
       const label = req.query.label ?? "Run on Claude Code";
       const command = `pcc negotiate --capability ${shellWord(cap.type)} --kernel ${shellWord(cap.kernelId)}`;
@@ -572,8 +573,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
       if (!result.success) return sendResult(reply, result);
       const cap = result.data;
 
-      const gatewayUrl =
-        process.env.PCC_GATEWAY_URL ?? "https://capability.network";
+      const gatewayUrl = publicOrigin().baseUrl;
       const template = getTemplate(cap.type);
       const inputSchema = buildExecuteInputSchema(template);
 

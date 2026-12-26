@@ -79,7 +79,7 @@ export DEPLOYER_PRIVATE_KEY=0x...
    - `/api/escrow/:id` — read specific escrow
    - `/api/jobs` — track jobs in SQLite, milestones on-chain
 
-**Checkpoint**: `curl https://pcc-gateway-production.up.railway.app/api/escrow` returns real on-chain data.
+**Checkpoint**: `curl https://capability.network/api/escrow` returns real on-chain data.
 
 ---
 

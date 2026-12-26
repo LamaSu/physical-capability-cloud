@@ -153,7 +153,7 @@ import { supportMessageRoutes } from "./routes/support-messages.js";
 import { analyticsRoutes } from "./routes/analytics.js";
 import { securityMonitorPlugin } from "./middleware/security-monitor.js";
 import { corsDelegator, irCorsReadProjection, securityHeaders } from "./middleware/security-hardening.js";
-import { rateLimiter, trustedProxySetting } from "./middleware/rate-limiter.js";
+import { logProxyTrust, PAGE_FILE_MARK, type PageFileMark, proxyTrustOf, rateLimiter } from "./middleware/rate-limiter.js";
 import { isRelayGateOpen, rejectRelayWithoutAdminKey } from "./middleware/relay-admin-gate.js";
 import { dlpRedactor } from "./middleware/dlp-redactor.js";
 import { scopeChecker, hasAdminScope } from "./middleware/scope-checker.js";
@@ -208,12 +208,14 @@ export async function createGateway(port = 3200) {
   const { initKernelService } = await import("./services/kernel-service.js");
   const kernelService = initKernelService();
 
+  const proxyTrust = proxyTrustOf(); // refuses a bad PCC_TRUSTED_PROXY_HOPS or PCC_OUTER_PROXY by name
   const app = Fastify({
     // Default pino logger; each request is logged by method and route pattern only, never its query, IP or host.
     logger: GATEWAY_LOGGER_OPTIONS,
     bodyLimit: 1_048_576, // 1 MB body limit (prevents oversized payload attacks)
-    trustProxy: trustedProxySetting(), // Exactly the proxies in front of the gateway (PCC_TRUSTED_PROXY_HOPS)
+    trustProxy: proxyTrust.trust, // Exactly the proxies in front of the gateway (PCC_TRUSTED_PROXY_HOPS, PCC_OUTER_PROXY)
   });
+  logProxyTrust(app.log, proxyTrust);
 
   // Every route this server registers, as registered (the route table's test walks this list).
   const routes: Array<{ method: string | string[]; url: string }> = [];
@@ -375,14 +377,23 @@ export async function createGateway(port = 3200) {
   // onRoute hook captures their schema declarations. Spec exposed at
   // GET /openapi.json (raw JSON) and GET /docs (Swagger UI). Required for
   // APIs.guru / Smithery / mcp.so submission per docs/AGENT_NETWORK_RUNBOOK.md.
-  const gatewayUrlForOpenApi =
-    process.env.PCC_GATEWAY_URL ?? "https://capability.network";
   await app.register(fastifySwagger, {
     // Stamps a stable, unique operationId onto every operation (derived from
     // method + URL when a route doesn't declare one explicitly). Required for
     // ChatGPT GPT Actions import and other OpenAPI-driven tooling that needs
     // operationId — see openapi/operation-id.ts.
     transform: createOperationIdTransform(),
+    // The server's address is the one public address, read when the document is first made.
+    transformObject: (document) => {
+      if (!("openapiObject" in document)) return document.swaggerObject;
+      const base = publicOrigin().baseUrl;
+      const spec = document.openapiObject as Record<string, any>;
+      return {
+        ...spec,
+        servers: [{ url: base }],
+        "x-payment-info": { ...spec["x-payment-info"], discovery: `${base}/api/x402/routes` },
+      };
+    },
     openapi: {
       info: {
         title: "Physical Capability Cloud Gateway",
@@ -391,7 +402,6 @@ export async function createGateway(port = 3200) {
           "Agent-native API for discovering and invoking physical capabilities. " +
           "See https://capability.network/agent-package.json for the agent package.",
       },
-      servers: [{ url: gatewayUrlForOpenApi }],
       components: {
         securitySchemes: {
           bearer: {
@@ -406,7 +416,6 @@ export async function createGateway(port = 3200) {
         "x-payment-info": {
           description:
             "Machine-payment metadata for deployment-configured paid routes. MPP is the current default; x402 v2 remains a real legacy opt-in transport.",
-          discovery: `${gatewayUrlForOpenApi}/api/x402/routes`,
           x402: {
             version: 2,
             status: "legacy-opt-in",
@@ -946,18 +955,33 @@ export async function createGateway(port = 3200) {
 
   // Serve dashboard static files in production
   if (process.env.SERVE_DASHBOARD === "true") {
-    const { resolve } = await import("node:path");
+    const { resolve, relative, sep } = await import("node:path");
     const dashboardPath = resolve(process.env.DASHBOARD_PATH ?? "./apps/dashboard/dist");
 
-    await app.register(fastifyStatic, {
-      root: dashboardPath,
-      prefix: "/",
-      decorateReply: true,
-      wildcard: false,
-      // index:false so the bare "/" is NOT auto-served the SPA index here — the
-      // explicit GET "/" route below owns the root (serves the AEO landing page).
-      // Directory index behaviour is preserved by the setNotFoundHandler fallback.
-      index: false,
+    // The static routes are registered in their own scope, whose onRoute hook marks each of
+    // them as a file of the pages: the rate limiter counts those in their own allowance.
+    await app.register(async (pages) => {
+      pages.addHook("onRoute", (route) => {
+        route.config = { ...(route.config ?? {}), [PAGE_FILE_MARK]: true satisfies PageFileMark };
+      });
+      await pages.register(fastifyStatic, {
+        root: dashboardPath,
+        prefix: "/",
+        decorateReply: true,
+        wildcard: false,
+        // index:false so the bare "/" is NOT auto-served the SPA index here — the
+        // explicit GET "/" route below owns the root (serves the AEO landing page).
+        // Directory index behaviour is preserved by the setNotFoundHandler fallback.
+        index: false,
+        // Called only for a file that is being sent, before the plugin's own default
+        // (public, max-age=0), which then stays for every other file.
+        setHeaders: (res, filePath) => {
+          const inDist = relative(dashboardPath, filePath).split(sep).join("/");
+          // The build names every file under assets/ by its content hash: it never changes.
+          if (inDist.startsWith("assets/")) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          else if (inDist.startsWith("fonts/")) res.setHeader("Cache-Control", "public, max-age=604800");
+        },
+      });
     });
 
     // SPA fallback — serve index.html for all non-API/SSE routes
@@ -1047,7 +1071,15 @@ export async function createGateway(port = 3200) {
     const { resolve: resolvePath } = await import("node:path");
     const resolvedDashboardRoot = resolvePath(dashboardPath);
 
-    app.setNotFoundHandler(async (req, reply) => {
+    // The fallback answers a page or a file for every unmatched path except the API, the
+    // streams, /mcp and /.well-known/: those stay in the rate limiter's allowance of the API.
+    const NOT_PAGES = ["/api", "/sse", "/mcp", "/.well-known"];
+    const fallbackPageFile: PageFileMark = (path) =>
+      !NOT_PAGES.some((prefix) => path === prefix || path.startsWith(prefix + "/"));
+    // Fastify reads `config` for the not-found handler as for a route; its types list only the hooks.
+    const fallbackOptions = { config: { [PAGE_FILE_MARK]: fallbackPageFile } } as Record<string, unknown>;
+
+    app.setNotFoundHandler(fallbackOptions, async (req, reply) => {
       if (req.url.startsWith("/api/") || req.url.startsWith("/sse/")) {
         return reply.status(404).send({ error: "not_found" });
       }

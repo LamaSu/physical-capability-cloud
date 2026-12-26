@@ -13,7 +13,7 @@ Monitor live network status: who's online, DePIN reward state, agent balances, a
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 
 ## Commands
 

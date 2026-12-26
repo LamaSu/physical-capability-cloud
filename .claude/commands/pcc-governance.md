@@ -14,7 +14,7 @@ Sovereign Wealth Fund overview, participant dashboards, and governance proposals
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 
 ## What is the PCC Sovereign Wealth Fund?
 

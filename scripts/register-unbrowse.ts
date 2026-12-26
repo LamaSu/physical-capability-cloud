@@ -14,7 +14,7 @@
  */
 
 const UNBROWSE_URL = process.env.UNBROWSE_URL ?? "http://localhost:6969";
-const PCC_URL = process.env.PCC_URL ?? "https://pcc-gateway-production.up.railway.app";
+const PCC_URL = process.env.PCC_URL ?? "https://capability.network";
 
 interface SkillManifest {
   domain: string;

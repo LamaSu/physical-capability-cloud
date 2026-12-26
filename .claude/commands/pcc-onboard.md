@@ -7,7 +7,7 @@ Onboard a new machine or capability to the PCC network using CLI tools.
 - "Set up a new kernel" / "Add my CNC mill to PCC"
 
 ## Prerequisites
-- PCC gateway reachable at PCC_URL (default: https://pcc-gateway-production.up.railway.app)
+- PCC gateway reachable at PCC_URL (default: https://capability.network)
 - Build CLI: `cd packages/mcp-server && npx tsc`
 
 ## Commands

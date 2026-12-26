@@ -17,12 +17,6 @@ if (!document.head.querySelector("[href*='Space+Grotesk']")) {
 // Constants
 // ---------------------------------------------------------------------------
 
-const API_BASE =
-  import.meta.env.VITE_API_URL ||
-  (import.meta.env.PROD
-    ? "https://pcc-gateway-production.up.railway.app"
-    : "http://localhost:3200");
-
 const sg = "'Space Grotesk', sans-serif";
 const inter = "'Inter', sans-serif";
 const mono = "'Space Mono', monospace";

@@ -237,8 +237,7 @@ export async function provisionRoutes(app: FastifyInstance) {
       }
       if (isIdentityWriteEnabled() && !earlier && !spendRefusal) {
         onchainAttempted = true;
-        // The older setting keeps its place first; without it, the configured public URL.
-        const gatewayUrl = process.env.PCC_GATEWAY_URL?.trim() || publicOrigin().baseUrl;
+        const gatewayUrl = publicOrigin().baseUrl;
         const agentDid =
           operatorId.startsWith("0x") && /^0x[0-9a-fA-F]{40}$/.test(operatorId)
             ? `did:pcc:${operatorId.toLowerCase()}`

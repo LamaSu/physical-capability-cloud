@@ -19,15 +19,61 @@ Set each one in the hosting platform's settings for the gateway, then deploy.
 |---|---------|------------|-------------------------|
 | 1 | `PCC_PUBLIC_URL` | In production the server does not start. Its log names `public_origin_unconfigured`. | The server starts, and signing in with a wallet on the public address works. |
 | 2 | `PCC_TRUSTED_PROXY_HOPS` | In production the server does not start. | The server starts. Limits apply to each visitor, not to everyone at once. |
-| 3 | `PCC_TREASURY_ADDRESS` (and `TEMPO_RECIPIENT` if you take payments on Tempo) | Priced routes answer 503 `payments_not_configured` and charge nobody. | The agent card at `/.well-known/agent-card.json` shows your address as the recipient. |
-| 4 | `PCC_SERVER_SPEND_PER_CALLER`, `PCC_SERVER_SPEND_ALL`, `PCC_SERVER_SPEND_WINDOW_MS` | Anything the server pays for itself (letters, labels, encryption keys, the faucet) answers 503 `server_spend_limits_unset`. | Sending a letter or label works, until a caller reaches your limit. |
-| 5 | `PCC_STORAGE_QUOTA_PER_CALLER_MB`, `PCC_STORAGE_QUOTA_TOTAL_MB` | Uploads answer 503 `storage_space_not_configured`. Files already stored can still be read. | An upload works. Deleting a file does **not** free its space, because its bytes stay stored; the deletion answer says so. |
-| 6 | `PCC_DIAGNOSTIC_BUNDLES_PER_OWNER`, `PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS` | Uploading or fetching a diagnostic bundle answers 503 and names the missing setting. | A machine's diagnostic upload works. |
-| 7 | `PCC_CAPTURE_MODELS`, `PCC_CAPTURE_RUNNER_TIMEOUT_MS` | A 3D capture run is refused by name. Other captures go on. | A 3D capture run starts. |
-| 8 | `BASE_RPC_URL` | The gasless status names no address. | The gasless status shows an address. |
-| 9 | `PCC_X402_ENABLED`, `PCC_X402_CHAIN`, `PCC_AGGREGATOR_TREASURY` | With the gate off, the aggregator's paid tools are free, as before. With the gate on and a chain or payee that can't be used, paid tools answer 503 `payment_gate_misconfigured`. | A paid tool asks for payment. |
-| 10 | `PCC_SETTLEMENT_OPERATORS` | Nobody can move money through `/api/escrow/` and `/api/fiat-ramp/` writes, except the administrator. Every other route goes on. | A wallet on your list signs in and makes a key, and the answer says `settlement` was granted. To take a wallet's right away, remove it from the list. That works on its next request, without revoking its key. |
-| 11 | `WAITLIST_ADMIN_TOKEN` (unchanged) | The waitlist review pages refuse. | The review pages open with your token. After 10 wrong tokens in an hour from one address, or 50 from everybody, they refuse for an hour, and the log says so. |
+| 3 | `PCC_OUTER_PROXY` (optional; needs setting 2 at 2 or more) | With two or more proxies counted, the outermost one is trusted by its place alone, and the start's log says so once. Set it wherever the hosting company's own address answers from outside too. | Each visitor has a count of their own: open any page on a computer and on a phone on a mobile network (not on the same Wi-Fi). Each answer's `RateLimit-Remaining` goes down for that device only. The start's log says how many proxies are counted and that the outer one is checked. |
+| 4 | `PCC_TREASURY_ADDRESS` (and `TEMPO_RECIPIENT` if you take payments on Tempo) | Priced routes answer 503 `payments_not_configured` and charge nobody. | The agent card at `/.well-known/agent-card.json` shows your address as the recipient. |
+| 5 | `PCC_SERVER_SPEND_PER_CALLER`, `PCC_SERVER_SPEND_ALL`, `PCC_SERVER_SPEND_WINDOW_MS` | Anything the server pays for itself (letters, labels, encryption keys, the faucet) answers 503 `server_spend_limits_unset`. | Sending a letter or label works, until a caller reaches your limit. |
+| 6 | `PCC_STORAGE_QUOTA_PER_CALLER_MB`, `PCC_STORAGE_QUOTA_TOTAL_MB` | Uploads answer 503 `storage_space_not_configured`. Files already stored can still be read. | An upload works. Deleting a file does **not** free its space, because its bytes stay stored; the deletion answer says so. |
+| 7 | `PCC_DIAGNOSTIC_BUNDLES_PER_OWNER`, `PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS` | Uploading or fetching a diagnostic bundle answers 503 and names the missing setting. | A machine's diagnostic upload works. |
+| 8 | `PCC_CAPTURE_MODELS`, `PCC_CAPTURE_RUNNER_TIMEOUT_MS` | A 3D capture run is refused by name. Other captures go on. | A 3D capture run starts. |
+| 9 | `BASE_RPC_URL` | The gasless status names no address. | The gasless status shows an address. |
+| 10 | `PCC_X402_ENABLED`, `PCC_X402_CHAIN`, `PCC_AGGREGATOR_TREASURY` | With the gate off, the aggregator's paid tools are free, as before. With the gate on and a chain or payee that can't be used, paid tools answer 503 `payment_gate_misconfigured`. | A paid tool asks for payment. |
+| 11 | `PCC_SETTLEMENT_OPERATORS` | Nobody can move money through `/api/escrow/` and `/api/fiat-ramp/` writes, except the administrator. Every other route goes on. | A wallet on your list signs in and makes a key, and the answer says `settlement` was granted. To take a wallet's right away, remove it from the list. That works on its next request, without revoking its key. |
+| 12 | `WAITLIST_ADMIN_TOKEN` (unchanged) | The waitlist review pages refuse. | The review pages open with your token. After 10 wrong tokens in an hour from one address, or 50 from everybody, they refuse for an hour, and the log says so. |
+
+### Which proxies count (settings 2 and 3)
+
+Limits count each visitor by the address the proxies in front of the server report.
+
+- **Behind Cloudflare and the hosting company's edge:** set `PCC_TRUSTED_PROXY_HOPS` to 2
+  and `PCC_OUTER_PROXY` to `cloudflare`. A call through Cloudflare is then counted by the
+  visitor's address. A call to the hosting company's own address of the server, which
+  answers without Cloudflare, is counted by the caller's own address, not by what the
+  caller wrote into a header. A call that comes from the outer proxy's own networks is
+  counted by what that proxy reports. These settings decide how calls are counted, not who
+  may call: to let in only what comes through the outer proxy, restrict the hosting
+  company's address to it. Instead of the word you can give the outer proxy's networks,
+  separated by commas (`192.0.2.0/24, 2001:db8::/32`).
+- **Only the hosting company's edge in front:** set `PCC_TRUSTED_PROXY_HOPS` to 1 and leave
+  `PCC_OUTER_PROXY` unset.
+
+The server does not start, and its log names `PCC_OUTER_PROXY`, when the setting cannot be
+read, names no network, uses a word other than `cloudflare`, or is set while
+`PCC_TRUSTED_PROXY_HOPS` is below 2. The list for `cloudflare` is kept in the code with the
+day it was read; a network Cloudflare adds later makes the visitors behind it share one
+count until the list is updated, and never lets anybody choose theirs.
+
+### Two allowances a minute: the pages' files and everything else
+
+Every visitor's network (an IPv6 visitor by its /64) has two counts a minute that never touch
+each other. Neither is a setting.
+
+- **The files of the pages: 3,000 a minute.** A file or page that the dashboard serves to a
+  GET or HEAD: the scripts, styles, fonts and pictures under the dashboard's folder, and the
+  app's pages. A first visit to one page loads about 40 files.
+- **Everything else: 200 a minute.** The API, `/mcp`, the streams, the sockets,
+  `/.well-known/`, the home page `/`, every other method (POST, PUT, ...), and addresses that
+  only look like a file, such as `/api/x.css`. Only the health checks are not counted.
+
+Above either one the server answers 429 with `Retry-After`, and only that count refuses: a
+visitor who loaded many pages can still use the API, and the other way round. Each counted
+answer's `RateLimit-Limit` says which count it was (3000 or 200); the health checks show 200
+and count in neither.
+
+Files under `/assets/` carry their content's fingerprint in their name, so a browser keeps
+them for a year without asking again (`Cache-Control: public, max-age=31536000, immutable`);
+the fonts under `/fonts/` are kept for a week. Pages and other files are asked for as before.
+To see it: open a page twice, and the second time the browser's network panel shows the
+`/assets/` files taken from its cache.
 
 ## Bounds that protect the server's memory (optional)
 
@@ -59,11 +105,11 @@ as before this update. A key that only names a wallet gets 403 there.
 - A request for a record the caller has no right to gets the same answer as a record that doesn't exist (404).
 - Three stores make room for a new entry by dropping an older one: the agent relay drops its oldest conversation, the photo store drops the oldest photo of the same owner, and the diagnostic store drops the oldest bundle of the same owner (never another owner's). Every other full store refuses a new entry by name and keeps the older ones. One submitter can hold at most a quarter of the human verification requests, and past that gets 429 `verification_share_full`. In the same way, one address can add at most a quarter of the waitlist file's size (429 `waitlist_share_full`), and one caller at most a quarter of the feedback file's size (429 `feedback_share_full`). Each count starts again once a day passes with nothing new from that address or caller. The counts are kept in memory, so a restart starts them again too.
 - `/onboard/snippet.json` no longer names a package to install. It says to paste the snippet into an AI chat, or to fetch it from `/snippet.md`.
-- Deleting a stored file doesn't give its space back (see setting 5).
+- Deleting a stored file doesn't give its space back (see setting 6).
 
 ## Order of the update
 
-1. Set settings 1 to 11 above, and any bound you want to change.
+1. Set settings 1 to 12 above, and any bound you want to change.
 2. Deploy the new image.
 3. Check the server starts. If it doesn't, its log names the missing or wrong setting.
 4. Go through the "How you see it is right" column.

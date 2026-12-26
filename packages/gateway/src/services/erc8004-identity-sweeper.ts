@@ -11,6 +11,7 @@
  *   - in test env (NODE_ENV='test') — tests drive the helper directly.
  */
 
+import { publicOrigin } from "./public-origin.js";
 import {
   registerAgentOnChain,
   isIdentityWriteEnabled,
@@ -44,8 +45,6 @@ export function startIdentitySweeper(opts: StartOptions = {}): void {
 
   const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   const batchSize = opts.batchSize ?? DEFAULT_BATCH_SIZE;
-  const gatewayUrl =
-    opts.gatewayUrl ?? process.env.PCC_GATEWAY_URL ?? "https://capability.network";
   const logger = opts.logger ?? {
     info: (m) => console.log(`[erc8004-sweeper] ${m}`),
     warn: (fields, message) => console.warn(`[erc8004-sweeper] ${message}`, fields),
@@ -53,7 +52,7 @@ export function startIdentitySweeper(opts: StartOptions = {}): void {
 
   logger.info(`starting (every ${intervalMs}ms, batch ${batchSize})`);
   _timer = setInterval(() => {
-    runSweep({ batchSize, gatewayUrl, logger }).catch((err) => {
+    runSweep({ batchSize, gatewayUrl: opts.gatewayUrl, logger }).catch((err) => {
       logger.warn({ code: classifyChainError(err) }, "sweep error");
     });
   }, intervalMs);
@@ -75,7 +74,8 @@ export function stopIdentitySweeper(): void {
  */
 export async function runSweep(opts: {
   batchSize: number;
-  gatewayUrl: string;
+  /** The agent URL to register; unset, the one public address, read when a key is written. */
+  gatewayUrl?: string;
   logger: SweeperLogger;
 }): Promise<{ attempted: number; succeeded: number; failed: number }> {
   const { batchSize, gatewayUrl, logger } = opts;
@@ -96,7 +96,7 @@ export async function runSweep(opts: {
     try {
       const result = await registerAgentOnChain({
         agentDid,
-        agentUrl: gatewayUrl,
+        agentUrl: gatewayUrl ?? publicOrigin().baseUrl,
       });
       repo.recordOnchainSuccess(key.id, result);
       succeeded++;

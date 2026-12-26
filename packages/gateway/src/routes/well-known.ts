@@ -6,6 +6,7 @@ import { schema, eq } from "@pcc/store";
 import { signAgentCard, type AgentCard } from "@pcc/a2a-signing";
 import { getActiveSigningKey } from "../signing-key.js";
 import { paymentGateSettings } from "../middleware/x402-gate.js";
+import { publicOrigin } from "../services/public-origin.js";
 
 /** The recipient and protocol of the payment gate, from the gate's own settings. Null when there is none. */
 function gatePayment(): { recipient: `0x${string}` | null; protocol: "mpp" | "x402" } {
@@ -37,7 +38,8 @@ function gatePayment(): { recipient: `0x${string}` | null; protocol: "mpp" | "x4
 // Configuration — set via environment or defaults to demo values
 const KERNEL_NAME = process.env.PCC_KERNEL_NAME ?? "PCC Gateway";
 const KERNEL_DESC = process.env.PCC_KERNEL_DESCRIPTION ?? "Physical Capability Cloud — manufacturing capabilities as cloud services";
-const GATEWAY_URL = process.env.PCC_GATEWAY_URL ?? "https://pcc-gateway-production.up.railway.app";
+/** The one public address (services/public-origin.ts), read when a card is answered. */
+const gatewayUrl = (): string => publicOrigin().baseUrl;
 const AGENT_ID = process.env.PCC_AGENT_ID ? parseInt(process.env.PCC_AGENT_ID, 10) : undefined;
 const CHAIN_ID = process.env.PCC_CHAIN_ID ? parseInt(process.env.PCC_CHAIN_ID, 10) : 84532; // Base Sepolia
 const REGISTRY_ADDRESS = (process.env.PCC_REGISTRY_ADDRESS ?? "0x8004A818BFB912233c491871b3d84c89A494BD9e") as `0x${string}`;
@@ -60,21 +62,21 @@ export async function wellKnownRoutes(app: FastifyInstance) {
       services: [
         {
           name: "A2A",
-          endpoint: `${GATEWAY_URL}/a2a/tasks/send`,
+          endpoint: `${gatewayUrl()}/a2a/tasks/send`,
           version: "1.0",
         },
         {
           name: "web",
-          endpoint: `${GATEWAY_URL}/api`,
+          endpoint: `${gatewayUrl()}/api`,
         },
         {
           name: "MCP",
-          endpoint: `${GATEWAY_URL}/mcp`,
+          endpoint: `${gatewayUrl()}/mcp`,
           version: "2024-11-05",
         },
         {
           name: "DID",
-          endpoint: `${GATEWAY_URL}/api/identity`,
+          endpoint: `${gatewayUrl()}/api/identity`,
         },
       ],
       x402Support: true,
@@ -135,12 +137,12 @@ export async function wellKnownRoutes(app: FastifyInstance) {
       protocolVersion: "1.0",
       name: KERNEL_NAME,
       description: KERNEL_DESC,
-      url: `${GATEWAY_URL}/a2a/tasks/send`,
+      url: `${gatewayUrl()}/a2a/tasks/send`,
       version: "2.0.0",
       preferredTransport: "JSONRPC",
       supportedInterfaces: [
         {
-          url: `${GATEWAY_URL}/a2a/tasks/send`,
+          url: `${gatewayUrl()}/a2a/tasks/send`,
           protocolBinding: "JSONRPC",
           protocolVersion: "1.0",
         },
@@ -148,11 +150,11 @@ export async function wellKnownRoutes(app: FastifyInstance) {
 
       provider: {
         organization: "Physical Capability Cloud",
-        url: "https://capability.network",
+        url: `${gatewayUrl()}`,
       },
 
-      documentationUrl: "https://capability.network/whitepaper.md",
-      iconUrl: `${GATEWAY_URL}/icon.png`,
+      documentationUrl: `${gatewayUrl()}/whitepaper.md`,
+      iconUrl: `${gatewayUrl()}/icon.png`,
 
       capabilities: {
         streaming: false,
@@ -175,8 +177,8 @@ export async function wellKnownRoutes(app: FastifyInstance) {
           description: "Sign-In with Ethereum (SIWE / EIP-4361). Nonce at GET /api/auth/nonce, verify at POST /api/auth/verify. Returns session cookie or bearer token.",
           flows: {
             authorizationCode: {
-              authorizationUrl: "https://capability.network/api/auth/nonce",
-              tokenUrl: "https://capability.network/api/auth/verify",
+              authorizationUrl: `${gatewayUrl()}/api/auth/nonce`,
+              tokenUrl: `${gatewayUrl()}/api/auth/verify`,
               scopes: {
                 operator: "Operator-level access (submit jobs, manage kernels)",
                 admin: "Admin-level access (slash bonds)",
@@ -354,34 +356,34 @@ export async function wellKnownRoutes(app: FastifyInstance) {
         agentId: AGENT_ID,
         registryAddress: REGISTRY_ADDRESS,
         chainId: CHAIN_ID,
-        registrationUrl: `${GATEWAY_URL}/.well-known/agent-registration.json`,
+        registrationUrl: `${gatewayUrl()}/.well-known/agent-registration.json`,
       },
       "x-pcc-assurance-tiers": [0, 1, 2, 3],
       "x-pcc-networks": ["eip155:84532", "eip155:11155111", "near:testnet"],
-      "x-pcc-mcp-endpoint": `${GATEWAY_URL}/mcp`,
-      "x-pcc-sse-endpoint": `${GATEWAY_URL}/sse`,
-      "x-pcc-agent-package": `${GATEWAY_URL}/agent-package.json`,
+      "x-pcc-mcp-endpoint": `${gatewayUrl()}/mcp`,
+      "x-pcc-sse-endpoint": `${gatewayUrl()}/sse`,
+      "x-pcc-agent-package": `${gatewayUrl()}/agent-package.json`,
       "x-pcc-core-skills": {
         discover_capability: {
           a2aSkill: "pcc-discover",
           endpoints: [
-            { method: "POST", url: `${GATEWAY_URL}/ask` },
-            { method: "GET", url: `${GATEWAY_URL}/api/capabilities/search` },
-            { method: "GET", url: `${GATEWAY_URL}/api/capabilities/types` },
+            { method: "POST", url: `${gatewayUrl()}/ask` },
+            { method: "GET", url: `${gatewayUrl()}/api/capabilities/search` },
+            { method: "GET", url: `${gatewayUrl()}/api/capabilities/types` },
           ],
         },
         hire_capability: {
           a2aSkill: "pcc-submit",
           endpoints: [
-            { method: "POST", url: `${GATEWAY_URL}/a2a/tasks/send` },
-            { method: "POST", url: `${GATEWAY_URL}/api/jobs/submit` },
+            { method: "POST", url: `${gatewayUrl()}/a2a/tasks/send` },
+            { method: "POST", url: `${gatewayUrl()}/api/jobs/submit` },
           ],
         },
         verify_evidence: {
           a2aSkill: "pcc-verify",
           endpoints: [
-            { method: "POST", url: `${GATEWAY_URL}/a2a/tasks/send` },
-            { method: "GET", url: `${GATEWAY_URL}/api/evidence/:jobId` },
+            { method: "POST", url: `${gatewayUrl()}/a2a/tasks/send` },
+            { method: "GET", url: `${gatewayUrl()}/api/evidence/:jobId` },
           ],
         },
       },
@@ -394,7 +396,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
       ? await signAgentCard(agentCard as AgentCard, {
           privateKey: signingKey.privateKey,
           kid: signingKey.kid,
-          jwksUrl: `${GATEWAY_URL}/.well-known/jwks.json`,
+          jwksUrl: `${gatewayUrl()}/.well-known/jwks.json`,
         })
       : agentCard;
 
@@ -422,7 +424,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
       // "active" = the operator is at least theoretically reachable
       kernelItems = rows
         .filter((r) => r.status === "online" || r.status === "maintenance")
-        .map((r) => `${GATEWAY_URL}/api/kernels/${r.id}/agent-card.json`);
+        .map((r) => `${gatewayUrl()}/api/kernels/${r.id}/agent-card.json`);
     } catch {
       // DB may not be initialised in some test contexts; return only the
       // network card. The endpoint must never fail just because the DB is
@@ -430,7 +432,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
     }
 
     const items = [
-      `${GATEWAY_URL}/.well-known/agent-card.json`,
+      `${gatewayUrl()}/.well-known/agent-card.json`,
       ...kernelItems,
     ];
 
@@ -440,8 +442,8 @@ export async function wellKnownRoutes(app: FastifyInstance) {
         { agentCard: "https://google.github.io/A2A/ns#agentCard" },
       ],
       type: "CollectionPage",
-      id: `${GATEWAY_URL}/.well-known/agent-descriptions`,
-      partOf: `${GATEWAY_URL}/.well-known/agent-descriptions`,
+      id: `${gatewayUrl()}/.well-known/agent-descriptions`,
+      partOf: `${gatewayUrl()}/.well-known/agent-descriptions`,
       summary: `${KERNEL_NAME} — federated A2A agent descriptions`,
       totalItems: items.length,
       items,
@@ -508,12 +510,12 @@ export async function wellKnownRoutes(app: FastifyInstance) {
         protocolVersion: "1.0",
         name: kernelRow.name,
         description: `Physical Capability Cloud kernel ${kernelRow.name}. ${capTypes.length} capability type(s).`,
-        url: `${GATEWAY_URL}/a2a/tasks/send`,
+        url: `${gatewayUrl()}/a2a/tasks/send`,
         version: kernelRow.version,
         preferredTransport: "JSONRPC",
         supportedInterfaces: [
           {
-            url: `${GATEWAY_URL}/a2a/tasks/send`,
+            url: `${gatewayUrl()}/a2a/tasks/send`,
             protocolBinding: "JSONRPC",
             protocolVersion: "1.0",
           },
@@ -521,7 +523,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
 
         provider: {
           organization: "Physical Capability Cloud",
-          url: "https://capability.network",
+          url: `${gatewayUrl()}`,
         },
 
         capabilities: {
@@ -569,7 +571,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
         "x-pcc-kernel-status": kernelRow.status,
         "x-pcc-kernel-operator": publicOperatorAddress(kernelRow.operatorAddress),
         "x-pcc-capability-types": capTypes,
-        "x-pcc-agent-package": `${GATEWAY_URL}/api/kernels/${kernelRow.id}/agent-package`,
+        "x-pcc-agent-package": `${gatewayUrl()}/api/kernels/${kernelRow.id}/agent-package`,
       };
 
       // A2A v1.0 §8.4 — sign per-kernel card too when a key is loaded.
@@ -578,7 +580,7 @@ export async function wellKnownRoutes(app: FastifyInstance) {
         ? await signAgentCard(kernelCard as AgentCard, {
             privateKey: signingKey.privateKey,
             kid: signingKey.kid,
-            jwksUrl: `${GATEWAY_URL}/.well-known/jwks.json`,
+            jwksUrl: `${gatewayUrl()}/.well-known/jwks.json`,
           })
         : kernelCard;
 

@@ -52,6 +52,7 @@
  * waits for WP-A's identity binding (N2); it is not served here.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { listRegisteredMachineAdapters } from "@pcc/kernel";
 import { getStore } from "../db.js";
@@ -74,8 +75,6 @@ import {
   type PublicLocation,
 } from "../facades/populators/public-location.js";
 import type { LocationVisibility } from "../facades/types.js";
-
-const GATEWAY_URL = process.env.PCC_GATEWAY_URL ?? "https://capability.network";
 
 interface OperatorStatusKernel {
   id: string;
@@ -370,7 +369,7 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
       }
 
       const agentCardUrls = kernels.map(
-        (k) => `${GATEWAY_URL}/api/kernels/${k.id}/agent-card.json`,
+        (k) => `${publicOrigin().baseUrl}/api/kernels/${k.id}/agent-card.json`,
       );
 
       const body: OperatorStatusResponse = {

@@ -1,6 +1,6 @@
 {
   "schema": "unbrowse-skill-manifest/1.0",
-  "domain": "pcc-gateway-production.up.railway.app",
+  "domain": "capability.network",
   "name": "Physical Capability Cloud",
   "description": "Turn abilities and inventions into trusted, economically callable capacity that other agents can immediately build on. Public beta: payments settle on a test network. Discover, price, and hire physical capabilities — 3D printing, liquid handling, lab analysis, and more.",
   "categories": ["manufacturing", "defi", "ai-agents", "physical-ai", "depin"],

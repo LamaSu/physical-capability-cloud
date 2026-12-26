@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 
 export function resolveGatewayUrl(env: Record<string, string | undefined>): string {
-  return (env.PCC_URL ?? "https://pcc-gateway-production.up.railway.app").replace(/\/$/, "");
+  return (env.PCC_URL ?? "https://capability.network").replace(/\/$/, "");
 }
 
 export const PCC_URL = resolveGatewayUrl(process.env);

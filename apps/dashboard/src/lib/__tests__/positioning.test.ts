@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -31,6 +31,27 @@ const THESIS_SURFACES = [
   "docs/quickstart/README.md",
 ];
 
+// What people and agents are sent to: each names the one public host, never the hosting
+// company's own address of production (it reaches the gateway around the outer proxy).
+const PUBLISHED_SURFACES = [
+  ...readdirSync(join(REPO_ROOT, ".claude/commands"))
+    .filter((name) => name.startsWith("pcc-") && name.endsWith(".md"))
+    .map((name) => `.claude/commands/${name}`),
+  "AGENT-SKILLS.md",
+  "docs/E2E_RUNBOOK.md",
+  "docs/UNBROWSE_INTEGRATION.md",
+  "apps/dashboard/public/unbrowse-skills.json",
+  "nanoclaw-config.json",
+  "apps/dashboard/src/pages/LandingPage.tsx",
+  "packages/mcp-server/README.md",
+  "packages/mcp-server/src/api.ts",
+  "packages/mcp-server/src/index.ts",
+  "packages/agent-kernel/src/nanoclaw-agent.ts",
+  "scripts/register-unbrowse.ts",
+  "packages/gateway/src/routes/well-known.ts",
+];
+const HOSTING_PRODUCTION_ADDRESS = /pcc-gateway-production\.up\.railway\.app/;
+
 describe("PCC positioning", () => {
   it("keeps the operator's thesis word for word", () => {
     expect(PCC_THESIS).toBe(
@@ -42,6 +63,14 @@ describe("PCC positioning", () => {
   it.each(THESIS_SURFACES.map((path) => [path]))("%s states the thesis", (path) => {
     // Prose can lower-case the first word ("PCC: turn abilities…").
     expect(read(path).toLowerCase()).toContain(PCC_THESIS.toLowerCase());
+  });
+
+  it("lists at least the command pages among the published surfaces", () => {
+    expect(PUBLISHED_SURFACES.filter((p) => p.startsWith(".claude/commands/")).length).toBeGreaterThan(5);
+  });
+
+  it.each(PUBLISHED_SURFACES.map((path) => [path]))("%s sends nobody to the hosting company's production address", (path) => {
+    expect(read(path)).not.toMatch(HOSTING_PRODUCTION_ADDRESS);
   });
 
   it("titles the dashboard with the name and the brand handle", () => {

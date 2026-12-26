@@ -54,6 +54,7 @@ describe("discovery types and kernels count only live visible capabilities", () 
     unsetEnv("DATABASE_URL");
     unsetEnv("RAILWAY_VOLUME_MOUNT_PATH");
     vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_PUBLIC_URL", "http://127.0.0.1:3200"); // production does not start without it
     unsetEnv("PCC_DEMOS_ENABLED");
     closeStore();
     resetCsdRegistry();

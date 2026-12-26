@@ -7,7 +7,7 @@ Check escrow status, milestones, and evidence for PCC jobs using the CLI.
 - "Is the milestone evidence verified?" / "Show escrow details"
 
 ## Prerequisites
-- PCC gateway reachable at PCC_URL (default: https://pcc-gateway-production.up.railway.app)
+- PCC gateway reachable at PCC_URL (default: https://capability.network)
 - Build CLI: `cd packages/mcp-server && npx tsc`
 
 ## Commands

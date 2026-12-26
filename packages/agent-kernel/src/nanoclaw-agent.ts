@@ -281,7 +281,7 @@ export class NanoClawAgent extends KernelAgent {
       description: "Get fiat on-ramp options to fund this agent's wallet with a credit card",
       parameters: {},
       execute: async () => {
-        const gatewayUrl = this.nanoConfig.gatewayUrl ?? "https://pcc-gateway-production.up.railway.app";
+        const gatewayUrl = this.nanoConfig.gatewayUrl ?? "https://capability.network";
         return {
           message: "Fund your agent wallet via credit card or bank transfer",
           methods: [
