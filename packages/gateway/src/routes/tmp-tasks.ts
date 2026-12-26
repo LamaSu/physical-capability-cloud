@@ -28,6 +28,15 @@ import {
 } from "@pcc/verifier";
 import type { BenchmarkProofEnvelope } from "@pcc/verifier";
 import type { TmpTaskRecord, TmpTaskStore } from "../services/tmp-task-store.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+
+/** The admin, or a caller whose proven wallet is the worker named: only they move a task's status. */
+function actsAsWorker(req: FastifyRequest, worker: string): boolean {
+  if (isAdminCaller(req)) return true;
+  const wallet = offerCaller(req as unknown as Parameters<typeof offerCaller>[0])?.wallet ?? null;
+  return wallet !== null && wallet === worker.toLowerCase();
+}
 
 // ── Authoritative task state (E11e) ──────────────────────────────────
 
@@ -86,6 +95,8 @@ export async function tmpTaskRoutes(app: FastifyInstance, opts: TmpTaskRouteOpti
   // A task's terms live in the durable store, created once (E11f). Its lifecycle status (claimed,
   // completed) is this process's view only: it decides no verdict, and a restart resets it to pending.
   const lifecycle = new Map<string, { status: MilestoneProcurement["status"]; completedAt?: string }>();
+  // Who holds a claimed task, in this process's view; never shown in a read.
+  const claimants = new Map<string, string>();
 
   /** The milestone's task from the store, or null once the reply is sent (404; 503 when unreadable). */
   async function taskFor(milestoneId: string, reply: FastifyReply): Promise<TmpTaskRecord | null> {
@@ -265,7 +276,16 @@ export async function tmpTaskRoutes(app: FastifyInstance, opts: TmpTaskRouteOpti
     async (req, reply) => {
       const task = await taskFor(req.params.id, reply);
       if (!task) return reply;
-      return { task: { ...task, ...lifecycle.get(req.params.id) } };
+      // Who owns the task is shown only to that owner and the admin.
+      let admin = false;
+      try {
+        admin = opts.isAdmin !== undefined && (await opts.isAdmin(req)) === true;
+      } catch {
+        admin = false;
+      }
+      const { owner, ...terms } = task;
+      const shown = admin || callerPrincipal(req) === owner ? task : terms;
+      return { task: { ...shown, ...lifecycle.get(req.params.id) } };
     },
   );
 
@@ -368,12 +388,28 @@ export async function tmpTaskRoutes(app: FastifyInstance, opts: TmpTaskRouteOpti
         stakeAmount?: string;
       };
 
-      if (!body.worker) {
+      if (typeof body.worker !== "string" || body.worker.length === 0) {
         return reply.code(400).send({
           error: "bad_request",
           message: "worker address is required",
         });
       }
+
+      if (!actsAsWorker(req, body.worker)) {
+        return reply.code(403).send({
+          error: "forbidden",
+          reason: "worker_not_proven",
+          message: "A task is claimed by the worker's own signed-in wallet.",
+        });
+      }
+      const holder = claimants.get(req.params.id);
+      if (holder !== undefined && holder !== body.worker.toLowerCase()) {
+        return reply.code(409).send({
+          error: "task_already_claimed",
+          message: `Milestone ${req.params.id}'s task is already claimed by another worker.`,
+        });
+      }
+      claimants.set(req.params.id, body.worker.toLowerCase());
 
       // Mark the task active, in this process's view (it decides no verdict).
       lifecycle.set(req.params.id, { status: "active" });
@@ -435,8 +471,9 @@ export async function tmpTaskRoutes(app: FastifyInstance, opts: TmpTaskRouteOpti
       });
       const acceptance = validatorBridge.formatAcceptance(envelope, result);
 
-      // Update the task's status, in this process's view, if validation passed.
-      if (acceptance.accepted) {
+      // Update the task's status, in this process's view, if validation passed and the caller is
+      // the worker (its proven wallet) or the admin. Anyone else gets the verdict and moves nothing.
+      if (acceptance.accepted && actsAsWorker(req, body.worker)) {
         lifecycle.set(req.params.id, { status: "completed", completedAt: new Date().toISOString() });
       }
 

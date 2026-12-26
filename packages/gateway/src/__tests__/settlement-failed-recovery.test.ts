@@ -109,15 +109,15 @@ async function createSession(app: FastifyInstance, userAgentId: string): Promise
   return res.json().session.id;
 }
 const quote = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` });
+  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: asAdmin });
 const review = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` });
+  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: asAdmin });
 const commit = (app: FastifyInstance, id: string) =>
   app.inject({ method: "POST", url: `/api/negotiate/session/${id}/commit`, headers: asAdmin });
 const retry = (app: FastifyInstance, id: string) =>
   app.inject({ method: "POST", url: `/api/negotiate/session/${id}/retry-settlement`, headers: asAdmin });
 const cancel = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` });
+  app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` , headers: asAdmin });
 
 async function toReview(app: FastifyInstance, userAgentId: string): Promise<string> {
   const id = await createSession(app, userAgentId);

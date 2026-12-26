@@ -13,7 +13,7 @@
  * now() injector so sweeper runs deterministically.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { jobOffersRoutes } from "../routes/job-offers.js";
 import {
@@ -21,6 +21,14 @@ import {
   _resetJobOffersStoreForTests,
   type VerifyFn,
 } from "../services/job-offers-store.js";
+
+import { initStore } from "../db.js";
+
+// A claim reads the kernel registry to tell a registered kernel from a free name.
+beforeAll(() => {
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
+});
 
 // ── Time controller ────────────────────────────────────────────────────────
 

@@ -1,10 +1,13 @@
 /**
  * Human-node skill capabilities — gateway routes.
  *
- * Nine endpoints under `/api/skills/*` that make humans first-class capability
+ * Ten endpoints under `/api/skills/*` that make humans first-class capability
  * providers: register a skill, discover skills by type / location / rate /
  * reputation, hire a skill (creates a `SkillJob`), and drive that job through
- * its accept → start → complete lifecycle. Completion proof rides the existing
+ * its accept → start → complete lifecycle, which the poster then confirms.
+ * The skill's owner and the job's poster are the caller's proven identity; the
+ * owner accepts, starts and completes; reputation moves only on the poster's
+ * confirmation, and never when the owner hired their own skill. Completion proof rides the existing
  * capture flow's shape (photo + WebAuthn); payout rides the existing fiat-ramp
  * endpoints. Escrow wiring is a follow-on PR (the job carries an `escrowId`
  * slot).
@@ -21,7 +24,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
   SkillRegistrationSchema,
@@ -34,6 +37,8 @@ import {
 } from "@pcc/spec";
 import { schema, eq } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
+import { offerCaller, identityDigest } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -148,6 +153,33 @@ function haversineKm(
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+// ---------------------------------------------------------------------------
+// Who is calling
+// ---------------------------------------------------------------------------
+
+/**
+ * The caller's identity as a skill owner or job poster: its proven wallet, or for an API key
+ * without one, a digest of the key's identity. Never a value from the body.
+ */
+function callerDid(req: FastifyRequest): string | null {
+  const caller = offerCaller(req as unknown as Parameters<typeof offerCaller>[0]);
+  if (!caller) return null;
+  return caller.wallet ?? `key:${identityDigest(caller.identity).slice(0, 32)}`;
+}
+
+function sameDid(a: string | null, b: string | undefined): boolean {
+  return a !== null && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+const IDENTITY_REQUIRED = {
+  error: "identity_required",
+  message: "This needs an API key or a signed-in wallet; the skill's owner or the job's poster is taken from it.",
+};
+const NOT_SKILL_OWNER = { error: "forbidden", message: "Only the skill's owner may do this." };
+
+/** A skill job with the poster's confirmation, kept in the job's stored data. */
+type ConfirmableJob = SkillJob & { confirmedAt?: string };
+
 /** Clamp a reputation score to the inclusive 0..1000 range. */
 function clampReputation(r: number): number {
   return Math.max(0, Math.min(1000, r));
@@ -186,13 +218,22 @@ const ListSkillJobsQuerySchema = z.object({
 // Route plugin
 // ---------------------------------------------------------------------------
 
+function mayReadJob(req: FastifyRequest, job: SkillJob): boolean {
+  if (isAdminCaller(req)) return true;
+  const caller = callerDid(req);
+  return sameDid(caller, job.posterDid) || sameDid(caller, getSkill(job.skillId)?.humanDid);
+}
+
 export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   // ═════════════════════════════════════════════════════════════════
   // POST /api/skills/register — a human registers a skill
   // ═════════════════════════════════════════════════════════════════
 
   app.post("/api/skills/register", async (req, reply) => {
-    const parsed = SkillRegistrationSchema.safeParse(req.body);
+    const owner = callerDid(req);
+    if (!owner) return reply.status(401).send(IDENTITY_REQUIRED);
+    // The owner is the caller; a humanDid in the body is replaced by it.
+    const parsed = SkillRegistrationSchema.safeParse({ ...((req.body as object | null) ?? {}), humanDid: owner });
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_body",
@@ -294,7 +335,10 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   // ═════════════════════════════════════════════════════════════════
 
   app.patch<{ Params: { id: string } }>("/api/skills/:id", async (req, reply) => {
-    const parsed = SkillUpdateSchema.safeParse(req.body);
+    const caller = callerDid(req);
+    const admin = isAdminCaller(req);
+    if (!caller && !admin) return reply.status(401).send(IDENTITY_REQUIRED);
+    const parsed = SkillUpdateSchema.safeParse({ ...((req.body as object | null) ?? {}), humanDid: caller ?? "admin" });
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_body",
@@ -310,11 +354,8 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
         message: `No skill with id=${req.params.id}`,
       });
     }
-    if (parsed.data.humanDid !== skill.humanDid) {
-      return reply.status(403).send({
-        error: "forbidden",
-        message: "humanDid does not match the skill owner",
-      });
+    if (!admin && !sameDid(caller, skill.humanDid)) {
+      return reply.status(403).send(NOT_SKILL_OWNER);
     }
 
     if (parsed.data.description !== undefined) skill.description = parsed.data.description;
@@ -333,7 +374,10 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   // ═════════════════════════════════════════════════════════════════
 
   app.post<{ Params: { id: string } }>("/api/skills/:id/hire", async (req, reply) => {
-    const parsed = SkillHireSchema.safeParse(req.body);
+    const poster = callerDid(req);
+    if (!poster) return reply.status(401).send(IDENTITY_REQUIRED);
+    // The poster is the caller; a posterDid in the body is replaced by it.
+    const parsed = SkillHireSchema.safeParse({ ...((req.body as object | null) ?? {}), posterDid: poster });
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_body",
@@ -400,7 +444,10 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { jobId: string } }>(
     "/api/skills/jobs/:jobId/accept",
     async (req, reply) => {
-      const parsed = SkillJobAcceptSchema.safeParse(req.body);
+      const caller = callerDid(req);
+      const admin = isAdminCaller(req);
+      if (!caller && !admin) return reply.status(401).send(IDENTITY_REQUIRED);
+      const parsed = SkillJobAcceptSchema.safeParse({ ...((req.body as object | null) ?? {}), humanDid: caller ?? "admin" });
       if (!parsed.success) {
         return reply.status(400).send({
           error: "invalid_body",
@@ -430,11 +477,8 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
           message: `Skill ${job.skillId} for this job no longer exists`,
         });
       }
-      if (parsed.data.humanDid !== skill.humanDid) {
-        return reply.status(403).send({
-          error: "forbidden",
-          message: "humanDid does not match the skill owner",
-        });
+      if (!admin && !sameDid(caller, skill.humanDid)) {
+        return reply.status(403).send(NOT_SKILL_OWNER);
       }
 
       const now = new Date().toISOString();
@@ -453,12 +497,18 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { jobId: string } }>(
     "/api/skills/jobs/:jobId/start",
     async (req, reply) => {
+      const caller = callerDid(req);
+      const admin = isAdminCaller(req);
+      if (!caller && !admin) return reply.status(401).send(IDENTITY_REQUIRED);
       const job = getJob(req.params.jobId);
       if (!job) {
         return reply.status(404).send({
           error: "not_found",
           message: `No job with jobId=${req.params.jobId}`,
         });
+      }
+      if (!admin && !sameDid(caller, getSkill(job.skillId)?.humanDid)) {
+        return reply.status(403).send(NOT_SKILL_OWNER);
       }
       if (job.status !== "accepted") {
         return conflict(
@@ -493,6 +543,9 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const proof = parsed.data;
+      const caller = callerDid(req);
+      const admin = isAdminCaller(req);
+      if (!caller && !admin) return reply.status(401).send(IDENTITY_REQUIRED);
 
       const job = getJob(req.params.jobId);
       if (!job) {
@@ -500,6 +553,9 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
           error: "not_found",
           message: `No job with jobId=${req.params.jobId}`,
         });
+      }
+      if (!admin && !sameDid(caller, getSkill(job.skillId)?.humanDid)) {
+        return reply.status(403).send(NOT_SKILL_OWNER);
       }
       if (job.status !== "in_progress") {
         return conflict(
@@ -517,17 +573,50 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
         job.proofBundleId = `proof_${randomUUID()}`;
       }
       saveJob(job);
+      // Completion alone moves no reputation: the poster confirms it (POST .../confirm).
+      return job;
+    },
+  );
 
-      // Bump the skill's reputation + completion count. The skill should
-      // always exist, but guard defensively so completion never 500s.
-      const skill = getSkill(job.skillId);
-      if (skill) {
-        skill.completedJobs += 1;
-        skill.reputation = clampReputation(skill.reputation + REPUTATION_PER_COMPLETION);
-        skill.updatedAt = now;
-        saveSkill(skill);
+  // ═════════════════════════════════════════════════════════════════
+  // POST /api/skills/jobs/:jobId/confirm — the poster confirms a completed job
+  // ═════════════════════════════════════════════════════════════════
+
+  app.post<{ Params: { jobId: string } }>(
+    "/api/skills/jobs/:jobId/confirm",
+    async (req, reply) => {
+      const caller = callerDid(req);
+      if (!caller) return reply.status(401).send(IDENTITY_REQUIRED);
+      const job = getJob(req.params.jobId) as ConfirmableJob | undefined;
+      // Only the job's poster may confirm; anyone else is told the job does not exist.
+      if (!job || !sameDid(caller, job.posterDid)) {
+        return reply.status(404).send({
+          error: "not_found",
+          message: `No job with jobId=${req.params.jobId}`,
+        });
       }
-
+      if (job.status !== "completed") {
+        return conflict(reply, "invalid_status", `Job is ${job.status}, expected completed`);
+      }
+      if (job.confirmedAt) {
+        return conflict(reply, "already_confirmed", "This job's completion is already confirmed");
+      }
+      const skill = getSkill(job.skillId);
+      if (!skill) {
+        return reply.status(404).send({ error: "not_found", message: `Skill ${job.skillId} for this job no longer exists` });
+      }
+      // The owner hiring their own skill confirms nothing: reputation needs a second identity.
+      if (sameDid(caller, skill.humanDid)) {
+        return conflict(reply, "self_hire", "A skill's owner can't confirm a job on their own skill");
+      }
+      const now = new Date().toISOString();
+      job.confirmedAt = now;
+      job.updatedAt = now;
+      saveJob(job);
+      skill.completedJobs += 1;
+      skill.reputation = clampReputation(skill.reputation + REPUTATION_PER_COMPLETION);
+      skill.updatedAt = now;
+      saveSkill(skill);
       return job;
     },
   );
@@ -540,7 +629,8 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
     "/api/skills/jobs/:jobId",
     async (req, reply) => {
       const job = getJob(req.params.jobId);
-      if (!job) {
+      // A job (its poster, budget and location) is shown to its poster, the skill's owner and the admin.
+      if (!job || !mayReadJob(req, job)) {
         return reply.status(404).send({
           error: "not_found",
           message: `No job with jobId=${req.params.jobId}`,
@@ -566,7 +656,7 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const { status } = parsed.data;
-      let entries = listJobsForSkill(req.params.id);
+      let entries = listJobsForSkill(req.params.id).filter((j) => mayReadJob(req, j));
       if (status !== undefined) {
         entries = entries.filter((j) => j.status === status);
       }

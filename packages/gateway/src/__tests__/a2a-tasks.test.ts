@@ -268,7 +268,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
     expect(body.error.code).toBe(-32001);
   });
 
-  it("tasks/get returns the same task after a tasks/send", async () => {
+  it("tasks/get returns the same task to the caller who sent it", async () => {
     const createRes = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -276,7 +276,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
         skill: "pcc-discover",
         params: { capabilityType: "fdm" },
       }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     const taskId = createRes.json().result.id;
 
@@ -284,7 +284,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
       method: "POST",
       url: "/a2a/tasks/send",
       payload: rpcRequest("rpc-8b", "tasks/get", { id: taskId }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(getRes.statusCode).toBe(200);
     const body = getRes.json();
@@ -315,7 +315,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
       method: "POST",
       url: "/a2a/tasks/send",
       payload: rpcRequest("rpc-9b", "tasks/cancel", { id: taskId }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(cancelRes.statusCode).toBe(200);
     const body = cancelRes.json();
@@ -337,7 +337,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
     expect(body.error.message).toMatch(/jobId required/);
   });
 
-  it("tasks/send pcc-verify → COMPLETED with empty bundles for unknown job", async () => {
+  it("tasks/send pcc-verify → COMPLETED with empty bundles for an unknown job asked by a signed-in wallet", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -345,7 +345,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
         skill: "pcc-verify",
         params: { jobId: "job-doesnt-exist" },
       }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
@@ -551,7 +551,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
         skill: "pcc-discover",
         params: { capabilityType: "fdm" },
       }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     const taskId = create.json().result.id;
     expect(create.json().result.state).toBe("COMPLETED");
@@ -560,7 +560,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
       method: "POST",
       url: "/a2a/tasks/send",
       payload: rpcRequest("rpc-c3b", "tasks/cancel", { id: taskId }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(cancel.statusCode).toBe(200);
     // Already-completed tasks return their existing state, not CANCELED.
@@ -614,7 +614,7 @@ describe("POST /a2a/tasks/send (A2A v1.0 JSON-RPC adapter)", () => {
           },
         },
       }),
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...asBuyer },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();

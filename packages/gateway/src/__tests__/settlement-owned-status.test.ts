@@ -164,7 +164,7 @@ const relay = (jobId: string, status: string) => {
   return app.inject({ method: "POST", url: "/api/operator/job-status", headers: { authorization: `Bearer ${rawKey}` }, payload: { jobId, status } });
 };
 const patch = (jobId: string, status: string) =>
-  app.inject({ method: "PATCH", url: `/api/jobs/${jobId}/status`, payload: { status } });
+  app.inject({ method: "PATCH", url: `/api/jobs/${jobId}/status`, headers: { "x-admin-key": ADMIN }, payload: { status } });
 const complete = (jobId: string) =>
   app.inject({ method: "PUT", url: `/api/jobs/${jobId}/complete`, headers: { "x-admin-key": ADMIN }, payload: { evidenceHash: `sha256:${"ab".repeat(32)}` } });
 const statusOf = (jobId: string) => getRepos().jobs.findById(jobId)!.status;
@@ -212,7 +212,7 @@ describe("N85(a): a paid job is finished only by its settlement path", () => {
     expect(res.json().updated).toBe(true);
     expect(statusOf(jobId)).toBe("in_progress");
     expect((await patch(jobId, "paused")).statusCode).toBe(200);
-    const withProgress = await app.inject({ method: "PATCH", url: `/api/jobs/${jobId}/status`, payload: { status: "in_progress", progress: 37 } });
+    const withProgress = await app.inject({ method: "PATCH", url: `/api/jobs/${jobId}/status`, headers: { "x-admin-key": ADMIN }, payload: { status: "in_progress", progress: 37 } });
     expect(withProgress.statusCode).toBe(200);
     expect(getRepos().jobs.findById(jobId)!.progress).toBe(37);
   });

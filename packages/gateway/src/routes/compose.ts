@@ -20,7 +20,9 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { offerCaller, identityDigest } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import {
   ComposeRequestSchema,
   ExecuteCompositionRequestSchema,
@@ -114,7 +116,26 @@ function saveCandidate(c: CompositionCandidate): void {
 }
 
 /** Persist a proposed composition so GET /api/compose/:id can return it. */
-function saveComposition(r: ComposeResponse): void {
+/**
+ * Who created a composition: the digest of the caller's proven identity (offerCaller), kept in
+ * the row's requesterAgentId column and never in the served data. Null when the caller proved
+ * none; such a composition, like one stored before creators were recorded, runs only for the admin.
+ */
+function creatorOf(req: FastifyRequest): string | null {
+  const caller = offerCaller(req as unknown as Parameters<typeof offerCaller>[0]);
+  return caller ? identityDigest(caller.identity) : null;
+}
+
+function getCompositionCreator(id: string): string | null {
+  const row = db()
+    .select({ requesterAgentId: schema.compositions.requesterAgentId })
+    .from(schema.compositions)
+    .where(eq(schema.compositions.id, id))
+    .get();
+  return row?.requesterAgentId ?? null;
+}
+
+function saveComposition(r: ComposeResponse, creator: string | null = null): void {
   db()
     .insert(schema.compositions)
     .values({
@@ -122,7 +143,7 @@ function saveComposition(r: ComposeResponse): void {
       status: r.status,
       totalPriceUsd: r.totalPriceUSD,
       stepCount: r.steps.length,
-      requesterAgentId: null,
+      requesterAgentId: creator,
       expiresAt: r.expiresAt,
       createdAt: r.proposedAt,
       data: r,
@@ -585,10 +606,10 @@ async function planSteps(req: ComposeRequest): Promise<PlanResult> {
  * Returns a full {@link ComposeResponse}; inspect `.status` to distinguish
  * `proposed` (plan ready) from `over_budget` / `no_path_found` (rejections).
  */
-export async function planComposition(req: ComposeRequest): Promise<ComposeResponse> {
+export async function planComposition(req: ComposeRequest, creator: string | null = null): Promise<ComposeResponse> {
   const result = await planSteps(req);
   const response = summarize(req, result.steps, result.status, result.rejection);
-  saveComposition(response);
+  saveComposition(response, creator);
   return response;
 }
 
@@ -751,6 +772,8 @@ export async function executeComposition(
 
   let failedStepIndex: number | null = null;
   let stepsExecuted = 0;
+  // The no-op runner does no work, so its steps record no outcome and move no reputation.
+  const doesWork = effectiveRunStep !== NOOP_RUNNER;
 
   for (const step of composition.steps) {
     const executorAgentId = resolveExecutor(step);
@@ -761,7 +784,7 @@ export async function executeComposition(
       status = "failed";
     }
 
-    recordStepOutcome({
+    if (doesWork) recordStepOutcome({
       compositionId,
       stepIndex: step.index,
       capabilityId: step.capabilityId,
@@ -780,7 +803,7 @@ export async function executeComposition(
 
   // Settle reputation: +10 per success, -15 on the failed step, +5 bonus to all
   // participants when every step succeeded. Idempotent if already finalized.
-  const deltasApplied = finalizeReputation(compositionId, "compose-engine");
+  const deltasApplied = doesWork ? finalizeReputation(compositionId, "compose-engine") : [];
 
   // Register a durable workflow run to get a real workflow ID.
   // In NOOP/test mode, falls back to a local UUID to avoid SQLite I/O.
@@ -830,7 +853,7 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const response = await planComposition(parsed.data);
+    const response = await planComposition(parsed.data, creatorOf(req));
     return reply.code(response.status === "proposed" ? 201 : 200).send(response);
   });
 
@@ -882,7 +905,10 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const c = getComposition(req.params.id);
-      if (!c) {
+      // Only the composition's creator, or the admin, runs it; anyone else is told it does not exist.
+      const creator = c ? getCompositionCreator(req.params.id) : null;
+      const caller = creatorOf(req);
+      if (!c || !(isAdminCaller(req) || (creator !== null && caller === creator))) {
         return reply.code(404).send({
           error: "not_found",
           message: `No composition with id ${req.params.id}`,
@@ -909,6 +935,13 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      // Real jobs on other operators' kernels need a funded order, and compositions have none.
+      if (process.env.PCC_COMPOSE_EXECUTE_REAL === "true") {
+        return reply.code(409).send({
+          error: "funded_order_required",
+          message: "Running a composition's steps as real jobs needs a funded order for each step; compositions carry none, so this run is refused.",
+        });
+      }
       const result = await executeComposition(c);
       const response: ExecuteCompositionResponse = {
         compositionId: result.compositionId,

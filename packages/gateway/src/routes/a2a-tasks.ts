@@ -34,7 +34,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import crypto from "node:crypto";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getStore } from "../db.js";
 import { schema, eq } from "@pcc/store";
 import { getTemplate, TemplateResolver } from "@pcc/contract-builder";
@@ -62,9 +62,11 @@ import {
 } from "../services/unmet-capture.js";
 import { createJobFromSession } from "./paid-job-flow.js";
 import { assertSessionLive } from "./session-liveness.js";
-import { resolveApiKey } from "../auth/api-key-auth.js";
+import { resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
+import { gateJobRead } from "../readmodels/job-read-gate.js";
+import { JOB_READ_REFUSAL } from "../readmodels/job-execution.js";
 import { resolveSession } from "../auth/siwe-auth.js";
-import { authorityOf } from "../auth/kernel-authority.js";
+import { authorityOf, type KernelAuthority } from "../auth/kernel-authority.js";
 import { bindBuyer, type BuyerBinding } from "../auth/buyer-identity.js";
 import { canAnonA2aDiscover } from "../middleware/security-hardening.js";
 import {
@@ -114,14 +116,63 @@ export interface A2ATask {
 // ── In-memory task store (TTL = SESSION_TTL_MS) ──────────────────────────────
 
 const a2aTasks = new Map<string, A2ATask>();
+/** Who started each task (the caller's proven identity); kept apart so a served task never shows it. */
+const a2aTaskOwners = new Map<string, string>();
 
 function pruneExpired(): void {
   const nowMs = Date.now();
   for (const [id, task] of a2aTasks.entries()) {
     if (new Date(task.expiresAt).getTime() < nowMs) {
       a2aTasks.delete(id);
+      a2aTaskOwners.delete(id);
     }
   }
+}
+
+/**
+ * Who sent this call, resolved on /a2a/ where apiGate does not run: a proven wallet (a SIWE
+ * session, or a key minted from one), the key's own operator id, and the identity a task records
+ * as its owner. `view` is the request as apiGate would have left it, for the shared gates.
+ */
+export interface A2ACaller {
+  admin: boolean;
+  proven: string | null;
+  actorId: string | null;
+  owner: string | null;
+  view: FastifyRequest;
+}
+
+export function a2aCallerOf(
+  req: FastifyRequest,
+  apiKey: ReturnType<typeof resolveApiKey>,
+  session: { address?: unknown; token?: unknown } | null,
+): A2ACaller {
+  const sessionAddress = typeof session?.address === "string" && session.address.length > 0 ? session.address.toLowerCase() : null;
+  const proven = sessionAddress ?? siweSessionKeyAddress(apiKey);
+  const keyOperator = apiKey && typeof apiKey.operatorId === "string" && apiKey.operatorId.length > 0 ? apiKey.operatorId : null;
+  const actorId = proven ?? keyOperator;
+  const owner = proven ? `wallet:${proven}` : apiKey ? `key:${apiKey.id}` : null;
+  const view = Object.create(req) as FastifyRequest;
+  Object.assign(view, {
+    provenWallet: proven,
+    // The carrier the session came in, by apiGate's rule: the Authorization header, else the cookie.
+    provenWalletCarrier: proven
+      ? (sessionAddress ? (req.headers.authorization === `Bearer ${session?.token}` ? "bearer-session" : "cookie") : "key")
+      : null,
+    apiKeyId: apiKey ? apiKey.id : null,
+    operatorId: keyOperator,
+    userId: sessionAddress,
+  });
+  return { admin: authorityOf(req).admin, proven, actorId, owner, view };
+}
+
+const NO_CALLER: A2ACaller = { admin: false, proven: null, actorId: null, owner: null, view: undefined as unknown as FastifyRequest };
+
+/** The task's starter, or the admin; anyone else is told the task does not exist. */
+function mayUseTask(taskId: string, caller: A2ACaller): boolean {
+  if (caller.admin) return true;
+  const owner = a2aTaskOwners.get(taskId);
+  return owner !== undefined && caller.owner !== null && owner === caller.owner;
 }
 
 function newTaskId(): string {
@@ -532,8 +583,24 @@ export async function commitPccSession(
   };
 }
 
-async function handlePccVerify(params: PccVerifyParams): Promise<A2AArtifact[]> {
+async function handlePccVerify(params: PccVerifyParams, caller: A2ACaller): Promise<A2AArtifact[]> {
   if (!params.jobId) throw new Error("jobId required for pcc-verify");
+  // The same gate as GET /api/jobs/:jobId/evidence: the admin, the job's kernel operator or its
+  // recorded buyer. Anyone else gets the answer of a job that does not exist.
+  const gate = gateJobRead(caller.view, params.jobId);
+  if (!gate.ok) {
+    if (gate.kind === "unauthenticated" || gate.kind === "identity_unverified") {
+      throw new Error(JOB_READ_REFUSAL[gate.kind].body.message);
+    }
+    if (gate.kind === "unavailable") throw new Error("The job could not be read to check who may see its evidence. Try again shortly.");
+    return [
+      {
+        type: "pcc.evidence",
+        description: `Evidence bundles for job ${params.jobId}`,
+        data: { jobId: params.jobId, jobStatus: "unknown", bundleCount: 0, bundles: [] },
+      },
+    ];
+  }
   try {
     const { db } = getStore();
     const rows = db
@@ -682,20 +749,35 @@ const PCC_AAI_GATEWAY_URL = process.env.PCC_GATEWAY_URL ?? "https://capability.n
  * the capability (with the human-lane accept/deadline SLA), and return the live
  * A2A agent-card URL. Reuses KernelFacade.register + CapabilityFacade.create.
  */
-async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams): Promise<A2AArtifact[]> {
+async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams, caller: A2ACaller): Promise<A2AArtifact[]> {
   if (!p.name || !p.type) {
     throw new Error("name and type are required for pcc-author-integration");
   }
   const lane = p.lane === "human" ? "human" : "machine";
 
-  const kr = await getKernelFacade().register({
-    name: p.name,
-    operatorAddress: p.operatorAddress ?? "a2a-operator",
-  });
+  // The same registration as POST /api/kernels: the kernel's operator is the caller's own
+  // identity (KernelFacade.register prefers the actor over the body's operatorAddress), with the
+  // caller's authority. Without an identity nothing is registered.
+  if (!caller.admin && caller.actorId === null) {
+    throw new Error("Registering a kernel needs an API key or a signed-in wallet.");
+  }
+  const authority: KernelAuthority = {
+    ...authorityOf(caller.view),
+    provenWallet: caller.proven,
+    claimed: caller.actorId,
+  };
+  const kr = await getKernelFacade().register(
+    { name: p.name, ...(caller.admin && p.operatorAddress ? { operatorAddress: p.operatorAddress } : {}) },
+    caller.actorId ?? undefined,
+    caller.view.ip,
+    caller.view.headers["user-agent"],
+    authority,
+  );
   if (!kr.success) {
     return [{ type: "pcc.author_integration", description: "kernel register failed", data: { error: kr.error.message } }];
   }
   const kernelId = kr.data.kernel.id;
+  const kernelOperator = kr.data.kernel.operatorAddress;
 
   const cr = await getCapabilityFacade().create({
     kernelId,
@@ -723,7 +805,7 @@ async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams): Promis
   const csdRegistry = getCsdRegistry();
   const adoptedCsdUrl = csdRegistry.findUrlByType(p.type);
   if (adoptedCsdUrl) {
-    csdRegistry.recordUsage(adoptedCsdUrl, p.operatorAddress ?? "a2a-operator");
+    csdRegistry.recordUsage(adoptedCsdUrl, kernelOperator ?? `kernel:${kernelId}`);
   }
 
   // Attach any channels the operator's onboarding agent passed in. This is
@@ -919,8 +1001,14 @@ async function dispatchTasksSend(
   principal: CapturePrincipal = { proven: null, key: null },
   /** The request carried the gateway admin secret (N133: the admin may act for any buyer). */
   admin = false,
+  /** Who sent the call: decides evidence reads, registration, and owns the task. */
+  caller: A2ACaller = NO_CALLER,
 ): Promise<JsonRpcSuccess | JsonRpcError> {
   pruneExpired();
+  const storeTask = (task: A2ATask) => {
+    a2aTasks.set(task.id, task);
+    if (caller.owner) a2aTaskOwners.set(task.id, caller.owner);
+  };
   const requestedSkill = (params.skill ?? params.skillId) as string | undefined;
   const skill = requestedSkill
     ? ({
@@ -958,7 +1046,7 @@ async function dispatchTasksSend(
           artifacts,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -974,7 +1062,7 @@ async function dispatchTasksSend(
           pccSessionId: result.sessionId,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -995,12 +1083,12 @@ async function dispatchTasksSend(
           pccSessionId: quote.sessionId,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
       case "pcc-verify": {
-        const artifacts = await handlePccVerify(skillParams as PccVerifyParams);
+        const artifacts = await handlePccVerify(skillParams as PccVerifyParams, caller);
         const task: A2ATask = {
           ...baseTask,
           state: "COMPLETED",
@@ -1008,7 +1096,7 @@ async function dispatchTasksSend(
           pccJobId: (skillParams as PccVerifyParams).jobId,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -1029,7 +1117,7 @@ async function dispatchTasksSend(
             ? { errorMessage: "Escrow lookup failed; settlement not posted" }
             : {}),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -1038,14 +1126,14 @@ async function dispatchTasksSend(
           const paused = featurePaused("signups");
           return rpcError(rpcId, -32001, paused.message, { skill, error: paused.error, feature: paused.feature });
         }
-        const artifacts = await handlePccAuthorIntegration(skillParams as PccAuthorIntegrationParams);
+        const artifacts = await handlePccAuthorIntegration(skillParams as PccAuthorIntegrationParams, caller);
         const task: A2ATask = {
           ...baseTask,
           state: "COMPLETED",
           artifacts,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -1057,7 +1145,7 @@ async function dispatchTasksSend(
           artifacts,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -1069,7 +1157,7 @@ async function dispatchTasksSend(
           artifacts,
           updatedAt: new Date().toISOString(),
         };
-        a2aTasks.set(taskId, task);
+        storeTask(task);
         return rpcSuccess(rpcId, task);
       }
 
@@ -1089,12 +1177,13 @@ async function dispatchTasksSend(
 async function dispatchTasksGet(
   rpcId: string | number | null,
   params: Record<string, unknown>,
+  caller: A2ACaller = NO_CALLER,
 ): Promise<JsonRpcSuccess | JsonRpcError> {
   pruneExpired();
   const taskId = params.id as string | undefined;
   if (!taskId) return rpcError(rpcId, -32602, "Invalid params: 'id' is required");
   const task = a2aTasks.get(taskId);
-  if (!task) return rpcError(rpcId, -32001, `Task ${taskId} not found or expired`);
+  if (!task || !mayUseTask(taskId, caller)) return rpcError(rpcId, -32001, `Task ${taskId} not found or expired`);
 
   if (task.pccSessionId) {
     try {
@@ -1120,12 +1209,13 @@ async function dispatchTasksGet(
 async function dispatchTasksCancel(
   rpcId: string | number | null,
   params: Record<string, unknown>,
+  caller: A2ACaller = NO_CALLER,
 ): Promise<JsonRpcSuccess | JsonRpcError> {
   pruneExpired();
   const taskId = params.id as string | undefined;
   if (!taskId) return rpcError(rpcId, -32602, "Invalid params: 'id' is required");
   const task = a2aTasks.get(taskId);
-  if (!task) return rpcError(rpcId, -32001, `Task ${taskId} not found or expired`);
+  if (!task || !mayUseTask(taskId, caller)) return rpcError(rpcId, -32001, `Task ${taskId} not found or expired`);
   if (task.state === "COMPLETED" || task.state === "FAILED" || task.state === "CANCELED") {
     return rpcSuccess(rpcId, task);
   }
@@ -1284,6 +1374,7 @@ export async function a2aTasksRoutes(app: FastifyInstance) {
     const session = !apiKey ? resolveSession(req) : null;
     const principal: CapturePrincipal = principalFromA2AAuth(apiKey, session);
     const admin = authorityOf(req).admin;
+    const caller = a2aCallerOf(req, apiKey, session);
     if (process.env.PCC_A2A_AUTH_DISABLED !== "true") {
       if (!apiKey && !session) {
         if (!isPublicDiscoverCall(method, params)) {
@@ -1310,13 +1401,13 @@ export async function a2aTasksRoutes(app: FastifyInstance) {
     let result: JsonRpcSuccess | JsonRpcError;
     switch (method) {
       case "tasks/send":
-        result = await dispatchTasksSend(rpcId, params, principal, admin);
+        result = await dispatchTasksSend(rpcId, params, principal, admin, caller);
         break;
       case "tasks/get":
-        result = await dispatchTasksGet(rpcId, params);
+        result = await dispatchTasksGet(rpcId, params, caller);
         break;
       case "tasks/cancel":
-        result = await dispatchTasksCancel(rpcId, params);
+        result = await dispatchTasksCancel(rpcId, params, caller);
         break;
       default:
         result = rpcError(rpcId, -32601, `Method not found: ${method}`);
@@ -1329,4 +1420,5 @@ export async function a2aTasksRoutes(app: FastifyInstance) {
 // Test-only hook for the in-memory store
 export function __resetA2ATasksForTest(): void {
   a2aTasks.clear();
+  a2aTaskOwners.clear();
 }

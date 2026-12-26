@@ -25,6 +25,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { EvidenceEvent } from "@pcc/spec";
 import { getCourierJobsStore } from "../services/courier-jobs-store.js";
+import { getJobOffersStore } from "../services/job-offers-store.js";
+import { offerCaller, type OfferCaller } from "../services/job-offer-event-rules.js";
 import {
   buildHandoffEvidence,
   evaluateMailLeg,
@@ -78,6 +80,7 @@ function handoffDTO(record: HandoffRecord) {
 function loadClaimedJob(
   jobId: string,
   driverAgent: string,
+  caller: OfferCaller | null,
 ):
   | { ok: true; claimedBy: string; status: string }
   | { ok: false; code: number; error: string; message: string; details?: unknown } {
@@ -105,7 +108,9 @@ function loadClaimedJob(
       message: `Job ${jobId} is not claimed. Claim it first via POST /api/courier-jobs/${jobId}/claim.`,
     };
   }
-  if (claimedBy !== driverAgent) {
+  // The caller must hold the claim (its proven identity, recorded at claim time); the body's
+  // driverAgent must also name the claim, because the evidence is filed under it.
+  if (!getJobOffersStore().isClaimerOf(jobId, caller) || claimedBy !== driverAgent) {
     return {
       ok: false,
       code: 403,
@@ -149,9 +154,9 @@ export async function printAndMailRoutes(app: FastifyInstance) {
         return reply.code(400).send({ error: "missing_fields", details: errors });
       }
 
-      // 2) Reuse the EXISTING claim state — the driver authenticates by matching
-      //    the claim, exactly as courier drivers do today. No new auth code.
-      const claim = loadClaimedJob(jobId, b.driverAgent!);
+      // 2) Reuse the EXISTING claim state: only the caller who holds the claim
+      //    (offerCaller, the identity the claim recorded) may file the handoff.
+      const claim = loadClaimedJob(jobId, b.driverAgent!, offerCaller(req));
       if (!claim.ok) {
         return reply.code(claim.code).send({ error: claim.error, message: claim.message });
       }

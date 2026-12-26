@@ -319,6 +319,50 @@ export type VerifyFail = {
 };
 export type VerifyResult = VerifyOk | VerifyFail;
 
+/** The prefix of the idempotency keys the server gives its own offers (services/job-offer-producer.ts). */
+export const SERVER_OFFER_KEY_PREFIX = "bridge:";
+
+/** Why a new offer's chosen id or idempotency key was refused. */
+export type OfferKeyRefusal =
+  | { ok: false; reason: "offer_key_reserved"; error: string }
+  | { ok: false; reason: "offer_key_taken"; error: string };
+
+// ── Limits (docs/JOB_OFFERS.md, "Limits") ─────────────────────────────────
+
+/** Largest request body the create, PATCH and event routes accept (bytes). */
+export const OFFER_BODY_LIMIT_BYTES = 16 * 1024;
+/** Largest `requirements` an offer may hold, as JSON bytes, at create and after a PATCH merge. */
+export const MAX_REQUIREMENTS_BYTES = 16 * 1024;
+/** Most offers one poster may hold at a time (HELD_STATUSES); the server's own offers are not counted. */
+export const MAX_OPEN_OFFERS_PER_POSTER = 200;
+/**
+ * A claim under a free name (an offer that names no machine, claimed under an id that is no
+ * registered kernel of the caller) ends after this long when the claimer has sent no event for that long since
+ * the claim; the offer opens again.
+ */
+export const FREE_CLAIM_LAPSE_MS = 60 * 60 * 1000;
+
+/** Private marker in a stored row's data: the claim was taken under a free name. */
+const FREE_CLAIM_KEY = "_freeClaim";
+/** Idempotency-key scope of the server's own offers (keys with SERVER_OFFER_KEY_PREFIX). */
+const SERVER_KEY_SCOPE = "server";
+/** Idempotency-key scope of offers posted with no proven identity. */
+const NO_IDENTITY_KEY_SCOPE = "none";
+/**
+ * Statuses in which an offer is held: open, or claimed and not yet delivered. Only these count
+ * toward MAX_OPEN_OFFERS_PER_POSTER, and only these are loaded at a start of the server; any
+ * other offer is read from its row when somebody names it.
+ */
+const HELD_STATUSES: ReadonlySet<JobOfferStatus> = new Set(["open", "claimed", "in_progress"]);
+
+const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v) ?? "", "utf8");
+
+/** The kernel an offer names for its work (requirements.matchedKernelId), or null when it names none. */
+export function boundKernelOf(offer: Pick<JobOffer, "requirements">): string | null {
+  const k = offer.requirements?.matchedKernelId;
+  return typeof k === "string" && k.length > 0 ? k : null;
+}
+
 export type VerifyFn = (url: string) => Promise<VerifyResult>;
 
 const VERIFY_TIMEOUT_MS = 8000;
@@ -384,7 +428,10 @@ export class JobOffersStore {
   private readonly posterDigests = new Map<string, string>();
   private readonly claimerDigests = new Map<string, string>();
   private readonly claimLocks = new Map<string, Promise<void>>();
-  private readonly idempotencyIndex = new Map<string, string>(); // key -> id
+  /** Offers whose current claim was taken under a free name (see FREE_CLAIM_LAPSE_MS). */
+  private readonly freeClaims = new Set<string>();
+  /** (key scope, idempotency key) -> id; a caller's key is looked up only within its own scope. */
+  private readonly idempotencyIndex = new Map<string, string>();
   private readonly verify: VerifyFn;
   private readonly validateSchema: CapabilitySchemaValidator;
   private readonly nowFn: () => Date;
@@ -417,6 +464,48 @@ export class JobOffersStore {
     return null;
   }
 
+  /** True when a free-name claim has seen no event from its claimer for FREE_CLAIM_LAPSE_MS (since the claim or its last claimer event). */
+  private claimLapsed(offer: JobOffer, nowMs: number): boolean {
+    if (offer.status !== "claimed" || !this.freeClaims.has(offer.id)) return false;
+    const claimedMs = isoToMs(offer.claimedAt);
+    if (claimedMs == null) return false;
+    let lastMs = claimedMs;
+    for (const e of this.events.get(offer.id) ?? []) {
+      const at = isoToMs(e.at) ?? 0;
+      if (e.by === "claimer" && at > lastMs) lastMs = at;
+    }
+    return nowMs - lastMs > FREE_CLAIM_LAPSE_MS;
+  }
+
+  /** Ends a lapsed free-name claim: the offer is open again and the claim is forgotten. */
+  private reopenLapsedClaim(offer: JobOffer): void {
+    offer.status = "open";
+    offer.claimedByKernelId = null;
+    offer.claimedAt = null;
+    offer.claimSignature = null;
+    offer.driverEtaMin = null;
+    offer.driverContact = null;
+    this.claimerDigests.delete(offer.id);
+    this.freeClaims.delete(offer.id);
+    this.persistOffer(offer);
+    this.appendEvent(offer.id, { at: this.nowIso(), event: "open", reason: "claim_lapsed" });
+  }
+
+  /** Idempotency-key scope of a stored offer: the server's keys, else its poster digest. */
+  private keyScopeOf(offer: JobOffer): string {
+    if (offer.idempotencyKey?.startsWith(SERVER_OFFER_KEY_PREFIX)) return SERVER_KEY_SCOPE;
+    return this.posterDigests.get(offer.id) ?? NO_IDENTITY_KEY_SCOPE;
+  }
+
+  private static indexKey(scope: string, key: string): string {
+    return `${scope}\u0000${key}`;
+  }
+
+  /** The stored idempotency_key column: the server's keys as they are, a poster's key under its scope. */
+  private static columnKey(scope: string, key: string): string {
+    return scope === SERVER_KEY_SCOPE ? key : `${scope}:${key}`;
+  }
+
   private isPoster(offer: JobOffer, caller: OfferCaller): boolean {
     return this.posterDigests.get(offer.id) === identityDigest(caller.identity) || (
       caller.wallet !== null && typeof offer.posterDid === "string" &&
@@ -428,51 +517,100 @@ export class JobOffersStore {
     return this.claimerDigests.get(offer.id) === identityDigest(caller.identity);
   }
 
+  /** True when the caller holds the offer's claim (the claimer digest recorded at claim time). */
+  isClaimerOf(id: string, caller: OfferCaller | null): boolean {
+    if (caller === null) return false;
+    const offer = this.find(id);
+    return offer !== undefined && this.isClaimer(offer, caller);
+  }
+
   isParty(id: string, caller: OfferCaller | null): boolean {
     if (caller === null) return false;
-    const offer = this.offers.get(id);
+    const offer = this.find(id);
     return offer !== undefined && (this.isPoster(offer, caller) || this.isClaimer(offer, caller));
   }
 
   // ── Hydration (boot recovery) ────────────────────────────────────────────
 
+  /**
+   * A start of the server loads only offers that can still take a step (not settled, cancelled
+   * or expired) and their events. A finished offer is read from its row when somebody names it.
+   */
   private hydrateFromSqlite(): void {
     if (!this.sqlite) return;
     try {
+      const held = [...HELD_STATUSES];
       const rows = this.sqlite
-        .prepare("SELECT id, data FROM job_offers")
-        .all() as Array<{ id: string; data: string }>;
-      for (const r of rows) {
-        try {
-          const offer = JSON.parse(r.data) as JobOffer & Record<string, unknown>;
-          const posterDigest = offer[POSTER_DIGEST_KEY];
-          if (typeof posterDigest === "string" && /^[0-9a-f]{64}$/.test(posterDigest)) {
-            this.posterDigests.set(offer.id, posterDigest);
-          }
-          delete offer[POSTER_DIGEST_KEY];
-          const claimerDigest = offer[CLAIMER_DIGEST_KEY];
-          if (typeof claimerDigest === "string" && /^[0-9a-f]{64}$/.test(claimerDigest)) {
-            this.claimerDigests.set(offer.id, claimerDigest);
-          }
-          delete offer[CLAIMER_DIGEST_KEY];
-          this.offers.set(offer.id, offer);
-          if (offer.idempotencyKey) {
-            this.idempotencyIndex.set(offer.idempotencyKey, offer.id);
-          }
-        } catch { /* skip corrupt rows */ }
-      }
-      const eventRows = this.sqlite
-        .prepare("SELECT offer_id, data FROM job_offer_events ORDER BY id ASC")
-        .all() as Array<{ offer_id: string; data: string }>;
-      for (const r of eventRows) {
-        try {
-          const evt = JSON.parse(r.data) as JobOfferEvent;
-          if (!this.events.has(r.offer_id)) this.events.set(r.offer_id, []);
-          this.events.get(r.offer_id)!.push(evt);
-        } catch { /* skip */ }
-      }
+        .prepare(`SELECT id, data FROM job_offers WHERE status IN (${held.map(() => "?").join(", ")})`)
+        .all(...held) as Array<{ id: string; data: string }>;
+      for (const r of rows) this.adoptRow(r.data);
     } catch {
       // Tables may not exist yet on first boot — migrate.ts will create them.
+    }
+  }
+
+  /** Parses a stored row into memory with its private digests, markers and events. */
+  private adoptRow(data: string): JobOffer | undefined {
+    let offer: JobOffer & Record<string, unknown>;
+    try {
+      offer = JSON.parse(data) as JobOffer & Record<string, unknown>;
+    } catch {
+      return undefined; // skip corrupt rows
+    }
+    const posterDigest = offer[POSTER_DIGEST_KEY];
+    if (typeof posterDigest === "string" && /^[0-9a-f]{64}$/.test(posterDigest)) {
+      this.posterDigests.set(offer.id, posterDigest);
+    }
+    delete offer[POSTER_DIGEST_KEY];
+    const claimerDigest = offer[CLAIMER_DIGEST_KEY];
+    if (typeof claimerDigest === "string" && /^[0-9a-f]{64}$/.test(claimerDigest)) {
+      this.claimerDigests.set(offer.id, claimerDigest);
+    }
+    delete offer[CLAIMER_DIGEST_KEY];
+    if (offer[FREE_CLAIM_KEY] === true) this.freeClaims.add(offer.id);
+    delete offer[FREE_CLAIM_KEY];
+    this.offers.set(offer.id, offer);
+    if (offer.idempotencyKey) {
+      this.idempotencyIndex.set(JobOffersStore.indexKey(this.keyScopeOf(offer), offer.idempotencyKey), offer.id);
+    }
+    try {
+      const eventRows = this.sqlite!
+        .prepare("SELECT data FROM job_offer_events WHERE offer_id = ? ORDER BY id ASC")
+        .all(offer.id) as Array<{ data: string }>;
+      const list: JobOfferEvent[] = [];
+      for (const e of eventRows) {
+        try { list.push(JSON.parse(e.data) as JobOfferEvent); } catch { /* skip */ }
+      }
+      this.events.set(offer.id, list);
+    } catch { /* no events table yet */ }
+    return offer;
+  }
+
+  /** The offer with this id: in memory, or a finished offer read from its row. */
+  private find(id: string): JobOffer | undefined {
+    const inMemory = this.offers.get(id);
+    if (inMemory || !this.sqlite) return inMemory;
+    try {
+      const row = this.sqlite.prepare("SELECT data FROM job_offers WHERE id = ?").get(id) as { data: string } | undefined;
+      return row ? this.adoptRow(row.data) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The offer stored under this key in this scope: in memory, or a finished offer read from its row. */
+  private findByKey(scope: string, key: string): JobOffer | undefined {
+    const id = this.idempotencyIndex.get(JobOffersStore.indexKey(scope, key));
+    if (id) return this.offers.get(id);
+    if (!this.sqlite) return undefined;
+    try {
+      // A row stored before keys were kept per poster holds the key as it was given.
+      const select = this.sqlite.prepare("SELECT data FROM job_offers WHERE idempotency_key = ?");
+      const row = (select.get(JobOffersStore.columnKey(scope, key)) ?? select.get(key)) as { data: string } | undefined;
+      const offer = row ? this.adoptRow(row.data) : undefined;
+      return offer && this.keyScopeOf(offer) === scope ? offer : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -484,6 +622,7 @@ export class JobOffersStore {
       if (posterDigest !== undefined) data[POSTER_DIGEST_KEY] = posterDigest;
       const claimerDigest = this.claimerDigests.get(offer.id);
       if (claimerDigest !== undefined) data[CLAIMER_DIGEST_KEY] = claimerDigest;
+      if (this.freeClaims.has(offer.id)) data[FREE_CLAIM_KEY] = true;
       this.sqlite
         .prepare(`INSERT INTO job_offers
                     (id, capability_type, status, data, posted_at, poster_did, valid_until, idempotency_key)
@@ -500,7 +639,7 @@ export class JobOffersStore {
           offer.postedAt,
           offer.posterDid,
           offer.validUntil,
-          offer.idempotencyKey,
+          offer.idempotencyKey ? JobOffersStore.columnKey(this.keyScopeOf(offer), offer.idempotencyKey) : null,
         );
     } catch { /* non-fatal; in-memory copy is the source of truth */ }
   }
@@ -523,17 +662,28 @@ export class JobOffersStore {
   // ── Public API ───────────────────────────────────────────────────────────
 
   /** True if an offer with this id is already in the store. */
-  has(id: string): boolean { return this.offers.has(id); }
+  has(id: string): boolean { return this.find(id) !== undefined; }
 
-  get(id: string): JobOffer | undefined { return this.offers.get(id); }
+  get(id: string): JobOffer | undefined { return this.find(id); }
 
   readStatus(offer: JobOffer): JobOfferStatus {
-    return this.lapseReason(offer, this.nowMs()) !== null ? "expired" : offer.status;
+    const now = this.nowMs();
+    if (this.claimLapsed(offer, now)) {
+      return this.lapseReason({ ...offer, status: "open" }, now) !== null ? "expired" : "open";
+    }
+    return this.lapseReason(offer, now) !== null ? "expired" : offer.status;
   }
 
   readView(id: string): JobOffer | undefined {
-    const offer = this.offers.get(id);
-    return offer ? { ...offer, status: this.readStatus(offer) } : undefined;
+    const offer = this.find(id);
+    if (!offer) return undefined;
+    if (this.claimLapsed(offer, this.nowMs())) {
+      return {
+        ...offer, status: this.readStatus(offer),
+        claimedByKernelId: null, claimedAt: null, claimSignature: null, driverEtaMin: null, driverContact: null,
+      };
+    }
+    return { ...offer, status: this.readStatus(offer) };
   }
 
   getEvents(id: string): JobOfferEvent[] { return this.events.get(id) ?? []; }
@@ -554,10 +704,29 @@ export class JobOffersStore {
     return n;
   }
 
-  /** Look up an offer by idempotency key (if any). */
-  getByIdempotencyKey(key: string): JobOffer | undefined {
-    const id = this.idempotencyIndex.get(key);
-    return id ? this.offers.get(id) : undefined;
+  /**
+   * Look up an offer by idempotency key, within the key's scope: the server's own keys
+   * (SERVER_OFFER_KEY_PREFIX) for `caller` undefined, otherwise the caller's own keys
+   * (null: the keys of offers posted with no proven identity).
+   */
+  getByIdempotencyKey(key: string, caller?: OfferCaller | null): JobOffer | undefined {
+    return this.findByKey(this.keyScopeFor(key, caller), key);
+  }
+
+  private keyScopeFor(key: string, caller: OfferCaller | null | undefined): string {
+    if (caller === undefined && key.startsWith(SERVER_OFFER_KEY_PREFIX)) return SERVER_KEY_SCOPE;
+    return caller ? identityDigest(caller.identity) : NO_IDENTITY_KEY_SCOPE;
+  }
+
+  /** How many offers this poster digest holds now (HELD_STATUSES); the server's own offers are not counted. */
+  private openOffersOf(posterDigest: string | undefined): number {
+    let n = 0;
+    for (const o of this.offers.values()) {
+      const digest = this.posterDigests.get(o.id);
+      if (o.idempotencyKey?.startsWith(SERVER_OFFER_KEY_PREFIX)) continue;
+      if (digest === posterDigest && HELD_STATUSES.has(this.readStatus(o))) n++;
+    }
+    return n;
   }
 
   /**
@@ -565,8 +734,13 @@ export class JobOffersStore {
    * verify or schema-validation problems.
    *
    * Idempotency: caller may supply `id` (used by courier-shim) or
-   * `idempotencyKey` (standard). Either match → return existing offer with
-   * `created:false`.
+   * `idempotencyKey` (standard). An id is shared by everybody: a match returns
+   * the existing offer with `created:false` only to its poster, anyone else gets
+   * `offer_key_taken`. An idempotency key belongs to its poster: it is looked up
+   * only among that poster's own keys, so another poster's key never matches.
+   * Keys with SERVER_OFFER_KEY_PREFIX are the server's own: a caller can't choose
+   * one, and a server repeat gets the offer stored under it whatever poster that
+   * offer records.
    */
   async create(
     input: CreateJobOfferInput,
@@ -575,15 +749,58 @@ export class JobOffersStore {
     | { ok: true; offer: JobOffer; created: boolean }
     | (VerifyFail & { ok: false })
     | { ok: false; reason: "schema_validation_failed"; error: string }
+    | { ok: false; reason: "requirements_too_large"; limit: number }
+    | { ok: false; reason: "open_offer_limit"; limit: number }
+    | OfferKeyRefusal
   > {
-    // Idempotency check 1: caller-supplied id
-    if (input.id && this.offers.has(input.id)) {
-      return { ok: true, offer: this.offers.get(input.id)!, created: false };
+    // A caller (null or not) is a route acting for somebody; undefined is the server's own offer.
+    if (caller !== undefined && typeof input.idempotencyKey === "string" && input.idempotencyKey.startsWith(SERVER_OFFER_KEY_PREFIX)) {
+      return { ok: false, reason: "offer_key_reserved", error: `Idempotency keys starting with "${SERVER_OFFER_KEY_PREFIX}" are the server's own.` };
     }
-    // Idempotency check 2: idempotency_key
-    if (input.idempotencyKey) {
-      const existing = this.getByIdempotencyKey(input.idempotencyKey);
-      if (existing) return { ok: true, offer: existing, created: false };
+    // Idempotency. A repeated id returns the existing offer only to the one who posted it. An
+    // offer posted with no proven identity (a caller apiGate let through without one, or one kept
+    // from before digests were recorded) has no poster digest; it is returned to a repeat that has
+    // none either, or to the proven wallet that its posterDid names. Otherwise the poster is
+    // compared by digest: posterDid can be a claimed operator id.
+    // A repeated idempotency key is looked up within its own scope only (keyScopeFor).
+    const checkReplay = ():
+      | { ok: true; offer: JobOffer; created: false }
+      | OfferKeyRefusal
+      | undefined => {
+      const byId = input.id ? this.find(input.id) : undefined;
+      if (byId) {
+        const posterDigest = this.posterDigests.get(byId.id);
+        const samePoster = caller
+          ? posterDigest === identityDigest(caller.identity) || (posterDigest === undefined && this.isPoster(byId, caller))
+          : posterDigest === undefined;
+        if (!samePoster) {
+          return { ok: false, reason: "offer_key_taken", error: "This offer id is already used by another poster." };
+        }
+        return { ok: true, offer: byId, created: false };
+      }
+      const key = input.idempotencyKey;
+      if (!key) return undefined;
+      let byKey = this.findByKey(this.keyScopeFor(key, caller), key);
+      if (!byKey && caller) {
+        // An offer kept from before digests were recorded sits in the no-identity scope: it is
+        // returned to the proven wallet that its posterDid names, and to nobody else.
+        const kept = this.findByKey(NO_IDENTITY_KEY_SCOPE, key);
+        if (kept && this.isPoster(kept, caller)) byKey = kept;
+      }
+      return byKey ? { ok: true, offer: byKey, created: false } : undefined;
+    };
+    const replay = checkReplay();
+    if (replay) return replay;
+
+    // A new offer's source address is checked before it is stored, whatever verify function runs.
+    // A repeat of a stored offer got that offer above, before its address is judged.
+    if (input.sourceVerifyUrl) {
+      const check = checkOutboundUrl(input.sourceVerifyUrl);
+      if (!check.ok) return { ok: false, reason: "source_url_not_allowed", refusal: check.reason };
+    }
+
+    if (jsonBytes(input.requirements) > MAX_REQUIREMENTS_BYTES) {
+      return { ok: false, reason: "requirements_too_large", limit: MAX_REQUIREMENTS_BYTES };
     }
 
     // Schema validation — graceful degrade if no schema for this capability type
@@ -601,6 +818,16 @@ export class JobOffersStore {
       if (!v.ok) return v;
       verified = true;
       lastVerifyAt = this.nowIso();
+    }
+
+    // The schema check and source verification await, so another create may have taken the id
+    // or key meanwhile: check again before writing.
+    const lateReplay = checkReplay();
+    if (lateReplay) return lateReplay;
+
+    // Counted at the write, after every await, so concurrent creates can't pass the limit together.
+    if (caller !== undefined && this.openOffersOf(caller ? identityDigest(caller.identity) : undefined) >= MAX_OPEN_OFFERS_PER_POSTER) {
+      return { ok: false, reason: "open_offer_limit", limit: MAX_OPEN_OFFERS_PER_POSTER };
     }
 
     const postedAt = this.nowIso();
@@ -639,8 +866,10 @@ export class JobOffersStore {
     };
 
     this.offers.set(offer.id, offer);
-    if (offer.idempotencyKey) this.idempotencyIndex.set(offer.idempotencyKey, offer.id);
     if (caller) this.posterDigests.set(offer.id, identityDigest(caller.identity));
+    if (offer.idempotencyKey) {
+      this.idempotencyIndex.set(JobOffersStore.indexKey(this.keyScopeOf(offer), offer.idempotencyKey), offer.id);
+    }
     this.persistOffer(offer);
     this.appendEvent(offer.id, { at: postedAt, event: "posted", verified, capabilityType: offer.capabilityType });
     return { ok: true, offer, created: true };
@@ -702,15 +931,23 @@ export class JobOffersStore {
    * Race-safe claim. Uses a per-offer promise chain mutex so concurrent
    * claims on the same offer serialize. Returns the claimed offer or a
    * typed failure.
+   *
+   * `kernelProven` says the route proved the caller operates the kernel `claim.kernelId` names
+   * (refuseKernelAction "operate", or the admin). An offer that names its machine
+   * (requirements.matchedKernelId) is claimed only under that id and only with that proof. An
+   * offer that names none may be claimed under a free name; such a claim ends after
+   * FREE_CLAIM_LAPSE_MS when the claimer sends no event, and the offer opens again.
    */
   async claim(
     id: string,
     claim: ClaimInput,
     caller: OfferCaller | null,
+    opts: { kernelProven?: boolean } = {},
   ): Promise<
     | { ok: true; offer: JobOffer }
     | { ok: false; reason: "missing_identity" }
     | { ok: false; reason: "not_found" }
+    | { ok: false; reason: "kernel_not_named" }
     | { ok: false; reason: "not_open"; currentStatus: JobOfferStatus; claimedBy: string | null }
   > {
     if (caller === null) return { ok: false, reason: "missing_identity" };
@@ -720,8 +957,13 @@ export class JobOffersStore {
     this.claimLocks.set(id, prev.then(() => next));
     await prev;
     try {
-      const o = this.offers.get(id);
+      const o = this.find(id);
       if (!o) return { ok: false, reason: "not_found" };
+      const bound = boundKernelOf(o);
+      if (bound !== null && (claim.kernelId !== bound || opts.kernelProven !== true)) {
+        return { ok: false, reason: "kernel_not_named" };
+      }
+      if (this.claimLapsed(o, this.nowMs())) this.reopenLapsedClaim(o);
       if (o.status !== "open") {
         return {
           ok: false,
@@ -737,6 +979,8 @@ export class JobOffersStore {
       o.driverEtaMin = claim.etaMin ?? null;
       o.driverContact = claim.contact ?? null;
       this.claimerDigests.set(o.id, identityDigest(caller.identity));
+      if (opts.kernelProven === true) this.freeClaims.delete(o.id);
+      else this.freeClaims.add(o.id);
       this.persistOffer(o);
       this.appendEvent(o.id, {
         at: o.claimedAt,
@@ -777,8 +1021,9 @@ export class JobOffersStore {
     | { ok: false; reason: "invalid_transition"; currentStatus: JobOfferStatus } {
     if (SERVER_EVENT_KINDS.has(event)) return { ok: false, reason: "reserved_event" };
     if (caller === null) return { ok: false, reason: "missing_identity" };
-    const o = this.offers.get(id);
+    const o = this.find(id);
     if (!o) return { ok: false, reason: "not_found" };
+    if (this.claimLapsed(o, this.nowMs())) this.reopenLapsedClaim(o);
     const isClaimer = this.isClaimer(o, caller);
     const isPoster = this.isPoster(o, caller);
     const claimerKind = CLAIMER_EVENT_KINDS.has(event);
@@ -818,28 +1063,33 @@ export class JobOffersStore {
     | { ok: false; reason: "missing_identity" }
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "forbidden" }
+    | { ok: false; reason: "requirements_too_large"; limit: number }
     | { ok: false; reason: "not_editable"; currentStatus: JobOfferStatus } {
     if (caller === null) return { ok: false, reason: "missing_identity" };
-    const o = this.offers.get(id);
+    const o = this.find(id);
     if (!o) return { ok: false, reason: "not_found" };
     if (!this.isPoster(o, caller)) return { ok: false, reason: "forbidden" };
     if (o.status !== "open") {
       return { ok: false, reason: "not_editable", currentStatus: o.status };
     }
-    const before = {
-      pricing: o.pricing,
-      deadlineIso: o.deadlineIso,
-      validUntil: o.validUntil,
-      requirements: o.requirements,
-    };
+    // Shallow merge — let posters tweak fields without resending the entire
+    // requirements blob (e.g. courier: bump pickupReadyAt). The merged result has a size limit.
+    const merged = patch.requirements !== undefined ? { ...o.requirements, ...patch.requirements } : undefined;
+    if (merged !== undefined && jsonBytes(merged) > MAX_REQUIREMENTS_BYTES) {
+      return { ok: false, reason: "requirements_too_large", limit: MAX_REQUIREMENTS_BYTES };
+    }
+    // The event records the change: each changed field's value before and after, and for
+    // requirements only the keys the patch names.
+    const before: Record<string, unknown> = {};
     const changed: Record<string, unknown> = {};
-    if (patch.pricing !== undefined) { o.pricing = patch.pricing; changed.pricing = patch.pricing; }
-    if (patch.deadlineIso !== undefined) { o.deadlineIso = patch.deadlineIso; changed.deadlineIso = patch.deadlineIso; }
-    if (patch.validUntil !== undefined) { o.validUntil = patch.validUntil; changed.validUntil = patch.validUntil; }
-    if (patch.requirements !== undefined) {
-      // Shallow merge — let posters tweak fields without resending the entire
-      // requirements blob (e.g. courier: bump pickupReadyAt).
-      o.requirements = { ...o.requirements, ...patch.requirements };
+    if (patch.pricing !== undefined) { before.pricing = o.pricing; o.pricing = patch.pricing; changed.pricing = patch.pricing; }
+    if (patch.deadlineIso !== undefined) { before.deadlineIso = o.deadlineIso; o.deadlineIso = patch.deadlineIso; changed.deadlineIso = patch.deadlineIso; }
+    if (patch.validUntil !== undefined) { before.validUntil = o.validUntil; o.validUntil = patch.validUntil; changed.validUntil = patch.validUntil; }
+    if (patch.requirements !== undefined && merged !== undefined) {
+      const priorKeys: Record<string, unknown> = {};
+      for (const k of Object.keys(patch.requirements)) priorKeys[k] = Object.hasOwn(o.requirements, k) ? o.requirements[k] : null;
+      before.requirements = priorKeys;
+      o.requirements = merged;
       changed.requirements = patch.requirements;
       // If pickupReadyAt changed and no explicit validUntil, recompute.
       if ((patch.requirements as Record<string, unknown>).pickupReadyAt !== undefined && patch.validUntil === undefined) {
@@ -863,7 +1113,7 @@ export class JobOffersStore {
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "forbidden" } {
     if (caller === null) return { ok: false, reason: "missing_identity" };
-    const o = this.offers.get(id);
+    const o = this.find(id);
     if (!o) return { ok: false, reason: "not_found" };
     if (!this.isPoster(o, caller)) return { ok: false, reason: "forbidden" };
     o.status = "cancelled";
@@ -883,7 +1133,7 @@ export class JobOffersStore {
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "forbidden" } {
     if (caller === null) return { ok: false, reason: "missing_identity" };
-    const o = this.offers.get(id);
+    const o = this.find(id);
     if (!o) return { ok: false, reason: "not_found" };
     if (!this.isPoster(o, caller)) return { ok: false, reason: "forbidden" };
     o.lastHeartbeatAt = this.nowIso();
@@ -919,6 +1169,7 @@ export class JobOffersStore {
     let expired = 0, reverified = 0, autoCancelled = 0;
 
     for (const o of this.offers.values()) {
+      if (this.claimLapsed(o, now)) this.reopenLapsedClaim(o);
       if (o.status !== "open") continue;
 
       const reason = this.lapseReason(o, now);

@@ -20,6 +20,8 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
 
 import { checkOutboundUrl, guardedFetch, OutboundError } from "../services/outbound-url-guard.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { authorityOf } from "../auth/kernel-authority.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
 import type {
   DigitalKernelManifest,
   KernelManifestStatus,
@@ -176,43 +178,26 @@ function validateManifest(body: unknown): {
 /** Who registered each digital-kernel manifest: the authenticated principal of the register call. */
 const manifestRegistrants = new Map<string, string>();
 
-/** The caller's authenticated principal (its API key's operator id, or its session's address). */
+/** The caller's proven identity (offerCaller: a signed-in wallet or an API key id), or null. */
 function principalOf(req: FastifyRequest): string | null {
-  const r = req as unknown as { operatorId?: unknown; userId?: unknown };
-  for (const v of [r.operatorId, r.userId]) if (typeof v === "string" && v.trim().length > 0) return v.trim();
-  return null;
+  return offerCaller(req as unknown as Parameters<typeof offerCaller>[0])?.identity ?? null;
 }
 
 /**
- * Returns true if the request carries a matching admin key, or comes from the principal that
- * registered the manifest (self-verification). In dev (no PCC_ADMIN_KEY env var set and not
- * production), any caller passes. In production, PCC_ADMIN_KEY MUST be set.
+ * True for the admin (authorityOf: X-Admin-Key equal to PCC_ADMIN_KEY, nothing when no admin key
+ * is set) or for the proven identity that registered the manifest (self-verification). A claimed
+ * operator id proves nothing and is never the registrant. No environment opens this to others.
  */
 function isAdminAuthorized(
   req: FastifyRequest,
   manifest?: DigitalKernelManifest,
 ): boolean {
-  const expected = process.env.PCC_ADMIN_KEY;
-
-  // In test + dev, allow the request if either:
-  //   - no admin key is configured (open mode — test-only)
-  //   - the provided X-Admin-Key matches
-  //   - the caller is the principal that registered the manifest
-  const provided = (req.headers["x-admin-key"] as string | undefined) ?? undefined;
-
-  if (expected && provided === expected) return true;
-
-  // Self-verification: the principal that registered this manifest may verify it. (N31b: this
-  // used to trust an x-agent-id header any caller can send, so anyone could verify any manifest.)
+  if (authorityOf(req).admin) return true;
   if (manifest) {
     const caller = principalOf(req);
     const registrant = manifestRegistrants.get(manifest.kernelId);
     if (caller !== null && registrant !== undefined && caller === registrant) return true;
   }
-
-  // No admin key configured AND no builder self-auth — allow in test/dev only
-  if (!expected && process.env.NODE_ENV !== "production") return true;
-
   return false;
 }
 
@@ -421,21 +406,18 @@ export async function kernelMarketplaceRoutes(app: FastifyInstance) {
     Params: { kernelId: string };
     Body: { reason?: string };
   }>("/api/kernels/:kernelId/suspend", async (req, reply) => {
-    const manifest = manifestRegistry.get(req.params.kernelId);
-    if (!manifest) {
-      return reply.status(404).send({ error: "kernel_not_found" });
-    }
-
-    // Suspension requires admin authorization regardless of builder identity.
-    // The builder.agentId self-bypass is reserved for verify only.
-    const expected = process.env.PCC_ADMIN_KEY;
-    const provided = req.headers["x-admin-key"] as string | undefined;
-    const devMode = !expected && process.env.NODE_ENV !== "production";
-    if (!devMode && provided !== expected) {
+    // Suspension is the admin's alone, in every environment: authorityOf compares X-Admin-Key
+    // with PCC_ADMIN_KEY in constant time and grants nothing when no admin key is set. It runs
+    // before the manifest lookup, so the refusal is the same for every kernel id.
+    if (!authorityOf(req).admin) {
       return reply.status(401).send({
         error: "unauthorized",
         message: "admin key required to suspend kernels",
       });
+    }
+    const manifest = manifestRegistry.get(req.params.kernelId);
+    if (!manifest) {
+      return reply.status(404).send({ error: "kernel_not_found" });
     }
 
     manifest.status = "suspended";

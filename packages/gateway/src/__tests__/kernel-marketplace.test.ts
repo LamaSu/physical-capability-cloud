@@ -7,8 +7,8 @@
  *   POST /api/kernels/:id/suspend           — admin suspension
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
-import Fastify, { type FastifyInstance } from "fastify";
+import { vi, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type { DigitalKernelManifest } from "@pcc/spec";
 import {
   kernelMarketplaceRoutes,
@@ -20,8 +20,21 @@ import {
 // App builder
 // ---------------------------------------------------------------------------
 
+const TEST_OWNER = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"; // local chain 31337, account 0
+const TEST_STRANGER = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"; // local chain 31337, account 1
+const asOwner = { "x-test-wallet": TEST_OWNER };
+
+/** Sets what apiGate would set for a signed-in wallet, or for a key with a claimed operator id. */
+function STAND_IN_apiGate(req: FastifyRequest): void {
+  const wallet = req.headers["x-test-wallet"];
+  if (typeof wallet === "string") Object.assign(req, { provenWallet: wallet, provenWalletVia: "siwe-session", provenWalletCarrier: "bearer-session", userId: wallet });
+  const claimed = req.headers["x-test-claimed-operator"];
+  if (typeof claimed === "string") Object.assign(req, { operatorId: claimed });
+}
+
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
+  app.addHook("onRequest", async (req) => STAND_IN_apiGate(req));
   await app.register(kernelMarketplaceRoutes);
   await app.ready();
   return app;
@@ -218,6 +231,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: { manifest: baseManifest({ kernelId: "k-pending" }) },
       });
       const res = await app.inject({
@@ -233,6 +247,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({
             kernelId: "k-temp",
@@ -243,6 +258,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({
             kernelId: "k-currency",
@@ -254,10 +270,12 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-temp/verify",
+        headers: asOwner,
       });
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-currency/verify",
+        headers: asOwner,
       });
 
       const res = await app.inject({
@@ -274,6 +292,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({ kernelId: "k-t1", maxAssuranceTier: 1 }),
         },
@@ -281,6 +300,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({ kernelId: "k-t3", maxAssuranceTier: 3 }),
         },
@@ -289,10 +309,12 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-t1/verify",
+        headers: asOwner,
       });
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-t3/verify",
+        headers: asOwner,
       });
 
       const res = await app.inject({
@@ -309,6 +331,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({
             kernelId: "k-expensive",
@@ -319,6 +342,7 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: {
           manifest: baseManifest({
             kernelId: "k-cheap",
@@ -330,10 +354,12 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-expensive/verify",
+        headers: asOwner,
       });
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-cheap/verify",
+        headers: asOwner,
       });
 
       const res = await app.inject({
@@ -350,21 +376,25 @@ describe("Kernel Marketplace", () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: { manifest: baseManifest({ kernelId: "k-a" }) },
       });
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: { manifest: baseManifest({ kernelId: "k-b" }) },
       });
       mockFetch(async () => new Response("{}", { status: 200 }));
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-a/verify",
+        headers: asOwner,
       });
       await app.inject({
         method: "POST",
         url: "/api/kernels/k-b/verify",
+        headers: asOwner,
       });
       const res = await app.inject({
         method: "GET",
@@ -406,10 +436,11 @@ describe("Kernel Marketplace", () => {
   // ── POST /api/kernels/:kernelId/verify ──────────────────────────────────
 
   describe("POST /api/kernels/:kernelId/verify", () => {
-    it("marks the kernel as verified on successful smoke test", async () => {
+    it("marks the kernel as verified on its registrant's successful smoke test", async () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: { manifest: baseManifest({ kernelId: "k-verify-pass" }) },
       });
       mockFetch(async (url) => {
@@ -419,6 +450,7 @@ describe("Kernel Marketplace", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/kernels/k-verify-pass/verify",
+        headers: asOwner,
       });
       expect(res.statusCode).toBe(200);
       const body = res.json();
@@ -426,16 +458,18 @@ describe("Kernel Marketplace", () => {
       expect(typeof body.verifiedAt).toBe("string");
     });
 
-    it("leaves the kernel in pending when smoke test fails (non-2xx)", async () => {
+    it("leaves the kernel in pending when its registrant's smoke test fails (non-2xx)", async () => {
       await app.inject({
         method: "POST",
         url: "/api/kernels/register",
+        headers: asOwner,
         payload: { manifest: baseManifest({ kernelId: "k-verify-fail" }) },
       });
       mockFetch(async () => new Response("service down", { status: 502 }));
       const res = await app.inject({
         method: "POST",
         url: "/api/kernels/k-verify-fail/verify",
+        headers: asOwner,
       });
       expect(res.statusCode).toBe(502);
       expect(res.json().error).toBe("smoke_test_failed");
@@ -511,12 +545,76 @@ describe("Kernel Marketplace", () => {
       }
     });
 
-    it("returns 404 for unknown kernelId on suspend", async () => {
-      const res = await app.inject({
-        method: "POST",
-        url: "/api/kernels/k-missing/suspend",
+    it("returns 404 for unknown kernelId on suspend by the admin", async () => {
+      vi.stubEnv("PCC_ADMIN_KEY", "TEST_marketplace_admin");
+      try {
+        const res = await app.inject({
+          method: "POST",
+          url: "/api/kernels/k-missing/suspend",
+          headers: { "x-admin-key": "TEST_marketplace_admin" },
+        });
+        expect(res.statusCode).toBe(404);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    for (const env of ["production", "development", "test"]) {
+      it(`refuses suspension when no admin key is set (${env}), and leaves the manifest active`, async () => {
+        await app.inject({ method: "POST", url: "/api/kernels/register", payload: { manifest: baseManifest({ kernelId: `k-susp-unset-${env}` }) } });
+        vi.stubEnv("PCC_ADMIN_KEY", "");
+        vi.stubEnv("NODE_ENV", env);
+        try {
+          for (const headers of [{}, { "x-admin-key": "" }, { "x-admin-key": "TEST_guess" }]) {
+            const res = await app.inject({ method: "POST", url: `/api/kernels/k-susp-unset-${env}/suspend`, headers, payload: { reason: "test" } });
+            expect(res.statusCode).toBe(401);
+            const missing = await app.inject({ method: "POST", url: "/api/kernels/k-TEST-missing/suspend", headers });
+            expect(missing.statusCode).toBe(401);
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+        const read = await app.inject({ method: "GET", url: `/api/kernels/marketplace/k-susp-unset-${env}` });
+        expect(read.body).not.toContain('"suspended"');
       });
-      expect(res.statusCode).toBe(404);
+    }
+  });
+
+  describe("register and verify, walked with a stranger's wallet and with nobody signed in", () => {
+    for (const env of ["production", "development", "test"]) {
+      it(`lets only the registrant's proven identity or the admin verify, with no admin key set (${env})`, async () => {
+        vi.stubEnv("PCC_ADMIN_KEY", "");
+        vi.stubEnv("NODE_ENV", env);
+        try {
+          const kernelId = `k-TEST-walk-${env}`;
+          const reg = await app.inject({ method: "POST", url: "/api/kernels/register", headers: asOwner, payload: { manifest: baseManifest({ kernelId }) } });
+          expect(reg.statusCode).toBe(201);
+          mockFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+          for (const headers of [{ "x-test-wallet": TEST_STRANGER }, {}, { "x-admin-key": "TEST_guess" }]) {
+            const res = await app.inject({ method: "POST", url: `/api/kernels/${kernelId}/verify`, headers });
+            expect(res.statusCode).toBe(401);
+          }
+          expect((await app.inject({ method: "GET", url: `/api/kernels/marketplace/${kernelId}` })).json().kernel.status).toBe("pending");
+          const own = await app.inject({ method: "POST", url: `/api/kernels/${kernelId}/verify`, headers: asOwner });
+          expect(own.statusCode).toBe(200);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      });
+    }
+
+    it("never takes a claimed operator id for the registrant", async () => {
+      const kernelId = "k-TEST-claimed";
+      const claimed = { "x-test-claimed-operator": "TEST_operator" };
+      expect((await app.inject({ method: "POST", url: "/api/kernels/register", headers: claimed, payload: { manifest: baseManifest({ kernelId }) } })).statusCode).toBe(201);
+      vi.stubEnv("PCC_ADMIN_KEY", "TEST_marketplace_admin");
+      try {
+        mockFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        expect((await app.inject({ method: "POST", url: `/api/kernels/${kernelId}/verify`, headers: claimed })).statusCode).toBe(401);
+        expect((await app.inject({ method: "POST", url: `/api/kernels/${kernelId}/verify`, headers: { "x-admin-key": "TEST_marketplace_admin" } })).statusCode).toBe(200);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
   });
 });

@@ -9,7 +9,7 @@
  * sweeper can be triggered deterministically (no 70s waits).
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { courierJobsRoutes } from "../routes/courier-jobs.js";
 import {
@@ -19,6 +19,14 @@ import {
 } from "../services/courier-jobs-store.js";
 
 // ── Time controller ────────────────────────────────────────────────────────
+
+import { initStore } from "../db.js";
+
+// A claim reads the kernel registry to tell a registered kernel from a free name.
+beforeAll(() => {
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
+});
 
 let mockNowMs = 0;
 const now = () => new Date(mockNowMs);

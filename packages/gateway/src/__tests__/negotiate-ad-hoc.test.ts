@@ -253,6 +253,7 @@ describe("Ad-hoc capability negotiate + build/options", () => {
       const quote = await app.inject({
         method: "POST",
         url: `/api/negotiate/session/${sessionId}/quote`,
+        headers: asAdmin,
       });
       if (quote.statusCode !== 200) console.error("[quote]", quote.statusCode, quote.body);
       expect(quote.statusCode).toBe(200);
@@ -261,6 +262,7 @@ describe("Ad-hoc capability negotiate + build/options", () => {
       const review = await app.inject({
         method: "POST",
         url: `/api/negotiate/session/${sessionId}/review`,
+        headers: asAdmin,
       });
       if (review.statusCode !== 200) console.error("[review]", review.statusCode, review.body);
       expect(review.statusCode).toBe(200);
@@ -304,6 +306,7 @@ describe("Ad-hoc capability negotiate + build/options", () => {
       const quote = await app.inject({
         method: "POST",
         url: `/api/negotiate/session/${sessionId}/quote`,
+        headers: asAdmin,
       });
       expect(quote.statusCode).toBe(200);
       const quoteJson = quote.json();
@@ -314,6 +317,7 @@ describe("Ad-hoc capability negotiate + build/options", () => {
       const review = await app.inject({
         method: "POST",
         url: `/api/negotiate/session/${sessionId}/review`,
+        headers: asAdmin,
       });
       expect(review.statusCode).toBe(200);
 

@@ -12,6 +12,15 @@ import { BountyService } from "@pcc/payments";
 
 const bountyService = new BountyService();
 
+/** Body limit of POST /api/bounty/demand (bytes), and the longest text field it takes (characters). */
+export const DEMAND_BODY_LIMIT_BYTES = 4096;
+export const DEMAND_TEXT_MAX = 1000;
+/**
+ * Most demand signals this server keeps in memory: the bounty service keeps the newest 10,000 and
+ * drops the oldest, so the route goes on taking signals from everybody.
+ */
+export const MAX_DEMAND_SIGNALS = 10_000;
+
 /** Test helper: the shared service, so tests can seed state no route can create. */
 export function _bountyServiceForTests(): BountyService {
   return bountyService;
@@ -34,7 +43,7 @@ const DEMAND_AGGREGATES_SUPPRESSED_REASON =
 export async function bountyRoutes(app: FastifyInstance) {
   // ── Demand Signals ──────────────────────────────────────────────
 
-  app.post("/api/bounty/demand", async (req, reply) => {
+  app.post("/api/bounty/demand", { bodyLimit: DEMAND_BODY_LIMIT_BYTES }, async (req, reply) => {
     const body = (req.body ?? {}) as {
       requesterId?: string;
       capabilityType?: string;
@@ -50,6 +59,15 @@ export async function bountyRoutes(app: FastifyInstance) {
         error: "bad_request",
         message: "requesterId, capabilityType, and description are required",
       });
+    }
+    for (const field of ["requesterId", "capabilityType", "description", "location", "estimatedFrequency"] as const) {
+      const v = body[field];
+      if (v !== undefined && (typeof v !== "string" || v.length > DEMAND_TEXT_MAX)) {
+        return reply.code(400).send({ error: "bad_request", message: `${field} must be a string of at most ${DEMAND_TEXT_MAX} characters` });
+      }
+    }
+    if (body.estimatedJobValue !== undefined && !(typeof body.estimatedJobValue === "number" && Number.isFinite(body.estimatedJobValue) && body.estimatedJobValue >= 0)) {
+      return reply.code(400).send({ error: "bad_request", message: "estimatedJobValue must be a finite number of at least 0" });
     }
 
     const signal = bountyService.submitDemand({

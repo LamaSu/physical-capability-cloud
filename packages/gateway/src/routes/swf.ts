@@ -1,4 +1,6 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { SWFService } from "@pcc/payments";
 import type { SWFParticipantRole, SWFAccrualSource, SWFAllocationStrategy, SWFDemandForecast, SWFOperatorCostModel, SWFEquityTier } from "@pcc/spec";
 
@@ -7,6 +9,27 @@ import type { SWFParticipantRole, SWFAccrualSource, SWFAllocationStrategy, SWFDe
 // ---------------------------------------------------------------------------
 
 const swfService = new SWFService();
+
+/** The caller's proven wallet (offerCaller: a SIWE session or a key minted from one), or null. */
+function provenWalletOf(req: FastifyRequest): string | null {
+  return offerCaller(req as unknown as Parameters<typeof offerCaller>[0])?.wallet ?? null;
+}
+
+const PARTICIPANT_WALLET_REQUIRED = {
+  error: "forbidden",
+  reason: "participant_wallet_not_proven",
+  message: "A participant's wallet must be the wallet you signed in with; the admin may register any.",
+};
+const PARTICIPANT_EXISTS_FOR_WALLET = {
+  error: "conflict",
+  reason: "participant_exists_for_wallet",
+  message: "This wallet already has a participant; register it once, and the admin may register more.",
+};
+const NOT_YOUR_PARTICIPANT = {
+  error: "forbidden",
+  reason: "not_your_participant",
+  message: "You may vote only as a participant registered to the wallet you signed in with.",
+};
 
 // Seed an initial epoch so the fund is immediately active
 const initialEpoch = swfService.createEpoch();
@@ -88,6 +111,19 @@ export async function swfRoutes(app: FastifyInstance) {
         error: "bad_request",
         message: "did, walletAddress, and role are required",
       });
+    }
+
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && (wallet === null || body.walletAddress.toLowerCase() !== wallet)) {
+      return reply.code(403).send(PARTICIPANT_WALLET_REQUIRED);
+    }
+    // One participant per wallet: each participant votes once, so a second did under the same
+    // wallet would give that wallet a second vote. A repeat of the same did returns the first.
+    if (!admin) {
+      const held = swfService.listParticipants().find((p) =>
+        p.status !== "withdrawn" && p.walletAddress.toLowerCase() === wallet && p.did !== body.did);
+      if (held) return reply.code(409).send(PARTICIPANT_EXISTS_FOR_WALLET);
     }
 
     const participant = swfService.registerParticipant({
@@ -308,12 +344,22 @@ export async function swfRoutes(app: FastifyInstance) {
         });
       }
 
+      // A vote is cast by the participant's own proven wallet; only the admin sets a weight.
+      const admin = isAdminCaller(req);
+      if (!admin) {
+        const wallet = provenWalletOf(req);
+        const participant = swfService.getParticipant(body.participantId);
+        if (wallet === null || participant === null || participant.walletAddress.toLowerCase() !== wallet) {
+          return reply.code(403).send(NOT_YOUR_PARTICIPANT);
+        }
+      }
+
       try {
         const vote = swfService.castVote({
           proposalId: req.params.proposalId,
           participantId: body.participantId,
           vote: body.vote as "yes" | "no" | "abstain",
-          weight: body.weight,
+          weight: admin ? body.weight : undefined,
         });
         return reply.code(201).send({ vote });
       } catch (err: unknown) {

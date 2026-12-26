@@ -19,7 +19,7 @@
  * open-taxonomy by construction.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { selectEligibleOffers } from "@pcc/spec/csd/offer-selection";
 import { getRepos } from "../db.js";
 import { filterListedCapabilities } from "../facades/capability.facade.js";
@@ -202,12 +202,14 @@ export function selectListingsForExactRequest(
 /**
  * Resolve the registered capability listings that can fulfil a request for
  * `capabilityType`. Returns best-first matches (most-available, then cheapest,
- * then stable by id), or an empty list with a reason when nothing is registered.
+ * then by a salted digest of the id), or an empty list with a reason when nothing is registered.
  *
  * Matching is purely data-driven: it looks up rows whose `type` equals the
  * requested type and prices them from each row's pricing model. There is no
  * allow-list, so ad-hoc types match exactly the same way built-in ones do.
  */
+/** Equal listings are ordered by a digest of their id under a salt drawn at each start, not by the id an operator chose. */
+const TIE_SALT = randomBytes(16).toString("hex"), tieKey = (id: string): string => createHash("sha256").update(TIE_SALT + id).digest("hex");
 export function matchListings(capabilityType: string, opts: MatchOptions = {}): MatchResult {
   const type = (capabilityType ?? "").trim();
   if (!type) return { matches: [], reason: "capabilityType is required" };
@@ -223,13 +225,12 @@ export function matchListings(capabilityType: string, opts: MatchOptions = {}): 
   if (rows.length === 0) return { matches: [], reason };
 
   const matches = rows.map(toRoutedListing).sort((a, b) => {
-    // Prefer the most-available operator, then the cheapest, then a stable id
-    // tie-break so routing is deterministic across runs.
+    // Prefer the most-available operator, then the cheapest, then the salted id digest (stable within a run).
     if (a.queueDepth !== b.queueDepth) return a.queueDepth - b.queueDepth;
     const pa = parseFloat(a.basePrice);
     const pb = parseFloat(b.basePrice);
     if (pa !== pb) return pa - pb;
-    return a.capabilityId < b.capabilityId ? -1 : a.capabilityId > b.capabilityId ? 1 : 0;
+    return tieKey(a.capabilityId) < tieKey(b.capabilityId) ? -1 : tieKey(a.capabilityId) > tieKey(b.capabilityId) ? 1 : 0;
   });
 
   return { matches };

@@ -15,7 +15,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import crypto from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { getStore, getRepos } from "../db.js";
 import { pipelineTelemetry } from "../telemetry.js";
 import { schema, eq } from "@pcc/store";
@@ -149,6 +149,15 @@ function findRecordedEscrowAddress(
 
 // assertLive is imported from ./session-liveness.js (shared with a2a-tasks.ts).
 
+/**
+ * The session's buyer (userAgentId, bound to the creator's proven wallet at creation) or the
+ * admin. bindBuyer is the same rule commit and retry use; anyone else is answered as if the
+ * session did not exist.
+ */
+function isSessionBuyer(req: FastifyRequest, row: { userAgentId: string }): boolean {
+  return bindBuyer(authorityOf(req), row.userAgentId).ok;
+}
+
 export async function negotiationRoutes(app: FastifyInstance) {
   // ═════════════════════════════════════════════════════════════════
   // Session CRUD
@@ -274,7 +283,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           : null;
 
       // Issue a WorkflowChallenge anchored to a mock block (no live RPC in gateway by default).
-      // This proves the session was created after a specific block, preventing replay attacks.
+      // This proves the session was created after a specific block, so a recorded signature cannot be replayed.
       let challenge: WorkflowChallenge | null = null;
       try {
         const mockBlockNumber = BigInt(Math.floor(Date.now() / 12_000)); // ~12s block time
@@ -381,6 +390,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
 
         // Check expiry
         if (new Date(row.expiresAt) < new Date() && row.status !== "committed") {
@@ -419,6 +429,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         if (row.status === "committed") return reply.status(409).send({ error: "Session already committed" });
         if (row.status === "expired" || row.status === "cancelled") {
           return reply.status(410).send({ error: `Session ${row.status}` });
@@ -479,6 +490,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         const violation = assertLive(db, row);
         if (violation) return reply.status(violation.status).send(violation.body);
 
@@ -588,6 +600,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         const violation = assertLive(db, row);
         if (violation) return reply.status(violation.status).send(violation.body);
         if (!row.quote) return reply.status(400).send({ error: "Must compute quote first (POST /quote)" });
@@ -934,6 +947,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         // A "committed" session is an active funded deal — never cancellable here.
         // A "settlement_failed" session is NOT committed: cancel cleanly closes the
         // negotiation record (the recovery exit besides /retry-settlement). Cancel

@@ -114,10 +114,10 @@ async function createSession(app: FastifyInstance, userAgentId: string): Promise
   return res.json().session.id;
 }
 function quote(app: FastifyInstance, id: string) {
-  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` });
+  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: asAdmin });
 }
 function review(app: FastifyInstance, id: string) {
-  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` });
+  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: asAdmin });
 }
 function commit(app: FastifyInstance, id: string) {
   return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/commit`, headers: asAdmin });

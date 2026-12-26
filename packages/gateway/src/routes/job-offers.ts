@@ -25,6 +25,8 @@
  *
  * Auth:
  *   - Claims, events and poster controls require an API key identity or proven wallet.
+ *   - An offer that names its machine (requirements.matchedKernelId) is claimed only under that
+ *     kernel id by its operator (refuseKernelAction "operate"); see JobOffersStore.claim.
  *   - PATCH/DELETE/heartbeat require the privately recorded posting identity,
  *     or a proven wallet matching a wallet-shaped posterDid.
  *   - Event permissions and lifecycle rules are enforced by JobOffersStore.
@@ -40,10 +42,13 @@
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
 import { offerCaller } from "../services/job-offer-event-rules.js";
 import { publicEvent, publicEvents, publicOffer, publicViewEvents, publicViewOffer } from "../services/job-offer-public.js";
 import {
+  boundKernelOf,
   getJobOffersStore,
+  OFFER_BODY_LIMIT_BYTES,
   type ClaimInput,
   type CreateJobOfferInput,
   type EvidenceRequirements,
@@ -69,6 +74,11 @@ function resolvePoster(req: FastifyRequest): string | null {
 const MISSING_IDENTITY = {
   error: "missing_identity",
   message: "This action needs your API key or a wallet sign-in.",
+};
+
+const KERNEL_NOT_NAMED = {
+  error: "offer_bound_to_kernel",
+  message: "This offer names the machine that does its work; it is claimed only under that machine's kernel id, by its operator.",
 };
 
 interface CreateBody {
@@ -109,7 +119,7 @@ function buildCreateInputFromBody(b: CreateBody, posterDid: string | null): Crea
 function validatePricing(p: unknown): p is PricingSpec {
   if (!p || typeof p !== "object") return false;
   const o = p as Record<string, unknown>;
-  if (typeof o.amount !== "number") return false;
+  if (typeof o.amount !== "number" || !Number.isFinite(o.amount) || o.amount < 0) return false;
   if (typeof o.currency !== "string") return false;
   if (typeof o.model !== "string") return false;
   if (!["fixed", "quote-required", "per-unit"].includes(o.model as string)) return false;
@@ -135,7 +145,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
   });
 
   // ── POST /api/job-offers ───────────────────────────────────────────────
-  app.post<{ Body: CreateBody }>("/api/job-offers", async (req, reply) => {
+  app.post<{ Body: CreateBody }>("/api/job-offers", { bodyLimit: OFFER_BODY_LIMIT_BYTES }, async (req, reply) => {
     const b = req.body || {};
     const missing: string[] = [];
     if (!b.capabilityType) missing.push("capabilityType");
@@ -151,7 +161,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     if (!validatePricing(b.pricing)) {
       return reply.code(400).send({
         error: "invalid_pricing",
-        message: "pricing must be { amount:number, currency:string, model: 'fixed'|'quote-required'|'per-unit' }",
+        message: "pricing must be { amount: a finite number of at least 0, currency:string, model: 'fixed'|'quote-required'|'per-unit' }",
       });
     }
     const caller = offerCaller(req);
@@ -165,7 +175,22 @@ export async function jobOffersRoutes(app: FastifyInstance) {
           message: result.error,
         });
       }
-      // VerifyFail
+      if (result.reason === "offer_key_taken") {
+        return reply.code(409).send({ error: "offer_key_taken", message: result.error });
+      }
+      if (result.reason === "offer_key_reserved") {
+        return reply.code(400).send({ error: "offer_key_reserved", message: result.error });
+      }
+      if (result.reason === "requirements_too_large") {
+        return reply.code(413).send({ error: "requirements_too_large", limitBytes: result.limit, message: "requirements may hold at most this many bytes of JSON." });
+      }
+      if (result.reason === "open_offer_limit") {
+        return reply.code(409).send({ error: "open_offer_limit", limit: result.limit, message: "You hold the most offers one poster may hold open, claimed or in progress; cancel one or wait until one is delivered or ends." });
+      }
+      // VerifyFail: never the source's status, answer or error text.
+      if (result.reason === "source_url_not_allowed") {
+        return reply.code(400).send({ error: "source_verify_url_not_allowed", reason: result.refusal ?? null });
+      }
       return reply.code(400).send({
         error: "source_verify_failed",
         reason: result.reason,
@@ -263,24 +288,41 @@ export async function jobOffersRoutes(app: FastifyInstance) {
   app.post<{
     Params: { id: string };
     Body: { kernelId?: string; claimSignature?: string; etaMin?: number; contact?: string };
-  }>("/api/job-offers/:id/claim", async (req, reply) => {
+  }>("/api/job-offers/:id/claim", { bodyLimit: OFFER_BODY_LIMIT_BYTES }, async (req, reply) => {
     const b = req.body || {};
     if (!b.kernelId) {
       return reply.code(400).send({ error: "missing_field", required: ["kernelId"] });
     }
+    if (typeof b.kernelId !== "string" || b.kernelId.length > 256) {
+      return reply.code(400).send({ error: "invalid_field", field: "kernelId", message: "kernelId must be a string of at most 256 characters" });
+    }
     const caller = offerCaller(req);
     if (caller === null) return reply.code(401).send(MISSING_IDENTITY);
     const store = getJobOffersStore();
+    const offer = store.get(req.params.id);
+    if (!offer) return reply.code(404).send({ error: "not_found" });
+    // An offer that names its machine is claimed only under that machine's id, with proof that
+    // the caller operates it. An offer that names none may be claimed under a free name, but not
+    // under a registered kernel the caller does not operate.
+    const bound = boundKernelOf(offer);
+    if (bound !== null && b.kernelId !== bound) {
+      return reply.code(403).send(KERNEL_NOT_NAMED);
+    }
+    const refusal = refuseKernelAction(req, authorityOf(req), b.kernelId, "operate");
+    if (refusal && (bound !== null || refusal.status !== 404)) {
+      return reply.code(refusal.status).send(refusal.body);
+    }
     const claim: ClaimInput = {
       kernelId: b.kernelId,
       claimSignature: b.claimSignature,
       etaMin: b.etaMin,
       contact: b.contact,
     };
-    const result = await store.claim(req.params.id, claim, caller);
+    const result = await store.claim(req.params.id, claim, caller, { kernelProven: refusal === null });
     if (!result.ok) {
       if (result.reason === "missing_identity") return reply.code(401).send(MISSING_IDENTITY);
       if (result.reason === "not_found") return reply.code(404).send({ error: "not_found" });
+      if (result.reason === "kernel_not_named") return reply.code(403).send(KERNEL_NOT_NAMED);
       if (result.reason === "not_open") {
         return reply.code(409).send({
           error: "not_open",
@@ -296,7 +338,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
   app.post<{
     Params: { id: string };
     Body: { event?: string; kind?: string; by?: string; payload?: unknown; note?: string };
-  }>("/api/job-offers/:id/events", async (req, reply) => {
+  }>("/api/job-offers/:id/events", { bodyLimit: OFFER_BODY_LIMIT_BYTES }, async (req, reply) => {
     const b = req.body || {};
     const eventKind = b.event ?? b.kind;
     if (!eventKind || typeof eventKind !== "string") {
@@ -353,7 +395,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
       validUntil?: string;
       requirements?: Record<string, unknown>;
     };
-  }>("/api/job-offers/:id", async (req, reply) => {
+  }>("/api/job-offers/:id", { bodyLimit: OFFER_BODY_LIMIT_BYTES }, async (req, reply) => {
     const caller = offerCaller(req);
     if (caller === null) return reply.code(401).send(MISSING_IDENTITY);
     const b = req.body || {};
@@ -381,6 +423,9 @@ export async function jobOffersRoutes(app: FastifyInstance) {
           error: "not_editable",
           currentStatus: result.currentStatus,
         });
+      }
+      if (result.reason === "requirements_too_large") {
+        return reply.code(413).send({ error: "requirements_too_large", limitBytes: result.limit, message: "requirements after this change would hold more bytes of JSON than an offer may." });
       }
     }
     return { ok: true, offer: publicOffer((result as { ok: true; offer: JobOffer }).offer) };

@@ -32,6 +32,14 @@ function snapshot(id: string) {
   return JSON.parse(JSON.stringify(row));
 }
 
+
+/** The refusal of a change to a request by anyone but the admin; it carries no requester field. */
+function expectRequestWriteRefused(status: number, body: string, who: string): void {
+  expect(status, who).toBe(403);
+  expect(JSON.parse(body), who).toMatchObject({ error: "forbidden", reason: "request_creator_unrecorded" });
+  expect(body, who).not.toMatch(/requesterEmail|requesterWallet|@example\.com/);
+}
+
 describe("request replies and requester writes for the admin", () => {
   let app: FastifyInstance;
   let previousDbPath: string | undefined;
@@ -217,11 +225,12 @@ describe("request replies and requester writes for the admin", () => {
     const { id } = await createRequest();
     for (const caller of callers) {
       const response = await app.inject({ method: "POST", url: `/api/requests/${id}/decompose`, headers: caller.headers });
+      // Changing a request is the admin's: a request records no creator who could consent.
+      if (!caller.admin) { expectRequestWriteRefused(response.statusCode, response.body, caller.name); continue; }
       expect(response.statusCode, caller.name).toBe(200);
       const { request } = response.json();
       expect(request.id).toBe(id);
-      if (caller.admin) expectBothRequesterFields(request);
-      else expectNoRequesterFields(request, response.body);
+      expectBothRequesterFields(request);
     }
   });
 
@@ -229,11 +238,12 @@ describe("request replies and requester writes for the admin", () => {
     const { id } = await createRequest();
     for (const caller of callers) {
       const response = await app.inject({ method: "POST", url: `/api/requests/${id}/publish`, headers: caller.headers });
+      // Changing a request is the admin's: a request records no creator who could consent.
+      if (!caller.admin) { expectRequestWriteRefused(response.statusCode, response.body, caller.name); continue; }
       expect(response.statusCode, caller.name).toBe(200);
       const { request } = response.json();
       expect(request.id).toBe(id);
-      if (caller.admin) expectBothRequesterFields(request);
-      else expectNoRequesterFields(request, response.body);
+      expectBothRequesterFields(request);
     }
   });
 
@@ -242,11 +252,11 @@ describe("request replies and requester writes for the admin", () => {
     for (const caller of callers) {
       const title = `N356 renamed by ${caller.name}`;
       const response = await app.inject({ method: "PUT", url: `/api/requests/${id}`, headers: caller.headers, payload: { title } });
+      if (!caller.admin) { expectRequestWriteRefused(response.statusCode, response.body, caller.name); continue; }
       expect(response.statusCode, caller.name).toBe(200);
       const { request } = response.json();
       expect(request.title).toBe(title);
-      if (caller.admin) expectBothRequesterFields(request);
-      else expectNoRequesterFields(request, response.body);
+      expectBothRequesterFields(request);
     }
   });
 
@@ -357,8 +367,7 @@ describe("request replies and requester writes for the admin", () => {
         headers: caller.headers,
         payload: { requesterWallet: "0x" + "ef".repeat(20) },
       });
-      expect(response.statusCode, caller.name).toBe(403);
-      expect(response.body).toBe('{"error":"forbidden","reason":"requester_fields_admin_only"}');
+      expectRequestWriteRefused(response.statusCode, response.body, caller.name);
       expect(snapshot(id)).toEqual(before);
     }
   });
@@ -376,20 +385,20 @@ describe("request replies and requester writes for the admin", () => {
     for (const caller of callers.filter((entry) => !entry.admin)) {
       for (const payload of bodies) {
         const response = await app.inject({ method: "PUT", url: `/api/requests/${id}`, headers: caller.headers, payload });
-        expect(response.statusCode, caller.name).toBe(403);
-        expect(response.body).toBe('{"error":"forbidden","reason":"requester_fields_admin_only"}');
+        expectRequestWriteRefused(response.statusCode, response.body, caller.name);
         expect(snapshot(id)).toEqual(before);
       }
     }
   });
 
-  it("N356 P2: a nonadmin PUT body that names only other request fields passes the requester-field freeze", async () => {
+  it("a nonadmin PUT body that names only other request fields is refused too, and writes nothing", async () => {
     const { id } = await createRequest();
+    const before = snapshot(id);
     for (const caller of callers.filter((entry) => !entry.admin)) {
       const title = `N356 title by ${caller.name}`;
       const response = await app.inject({ method: "PUT", url: `/api/requests/${id}`, headers: caller.headers, payload: { title } });
-      expect(response.statusCode, caller.name).toBe(200);
-      expect(getRepos().requests.findById(id)?.title).toBe(title);
+      expectRequestWriteRefused(response.statusCode, response.body, caller.name);
+      expect(snapshot(id)).toEqual(before);
     }
   });
 
@@ -421,8 +430,7 @@ describe("request replies and requester writes for the admin", () => {
           headers: plainHeaders,
           payload: { requesterEmail: "new@example.com" },
         });
-        expect(response.statusCode).toBe(403);
-        expect(response.body).toBe('{"error":"forbidden","reason":"requester_fields_admin_only"}');
+        expectRequestWriteRefused(response.statusCode, response.body, "plain");
         expect(findById).not.toHaveBeenCalled();
         expect(update).not.toHaveBeenCalled();
       }
@@ -432,7 +440,7 @@ describe("request replies and requester writes for the admin", () => {
     }
   });
 
-  it("N356 B1: a public publish reply omits requester fields while produced offers keep the requester", async () => {
+  it("only the admin publishes a request, and the offers it produces keep the requester", async () => {
     const { id } = await createRequest();
     const node: CapabilityNode = {
       id: "node-matched",
@@ -453,10 +461,11 @@ describe("request replies and requester writes for the admin", () => {
       matchedKernelId: "kernel_mtaon2df_ry6r",
     };
     getRepos().requests.update(id, { capabilityDag: [node], status: "decomposed" });
-    const response = await app.inject({ method: "POST", url: `/api/requests/${id}/publish`, headers: plainHeaders });
+    const refused = await app.inject({ method: "POST", url: `/api/requests/${id}/publish`, headers: plainHeaders });
+    expectRequestWriteRefused(refused.statusCode, refused.body, "plain");
+    const response = await app.inject({ method: "POST", url: `/api/requests/${id}/publish`, headers: callers.find((c) => c.name === "admin key")!.headers });
     expect(response.statusCode).toBe(200);
-    const { request, jobOffers } = response.json();
-    expectNoRequesterFields(request, response.body);
+    const { jobOffers } = response.json();
     expect(jobOffers.created).toHaveLength(1);
     expect(getJobOffersStore().get(jobOffers.created[0].offerId)?.posterDid).toBe("buyer@example.com");
   });

@@ -27,7 +27,7 @@ import { isFeatureEnabled } from "../services/feature-switches.js";
  * aggregation. Requester PII (email/wallet) is hashed before payload write.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { createHash } from "node:crypto";
 import type {
   CapabilityRequest,
@@ -62,7 +62,7 @@ import {
   intentActor,
   isUnmetCaptureEnabled,
 } from "../services/unmet-capture.js";
-import { schema } from "@pcc/store";
+import { schema, eq, and, desc } from "@pcc/store";
 import { shouldSeedDemoData } from "../config/seed-policy.js";
 import { PaidCallRefused, paidCallCallerOf, sendPaidCallRefusal } from "../services/paid-call-budget.js";
 
@@ -293,6 +293,95 @@ function emitIntent(envelope: DemandEnvelope, actor: string, actorType: Analytic
 }
 
 // ---------------------------------------------------------------------------
+// Who may change a request
+// ---------------------------------------------------------------------------
+
+/**
+ * A request row records no creator: requesterEmail and requesterWallet are what the body named at
+ * creation, not something the caller proved. So until rows record who created them, every write
+ * (change, cancel, decompose, publish, node assignment, node status) is the gateway admin's. The
+ * refusal comes before the row is read, so it is the same for a request that exists and one that
+ * does not.
+ */
+const REQUEST_WRITE_REFUSAL = {
+  error: "forbidden",
+  reason: "request_creator_unrecorded",
+  message:
+    "Requests do not record who created them yet, so only the gateway admin can change, cancel, decompose, publish, assign or mark one.",
+} as const;
+
+function mayWriteRequest(req: FastifyRequest): boolean {
+  return isAdminCaller(req);
+}
+
+/** Latest deadline a request may name, counted from now (docs/JOB_OFFERS.md, "Limits"). */
+export const MAX_REQUEST_DEADLINE_MS = 2 * 366 * 24 * 60 * 60 * 1000;
+/** Default and largest page of GET /api/requests. */
+export const REQUEST_PAGE_DEFAULT = 100;
+export const REQUEST_PAGE_MAX = 500;
+
+/** A refusal when a named deadline is no date, or further ahead than MAX_REQUEST_DEADLINE_MS. */
+function deadlineRefusal(deadline: unknown): { error: string; message: string } | null {
+  if (deadline === undefined) return null;
+  const ms = typeof deadline === "string" ? Date.parse(deadline) : NaN;
+  if (!Number.isFinite(ms) || ms - Date.now() > MAX_REQUEST_DEADLINE_MS) {
+    return { error: "invalid_deadline", message: "deadline must be an ISO date at most two years ahead" };
+  }
+  return null;
+}
+
+/** A refusal when a named quantity is not a finite number above 0. */
+function quantityRefusal(quantity: unknown): { error: string; message: string } | null {
+  if (quantity === undefined) return null;
+  if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0) {
+    return { error: "invalid_quantity", message: "quantity must be a finite number above 0" };
+  }
+  return null;
+}
+
+/** Nodes an operator may be assigned to: not yet taken by anybody. */
+const ASSIGNABLE_NODE_STATUSES: ReadonlySet<CapabilityNodeStatus> = new Set(["pending", "bidding"]);
+/** Requests whose nodes may be assigned: the buyer published them. */
+const ASSIGNABLE_REQUEST_STATUSES: ReadonlySet<RequestStatus> = new Set(["published", "in_progress"]);
+
+/**
+ * Writes `data` to the request only when it is unchanged since it was read (same updatedAt).
+ * False when another write came between.
+ */
+function updateRequestIfUnchanged(id: string, readUpdatedAt: string, data: Record<string, unknown>): boolean {
+  const { db } = getStore();
+  const row = db
+    .update(schema.capabilityRequests)
+    .set(data)
+    .where(and(eq(schema.capabilityRequests.id, id), eq(schema.capabilityRequests.updatedAt, readUpdatedAt)))
+    .returning({ id: schema.capabilityRequests.id })
+    .get();
+  return row !== undefined;
+}
+
+const REQUEST_CHANGED = {
+  error: "request_changed",
+  message: "The request changed after it was read; read it again and repeat.",
+} as const;
+
+/** A node as served to anyone but the admin: who was assigned is left out. */
+function withoutAssignee(node: CapabilityNode): CapabilityNode {
+  if (!("assignedOperator" in node)) return node;
+  const { assignedOperator: _assignee, ...rest } = node;
+  return rest as CapabilityNode;
+}
+
+function servedNodes(req: FastifyRequest, nodes: CapabilityNode[]): CapabilityNode[] {
+  return isAdminCaller(req) ? nodes : nodes.map(withoutAssignee);
+}
+
+/** servedRequest, and the DAG without assignees for anyone but the admin. */
+function served(req: FastifyRequest, request: CapabilityRequest): CapabilityRequest {
+  const view = servedRequest(req, request);
+  return { ...view, capabilityDag: servedNodes(req, view.capabilityDag ?? []) };
+}
+
+// ---------------------------------------------------------------------------
 // Seed — moltpod example, persisted via the repo
 // ---------------------------------------------------------------------------
 
@@ -399,12 +488,16 @@ export async function requestRoutes(app: FastifyInstance) {
     const textRefusal = requestTextRefusal(body);
     if (textRefusal) return reply.status(400).send(textRefusal);
 
-    if (body.budget !== undefined && body.budget <= 0) {
+    if (body.budget !== undefined && !(typeof body.budget === "number" && Number.isFinite(body.budget) && body.budget > 0)) {
       return reply.status(400).send({
         error: "bad_request",
         message: "budget must be a positive number",
       });
     }
+    const deadlineProblem = deadlineRefusal(body.deadline);
+    if (deadlineProblem) return reply.status(400).send(deadlineProblem);
+    const quantityProblem = quantityRefusal(body.quantity);
+    if (quantityProblem) return reply.status(400).send(quantityProblem);
 
     const now = new Date().toISOString();
     const request: CapabilityRequest = {
@@ -447,6 +540,9 @@ export async function requestRoutes(app: FastifyInstance) {
         });
       }
       result = decomposeDirectMatch(request, match.matches[0], body.quantity);
+      if (!Number.isFinite(result.totalEstimatedCost)) {
+        return reply.status(400).send({ error: "invalid_quantity", message: "quantity times the listing's price is not a finite amount" });
+      }
     } else {
       // Composite path: try agentic (LLM + semantic matcher) first, else
       // fall through to the legacy live-vocab-aware template decomposer.
@@ -591,14 +687,28 @@ export async function requestRoutes(app: FastifyInstance) {
     if (q.requesterEmail !== undefined && !isAdminCaller(req)) {
       return reply.status(403).send({ error: "forbidden", reason: "requester_filter_admin_only" });
     }
-    const repos = getRepos();
-    const rows = repos.requests.findAll({
-      status: q.status,
-      urgency: q.urgency,
-      requesterEmail: q.requesterEmail,
-    });
-    const results = rows.map((row) => servedRequest(req, rowToRequest(row)));
-    return { requests: results, count: results.length };
+    // Read in pages, newest first and then by id: ?limit= (default REQUEST_PAGE_DEFAULT, at most REQUEST_PAGE_MAX) and ?offset=.
+    const limitRaw = q.limit !== undefined ? Number(q.limit) : REQUEST_PAGE_DEFAULT;
+    const offsetRaw = q.offset !== undefined ? Number(q.offset) : 0;
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > REQUEST_PAGE_MAX || !Number.isInteger(offsetRaw) || offsetRaw < 0) {
+      return reply.status(400).send({ error: "invalid_page", message: `limit must be an integer from 1 to ${REQUEST_PAGE_MAX}, offset an integer of at least 0` });
+    }
+    const t = schema.capabilityRequests;
+    const conds = [
+      ...(q.status ? [eq(t.status, q.status)] : []),
+      ...(q.urgency ? [eq(t.urgency, q.urgency)] : []),
+      ...(q.requesterEmail ? [eq(t.requesterEmail, q.requesterEmail)] : []),
+    ];
+    const { db } = getStore();
+    const rows = db.select().from(t)
+      .where(conds.length > 0 ? and(...conds) : undefined)
+      .orderBy(desc(t.createdAt), desc(t.id))
+      .limit(limitRaw + 1)
+      .offset(offsetRaw)
+      .all();
+    const more = rows.length > limitRaw;
+    const results = rows.slice(0, limitRaw).map((row) => served(req, rowToRequest(row as Record<string, unknown>)));
+    return { requests: results, count: results.length, limit: limitRaw, offset: offsetRaw, nextOffset: more ? offsetRaw + limitRaw : null };
   });
 
   // ── GET /api/requests/:id ─────────────────────────────────────────
@@ -608,11 +718,12 @@ export async function requestRoutes(app: FastifyInstance) {
     if (!row) {
       return reply.status(404).send({ error: "request_not_found" });
     }
-    return { request: servedRequest(req, rowToRequest(row)) };
+    return { request: served(req, rowToRequest(row)) };
   });
 
   // ── POST /api/requests/:id/decompose ──────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/decompose", async (req, reply) => {
+    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -627,6 +738,8 @@ export async function requestRoutes(app: FastifyInstance) {
     const storedTextRefusal = requestTextRefusal(request);
     if (storedTextRefusal) return reply.status(422).send({ ...storedTextRefusal, requestId: request.id });
 
+    // The decomposition is written only if the request is unchanged since this read.
+    const readUpdatedAt = request.updatedAt;
     request.status = "decomposing";
     request.updatedAt = new Date().toISOString();
 
@@ -648,7 +761,7 @@ export async function requestRoutes(app: FastifyInstance) {
     request.updatedAt = new Date().toISOString();
 
     const signature = signatureFromDag(request.capabilityDag);
-    repos.requests.update(request.id, {
+    const written = updateRequestIfUnchanged(request.id, readUpdatedAt, {
       status: request.status,
       capabilityDag: request.capabilityDag,
       totalEstimatedCost: request.totalEstimatedCost,
@@ -657,12 +770,14 @@ export async function requestRoutes(app: FastifyInstance) {
       compositionSignature: signature,
       updatedAt: request.updatedAt,
     });
+    if (!written) return reply.status(409).send({ ...REQUEST_CHANGED, requestId: request.id });
 
-    return { request: servedRequest(req, request), decomposition: result };
+    return { request: served(req, request), decomposition: result };
   });
 
   // ── POST /api/requests/:id/publish ───────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/publish", async (req, reply) => {
+    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -710,7 +825,7 @@ export async function requestRoutes(app: FastifyInstance) {
     const jobOffers = await produceJobOffersForRequest(request);
 
     return {
-      request: servedRequest(req, request),
+      request: served(req, request),
       publishedBounties,
       publishedCount: publishedBounties.length,
       jobOffers,
@@ -719,6 +834,7 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── PUT /api/requests/:id ─────────────────────────────────────────
   app.put<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
+    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
     if (namesAdminOnlyRequestField(req.body) && !isAdminCaller(req)) {
       return reply.status(403).send({ error: "forbidden", reason: "requester_fields_admin_only" });
     }
@@ -734,6 +850,10 @@ export async function requestRoutes(app: FastifyInstance) {
     }
 
     const body = (req.body ?? {}) as Partial<CapabilityRequest>;
+    const textRefusal = requestTextRefusal(body);
+    if (textRefusal) return reply.status(400).send({ ...textRefusal, requestId: request.id });
+    const deadlineProblem = deadlineRefusal(body.deadline);
+    if (deadlineProblem) return reply.status(400).send({ ...deadlineProblem, requestId: request.id });
     const updates: Record<string, unknown> = {};
     const allowed: Array<keyof CapabilityRequest> = [
       "title", "description", "budget", "deadline", "urgency",
@@ -751,11 +871,12 @@ export async function requestRoutes(app: FastifyInstance) {
     repos.requests.update(request.id, updates);
 
     const refreshed = repos.requests.findById(request.id);
-    return { request: servedRequest(req, refreshed ? rowToRequest(refreshed) : request) };
+    return { request: served(req, refreshed ? rowToRequest(refreshed) : request) };
   });
 
   // ── DELETE /api/requests/:id ──────────────────────────────────────
   app.delete<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
+    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -773,7 +894,7 @@ export async function requestRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: "request_not_found" });
     }
     const request = rowToRequest(row);
-    const nodes = request.capabilityDag;
+    const nodes = servedNodes(req, request.capabilityDag);
     const edges = nodes.flatMap((n) => n.dependencies.map((dep) => ({ from: dep, to: n.id })));
     return {
       requestId: request.id,
@@ -852,77 +973,63 @@ export async function requestRoutes(app: FastifyInstance) {
     return {
       requestId: request.id,
       criticalPath: result.criticalPath,
-      criticalNodes,
+      criticalNodes: servedNodes(req, criticalNodes),
       totalHours,
     };
   });
 
   // ── POST /api/requests/:id/nodes/:nodeId/assign ───────────────────
+  // The admin names the operator in the body; nobody assigns themselves, because a request
+  // records no creator who could consent to it.
   app.post<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/assign",
     async (req, reply) => {
+      if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+      const body = (req.body ?? {}) as { operatorId?: unknown };
+      if (typeof body.operatorId !== "string" || body.operatorId.trim().length === 0) {
+        return reply.status(400).send({ error: "invalid_type", message: "operatorId must name the operator to assign" });
+      }
+      const targetOperator = body.operatorId.trim();
+
       const repos = getRepos();
       const row = repos.requests.findById(req.params.id);
       if (!row) {
         return reply.status(404).send({ error: "request_not_found" });
       }
       const request = rowToRequest(row);
+      // A step is taken only from a published request, and only while nobody holds it.
+      if (!ASSIGNABLE_REQUEST_STATUSES.has(request.status)) {
+        return reply.status(409).send({ error: "request_not_published", requestId: request.id, currentStatus: request.status });
+      }
 
       const node = request.capabilityDag.find((n) => n.id === req.params.nodeId);
       if (!node) {
         return reply.status(404).send({ error: "node_not_found" });
       }
-
-      const callerId = (req as any).operatorId ?? (req as any).userId;
-      if (!callerId) {
-        return reply.status(401).send({ error: "authentication_required" });
-      }
-
-      const { checkCallerRate, isBrokerOperator } = await import("../middleware/security-hardening.js");
-      if (!checkCallerRate(callerId, "request_assign", 30, 60_000)) {
-        return reply.status(429).send({ error: "rate_limited", message: "Too many node assignments" });
-      }
-
-      const body = (req.body ?? {}) as { operatorId?: string };
-      let targetOperator: string;
-
-      if (body.operatorId && body.operatorId !== callerId) {
-        if (!isBrokerOperator(callerId)) {
-          return reply.status(403).send({
-            error: "forbidden",
-            message: "Only broker operators can assign nodes to other operators. " +
-                     "Set BROKER_OPERATORS env var to allowlist callers.",
-          });
-        }
-        if (typeof body.operatorId !== "string") {
-          return reply.status(400).send({ error: "invalid_type", message: "operatorId must be a string" });
-        }
-        targetOperator = body.operatorId;
-      } else {
-        targetOperator = callerId;
+      if (!ASSIGNABLE_NODE_STATUSES.has(node.status)) {
+        return reply.status(409).send({ error: "node_not_open", nodeId: node.id, currentStatus: node.status });
       }
 
       node.assignedOperator = targetOperator;
       node.status = "assigned";
 
+      const updatedAt = new Date().toISOString();
+      if (!updateRequestIfUnchanged(request.id, request.updatedAt, { capabilityDag: request.capabilityDag, updatedAt })) {
+        return reply.status(409).send({ ...REQUEST_CHANGED, requestId: request.id });
+      }
+
       try {
         const { auditService } = await import("../services/audit-service.js");
         auditService.log({
           eventType: "request.node.assigned",
-          actor: callerId,
+          actor: "admin",
           resourceType: "request_node",
           resourceId: node.id,
           action: "assign",
-          metadata: { requestId: request.id, targetOperator, broker: callerId !== targetOperator },
+          metadata: { requestId: request.id, targetOperator },
           ip: req.ip,
         });
       } catch { /* non-fatal */ }
-
-      const updatedAt = new Date().toISOString();
-      repos.requests.update(request.id, {
-        capabilityDag: request.capabilityDag,
-        updatedAt,
-      });
 
       return { node, requestId: request.id };
     },
@@ -932,10 +1039,7 @@ export async function requestRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/status",
     async (req, reply) => {
-      const callerId = (req as any).operatorId ?? (req as any).userId;
-      if (!callerId) {
-        return reply.status(401).send({ error: "authentication_required" });
-      }
+      if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
 
       const repos = getRepos();
       const row = repos.requests.findById(req.params.id);
@@ -947,14 +1051,6 @@ export async function requestRoutes(app: FastifyInstance) {
       const node = request.capabilityDag.find((n) => n.id === req.params.nodeId);
       if (!node) {
         return reply.status(404).send({ error: "node_not_found" });
-      }
-
-      const { isBrokerOperator } = await import("../middleware/security-hardening.js");
-      if (node.assignedOperator && node.assignedOperator !== callerId && !isBrokerOperator(callerId)) {
-        return reply.status(403).send({
-          error: "forbidden",
-          message: "Only the assigned operator can update this node's status",
-        });
       }
 
       const body = (req.body ?? {}) as { status?: CapabilityNodeStatus };

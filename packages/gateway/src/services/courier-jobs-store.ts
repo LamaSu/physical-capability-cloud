@@ -132,7 +132,7 @@ export interface ClaimInput {
 
 // ── Shape translators ──────────────────────────────────────────────────────
 
-const COURIER_CAPABILITY_TYPE = "courier.dispatch";
+export const COURIER_CAPABILITY_TYPE = "courier.dispatch";
 
 /**
  * Project a generic JobOffer (capability_type=courier.dispatch) back to the
@@ -268,7 +268,7 @@ export class CourierJobsStore {
   async create(
     input: CreateJobInput,
     caller?: OfferCaller | null,
-  ): Promise<{ ok: true; job: CourierJob; created: boolean } | (VerifyFail & { ok: false })> {
+  ): Promise<{ ok: true; job: CourierJob; created: boolean } | (VerifyFail & { ok: false }) | { ok: false; reason: "requirements_too_large" | "open_offer_limit"; limit: number }> {
     const store = getJobOffersStore();
     const requirements: Record<string, unknown> = {
       pickup: input.pickup,
@@ -296,7 +296,7 @@ export class CourierJobsStore {
     }, caller);
     if (!result.ok) {
       // Schema validation never fires in shim path (graceful degrade).
-      if (result.reason === "schema_validation_failed") {
+      if (result.reason === "schema_validation_failed" || result.reason === "offer_key_taken" || result.reason === "offer_key_reserved") {
         return {
           ok: false,
           reason: "verify_request_failed",
@@ -330,17 +330,19 @@ export class CourierJobsStore {
     id: string,
     claim: ClaimInput,
     caller: OfferCaller | null,
+    opts: { kernelProven?: boolean } = {},
   ): Promise<
     | { ok: true; job: CourierJob }
     | { ok: false; reason: "missing_identity" }
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "not_open"; currentStatus: CourierJobStatus; claimedBy: string | null }
+    | { ok: false; reason: "kernel_not_named" }
   > {
     const result = await getJobOffersStore().claim(id, {
       kernelId: claim.driverAgent,    // v0.2 names this driverAgent
       etaMin: claim.etaMin,
       contact: claim.contact,
-    }, caller);
+    }, caller, opts);
     if (!result.ok) {
       if (result.reason === "not_found") return { ok: false, reason: "not_found" };
       if (result.reason === "not_open") {
@@ -390,6 +392,7 @@ export class CourierJobsStore {
     | { ok: false; reason: "missing_identity" }
     | { ok: false; reason: "not_found" }
     | { ok: false; reason: "forbidden" }
+    | { ok: false; reason: "requirements_too_large"; limit: number }
     | { ok: false; reason: "not_editable"; currentStatus: CourierJobStatus } {
     const store = getJobOffersStore();
     const requirements: Record<string, unknown> = {};

@@ -460,7 +460,7 @@ describe("N367 offer views and real gateway readers", () => {
     }
   });
 
-  it("N367 P4: detail event before, after and payload are whole for parties and public for other readers", async () => {
+  it("P4: detail event before (only the changed fields), after and payload are whole for parties and public for other readers", async () => {
     const D = await create();
     const CD = await create(bearer(posterKey), "courier-jobs");
     const requirements = { pickup: { name: "N367 New", lat: 37.801234, lng: -122.405678 }, customer: { name: "N367 Other" } };
@@ -474,21 +474,25 @@ describe("N367 offer views and real gateway readers", () => {
       expect(redacted).toBeDefined();
       expect(publicRead.events.find((event) => event.event === "posted")).toStrictEqual(party.events.find((event) => event.event === "posted"));
       if (family === "job-offers") {
-        expect((whole.before as Served).requirements).toStrictEqual(REQ);
+        expect(whole.before).toStrictEqual({ requirements: { pickup: REQ.pickup, customer: REQ.customer } });
         expect((whole.after as Served).requirements).toStrictEqual(requirements);
-        expect((redacted.before as Served).requirements).toStrictEqual(PUBLIC_REQ);
+        expect((redacted.before as Served).requirements).toStrictEqual({ pickup: PUBLIC_REQ.pickup });
         expect((redacted.after as Served).requirements).toStrictEqual({ pickup: { lat: 37.8, lng: -122.41 } });
       } else {
-        const before = (whole.before as Served).requirements as Served;
-        const publicBefore = (redacted.before as Served).requirements as Served;
-        expect(before.pickup).toStrictEqual(PICKUP);
-        expect(before.dropoff).toStrictEqual(DROPOFF);
-        expect(before.raw).toStrictEqual({ vendor: "n367" });
-        expect(publicBefore.pickup).toStrictEqual({ lat: 37.77, lng: -122.42 });
-        expect(publicBefore.dropoff).toStrictEqual({ lat: 37.79, lng: -122.39 });
-        expect("raw" in publicBefore).toBe(false);
+        expect(whole.before).toStrictEqual({ pricing: { amount: 7, currency: "USD", model: "fixed" } });
+        expect(redacted.before).toStrictEqual(whole.before);
         expect(redacted.after).toStrictEqual(whole.after);
       }
+    }
+    // A courier change of its details records only the changed key; the drop-off and the vendor's raw record stay out of every view.
+    expect((await patch(CD, { description: "changed description" }, "courier-jobs")).statusCode).toBe(200);
+    for (const headers of [bearer(posterKey), bearer(strangerKey)]) {
+      const events = (await read(CD, headers, "courier-jobs")).events.filter((event) => event.event === "patched");
+      const last = events[events.length - 1]!;
+      expect(Object.keys((last.before as Served).requirements as Served)).toStrictEqual(["description"]);
+      expect(((last.after as Served).requirements as Served).description).toBe("changed description");
+      expect(JSON.stringify([last.before, last.after])).not.toContain(DROPOFF.name);
+      expect(JSON.stringify([last.before, last.after])).not.toContain("n367\"");
     }
     const payload = { step: "at door", customer: { name: "N367 Customer" }, dropoff: { name: "N367 Customer", lat: 37.793743, lng: -122.392914 }, lat: 37.774929, lng: -122.419416 };
     for (const family of ["job-offers", "courier-jobs"] as const) {

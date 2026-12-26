@@ -211,12 +211,12 @@ describe.each(["create", "decompose"])("N400 request_planner %s", (verb) => {
     const baseline = await app.inject({ method: "POST", url: "/api/requests", payload: plannerBody });
     expect(baseline.statusCode).toBe(201);
     const requestId = baseline.json().request.id;
-    const expected = verb === "create" ? baseline : await app.inject({ method: "POST", url: `/api/requests/${requestId}/decompose` });
+    const expected = verb === "create" ? baseline : await app.inject({ method: "POST", url: `/api/requests/${requestId}/decompose`, headers: { "x-admin-key": secret } });
     vi.stubEnv("PCC_AGENTIC_DECOMPOSE_DISABLED", "0");
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'request_planner'`);
     else setRaw("request_planner", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    const actual = await app.inject({ method: "POST", url: verb === "create" ? "/api/requests" : `/api/requests/${requestId}/decompose`, ...(verb === "create" ? { payload: plannerBody } : {}) });
+    const actual = await app.inject({ method: "POST", url: verb === "create" ? "/api/requests" : `/api/requests/${requestId}/decompose`, ...(verb === "create" ? { payload: plannerBody } : { headers: { "x-admin-key": secret } }) });
     expect(actual.statusCode).toBe(verb === "create" ? 201 : 200);
     expect(withoutGeneratedFields(actual.json())).toEqual(withoutGeneratedFields(expected.json()));
     expect(llm.planSteps).not.toHaveBeenCalled();
@@ -231,7 +231,7 @@ describe.each(["create", "decompose"])("N400 request_planner %s", (verb) => {
     const first = await app.inject({ method: "POST", url: "/api/requests", payload: plannerBody });
     expect(llm.planSteps).not.toHaveBeenCalled();
     const url = verb === "create" ? "/api/requests" : `/api/requests/${first.json().request.id}/decompose`;
-    const run = () => app.inject({ method: "POST", url, ...(verb === "create" ? { payload: plannerBody } : {}) });
+    const run = () => app.inject({ method: "POST", url, ...(verb === "create" ? { payload: plannerBody } : { headers: { "x-admin-key": secret } }) });
     expect((await adminSet("request_planner", true)).statusCode).toBe(200);
     expect((await run()).statusCode).toBe(verb === "create" ? 201 : 200);
     expect(llm.planSteps).toHaveBeenCalledTimes(1);

@@ -77,8 +77,8 @@ async function reviewSession() {
   });
   expect(create.statusCode).toBe(200);
   const id = create.json().session.id as string;
-  expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` })).statusCode).toBe(200);
-  expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` })).statusCode).toBe(200);
+  expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: headers })).statusCode).toBe(200);
+  expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: headers })).statusCode).toBe(200);
   return id;
 }
 

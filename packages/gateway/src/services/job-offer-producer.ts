@@ -64,7 +64,7 @@
 
 import type { CapabilityNode, CapabilityRequest } from "@pcc/spec";
 import { commitmentReportForRequest } from "@pcc/spec";
-import { getJobOffersStore, type CreateJobOfferInput } from "./job-offers-store.js";
+import { getJobOffersStore, SERVER_OFFER_KEY_PREFIX, type CreateJobOfferInput } from "./job-offers-store.js";
 import type { RoutedCapabilityNode } from "./request-decomposer.js";
 
 interface ResolvedMatch {
@@ -245,7 +245,13 @@ export async function produceJobOffersForRequest(
       continue;
     }
 
-    const idempotencyKey = `bridge:${request.id}:${node.id}`;
+    // An amount that is no finite number of at least 0 would be stored as null: that node gets no offer.
+    if (typeof node.estimatedCost !== "number" || !Number.isFinite(node.estimatedCost) || node.estimatedCost < 0) {
+      result.failed.push({ nodeId: node.id, reason: "invalid_amount" });
+      continue;
+    }
+
+    const idempotencyKey = `${SERVER_OFFER_KEY_PREFIX}${request.id}:${node.id}`;
     const input: CreateJobOfferInput = {
       capabilityType: node.capabilityType,
       requirements: {

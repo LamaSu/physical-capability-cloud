@@ -285,7 +285,18 @@ export class JobFacade extends BaseFacade {
         return this.badRequest("missing_kernel_id", "kernelId is required");
       }
 
-      const jobId = body.jobId ?? `job-${uuidv4()}`;
+      // A caller-chosen jobId reaches this point only from the admin (the route drops it for
+      // everyone else), and is kept only while no job has it. Everyone else gets a server id, so
+      // a submission never shows whether some job id exists.
+      let jobId: string;
+      if (localRunAuthority === "decide" && body.jobId !== undefined) {
+        if (typeof body.jobId === "string" && body.jobId.length > 0 && this.repos.jobs.findById(body.jobId)) {
+          throw new ConflictError("This jobId can't be used; leave it out and the gateway assigns one.", "job_id_unavailable");
+        }
+        jobId = body.jobId;
+      } else {
+        jobId = `job-${uuidv4()}`;
+      }
 
       // Resolve capability ID (fuzzy match if not provided)
       let resolvedCapabilityId = body.capabilityId;
