@@ -121,7 +121,7 @@ function saveCandidate(c: CompositionCandidate): void {
  * the row's requesterAgentId column and never in the served data. Null when the caller proved
  * none; such a composition, like one stored before creators were recorded, runs only for the admin.
  */
-function creatorOf(req: FastifyRequest): string | null {
+export function creatorOf(req: FastifyRequest): string | null {
   const caller = offerCaller(req as unknown as Parameters<typeof offerCaller>[0]);
   return caller ? identityDigest(caller.identity) : null;
 }

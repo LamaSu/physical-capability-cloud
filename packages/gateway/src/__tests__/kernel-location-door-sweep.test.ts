@@ -10,6 +10,9 @@
  * /a2a/tasks/send pcc-discover and the /api/query intents. Both passes run anonymously and with a
  * stranger's self-provisioned key. A new route that dumps stored kernel or capability rows
  * fails here. SSE and WebSocket routes are not called (their producers carry no location).
+ *
+ * Also: a machine's operator is shown only when it is a wallet address. A sign-up handle, an
+ * e-mail address and a key's id stand in no answer about a machine.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -173,5 +176,52 @@ describe("N68: no read of the real gateway shows an operator's exact location or
     const k = (res.json().kernels as Array<Record<string, unknown>>).find((x) => x.id === NOLOC)!;
     console.log("ZERO", res.statusCode, "location", JSON.stringify(k.location), "precision", JSON.stringify(k.locationPrecision));
     expect(k.location ?? null).toBeNull();
+  });
+});
+
+describe("a machine's operator is shown only when it is a wallet address", () => {
+  it("a sign-up handle, an e-mail address and a key's id stand in no answer about a machine; a wallet does", async () => {
+    const { getKernelFacade } = await import("../facades/index.js");
+    const { provisionApiKey } = await import("../auth/api-key-auth.js");
+    const keyId = provisionApiKey({ operatorId: "TEST_key_operator", scopes: ["*"] }).record?.id;
+    expect(keyId).toMatch(/\S/);
+    const wallet = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"; // local chain 31337 test account 2
+    const operators: Record<string, string> = { handle: operatorId, email: "TEST_operator@example.invalid", keyId: keyId!, wallet };
+    expect(operatorId).not.toBe("");
+    for (const [name, operator] of Object.entries(operators)) {
+      const registered = await getKernelFacade().register({
+        id: `TEST_kernel-operator-${name}`, name: "TEST kernel", operatorAddress: operator, location: { lat: 1, lng: 1 },
+        physicalAddress: "TEST address", maxAssuranceTier: 1,
+      } as never, operator);
+      expect(registered.success, name).toBe(true);
+    }
+    const answers: string[] = [];
+    const read = async (url: string, key: string | null) => {
+      const headers: Record<string, string> = { "x-forwarded-for": ip() };
+      if (key) headers.authorization = `Bearer ${key}`;
+      const res = await app.inject({ method: "GET", url, headers });
+      answers.push(res.body + JSON.stringify(res.headers));
+      return res;
+    };
+    for (const key of [null, strangerKey]) {
+      const list = await read("/api/kernels", key);
+      expect(list.statusCode).toBe(200);
+      const listed = list.json().kernels as Array<{ id: string; operatorAddress?: string | null }>;
+      for (const name of Object.keys(operators)) {
+        const id = `TEST_kernel-operator-${name}`;
+        expect(listed.find((k) => k.id === id)?.operatorAddress ?? null, name).toBe(name === "wallet" ? wallet : null);
+        // One machine's answer is read with a key; nobody signed in is refused it.
+        expect((await read(`/api/kernels/${id}`, key)).statusCode, name).toBe(key ? 200 : 401);
+        const card = await read(`/api/kernels/${id}/agent-card.json`, key);
+        if (key) {
+          expect(card.statusCode, name).toBe(200);
+          const body = card.json() as Record<string, unknown>;
+          expect(body["x-pcc-kernel-id"], name).toBe(id);
+          expect(body["x-pcc-kernel-operator"] ?? null, name).toBe(name === "wallet" ? wallet : null);
+        }
+      }
+    }
+    expect(answers.join("")).toContain(wallet);
+    for (const name of ["handle", "email", "keyId"]) expect(answers.join(""), name).not.toContain(operators[name]);
   });
 });

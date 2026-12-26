@@ -33,7 +33,7 @@ function snapshot(id: string) {
 }
 
 
-/** The refusal of a change to a request by anyone but the admin; it carries no requester field. */
+/** The refusal of a change to a request by anyone but the admin or its creator; it carries no requester field. */
 function expectRequestWriteRefused(status: number, body: string, who: string): void {
   expect(status, who).toBe(403);
   expect(JSON.parse(body), who).toMatchObject({ error: "forbidden", reason: "request_creator_unrecorded" });
@@ -45,6 +45,8 @@ describe("request replies and requester writes for the admin", () => {
   let previousDbPath: string | undefined;
   let previousAdminKey: string | undefined;
   let plainHeaders: Record<string, string>;
+  /** Creates every request here; none of the callers below created one, so each nonadmin is refused a write. */
+  let creatorHeaders: Record<string, string>;
   let callers: Caller[];
 
   beforeAll(async () => {
@@ -63,6 +65,7 @@ describe("request replies and requester writes for the admin", () => {
     const cookieSession = createSession("0x" + "11".repeat(20));
     const bearerSession = createSession("0x" + "22".repeat(20));
     plainHeaders = { authorization: `Bearer ${plainKey.rawKey}` };
+    creatorHeaders = { authorization: `Bearer ${provisionApiKey({ operatorId: "creator@example.com", scopes: ["*"] }).rawKey}` };
     callers = [
       { name: "plain", headers: plainHeaders, admin: false },
       { name: "siwe", headers: { authorization: `Bearer ${sessionKey.rawKey}` }, admin: false },
@@ -113,7 +116,7 @@ describe("request replies and requester writes for the admin", () => {
     const response = await app.inject({
       method: "POST",
       url: "/api/requests",
-      headers: plainHeaders,
+      headers: creatorHeaders,
       payload: {
         title: "N356 desk robot",
         description: "Build a small desk robot with a servo head and an arm wave.",
@@ -225,7 +228,7 @@ describe("request replies and requester writes for the admin", () => {
     const { id } = await createRequest();
     for (const caller of callers) {
       const response = await app.inject({ method: "POST", url: `/api/requests/${id}/decompose`, headers: caller.headers });
-      // Changing a request is the admin's: a request records no creator who could consent.
+      // Changing a request is the admin's and its creator's; none of these callers created it.
       if (!caller.admin) { expectRequestWriteRefused(response.statusCode, response.body, caller.name); continue; }
       expect(response.statusCode, caller.name).toBe(200);
       const { request } = response.json();
@@ -238,7 +241,7 @@ describe("request replies and requester writes for the admin", () => {
     const { id } = await createRequest();
     for (const caller of callers) {
       const response = await app.inject({ method: "POST", url: `/api/requests/${id}/publish`, headers: caller.headers });
-      // Changing a request is the admin's: a request records no creator who could consent.
+      // Changing a request is the admin's and its creator's; none of these callers created it.
       if (!caller.admin) { expectRequestWriteRefused(response.statusCode, response.body, caller.name); continue; }
       expect(response.statusCode, caller.name).toBe(200);
       const { request } = response.json();

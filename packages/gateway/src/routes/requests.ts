@@ -46,6 +46,9 @@ import { matchListings, selectListingsForExactRequest } from "../services/reques
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, provenByCookieOnly } from "../auth/kernel-authority.js";
+import { setCounted } from "../middleware/address-key.js";
+import { creatorOf } from "./compose.js";
 import {
   decomposeAgentic,
   createMatcher,
@@ -298,20 +301,49 @@ function emitIntent(envelope: DemandEnvelope, actor: string, actorType: Analytic
 
 /**
  * A request row records no creator: requesterEmail and requesterWallet are what the body named at
- * creation, not something the caller proved. So until rows record who created them, every write
- * (change, cancel, decompose, publish, node assignment, node status) is the gateway admin's. The
- * refusal comes before the row is read, so it is the same for a request that exists and one that
- * does not.
+ * creation, not something the caller proved. While it runs, this server remembers who created each
+ * of its newest requests (RequestCreators); the row does not, so after a restart the creator is
+ * forgotten. Every write (change, cancel, decompose, publish, node assignment, node status) is the
+ * gateway admin's and, while the server remembers it, the creator's. The refusal comes before the
+ * row is read, so it is the same for a request that exists and one that does not.
  */
 const REQUEST_WRITE_REFUSAL = {
   error: "forbidden",
   reason: "request_creator_unrecorded",
   message:
-    "Requests do not record who created them yet, so only the gateway admin can change, cancel, decompose, publish, assign or mark one.",
+    "Only the request's creator, while this server remembers who created it, or the gateway admin can change, cancel, decompose, publish, assign or mark a request. After a restart of the server only the admin can.",
 } as const;
 
-function mayWriteRequest(req: FastifyRequest): boolean {
-  return isAdminCaller(req);
+/** How many of the newest requests the server remembers the creator of. */
+export const REQUEST_CREATORS_REMEMBERED = 10_000;
+
+/**
+ * Request id -> the digest of its creator's proven identity (creatorOf: offerCaller, identityDigest),
+ * in memory only and for the newest `max` requests: a new entry past `max` pushes out the oldest.
+ * Never served, logged or published.
+ */
+export class RequestCreators {
+  private readonly byRequest = new Map<string, string>();
+  constructor(readonly max: number = REQUEST_CREATORS_REMEMBERED) {}
+  remember(requestId: string, creator: string): void {
+    setCounted(this.byRequest, requestId, creator, this.max);
+  }
+  creatorOf(requestId: string): string | undefined {
+    return this.byRequest.get(requestId);
+  }
+  get size(): number {
+    return this.byRequest.size;
+  }
+}
+
+/** The refusal to send, or null when the admin or the remembered creator writes request `id`. */
+function requestWriteRefusal(req: FastifyRequest, creators: RequestCreators, id: string): Record<string, string> | null {
+  if (isAdminCaller(req)) return null;
+  const caller = creatorOf(req);
+  const remembered = creators.creatorOf(id);
+  if (caller === null || remembered === undefined || caller !== remembered) return REQUEST_WRITE_REFUSAL;
+  if (provenByCookieOnly(authorityOf(req))) return EXPLICIT_CREDENTIAL_REQUIRED;
+  return null;
 }
 
 /** Latest deadline a request may name, counted from now (docs/JOB_OFFERS.md, "Limits"). */
@@ -452,7 +484,9 @@ export function resetRequestsStore(): void {
 // Route plugin
 // ---------------------------------------------------------------------------
 
-export async function requestRoutes(app: FastifyInstance) {
+export async function requestRoutes(app: FastifyInstance, opts: { creators?: RequestCreators } = {}) {
+  // Each server remembers the creators of its own requests, from its start.
+  const creators = opts.creators ?? new RequestCreators();
   // Preserve this demo's existing always-on default; explicit false opts out.
   try {
     if (shouldSeedDemoData(process.env.PCC_SEED_DATA, process.env.NODE_ENV, true)) {
@@ -587,6 +621,9 @@ export async function requestRoutes(app: FastifyInstance) {
       createdAt: request.createdAt,
       updatedAt: request.updatedAt,
     });
+    // Remembered only once the row is stored; a caller who proved no identity leaves no entry.
+    const creator = creatorOf(req);
+    if (creator !== null) creators.remember(request.id, creator);
 
     // ── Demand-intel capture point A — composite request ───────────
     // With PCC_UNMET_CAPTURE_ENABLED (R44 D2) the server records which types
@@ -723,7 +760,8 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── POST /api/requests/:id/decompose ──────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/decompose", async (req, reply) => {
-    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -777,7 +815,8 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── POST /api/requests/:id/publish ───────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/publish", async (req, reply) => {
-    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -834,7 +873,8 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── PUT /api/requests/:id ─────────────────────────────────────────
   app.put<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
-    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     if (namesAdminOnlyRequestField(req.body) && !isAdminCaller(req)) {
       return reply.status(403).send({ error: "forbidden", reason: "requester_fields_admin_only" });
     }
@@ -876,7 +916,8 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── DELETE /api/requests/:id ──────────────────────────────────────
   app.delete<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
-    if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -979,12 +1020,13 @@ export async function requestRoutes(app: FastifyInstance) {
   });
 
   // ── POST /api/requests/:id/nodes/:nodeId/assign ───────────────────
-  // The admin names the operator in the body; nobody assigns themselves, because a request
-  // records no creator who could consent to it.
+  // The admin or the request's remembered creator names the operator in the body; an operator
+  // does not assign themselves.
   app.post<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/assign",
     async (req, reply) => {
-      if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+      const refusal = requestWriteRefusal(req, creators, req.params.id);
+      if (refusal) return reply.status(403).send(refusal);
       const body = (req.body ?? {}) as { operatorId?: unknown };
       if (typeof body.operatorId !== "string" || body.operatorId.trim().length === 0) {
         return reply.status(400).send({ error: "invalid_type", message: "operatorId must name the operator to assign" });
@@ -1022,7 +1064,7 @@ export async function requestRoutes(app: FastifyInstance) {
         const { auditService } = await import("../services/audit-service.js");
         auditService.log({
           eventType: "request.node.assigned",
-          actor: "admin",
+          actor: isAdminCaller(req) ? "admin" : "creator",
           resourceType: "request_node",
           resourceId: node.id,
           action: "assign",
@@ -1039,7 +1081,8 @@ export async function requestRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/status",
     async (req, reply) => {
-      if (!mayWriteRequest(req)) return reply.status(403).send(REQUEST_WRITE_REFUSAL);
+      const refusal = requestWriteRefusal(req, creators, req.params.id);
+      if (refusal) return reply.status(403).send(refusal);
 
       const repos = getRepos();
       const row = repos.requests.findById(req.params.id);

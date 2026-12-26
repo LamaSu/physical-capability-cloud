@@ -102,9 +102,27 @@ Handing in evidence (`POST /api/operator/evidence`) needs a key for the operator
 **proven** wallet: a key made after signing in with that wallet. This is the same rule
 as before this update. A key that only names a wallet gets 403 there.
 
+Reading back what was written to the support desk needs that proof now too. An older key
+that only names its operator, by a wallet or by an e-mail address, can still write there,
+but `pcc-node support --check` (`GET /api/operator/support/mine`) and reading one thread get
+403 with the reason `operator_proof_required`. Reading that operator's notification channels
+gets the same 403. A key made after signing in with the operator's wallet reads both, and so
+does a signed-in session of that wallet. A machine that was registered under a sign-up
+handle keeps reading both with the key of that sign-up.
+
+The parameters of an agreed job (`GET /api/negotiate/session/:id`) answer 404 to every
+machine's key that doesn't prove the wallet the machine is registered to, the key of a
+sign-up handle included. The job's buyer reads them as before. `pcc-node` asks for the job's
+settlement first, and that needed the same proof before this update already.
+
+Notification channels are kept in the server's memory, as before this update: after a start
+of the server they have to be entered again.
+
 Whoever may run a machine, with the key its heartbeats use, may always stop it. Starting it
 again needs the administrator, or a key or session made from your signed-in wallet; the
 sign-in cookie alone is not enough.
+The administrator's secret (`X-Admin-Key`) needs a key or a sign-in beside it there: alone
+it gets 401, as before this update.
 
 A robot that asks for its approved jobs (`GET /api/operator/approvals?kernelId=`) with its
 own key gets 403 with the reason `operator_proof_required`, which names the missing proof.
@@ -113,16 +131,19 @@ No approved job ran this way before this update either.
 ## What people using the server notice
 
 - A request for a record the caller has no right to gets the same answer as a record that doesn't exist (404).
-- Three stores make room for a new entry by dropping an older one: the agent relay drops its oldest conversation, the photo store drops the oldest photo of the same owner, and the diagnostic store drops the oldest bundle of the same owner (never another owner's). Every other full store refuses a new entry by name and keeps the older ones. One submitter can hold at most a quarter of the human verification requests, and past that gets 429 `verification_share_full`. In the same way, one address can add at most a quarter of the waitlist file's size (429 `waitlist_share_full`), and one caller at most a quarter of the feedback file's size (429 `feedback_share_full`). Each count starts again once a day passes with nothing new from that address or caller. Counts kept in memory begin again with every start of the server: these shares, the server's own spending (setting 5) and the wrong review tokens (setting 12).
+- `GET /api/escrow` and one escrow by its id (the agent tools `pcc_list_escrows` and `pcc_get_escrow`) answer with the escrows the caller pays and those of jobs the caller may read. Before this update they answered with every escrow. A key that proves no wallet gets 403 `identity_unverified` from both. An escrow asked for by its address on the chain (`0x…`) is read from the public chain, whoever pays it; the reads under `/api/escrow/chain/` go on.
+- The notification channels of an operator answer 404 `operator_not_found` to a signed-in wallet that operates no machine; before this update it got an empty list.
+- Three stores make room for a new entry by dropping an older one: the agent relay drops its oldest conversation, the photo store drops the oldest photo of the same owner, and the diagnostic store drops the oldest bundle of the same owner (never another owner's). Beside them, the sessions at `/mcp` and the open sign-ins (nonces of the wallet sign-in) give a newcomer the place of the network that holds the most, its least recently used session or its oldest sign-in (the newcomer's own network gives it when it holds as many as any other); the sign-ins answer 503 `nonce_capacity` only when nothing can be given. The store of anomaly reports drops its oldest resolved report, by count and by bytes as many as the new report needs; open reports stay, and with none resolved it still answers 429 `anomaly_store_full`. Every other full store refuses a new entry by name and keeps the older ones. One submitter can hold at most a quarter of the human verification requests, and past that gets 429 `verification_share_full`. In the same way, one address can add at most a quarter of the waitlist file's size (429 `waitlist_share_full`), and one caller at most a quarter of the feedback file's size (429 `feedback_share_full`). Each count starts again once a day passes with nothing new from that address or caller. Counts kept in memory begin again with every start of the server: these shares, the server's own spending (setting 5) and the wrong review tokens (setting 12).
 - Keys with few rights (contributor, verifier, auditor, template author) reach what anybody may reach without a key, the routes about themselves, and the routes whose rule names their right. Everything else answers 403 `no_scope_rule`.
 - `/onboard/snippet.json` no longer names a package to install. It says to paste the snippet into an AI chat, or to fetch it from `/snippet.md`.
 - Deleting a stored file doesn't give its space back (see setting 6).
+- A copy of the agent tools (`packages/mcp-server`) installed before this update calls the hosting company's address unless `PCC_URL` says otherwise. Everything goes on there except the sign-in with a wallet (`pcc_buyer_sign_in`): the copy signs a message naming the address it calls, and the server answers 401 `Domain mismatch` to every message that doesn't name its public address. Set `PCC_URL` to `https://capability.network`, or install the copy again; a new copy calls that address by default.
 
 ## Order of the update
 
 1. Set settings 1 to 12 above, and any bound you want to change. Set them on the test server first, with its own values, `PCC_PUBLIC_URL` with its own address among them: every merge reaches the test server by itself.
 2. Deploy the new image.
-3. Check the server starts. If it doesn't, its log names the missing or wrong setting. `/health` says `ok` also while settings are missing; the line the log writes at the start names them.
+3. Check the server starts. If it doesn't, its log names the missing or wrong setting. It names one at a time: with both of the first two missing, it names setting 2 first. `/health` says `ok` also while settings are missing; the line the log writes at the start names them.
 4. Go through the "How you see it is right" column. It stays the check for each setting.
 
 ## Taking the update back
