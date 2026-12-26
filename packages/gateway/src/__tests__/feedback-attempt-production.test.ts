@@ -155,27 +155,23 @@ describe("attempt reports through the production wiring", () => {
     expect(JSON.stringify(audits)).not.toContain("alice@example.com");
   });
 
-  it("keep the raw URL in other routes' write audit", async () => {
+  it("keep the route pattern and no query text in other routes' write audit", async () => {
     const spy = vi.spyOn(auditService, "log").mockImplementation((() => true) as never);
     await app.inject({ method: "POST", url: "/api/other-write?page=2", payload: {} });
     await settle();
     const writeAudit = spy.mock.calls.map((c) => c[0] as Audit).find((a) => a.eventType === "http.write" && String(a.metadata?.url).startsWith("/api/other-write"));
-    expect(writeAudit?.metadata?.url).toBe("/api/other-write?page=2");
+    expect(writeAudit?.metadata?.url).toBe("/api/other-write");
   });
 
-  it("treat malformed and encoded lookalikes of the sink as the sink (round 3)", async () => {
+  it("record no write audit for unmatched lookalikes of the sink and leak nothing (round 3)", async () => {
     const spy = vi.spyOn(auditService, "log").mockImplementation((() => true) as never);
     for (const url of ["/api/feedback//token-abc", "/api/%66eedback/token-def?x=1", "/API/Feedback/token-ghi"]) {
       await app.inject({ method: "POST", url, headers: { "user-agent": UA, "x-forwarded-for": "203.0.113.9" }, payload: attempt() });
     }
     await settle();
+    // None of them matched a route, so the write audit records none of them.
     const writes = spy.mock.calls.map((c) => c[0] as Audit).filter((a) => a.eventType === "http.write");
-    expect(writes).toHaveLength(3);
-    for (const w of writes) {
-      expect(w.metadata).toMatchObject({ url: "/api/feedback", route_matched: false });
-      expect(w.ip).toBeUndefined();
-      expect(w.userAgent).toBeUndefined();
-    }
+    expect(writes).toHaveLength(0);
     const everything = JSON.stringify(spy.mock.calls) + logLines.join("");
     for (const leak of ["token-abc", "token-def", "token-ghi", "203.0.113.9", "alice@example.com"]) expect(everything).not.toContain(leak);
   });

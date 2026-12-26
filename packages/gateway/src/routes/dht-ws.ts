@@ -14,7 +14,7 @@ import type { CapabilityAnnouncement } from "@pcc/spec";
 import { DHTNode, dhtTelemetry, verifyAnnouncementSignature, type AnnouncementVerdict } from "@pcc/dht";
 import { schema, eq } from "@pcc/store";
 import { pipelineTelemetry } from "../telemetry.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
 import { getStore } from "../db.js";
 import { callerPrincipal, type CallerPrincipal } from "../auth/ws-principal.js";
 import { refuseKernelAction } from "../auth/kernel-authority.js";
@@ -216,10 +216,8 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
     }
 
     // SSE connection limit
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections" });
-    }
-    trackSSEOpen(req.ip);
+    const refusal = takeStreamSlot(req, reply);
+    if (refusal) return sendStreamRefusal(reply, refusal);
 
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -256,7 +254,6 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
     req.raw.on("close", () => {
       clearInterval(heartbeat);
       dhtTelemetry.removeListener("metric", onMetric as (...args: unknown[]) => void);
-      trackSSEClose(req.ip);
     });
 
     // Keep the Fastify handler alive until the client disconnects

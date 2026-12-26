@@ -7,6 +7,8 @@
  * API reference: https://1click.chaindefuser.com/v0/
  */
 
+import { BoundedStore } from "../services/bounded-store.js";
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -115,7 +117,7 @@ function mockQuote(req: OneClickQuoteRequest): OneClickQuoteResponse {
 }
 
 // In-memory intent store for mock mode
-const mockIntentStore = new Map<string, OneClickIntentStatus>();
+const mockIntentStore = new BoundedStore<string, OneClickIntentStatus>("The NEAR intent store", { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 });
 
 function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteResponse): OneClickIntentResponse {
   const intentId = `intent-near-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -146,7 +148,9 @@ function mockSubmitIntent(req: OneClickIntentRequest, quote: OneClickQuoteRespon
 // Quote cache (keyed by quoteId) — needed so mockSubmitIntent can look up quote
 // ---------------------------------------------------------------------------
 
-const quoteCache = new Map<string, OneClickQuoteResponse>();
+// A quote is held until its own validUntil, at most a day; one without a readable time, 5 minutes.
+const quoteCache = new BoundedStore<string, OneClickQuoteResponse>("The NEAR quote store", { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 });
+const quoteTtlMs = (quote: OneClickQuoteResponse): number => { const ms = Date.parse(quote.validUntil) - Date.now(); return Number.isFinite(ms) ? ms : 5 * 60 * 1000; };
 
 // ---------------------------------------------------------------------------
 // Public API helpers
@@ -161,7 +165,7 @@ export async function fetchOneClickQuote(
 ): Promise<OneClickQuoteResponse> {
   if (isMockMode()) {
     const quote = mockQuote(req);
-    quoteCache.set(quote.quoteId, quote);
+    quoteCache.set(quote.quoteId, quote, quoteTtlMs(quote));
     return quote;
   }
 
@@ -202,7 +206,7 @@ export async function fetchOneClickQuote(
     solver: (data.solver as string) ?? undefined,
   };
 
-  quoteCache.set(quote.quoteId, quote);
+  quoteCache.set(quote.quoteId, quote, quoteTtlMs(quote));
   return quote;
 }
 
@@ -232,7 +236,7 @@ export async function submitOneClickIntent(
         route: ["near", "base"],
         validUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
       };
-      quoteCache.set(req.quoteId, syntheticQuote);
+      quoteCache.set(req.quoteId, syntheticQuote, quoteTtlMs(syntheticQuote));
       return mockSubmitIntent(req, syntheticQuote);
     }
     return mockSubmitIntent(req, quote);
@@ -276,7 +280,6 @@ export async function submitOneClickIntent(
       : undefined,
     updatedAt: new Date().toISOString(),
   };
-  mockIntentStore.set(intentId, status);
 
   return {
     intentId,

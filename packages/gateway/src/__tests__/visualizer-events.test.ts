@@ -5,7 +5,8 @@
  *   – The snapshot JSON endpoint returns events in the expected shape.
  *   – The endpoint respects ?since= for filtering.
  *   – The endpoint respects ?limit= for capping.
- *   – The CORS header is permissive (public surface).
+ *   – The snapshot is the administrator's: no wildcard CORS header, and a
+ *     caller without the admin key gets the named 403.
  *   – Payload sanitization strips disallowed keys.
  *   – Unknown event types are filtered out of the snapshot.
  *
@@ -19,6 +20,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { streamHub, type StreamEvent } from "../sse/stream-hub.js";
 import { visualizerEvents } from "../routes/visualizer-events.js";
+
+process.env.PCC_ADMIN_KEY = "TEST_visualizer_admin_key";
+const ADMIN = { "x-admin-key": "TEST_visualizer_admin_key" };
 
 function pushEvent(type: string, payload: Record<string, unknown>): StreamEvent {
   const ev: StreamEvent = {
@@ -50,7 +54,7 @@ describe("visualizer-events: snapshot endpoint", () => {
     pushEvent("kernel_registered", { kernelId: "k1" });
     pushEvent("escrow_funded",     { kernelId: "k1", jobId: "j1", amount: "10.00", currency: "USDC" });
 
-    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json" });
+    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json", headers: ADMIN });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { events: unknown[]; count: number; capturedAt: string };
     expect(body.count).toBeGreaterThanOrEqual(2);
@@ -59,11 +63,14 @@ describe("visualizer-events: snapshot endpoint", () => {
     await app.close();
   });
 
-  it("sets a public CORS header (no credentials)", async () => {
+  it("sends no wildcard CORS header, and refuses a caller without the admin key by name", async () => {
     const app = await buildApp();
     pushEvent("kernel_registered", { kernelId: "k1" });
-    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json" });
-    expect(res.headers["access-control-allow-origin"]).toBe("*");
+    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json", headers: ADMIN });
+    expect(res.headers["access-control-allow-origin"]).toBeUndefined();
+    const stranger = await app.inject({ method: "GET", url: "/api/visualizer/events.json" });
+    expect(stranger.statusCode).toBe(403);
+    expect(stranger.json().error).toBe("admin_required");
     await app.close();
   });
 
@@ -73,7 +80,7 @@ describe("visualizer-events: snapshot endpoint", () => {
     pushEvent("some_internal_event",  { kernelId: "k1", secret: "leak-this" });
     pushEvent("escrow_funded",        { kernelId: "k1", amount: "1.00" });
 
-    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json" });
+    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json", headers: ADMIN });
     const body = res.json() as { events: Array<{ type: string }> };
     const types = body.events.map((e) => e.type);
     expect(types).toContain("kernel_registered");
@@ -95,7 +102,7 @@ describe("visualizer-events: snapshot endpoint", () => {
       apiKey: "pcc_live_secret",
     });
 
-    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json" });
+    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json", headers: ADMIN });
     const body = res.json() as { events: Array<{ type: string; payload: Record<string, unknown> }> };
     const escrow = body.events.find((e) => e.type === "escrow_funded");
     expect(escrow).toBeDefined();
@@ -115,7 +122,7 @@ describe("visualizer-events: snapshot endpoint", () => {
     for (let i = 0; i < 30; i++) {
       pushEvent("job_progress", { kernelId: "k1", jobId: `j${i}`, progress: i });
     }
-    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json?limit=10" });
+    const res = await app.inject({ method: "GET", url: "/api/visualizer/events.json?limit=10", headers: ADMIN });
     const body = res.json() as { events: unknown[]; count: number };
     expect(body.count).toBeLessThanOrEqual(10);
     await app.close();
@@ -132,7 +139,7 @@ describe("visualizer-events: snapshot endpoint", () => {
     pushEvent("kernel_registered", { kernelId: "k-new" });
 
     const sinceNow = new Date(Date.now() - 10_000).toISOString();
-    const res = await app.inject({ method: "GET", url: `/api/visualizer/events.json?since=${encodeURIComponent(sinceNow)}` });
+    const res = await app.inject({ method: "GET", url: `/api/visualizer/events.json?since=${encodeURIComponent(sinceNow)}`, headers: ADMIN });
     const body = res.json() as { events: Array<{ payload: { kernelId?: string } }> };
     const ids = body.events.map((e) => e.payload.kernelId);
     expect(ids).toContain("k-new");

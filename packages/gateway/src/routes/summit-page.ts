@@ -128,10 +128,10 @@ a{color:var(--grn);text-decoration:none}
   }
 
   $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;data.notifyConsent=$("notifyConsent").checked;data.contactConsent=$("contactConsent").checked;save();show("1");});
-  $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim();if(v)data.name=v;save();show("2");});
-  $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim();if(v)data.company=v;save();show("3");});
+  $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim().slice(0,200);if(v)data.name=v;save();show("2");});
+  $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim().slice(0,200);if(v)data.company=v;save();show("3");});
   Array.prototype.forEach.call(document.querySelectorAll(".side"),function(btn){btn.addEventListener("click",function(){role=btn.getAttribute("data-side");data.role=role;Array.prototype.forEach.call(document.querySelectorAll(".side"),function(x){x.classList.remove("sel");});btn.classList.add("sel");save();});});
-  $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim();if(p)data.useCase=p;var inv=$("invite").value.trim();if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
+  $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim().slice(0,1000);if(p)data.useCase=p;var inv=$("invite").value.trim().slice(0,200);if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
   Array.prototype.forEach.call(document.querySelectorAll(".back"),function(btn){btn.addEventListener("click",function(){var cur=parseInt(btn.getAttribute("data-back"),10);if(!isNaN(cur)&&cur>0)show(String(cur-1));});});
 
   function done(){show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}

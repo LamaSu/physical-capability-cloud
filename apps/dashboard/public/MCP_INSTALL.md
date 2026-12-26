@@ -17,14 +17,18 @@ Pick the install path that matches how you got the code.
 
 ### Claude Code CLI
 
+The package is not on the npm registry yet. Connect to the hosted MCP
+endpoint over HTTP:
+
 ```bash
-claude mcp add pcc -- npx -y @pcc/mcp-server
+claude mcp add --transport http pcc https://capability.network/mcp
 ```
 
-Or with an environment override pointing at the live gateway:
+Or run the server from a checkout of this repository (see "From source"
+below for the build):
 
 ```bash
-claude mcp add pcc --env PCC_URL=https://capability.network -- npx -y @pcc/mcp-server
+claude mcp add pcc --env PCC_URL=https://capability.network -- node /path/to/physical-capability-cloud/packages/mcp-server/dist/index.js
 ```
 
 ### Claude Desktop
@@ -36,8 +40,8 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`
 {
   "mcpServers": {
     "pcc": {
-      "command": "npx",
-      "args": ["-y", "@pcc/mcp-server"],
+      "command": "node",
+      "args": ["/path/to/physical-capability-cloud/packages/mcp-server/dist/index.js"],
       "env": {
         "PCC_URL": "https://capability.network"
       }
@@ -100,8 +104,8 @@ Save the `api_key` from the response. Pass it via `PCC_API_KEY`:
 {
   "mcpServers": {
     "pcc": {
-      "command": "npx",
-      "args": ["-y", "@pcc/mcp-server"],
+      "command": "node",
+      "args": ["/path/to/physical-capability-cloud/packages/mcp-server/dist/index.js"],
       "env": {
         "PCC_URL": "https://capability.network",
         "PCC_API_KEY": "pcc_live_..."
@@ -168,7 +172,7 @@ matches your client:
 
 | Client | Best surface | Endpoint |
 |---|---|---|
-| Claude Desktop, Claude Code, Cursor, Goose, ChatGPT Apps | **MCP** (this page) | `npx -y @pcc/mcp-server` |
+| Claude Desktop, Claude Code, Cursor, Goose, ChatGPT Apps | **MCP** (this page) | `https://capability.network/mcp`, or `packages/mcp-server` built from source |
 | ChatGPT Custom GPTs, OpenAI Custom Tools, Codex, Anthropic Custom Tools, Zapier, n8n, Make | **OpenAPI 3.0.3** | `https://capability.network/openapi.json` (700+ paths) |
 | A2A-native agents, your own LLM tool-use loop, any HTTP-aware agent | **agent-package.json** | `https://capability.network/agent-package.json` (248 tools, system prompt, input schemas, endpoint mappings) |
 

@@ -1,7 +1,10 @@
+import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { appendFileSync, readFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { SUMMIT_HTML } from "./summit-page.js";
+import { reviewTokenOk } from "../auth/review-token.js";
+import { OwnerShareFullError, StoreFullError, fileShareStore, takeFileShare } from "../services/bounded-store.js";
 
 // Durable storage on the mounted volume (same dir as the gateway DB / WORKFLOW_DB).
 // One JSONL line per submission — churn-proof: optional fields ride in `details`,
@@ -68,23 +71,94 @@ export function __resetBetaSignupLimits(): void {
   betaWindowStart = betaWindowCount = 0;
 }
 
-// Per-IP sliding-window limit. Generous: the summit signup is progressive (one POST
-// per step) and a packed room shares NAT'd IPs. Updates to a lead we've already
-// accepted are exempt — only NEW leads count toward the window.
+// Public-form limits. Every append counts, a progressive step of a known lead
+// included: per IP (generous, a packed room shares NAT'd IPs; the summit form
+// sends one POST per step) and for all callers together. The tracked-IP map is
+// bounded: past MAX_TRACKED_IPS it drops idle entries and then refuses a new IP
+// rather than forgetting a live one.
+const WAITLIST_IP_MAX = 80;
+const WAITLIST_GLOBAL_MAX = 600; // the same all-callers ceiling the feedback sink uses per minute
+const WAITLIST_WINDOW_MS = 60_000;
+const MAX_TRACKED_IPS = 10_000;
 const hits = new Map<string, number[]>();
-const seenLeads = new Map<string, number>();
-function rateLimited(ip: string, leadId: string | null = null, max = 80, windowMs = 60_000): boolean {
-  if (leadId && seenLeads.has(leadId)) return false; // progressive update — always allow
+let globalWindowStart = 0;
+let globalWindowCount = 0;
+function rateLimited(ip: string): boolean {
   const now = Date.now();
-  const arr = (hits.get(ip) ?? []).filter((t) => now - t < windowMs);
+  if (now - globalWindowStart >= WAITLIST_WINDOW_MS) {
+    globalWindowStart = now;
+    globalWindowCount = 0;
+  }
+  if (globalWindowCount >= WAITLIST_GLOBAL_MAX) return true;
+  if (!hits.has(ip) && hits.size >= MAX_TRACKED_IPS) {
+    for (const [k, arr] of hits) if (now - (arr[arr.length - 1] ?? 0) >= WAITLIST_WINDOW_MS) hits.delete(k);
+    if (hits.size >= MAX_TRACKED_IPS) return true;
+  }
+  const arr = (hits.get(ip) ?? []).filter((t) => now - t < WAITLIST_WINDOW_MS);
+  if (arr.length >= WAITLIST_IP_MAX) return true;
   arr.push(now);
   hits.set(ip, arr);
-  return arr.length > max;
+  globalWindowCount++;
+  return false;
 }
 
-function append(file: string, rec: unknown): void {
+/** Test-only: reset the waitlist limits. */
+export function __resetWaitlistLimits(): void {
+  hits.clear();
+  globalWindowStart = globalWindowCount = 0;
+}
+
+// Both public files share the beta file's size ceiling, checked with one stat
+// per append. The counts below are read from disk once, when the routes are
+// registered, and then kept in memory: no public call reads a whole file.
+const FILE_MAX_BYTES = 10 * 1024 * 1024;
+const WAITLIST_BODY = 4096;
+const TEXT_MAX = 200;
+const USE_CASE_MAX = 1000;
+const TEXT_FIELDS: Record<string, number> = {
+  name: TEXT_MAX, company: TEXT_MAX, country: TEXT_MAX, role: TEXT_MAX, useCase: USE_CASE_MAX,
+  inviteCode: TEXT_MAX, referral: TEXT_MAX, source: TEXT_MAX, ref: TEXT_MAX, leadId: 64,
+};
+interface Tally { rows: number; leads: Set<string> }
+const waitlistTally: Tally = { rows: 0, leads: new Set() };
+const betaTally: Tally = { rows: 0, leads: new Set() };
+// Each address holds its own share of the waitlist file (a quarter of its size, counted
+// for a day from the address's latest signup), so one address cannot fill the file.
+const waitlistShare = fileShareStore("The waitlist", FILE_MAX_BYTES);
+/** Test-only: the waitlist's count of each address's share. */
+export function __waitlistShare(): typeof waitlistShare {
+  return waitlistShare;
+}
+function fileFull(file: string): boolean {
+  return existsSync(file) && statSync(file).size >= FILE_MAX_BYTES;
+}
+function leadKey(row: Record<string, unknown>, rowIndex: number): string {
+  return String(row.leadId ?? row.id ?? row.email ?? `anon-${rowIndex}`);
+}
+function loadTally(file: string, tally: Tally): void {
+  const rows = readAll(file) as Record<string, unknown>[];
+  tally.rows = rows.length;
+  tally.leads = new Set(rows.map((row, i) => leadKey(row, i)));
+}
+/** A text field is absent, or a string within its limit; anything else names the field. */
+function textField(b: Record<string, unknown>, key: string): { ok: true; value: string | null } | { ok: false } {
+  const v = b[key];
+  if (v === undefined || v === null) return { ok: true, value: null };
+  if (typeof v !== "string") return { ok: false };
+  // The free-text pitch may span lines; it is stored on one.
+  const t = (key === "useCase" ? v.replace(/[\r\n\t]+/g, " ") : v).trim();
+  if (t.length > TEXT_FIELDS[key] || hasControlChar(t)) return { ok: false };
+  return { ok: true, value: t || null };
+}
+
+function append(file: string, rec: unknown, tally?: Tally): void {
   mkdirSync(DATA_DIR, { recursive: true });
-  appendFileSync(file, JSON.stringify(rec) + "\n", "utf8");
+  const line = JSON.stringify(rec) + "\n";
+  appendFileSync(file, line, "utf8");
+  if (tally) {
+    tally.rows++;
+    tally.leads.add(leadKey(rec as Record<string, unknown>, tally.rows));
+  }
 }
 function readAll(file: string): unknown[] {
   if (!existsSync(file)) return [];
@@ -131,17 +205,12 @@ function rid(prefix: string): string {
 
 // Admin review is gated by a shared token (X-Admin-Token === WAITLIST_ADMIN_TOKEN),
 // independent of the API-key scope system so it works even mounted before apiGate.
-function adminOk(req: FastifyRequest, reply: FastifyReply): boolean {
-  const token = process.env.WAITLIST_ADMIN_TOKEN;
-  const provided = (req.headers["x-admin-token"] as string | undefined) ?? "";
-  if (!token || provided !== token) {
-    reply.code(403).send({ error: "forbidden", message: "Admin token required (X-Admin-Token)." });
-    return false;
-  }
-  return true;
-}
+const adminOk = reviewTokenOk;
 
 export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
+  // The one whole-file read: when the routes are registered at boot.
+  loadTally(WAITLIST_FILE, waitlistTally);
+  loadTally(BETA_FILE, betaTally);
   // Mobile-first summit signup page (self-contained; public — mounted before apiGate).
   app.get("/summit", { config: { cspInlineScripts: true } }, async (_req, reply) => {
     return reply.header("content-type", "text/html; charset=utf-8").send(SUMMIT_HTML);
@@ -150,38 +219,66 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   // Low-friction, progressive waitlist signup (PUBLIC). Only requirement: a valid email.
   // Send a stable `leadId` with every step and each call upserts one record (coalesced
   // on read), so partial signups (email only, email+name, ...) are still captured.
-  app.post("/api/waitlist", { logLevel: "silent", config: { auditOmitsClient: true } }, async (req, reply) => {
-    const b = (req.body ?? {}) as Record<string, any>;
+  app.post("/api/waitlist", { bodyLimit: WAITLIST_BODY, logLevel: "silent", config: { auditOmitsClient: true } }, async (req, reply) => {
+    const b = (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot — accept silently, drop
-    const leadId = b.leadId ? String(b.leadId).trim().slice(0, 64) : null;
-    if (rateLimited(req.ip, leadId)) {
+    // The caller's address is read for the limit only; the stored signup does not record it.
+    if (rateLimited(addressKeyOf(req.ip))) {
       return reply.code(429).send({ error: "rate_limited", message: "Too many submissions — try again shortly." });
     }
-    const email = String(b.email ?? "").trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) {
+    const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
+    if (email.length > 254 || !EMAIL_RE.test(email)) {
       return reply.code(400).send({ error: "bad_request", message: "A valid email is required." });
     }
+    const text: Record<string, string | null> = {};
+    for (const key of Object.keys(TEXT_FIELDS)) {
+      const field = textField(b, key);
+      if (!field.ok) {
+        return reply.code(400).send({ error: "bad_request", field: key, message: `\`${key}\` must be text of at most ${TEXT_FIELDS[key]} characters.` });
+      }
+      text[key] = field.value;
+    }
+    const leadId = text.leadId;
     const rec = {
       id: rid("wl"),
       leadId,
       kind: "waitlist",
       email,
-      name: b.name ?? null,
-      company: b.company ?? null,
-      country: b.country ?? null,
-      role: b.role ?? null,
-      useCase: b.useCase ?? null,
-      inviteCode: b.inviteCode ? String(b.inviteCode).trim() : null,
-      referral: b.referral ?? null,
-      source: (b.source ?? b.ref) ? String(b.source ?? b.ref).trim() : null,
+      name: text.name,
+      company: text.company,
+      country: text.country,
+      role: text.role,
+      useCase: text.useCase,
+      inviteCode: text.inviteCode,
+      referral: text.referral,
+      source: text.source ?? text.ref,
       completed: b.completed === true ? true : null,
       notifyConsent: typeof b.notifyConsent === "boolean" ? b.notifyConsent : null,
       contactConsent: typeof b.contactConsent === "boolean" ? b.contactConsent : null,
       status: "new",
       createdAt: new Date().toISOString(),
     };
-    append(WAITLIST_FILE, rec);
-    if (leadId) seenLeads.set(leadId, Date.now());
+    if (fileFull(WAITLIST_FILE)) {
+      return reply.code(503).send({ error: "waitlist_full", message: "The waitlist has reached its storage limit; this signup was not stored." });
+    }
+    let giveBack: () => void;
+    try {
+      giveBack = takeFileShare(waitlistShare, addressKeyOf(req.ip), JSON.stringify(rec) + "\n");
+    } catch (err) {
+      if (err instanceof OwnerShareFullError) {
+        return reply.code(429).send({ error: "waitlist_share_full", store: "waitlist", message: "The waitlist holds as much as it keeps for one address; this signup was not stored. The count starts again a day after this address's last signup." });
+      }
+      if (err instanceof StoreFullError) {
+        return reply.code(503).send({ error: "waitlist_full", message: "The waitlist has reached its storage limit; this signup was not stored." });
+      }
+      throw err;
+    }
+    try {
+      append(WAITLIST_FILE, rec, waitlistTally);
+    } catch {
+      giveBack();
+      return reply.code(503).send({ error: "unavailable", message: "The waitlist could not store this signup." });
+    }
     return { status: "ok", id: rec.id, leadId, message: "You're on the waitlist — we'll be in touch." };
   });
 
@@ -189,14 +286,14 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/beta-apply", BETA_WRITE, async (req, reply) => {
     const b = (req.body ?? {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot
-    if (betaRateLimited(req.ip)) {
+    if (betaRateLimited(addressKeyOf(req.ip))) {
       return reply.code(429).send({ error: "rate_limited" });
     }
     const signup = betaSignup(req.body);
     if (!signup) return reply.code(400).send({ error: "bad_request" });
     try {
-      if (existsSync(BETA_FILE) && statSync(BETA_FILE).size >= 10 * 1024 * 1024) return reply.code(503).send({ error: "unavailable" });
-      append(BETA_FILE, { id: rid("beta"), kind: "beta-application", ...signup, status: "new", createdAt: new Date().toISOString() });
+      if (fileFull(BETA_FILE)) return reply.code(503).send({ error: "unavailable" });
+      append(BETA_FILE, { id: rid("beta"), kind: "beta-application", ...signup, status: "new", createdAt: new Date().toISOString() }, betaTally);
     } catch {
       return reply.code(503).send({ error: "unavailable" });
     }
@@ -204,10 +301,9 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Public live counter for the signup page (#N social proof + open-mic read-out). No auth.
+  // Served from the in-memory tallies: distinct leads, and beta rows.
   app.get("/api/waitlist/count", async () => {
-    const count = readCoalesced(WAITLIST_FILE).length; // distinct leads, not raw rows
-    const beta = readAll(BETA_FILE).length;
-    return { count, beta };
+    return { count: waitlistTally.leads.size, beta: betaTally.rows };
   });
 
   // Admin review / export (gated by X-Admin-Token).
@@ -236,6 +332,8 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
       renameSync(`${BETA_FILE}.tmp`, BETA_FILE);
     } catch {
       return reply.code(503).send({ error: "unavailable" });
+    } finally {
+      loadTally(BETA_FILE, betaTally);
     }
     return { status: "ok" };
   });

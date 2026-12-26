@@ -22,6 +22,7 @@ import { getRepos, getStore } from "../db.js";
 import { classifyProvisionError, provisionApiKey } from "./api-key-auth.js";
 import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
 import { canSiweVerify } from "../middleware/security-hardening.js";
+import { addressKeyOf } from "../middleware/address-key.js";
 import { auditService } from "../services/audit-service.js";
 
 // ---------------------------------------------------------------------------
@@ -347,7 +348,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
   // ----- GET /api/auth/nonce -----
   app.get("/api/auth/nonce", async (req, reply) => {
     // The per-address limit comes before any cleanup or write, so a refused call costs no database work.
-    if (!takeNonceWindow(req.ip, Date.now())) {
+    if (!takeNonceWindow(addressKeyOf(req.ip), Date.now())) {
       return reply.header("Retry-After", "60").status(429).send({
         error: "nonce_rate_limited",
         message: "Too many sign-in nonces were requested from this network address in the last minute. Try again in a minute.",

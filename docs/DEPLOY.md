@@ -41,6 +41,7 @@ The pipeline is **running end-to-end**. Remaining steps, in order:
 ### Pending follow-ups (block consumer adoption)
 
 - [ ] **Configure Railway volume + `WORKFLOW_DB_PATH` before any consumer of `@pcc/workflow` ships.** The new `@pcc/workflow` package (branch `feat/workflow-runtime`) writes to a SQLite file. Railway's default filesystem is ephemeral — every redeploy wipes it and we lose in-flight workflow state, idempotency dedup, and the ALCOA+ audit log. Mount a volume at `/app/data` (or wherever you choose) on `pcc-gateway` in **both** `staging` and `production` environments, then set `WORKFLOW_DB_PATH=/app/data/workflow.sqlite` alongside the existing `PCC_DB_PATH`. Until this is done, do NOT merge the Phase 1 escrow-as-Activity migration PR — it will work locally and silently lose data on Railway. See `docs/WORKFLOW_RUNTIME.md` §5.1 for the rationale.
+- [ ] **Set `PCC_TRUSTED_PROXY_HOPS` before deploying:** the number of proxies in front of the gateway (a whole number, 0 to 8). In production the gateway does not start without it; it decides which `X-Forwarded-For` entry counts as the client address (`packages/gateway/src/middleware/rate-limiter.ts`).
 
 ## Pipeline at a glance
 

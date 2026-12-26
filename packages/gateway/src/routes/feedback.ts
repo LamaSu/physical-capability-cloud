@@ -19,13 +19,17 @@
  * It shares the guards above; see the "Attempt reports" section at the end.
  */
 
+import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { appendFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { redactSecrets } from "../redaction.js";
+import { reviewTokenOk } from "../auth/review-token.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
+import { OwnerShareFullError, StoreFullError, fileShareStore, takeFileShare } from "../services/bounded-store.js";
 
 // Durable storage on the mounted volume (same dir as the gateway DB / WORKFLOW_DB).
 // Migrate to a table later if volume warrants it.
@@ -43,6 +47,18 @@ const RATE_WINDOW_MS = Number.parseInt(process.env.PCC_FEEDBACK_RATE_WINDOW_MS ?
 // cap still bounds how fast the durable sink can grow (#458 round 1).
 const ATTEMPT_RATE_MAX = Number.parseInt(process.env.PCC_ATTEMPT_RATE_MAX ?? String(RATE_MAX), 10);
 const ATTEMPT_GLOBAL_MAX = Number.parseInt(process.env.PCC_ATTEMPT_GLOBAL_RATE_MAX ?? "600", 10);
+// Classic reports have a global cap per window of their own, the same default as
+// the attempt path, so the two kinds cannot starve each other.
+const FEEDBACK_GLOBAL_MAX = Number.parseInt(process.env.PCC_FEEDBACK_GLOBAL_RATE_MAX ?? "600", 10);
+let feedbackWindowStart = 0;
+let feedbackWindowCount = 0;
+// The sink file's ceiling is the most the admin attempt views read from it
+// (admin-observability.ts, 200 MiB), checked with one stat per append; a report
+// past it gets a named 503.
+const FEEDBACK_FILE_MAX_BYTES = 200 * 1024 * 1024;
+// The body holds at most the field caps below (summary, detail, 20 log entries,
+// the short fields), a few times over for multi-byte text.
+const FEEDBACK_BODY_LIMIT = 256 * 1024;
 // State stays bounded: a rejected hit is not recorded, the least recently seen IP
 // is evicted past MAX_TRACKED_IPS, and an idle IP at the front is dropped.
 const MAX_TRACKED_IPS = 10_000;
@@ -71,7 +87,15 @@ function limitedIn(bucket: Map<string, number[]>, ip: string, max: number): bool
 }
 
 function rateLimited(ip: string): boolean {
-  return limitedIn(hits, ip, RATE_MAX);
+  if (limitedIn(hits, ip, RATE_MAX)) return true;
+  const now = Date.now();
+  if (now - feedbackWindowStart >= RATE_WINDOW_MS) {
+    feedbackWindowStart = now;
+    feedbackWindowCount = 0;
+  }
+  if (feedbackWindowCount >= FEEDBACK_GLOBAL_MAX) return true;
+  feedbackWindowCount++;
+  return false;
 }
 
 function attemptRateLimited(ip: string): boolean {
@@ -92,6 +116,8 @@ export function __resetFeedbackRateLimit(): void {
   attemptHits.clear();
   attemptWindowStart = 0;
   attemptWindowCount = 0;
+  feedbackWindowStart = 0;
+  feedbackWindowCount = 0;
 }
 
 /** Sizes of the rate-limit and dedup state. Test-only export. */
@@ -145,23 +171,72 @@ export function __resetFeedbackDedup(): void {
 const MAX_LOG_ENTRIES = 20;
 const LOG_NOTE_MAX = 500;
 
+/** The sink is full: the report is refused by name and nothing is written. */
+function sinkFull(reply: FastifyReply): boolean {
+  if (!existsSync(FEEDBACK_FILE) || statSync(FEEDBACK_FILE).size < FEEDBACK_FILE_MAX_BYTES) return false;
+  reply.code(503).send({ error: "feedback_full", message: "The feedback store has reached its size limit; this report was not stored." });
+  return true;
+}
+
+// Each caller (its API key or user when proven, else its address) holds its own share of
+// the feedback file (a quarter of its size, counted for a day from its latest report), so
+// one caller cannot fill the file that all reports share.
+const feedbackShare = fileShareStore("The feedback store", FEEDBACK_FILE_MAX_BYTES);
+/** Test-only: the feedback store's count of each caller's share. */
+export function __feedbackShare(): typeof feedbackShare {
+  return feedbackShare;
+}
+
+/**
+ * Appends the report after counting it toward the caller's share; past the share (or the
+ * file's size) the report is refused by name and nothing is written. False when refused.
+ */
+function appendWithinShare(reply: FastifyReply, principal: [string, string], rec: unknown): boolean {
+  const line = JSON.stringify(rec) + "\n";
+  let giveBack: () => void;
+  try {
+    giveBack = takeFileShare(feedbackShare, JSON.stringify(principal), line);
+  } catch (err) {
+    if (err instanceof OwnerShareFullError) {
+      reply.code(429).send({ error: "feedback_share_full", store: "feedback", message: "The feedback store holds as much as it keeps for one caller; this report was not stored. The count starts again a day after this caller's last report." });
+      return false;
+    }
+    if (err instanceof StoreFullError) {
+      reply.code(503).send({ error: "feedback_full", message: "The feedback store has reached its size limit; this report was not stored." });
+      return false;
+    }
+    throw err;
+  }
+  try {
+    append(FEEDBACK_FILE, rec);
+  } catch (err) {
+    giveBack();
+    throw err;
+  }
+  return true;
+}
+
 function append(file: string, rec: unknown): void {
   mkdirSync(DATA_DIR, { recursive: true });
   appendFileSync(file, JSON.stringify(rec) + "\n", "utf8");
 }
-function readAll(file: string): unknown[] {
+/**
+ * Every record in the file, read line by line from a stream, so other requests are served
+ * between the chunks of a large file. A line that is not JSON is left out.
+ */
+export async function readAll(file: string): Promise<unknown[]> {
   if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+  const out: unknown[] = [];
+  for await (const line of createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity })) {
+    if (!line) continue;
+    try {
+      const rec: unknown = JSON.parse(line);
+      if (rec) out.push(rec);
+    } catch {
+      // not a record
+    }
+  }
+  return out;
 }
 
 function rid(prefix: string): string {
@@ -169,18 +244,10 @@ function rid(prefix: string): string {
 }
 
 // Admin review is gated by a shared token (X-Admin-Token === WAITLIST_ADMIN_TOKEN),
-// independent of the API-key scope system. Mirrors routes/waitlist.ts adminOk so
+// independent of the API-key scope system. The same check as routes/waitlist.ts (auth/review-token.ts), so
 // the two admin surfaces share one operator token. Fails closed when the env var
 // is unset.
-function adminOk(req: FastifyRequest, reply: FastifyReply): boolean {
-  const token = process.env.WAITLIST_ADMIN_TOKEN;
-  const provided = (req.headers["x-admin-token"] as string | undefined) ?? "";
-  if (!token || provided !== token) {
-    reply.code(403).send({ error: "forbidden", message: "Admin token required (X-Admin-Token)." });
-    return false;
-  }
-  return true;
-}
+const adminOk = reviewTokenOk;
 
 // Canonical agent categories + the legacy dashboard categories. Unknown values
 // fall back to "bug" rather than 400 — a stuck agent's report should never be
@@ -340,12 +407,12 @@ export async function feedbackRoutes(app: FastifyInstance) {
   // Submit feedback (PUBLIC — agents are unauthenticated/cold). Mirrors
   // routes/waitlist.ts: honeypot, per-IP rate limit, JSONL append on DATA_DIR,
   // optional fields tolerated with no migration.
-  app.post("/api/feedback", async (req, reply) => {
+  app.post("/api/feedback", { bodyLimit: FEEDBACK_BODY_LIMIT }, async (req, reply) => {
     const b = (req.body ?? {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot — accept silently, drop
 
     const isAttempt = b.kind === "attempt";
-    if (isAttempt ? attemptRateLimited(req.ip) : rateLimited(req.ip)) {
+    if (isAttempt ? attemptRateLimited(addressKeyOf(req.ip)) : rateLimited(addressKeyOf(req.ip))) {
       return reply
         .code(429)
         .send({ error: "rate_limited", message: "Too many submissions — try again shortly." });
@@ -415,8 +482,7 @@ export async function feedbackRoutes(app: FastifyInstance) {
       walletAddress: redactClamp(b.walletAddress, 128),
       status: "new",
       createdAt: new Date().toISOString(),
-      ip: req.ip,
-      userAgent: (req.headers["user-agent"] as string | undefined) ?? null,
+      userAgent: clampStr(req.headers["user-agent"], 200),
     };
 
     // Dedup: collapse a retry-looping agent's repeated reports of the SAME failure
@@ -434,7 +500,7 @@ export async function feedbackRoutes(app: FastifyInstance) {
       ? ["apiKey", apiKeyId]
       : userId
         ? ["user", userId]
-        : ["ip", req.ip];
+        : ["ip", addressKeyOf(req.ip)];
     const dedupKey = createHash("sha256")
       .update(JSON.stringify([principal, rec.endpoint ?? "", rec.errorCode ?? "", rec.summary]))
       .digest("hex");
@@ -447,7 +513,8 @@ export async function feedbackRoutes(app: FastifyInstance) {
       });
     }
 
-    append(FEEDBACK_FILE, rec);
+    if (sinkFull(reply)) return reply;
+    if (!appendWithinShare(reply, principal, rec)) return reply;
     // Mark the key only AFTER a successful append — a failed write must not
     // permanently dedup a report that never persisted (#3).
     markSeen(dedupKey);
@@ -513,14 +580,14 @@ export async function feedbackRoutes(app: FastifyInstance) {
   // Optional filters: ?kind=feedback|attempt and ?sessionId=<uuid>. Without them
   // the response is exactly as before.
   app.get("/api/admin/feedback", async (req, reply) => {
-    if (!adminOk(req, reply)) return;
+    if (!adminOk(req, reply)) return reply;
     const q = (req.query ?? {}) as Record<string, unknown>;
     for (const key of ["kind", "sessionId"]) {
       if (q[key] !== undefined && typeof q[key] !== "string") {
         return reply.code(400).send({ error: "bad_request", message: `\`${key}\` must be given once.` });
       }
     }
-    let items = readAll(FEEDBACK_FILE) as Array<Record<string, unknown>>;
+    let items = (await readAll(FEEDBACK_FILE)) as Array<Record<string, unknown>>;
     if (typeof q.kind === "string" && q.kind !== "") {
       items = items.filter((r) => (r.kind ?? "feedback") === q.kind);
     }
@@ -798,7 +865,7 @@ async function handleAttemptReport(req: FastifyRequest, reply: FastifyReply, b: 
   const f = parsed.fields;
   const apiKeyId = (req as unknown as { apiKeyId?: string }).apiKeyId;
   const userId = (req as unknown as { userId?: string }).userId;
-  const principal: [string, string] = apiKeyId ? ["apiKey", apiKeyId] : userId ? ["user", userId] : ["ip", req.ip];
+  const principal: [string, string] = apiKeyId ? ["apiKey", apiKeyId] : userId ? ["user", userId] : ["ip", addressKeyOf(req.ip)];
   const rec: Record<string, unknown> = {
     id: rid("at"),
     kind: "attempt",
@@ -830,7 +897,8 @@ async function handleAttemptReport(req: FastifyRequest, reply: FastifyReply, b: 
     });
   }
 
-  append(FEEDBACK_FILE, rec);
+  if (sinkFull(reply)) return reply;
+  if (!appendWithinShare(reply, principal, rec)) return reply;
   markSeen(dedupKey);
   if (ALERT_OUTCOMES.has(String(f.outcome))) {
     const harness = f.harness as { name?: string | null } | null;

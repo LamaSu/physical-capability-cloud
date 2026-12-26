@@ -147,6 +147,21 @@ describe("summit page", () => {
     });
   });
 
+  it("S2(e): cuts each text to the waitlist's limit, so a long pitch never loses the final step", () => {
+    const page = loadPage();
+    page.type("email", "ada@example.org");
+    page.submit("fEmail");
+    page.type("name", "n".repeat(300));
+    page.submit("fName");
+    page.type("company", "c".repeat(300));
+    page.submit("fCompany");
+    page.type("pitch", "p".repeat(1_500));
+    page.type("invite", "i".repeat(300));
+    page.submit("fRest");
+    const body = page.calls.filter(({ method }) => method === "POST").at(-1)!.body!;
+    expect(body).toMatchObject({ name: "n".repeat(200), company: "c".repeat(200), useCase: "p".repeat(1_000), inviteCode: "i".repeat(200), completed: true });
+  });
+
   it("S2(c): never sends a pitch after going back without Finish", () => {
     const page = loadPage();
     reachFinal(page);

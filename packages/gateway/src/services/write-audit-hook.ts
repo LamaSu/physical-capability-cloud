@@ -1,16 +1,23 @@
 /**
  * Gateway-wide write audit: an onResponse hook that logs every POST, PUT, PATCH
- * and DELETE to the audit log, so each state-changing call is captured without
- * per-route boilerplate. Individual routes may also log richer events.
+ * and DELETE that matched a route to the audit log, so each state-changing call
+ * is captured without per-route boilerplate. Individual routes may also log
+ * richer events.
  *
- * Moved out of server.ts unchanged, with one exception (#458 rounds 1-3): for a
- * request that targets or imitates the public telemetry sink, the audit keeps
- * the route path only (the canonical sink path when no route matched) and never
- * the caller's IP, User-Agent or raw URL. See services/telemetry-privacy.ts.
+ * What a row holds: the route's pattern (never the raw URL or its query text),
+ * the status, the duration, and, except on routes that omit the client, the IP
+ * and a program name cut to USER_AGENT_MAX characters. A call that matched no
+ * route writes nothing. For a request that targets the public telemetry sink the
+ * IP and User-Agent are never kept (services/telemetry-privacy.ts).
+ *
+ * Age: when PCC_WRITE_AUDIT_MAX_AGE_DAYS is set, a job started with the first
+ * audited call deletes this hook's rows (event type "http.write") older than that
+ * many days, once an hour. Rows that other services write are not touched. With
+ * the setting absent no row is deleted.
  */
 
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { auditableUrl, isTelemetrySinkRequest, isWalletRequest } from "./telemetry-privacy.js";
+import { isTelemetrySinkRequest, isWalletRequest } from "./telemetry-privacy.js";
 
 declare module "fastify" {
   interface FastifyContextConfig {
@@ -19,9 +26,74 @@ declare module "fastify" {
   }
 }
 
+const USER_AGENT_MAX = 200;
+const RETENTION_INTERVAL_MS = 3_600_000;
+const RETENTION_BATCH = 5_000;
+const DAY_MS = 86_400_000;
+
+interface RawSqlite { prepare(sql: string): { run(...args: unknown[]): { changes?: number } } }
+
+/** The configured age in days, or null when none is set. A malformed value is refused by name. */
+export function writeAuditMaxAgeDays(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.PCC_WRITE_AUDIT_MAX_AGE_DAYS?.trim();
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+    throw new Error("PCC_WRITE_AUDIT_MAX_AGE_DAYS must be a whole number of days, at least 1.");
+  }
+  return Number(raw);
+}
+
+/** Deletes this hook's rows older than `maxAgeDays`, in batches. Returns how many went. */
+export async function pruneWriteAudit(maxAgeDays: number, now = Date.now()): Promise<number> {
+  const { getStore } = await import("../db.js");
+  const sqlite = (getStore().db as unknown as { $client?: RawSqlite }).$client;
+  if (!sqlite) throw new Error("write audit age job: the store has no SQLite handle");
+  const cutoff = new Date(now - maxAgeDays * DAY_MS).toISOString();
+  const stmt = sqlite.prepare(
+    "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE event_type = 'http.write' AND timestamp < ? LIMIT ?)",
+  );
+  let total = 0;
+  for (;;) {
+    const changes = stmt.run(cutoff, RETENTION_BATCH).changes ?? 0;
+    total += changes;
+    if (changes < RETENTION_BATCH) return total;
+  }
+}
+
+let retentionStarted = false;
+let retentionTimer: ReturnType<typeof setInterval> | null = null;
+function ensureRetentionJob(): void {
+  if (retentionStarted) return;
+  retentionStarted = true;
+  let days: number | null;
+  try {
+    days = writeAuditMaxAgeDays();
+  } catch (err) {
+    console.error(`[audit] ${(err as Error).message} No write-audit row is deleted.`);
+    return;
+  }
+  if (days === null) return;
+  const maxAgeDays = days;
+  const run = () => { pruneWriteAudit(maxAgeDays).catch(() => {}); };
+  run();
+  retentionTimer = setInterval(run, RETENTION_INTERVAL_MS);
+  retentionTimer.unref();
+}
+
+/** Test-only: stop the age job so the next audited call starts it again. */
+export function __stopWriteAuditRetention(): void {
+  if (retentionTimer) clearInterval(retentionTimer);
+  retentionTimer = null;
+  retentionStarted = false;
+}
+
 export async function writeAuditHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const method = request.method;
   if (method !== "POST" && method !== "PUT" && method !== "DELETE" && method !== "PATCH") return;
+  // Only calls that matched a route are recorded.
+  const routeUrl = request.routeOptions?.url || undefined;
+  if (routeUrl === undefined) return;
+  ensureRetentionJob();
 
   if (isWalletRequest(request.url)) {
     try {
@@ -30,7 +102,7 @@ export async function writeAuditHook(request: FastifyRequest, reply: FastifyRepl
         eventType: "http.write",
         action: "wallet_ceremony",
         metadata: {
-          route: request.routeOptions?.url || "/api/wallets",
+          route: routeUrl,
           outcome: reply.statusCode < 400 ? "success" : reply.statusCode < 500 ? "refused" : "error",
           count: 1,
         },
@@ -43,7 +115,6 @@ export async function writeAuditHook(request: FastifyRequest, reply: FastifyRepl
     request.headers.authorization ? "authenticated" : "anonymous"
   );
   const omitClient = request.routeOptions?.config?.auditOmitsClient === true || isTelemetrySinkRequest(request.url);
-  const routeUrl = request.routeOptions?.url || undefined;
 
   try {
     const { auditService: audit } = await import("./audit-service.js");
@@ -54,13 +125,12 @@ export async function writeAuditHook(request: FastifyRequest, reply: FastifyRepl
       action: method.toLowerCase(),
       metadata: {
         method,
-        url: auditableUrl(request.url, routeUrl),
-        ...(omitClient && routeUrl === undefined ? { route_matched: false } : {}),
+        url: routeUrl,
         statusCode: reply.statusCode,
         duration_ms: Math.round(reply.elapsedTime ?? 0),
       },
       ip: omitClient ? undefined : request.ip,
-      userAgent: omitClient ? undefined : request.headers["user-agent"],
+      userAgent: omitClient ? undefined : request.headers["user-agent"]?.slice(0, USER_AGENT_MAX),
     });
   } catch {
     // Audit failures must never affect request handling

@@ -37,6 +37,7 @@ import { verifyRegistrationResponse } from "@simplewebauthn/server";
 // the shape at runtime.
 type RegistrationResponseJSON = Parameters<typeof verifyRegistrationResponse>[0]["response"];
 import { getRepos } from "../db.js";
+import { addressKeyOf, MAX_COUNTED_ADDRESSES, setCounted } from "../middleware/address-key.js";
 import { keysHoldingIdentity, ownIdentityOfKey, resolveApiKey } from "../auth/api-key-auth.js";
 
 /**
@@ -98,22 +99,30 @@ function resolveExpectedOrigin(fromBody: string | undefined, req: {
 // -- Per-IP rate limit (in-memory sliding window; mirrors canProvision) ----
 
 const ipHits = new Map<string, number[]>();
+let maxCountedAddresses = MAX_COUNTED_ADDRESSES;
 
 function canRequest(ip: string): boolean {
   const now = Date.now();
-  const hits = (ipHits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  const key = addressKeyOf(ip);
+  const hits = (ipHits.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
   if (hits.length >= RATE_MAX_PER_IP_PER_HOUR) {
-    ipHits.set(ip, hits);
+    setCounted(ipHits, key, hits, maxCountedAddresses);
     return false;
   }
   hits.push(now);
-  ipHits.set(ip, hits);
+  setCounted(ipHits, key, hits, maxCountedAddresses);
   return true;
 }
 
 /** Test hook -- flush all rate-limit state between tests. */
-export function _resetPasskeyRateForTests(): void {
+export function _resetPasskeyRateForTests(limits?: { maxAddresses?: number }): void {
   ipHits.clear();
+  maxCountedAddresses = limits?.maxAddresses ?? MAX_COUNTED_ADDRESSES;
+}
+
+/** Test hook: how many networks the passkey limit counts right now. */
+export function _passkeyRateKeyCountForTests(): number {
+  return ipHits.size;
 }
 
 // -- Types ------------------------------------------------------------

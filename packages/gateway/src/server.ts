@@ -153,7 +153,7 @@ import { supportMessageRoutes } from "./routes/support-messages.js";
 import { analyticsRoutes } from "./routes/analytics.js";
 import { securityMonitorPlugin } from "./middleware/security-monitor.js";
 import { corsDelegator, irCorsReadProjection, securityHeaders } from "./middleware/security-hardening.js";
-import { rateLimiter } from "./middleware/rate-limiter.js";
+import { rateLimiter, trustedProxySetting } from "./middleware/rate-limiter.js";
 import { isRelayGateOpen, rejectRelayWithoutAdminKey } from "./middleware/relay-admin-gate.js";
 import { dlpRedactor } from "./middleware/dlp-redactor.js";
 import { scopeChecker, hasAdminScope } from "./middleware/scope-checker.js";
@@ -211,7 +211,7 @@ export async function createGateway(port = 3200) {
     // Default pino logger; each request is logged by method and route pattern only, never its query, IP or host.
     logger: GATEWAY_LOGGER_OPTIONS,
     bodyLimit: 1_048_576, // 1 MB body limit (prevents oversized payload attacks)
-    trustProxy: true, // Trust Railway/Cloudflare proxy headers for real client IP
+    trustProxy: trustedProxySetting(), // Exactly the proxies in front of the gateway (PCC_TRUSTED_PROXY_HOPS)
   });
 
   // Every route this server registers, as registered (the route table's test walks this list).
@@ -886,8 +886,8 @@ export async function createGateway(port = 3200) {
   // Sports-commentator LLM narration over event streams
   await app.register(commentaryRoutes);
 
-  // Public, unauthenticated SSE fan-out for the substrate visualizer
-  // (apps/dashboard/public/visualizer.html). Read-only, no PII.
+  // The administrator's SSE fan-out for the substrate visualizer
+  // (apps/dashboard/public/visualizer.html); see routes/visualizer-events.ts.
   await app.register(visualizerEvents);
 
   // A2A relay — WebSocket + REST relay for networked agent-to-agent messaging

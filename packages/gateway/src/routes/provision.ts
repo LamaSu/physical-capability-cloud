@@ -1,3 +1,4 @@
+import { addressKeyOf } from "../middleware/address-key.js";
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 /**
  * API Key provisioning routes.

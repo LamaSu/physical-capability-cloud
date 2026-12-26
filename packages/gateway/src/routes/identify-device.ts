@@ -1,3 +1,4 @@
+import { addressKeyOf, setCounted } from "../middleware/address-key.js";
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 import type { FastifyInstance } from "fastify";
 import Anthropic from "@anthropic-ai/sdk";
@@ -82,12 +83,13 @@ export async function identifyDeviceRoutes(app: FastifyInstance) {
   app.post("/api/onboard/identify-device", async (request, reply) => {
     if (!isFeatureEnabled("device_identify")) return reply.code(409).send(featurePaused("device_identify"));
     const now = Date.now();
-    const entry = rateMap.get(request.ip);
+    const address = addressKeyOf(request.ip);
+    const entry = rateMap.get(address);
     if (entry && now - entry.windowStart < 3600_000 && entry.count >= RATE_PER_HOUR) {
       return reply.status(429).send({ error: "Too many identification requests, try again in an hour" });
     }
     if (!entry || now - entry.windowStart > 3600_000) {
-      rateMap.set(request.ip, { count: 1, windowStart: now });
+      setCounted(rateMap, address, { count: 1, windowStart: now });
     } else {
       entry.count++;
     }

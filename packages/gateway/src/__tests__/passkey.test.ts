@@ -16,7 +16,7 @@
 
 import { describe, it, expect, beforeEach, beforeAll, afterAll } from "vitest";
 import Fastify from "fastify";
-import { passkeyRoutes, _resetPasskeyRateForTests } from "../routes/passkey.js";
+import { passkeyRoutes, _passkeyRateKeyCountForTests, _resetPasskeyRateForTests } from "../routes/passkey.js";
 import { initStore, closeStore } from "../db.js";
 
 async function buildApp() {
@@ -195,5 +195,25 @@ describe("rate limit", () => {
       lastStatus = res.statusCode;
     }
     expect(lastStatus).toBe(429);
+  });
+
+  it("counts two addresses of one IPv6 /64 as one network, and two /64s apart", async () => {
+    const app = await buildApp();
+    const challenge = (remoteAddress: string) =>
+      app.inject({ method: "POST", url: "/api/onboard/passkey/register-challenge", payload: {}, remoteAddress });
+    for (let i = 0; i < 30; i++) {
+      expect({ i, status: (await challenge(`2001:db8:20:1::${(i + 1).toString(16)}`)).statusCode }).toEqual({ i, status: 201 });
+    }
+    expect((await challenge("2001:db8:20:1:abcd::1")).statusCode).toBe(429);
+    expect((await challenge("2001:db8:20:2::1")).statusCode).toBe(201);
+  });
+
+  it("keeps at most the cap of counted networks, dropping the oldest first", async () => {
+    _resetPasskeyRateForTests({ maxAddresses: 3 });
+    const app = await buildApp();
+    for (const ip of ["198.18.40.1", "198.18.40.2", "198.18.40.3", "198.18.40.4"]) {
+      await app.inject({ method: "POST", url: "/api/onboard/passkey/register-challenge", payload: {}, remoteAddress: ip });
+    }
+    expect(_passkeyRateKeyCountForTests()).toBe(3);
   });
 });

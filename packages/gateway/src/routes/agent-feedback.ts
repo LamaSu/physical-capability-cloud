@@ -26,6 +26,7 @@
  * future private-DB sink can subscribe.
  */
 
+import { addressKeyOf, setCounted } from "../middleware/address-key.js";
 import type { FastifyInstance } from "fastify";
 import { randomBytes } from "node:crypto";
 import { trace } from "@opentelemetry/api";
@@ -47,7 +48,7 @@ function canReport(ip: string): boolean {
   const now = Date.now();
   const entry = reportCounts.get(ip);
   if (!entry || entry.resetAt < now) {
-    reportCounts.set(ip, { count: 1, resetAt: now + REPORT_WINDOW_MS });
+    setCounted(reportCounts, ip, { count: 1, resetAt: now + REPORT_WINDOW_MS });
     return true;
   }
   if (entry.count >= REPORT_LIMIT) return false;
@@ -154,7 +155,7 @@ const tracer = trace.getTracer("pcc-gateway-agent-feedback", "1.0.0");
 export async function agentFeedbackRoutes(app: FastifyInstance) {
   app.post("/api/feedback/agent-report", async (req, reply) => {
     // Rate-limit by IP — protect from a stuck agent in a loop.
-    if (!canReport(req.ip)) {
+    if (!canReport(addressKeyOf(req.ip))) {
       return reply.status(429).send({
         error: "rate_limited",
         message: `Too many agent reports from this IP. Limit ${REPORT_LIMIT}/hour.`,

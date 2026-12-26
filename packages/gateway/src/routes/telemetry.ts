@@ -24,7 +24,7 @@ import { logger, type LogLevel } from "../structured-logger.js";
 import { streamHub } from "../sse/stream-hub.js";
 import { auditService } from "../services/audit-service.js";
 import type { TelemetryStatus, PipelinePhase } from "../telemetry.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
 import { asSent, gateJobRead, jobReadScopeOf, jobRecordFilterOf, keepAsSent, refuseJobRead, scopeAllows } from "../readmodels/job-read-gate.js";
 import { JOB_READ_REFUSAL, jobReadCallerOf, precheckJobRead } from "../readmodels/job-execution.js";
 import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
@@ -90,7 +90,7 @@ export async function telemetryRoutes(app: FastifyInstance) {
       const filter = jobRecordFilterOf(req);
       if (!filter.ok) return refuseJobRead(reply, filter);
       const timeline = gate.ok ? keepAsSent(pipelineTelemetry.getTimeline(jobId), filter.keep) : [];
-      return { jobId, timeline, phases: PIPELINE_PHASES };
+      return { jobId, timeline, cutOff: gate.ok && pipelineTelemetry.isCutOff(jobId), phases: PIPELINE_PHASES };
     },
   );
 
@@ -183,14 +183,12 @@ export async function telemetryRoutes(app: FastifyInstance) {
 
   app.get("/api/telemetry/logs/stream", async (req, reply) => {
     // SSE connection limit (HIGH-06 fix — prevent DoS via connection flood)
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections", message: "SSE connection limit exceeded" });
-    }
     // Which jobs' lines and events the caller may see is fixed when the stream opens: a job
     // the caller becomes a party to later streams after a reconnect (it fails closed).
     const filter = jobRecordFilterOf(req);
     if (!filter.ok) return refuseJobRead(reply, filter);
-    trackSSEOpen(req.ip);
+    const refusal = takeStreamSlot(req, reply);
+    if (refusal) return sendStreamRefusal(reply, refusal);
 
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -233,7 +231,6 @@ export async function telemetryRoutes(app: FastifyInstance) {
     req.raw.on("close", () => {
       clearInterval(heartbeat);
       logStreamClients.delete(reply);
-      trackSSEClose(req.ip);
     });
 
     // Keep alive

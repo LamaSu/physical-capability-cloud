@@ -24,6 +24,9 @@ process.env.NEAR_MOCK = "true";
 
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
+  // Submitting and reading an intent needs a proven caller (an API key here).
+  app.decorateRequest("apiKeyId", null);
+  app.addHook("onRequest", async (req) => { (req as unknown as { apiKeyId: string }).apiKeyId = "TEST_near_key"; });
   await app.register(nearRoutes);
   await app.ready();
   return app;

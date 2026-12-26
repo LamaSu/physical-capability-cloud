@@ -16,7 +16,6 @@
  * key record, a wallet session, and otherwise the connecting address (an IPv6 address by its /64).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isIPv4, isIPv6 } from "node:net";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { HashFallbackProvider, type EmbeddingProvider } from "@pcc/tool-index";
 import { authorityOf } from "../auth/kernel-authority.js";
@@ -117,20 +116,8 @@ export function paidCallCallerOf(req: FastifyRequest): string {
   return `address:${addressKeyOf(req.ip)}`;
 }
 
-/**
- * The connecting address as one caller: an IPv4 address itself (an IPv4-mapped IPv6 address
- * included), an IPv6 address by its /64, the block one network usually holds.
- */
-export function addressKeyOf(ip: string): string {
-  const mapped = ip.toLowerCase().startsWith("::ffff:") ? ip.slice(7) : null;
-  if (mapped !== null && isIPv4(mapped)) return mapped;
-  if (!isIPv6(ip)) return ip;
-  const [head = "", tail = ""] = ip.toLowerCase().split("::");
-  const front = head ? head.split(":") : [];
-  const back = tail ? tail.split(":") : [];
-  const groups = ip.includes("::") ? [...front, ...new Array(8 - front.length - back.length).fill("0"), ...back] : front;
-  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
-}
+export { addressKeyOf } from "../middleware/address-key.js";
+import { addressKeyOf } from "../middleware/address-key.js";
 
 /** Thrown inside a call path when the budget refuses; the route turns it into the 429. */
 export class PaidCallRefused extends Error {

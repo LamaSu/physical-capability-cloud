@@ -19,6 +19,7 @@
  * kernel that does not exist. The sender's network address is served to the admin only.
  */
 
+import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { v4 as uuidv4 } from "uuid";
 import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
@@ -192,7 +193,7 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     };
   }>("/api/operator/support", async (req, reply) => {
     // Rate limit: 5 support messages per operator per 10 minutes (Discord webhook flood prevention, R5 NEW-04)
-    const callerId = (req as any).operatorId ?? (req as any).userId ?? req.ip;
+    const callerId = (req as any).operatorId ?? (req as any).userId ?? addressKeyOf(req.ip);
     const { checkCallerRate } = await import("../middleware/security-hardening.js");
     if (!checkCallerRate(callerId, "support_create", 5, 600_000)) {
       return reply.code(429).send({

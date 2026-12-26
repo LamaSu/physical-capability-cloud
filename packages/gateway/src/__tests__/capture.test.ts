@@ -1075,6 +1075,26 @@ describe("GET /api/capture/registry/:captureHash", () => {
     expect(body.status).toBe("deferred");
     expect(body.onchain).toBeNull();
   });
+
+  it("counts against the shared chain-read limit: once the minute is used up it is refused by name without a node call", async () => {
+    const { CHAIN_READS_PER_MINUTE, __setChainReadGuardForTest, guardedChainRead } = await import("../services/chain-read-guard.js");
+    const rpcBefore = process.env.PCC_RPC_URL;
+    process.env.CAPTURE_REGISTRY_ADDRESS = "0x" + "a".repeat(40);
+    process.env.PCC_RPC_URL = "http://127.0.0.1:1"; // loopback, nothing listens: a node call would fail with 500
+    __setChainReadGuardForTest({ now: () => 1_000_000 });
+    try {
+      const STAND_IN_read = async () => true;
+      for (let i = 0; i < CHAIN_READS_PER_MINUTE; i++) await guardedChainRead(`TEST_fill_${i}`, STAND_IN_read);
+      const res = await app.inject({ method: "GET", url: `/api/capture/registry/${TEST_CAPTURE_HASH_0X}` });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error).toBe("chain_reads_busy");
+      expect(res.headers["retry-after"]).toBeDefined();
+    } finally {
+      __setChainReadGuardForTest();
+      delete process.env.CAPTURE_REGISTRY_ADDRESS;
+      if (rpcBefore === undefined) delete process.env.PCC_RPC_URL; else process.env.PCC_RPC_URL = rpcBefore;
+    }
+  });
 });
 
 describe("GET /api/capture/verifier-health", () => {

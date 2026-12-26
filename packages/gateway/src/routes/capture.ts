@@ -1027,6 +1027,8 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
 
       const hashBytes32 = toBytes32(captureHash);
       try {
+        const { guardedChainRead, sendChainReadRefusal } = await import("../services/chain-read-guard.js");
+        const guarded = await guardedChainRead(`capture-registry:${registryAddress.toLowerCase()}:${hashBytes32}`, async () => {
         const { createPublicClient, http } = await import("viem");
         const { baseSepolia } = await import("viem/chains");
         const rpcUrl = process.env.PCC_RPC_URL ?? "https://sepolia.base.org";
@@ -1085,6 +1087,9 @@ export async function captureRoutes(app: FastifyInstance): Promise<void> {
             attesterCount: anchorTuple.attesterCount,
           },
         };
+        });
+        if (!guarded.ok) return sendChainReadRefusal(reply, guarded.refusal);
+        return guarded.answer;
       } catch (err) {
         req.log.error({ err }, "capture_registry read failed");
         return reply.status(500).send({

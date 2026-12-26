@@ -9,7 +9,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { traceCollector } from "../trace-collector.js";
 import type { Trace } from "../trace-collector.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { sendStreamRefusal, takeStreamSlot } from "../sse/stream-slots.js";
 import { recordReaderOf, type RecordReader } from "../auth/job-machine-gate.js";
 
 /**
@@ -57,10 +57,8 @@ export async function traceRoutes(app: FastifyInstance) {
 
   app.get("/api/traces/stream", async (req, reply) => {
     // SSE connection limit (HIGH-06 fix)
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections", message: "SSE connection limit exceeded" });
-    }
-    trackSSEOpen(req.ip);
+    const refusal = takeStreamSlot(req, reply);
+    if (refusal) return sendStreamRefusal(reply, refusal);
 
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -92,7 +90,6 @@ export async function traceRoutes(app: FastifyInstance) {
     req.raw.on("close", () => {
       clearInterval(heartbeat);
       traceStreamClients.delete(reply);
-      trackSSEClose(req.ip);
     });
 
     // Keep alive

@@ -1,19 +1,51 @@
 /**
  * Global rate limiter middleware — Fastify plugin.
  *
- * Provides a coarse per-IP rate limit (200 req/min) as a first line of defense.
- * Route-specific limits (provisioning, SIWE verify, SSE, etc.) are handled by
- * the more granular limiters in security-hardening.ts.
+ * Provides a coarse per-IP rate limit (200 req/min) on every path except the
+ * health checks: /api/*, /mcp, the stream routes, static files and unmatched
+ * paths alike. Route-specific limits (provisioning, SIWE verify, SSE, etc.) are
+ * handled by the more granular limiters in security-hardening.ts.
  *
- * This middleware catches broad abuse (DDoS, scraping) that doesn't target
- * a specific endpoint.
+ * The IP is Fastify's `req.ip` counted by `addressKeyOf` (an IPv6 caller by its /64), which follows `trustedProxySetting()` below: the
+ * gateway trusts exactly as many X-Forwarded-For hops as there are real proxies
+ * in front of it, so an entry the caller writes into that header is never used.
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isWalletRequest } from "../services/telemetry-privacy.js";
+import { addressKeyOf, setCounted } from "./address-key.js";
 
 const WINDOW_MS = 60_000; // 1 minute
 const MAX_REQUESTS = 200; // per IP per window
+
+const MAX_PROXY_HOPS = 8;
+
+/**
+ * The value for Fastify's `trustProxy`: how many proxies stand in front of the
+ * gateway, read from PCC_TRUSTED_PROXY_HOPS (a whole number, 0 to 8). Fastify
+ * then takes the client address that the last of those proxies appended, and
+ * ignores every X-Forwarded-For entry to the left of it.
+ *
+ * Production has to set it: without it the gateway does not start, because no
+ * default is right for every deployment. Outside production an unset value is 0
+ * (the socket address).
+ */
+export function trustedProxySetting(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PCC_TRUSTED_PROXY_HOPS;
+  if (raw === undefined || raw.trim() === "") {
+    if (env.NODE_ENV === "production") {
+      throw new Error("PCC_TRUSTED_PROXY_HOPS is not set: production needs the number of proxies in front of the gateway (0 to 8).");
+    }
+    return 0;
+  }
+  const value = raw.trim();
+  if (!/^\d+$/.test(value) || Number(value) > MAX_PROXY_HOPS) {
+    throw new Error("PCC_TRUSTED_PROXY_HOPS must be a whole number from 0 to 8.");
+  }
+  return Number(value);
+}
+
+const HEALTH_PATHS = new Set(["/api/health", "/health"]);
 
 const ipCounts = new Map<string, { count: number; windowStart: number }>();
 
@@ -27,26 +59,23 @@ setInterval(() => {
 
 async function rateLimiterImpl(app: FastifyInstance) {
   const limit = async (req: FastifyRequest, reply: FastifyReply) => {
-    // Static assets and non-API discovery routes are outside this policy.
-    if (!req.url.startsWith("/api/")) return;
-
     const now = Date.now();
-    // Health checks stay exempt from accounting, but still advertise the API
-    // policy so automated clients see consistent headers on every /api/*
-    // response.
-    if (req.url.split("?")[0] === "/api/health") {
+    // Health checks stay exempt from accounting, but still advertise the
+    // policy so automated clients see consistent headers on every response.
+    if (HEALTH_PATHS.has(req.url.split("?")[0])) {
       reply.header("RateLimit-Limit", String(MAX_REQUESTS));
       reply.header("RateLimit-Remaining", String(MAX_REQUESTS));
       reply.header("RateLimit-Reset", String(Math.ceil(WINDOW_MS / 1_000)));
       return;
     }
 
-    const ip = req.ip;
+    // One network counts once (an IPv6 caller by its /64), and the map has an upper size.
+    const ip = addressKeyOf(req.ip);
     let entry = ipCounts.get(ip);
 
     if (!entry || now - entry.windowStart > WINDOW_MS) {
       entry = { count: 0, windowStart: now };
-      ipCounts.set(ip, entry);
+      setCounted(ipCounts, ip, entry);
     }
 
     entry.count++;

@@ -32,6 +32,7 @@
  * as runtime CSDs.
  */
 
+import { addressKeyOf } from "../middleware/address-key.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -691,7 +692,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
       // owner-gated 403/404 contract. The limiter is consulted AFTER the lookup:
       // a readable artifact is served regardless of throttle state, so a valid
       // recall is never suppressed by accumulated misses (R4 PR4 / D13).
-      const rateKey = hashLookupKey("ip", req.ip || "unknown");
+      const rateKey = hashLookupKey("ip", addressKeyOf(req.ip));
       const a = getByIdOrSlug(req.params.idOrSlug);
       const caller = resolveCaller(req);
 
@@ -847,7 +848,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { slug: string } }>("/a/:slug", async (req, reply) => {
     // Public SHARE surface (R4 PR4 / D13): SLUG-ONLY (no id fallback — a share
     // link is not an id oracle), resolving an exact slug OR a live legacy alias.
-    const rateKey = hashLookupKey("ip", req.ip || "unknown");
+    const rateKey = hashLookupKey("ip", addressKeyOf(req.ip));
     const a = resolveBySlugOrLiveAlias(req.params.slug);
     const caller = resolveCaller(req);
 

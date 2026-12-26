@@ -29,6 +29,7 @@ import { authorityOf } from "../auth/kernel-authority.js";
 import { jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { jobReadCallerOf } from "../readmodels/job-execution.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { eventLogStart, guardedChainRead, sendChainReadRefusal } from "../services/chain-read-guard.js";
 
 /**
  * Look up an escrow row by its on-chain contract address. The single DB query
@@ -243,9 +244,13 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(address)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const fromBlock = req.query.fromBlock ? BigInt(req.query.fromBlock) : undefined;
-      const result = await facade.getChainEvents(address as Address, fromBlock);
-      if (result.success) return { events: result.data };
+      const start = await eventLogStart(req.query.fromBlock);
+      if (!start.ok) return sendChainReadRefusal(reply, start.refusal);
+      const read = await guardedChainRead(`events:${address.toLowerCase()}:${start.fromBlock}`,
+        () => facade.getChainEvents(address as Address, start.fromBlock), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      const result = read.answer;
+      if (result.success) return { events: result.data, fromBlock: start.fromBlock.toString() };
       return sendResult(reply, result);
     },
   );
@@ -260,11 +265,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(tokenAddress) || !isAddress(account)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getTokenBalance(
-        tokenAddress as Address,
-        account as Address,
-      );
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`balance:${tokenAddress.toLowerCase()}:${account.toLowerCase()}`,
+        () => facade.getTokenBalance(tokenAddress as Address, account as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -278,12 +282,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(tokenAddress) || !isAddress(owner) || !isAddress(spender)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getTokenAllowance(
-        tokenAddress as Address,
-        owner as Address,
-        spender as Address,
-      );
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`allowance:${tokenAddress.toLowerCase()}:${owner.toLowerCase()}:${spender.toLowerCase()}`,
+        () => facade.getTokenAllowance(tokenAddress as Address, owner as Address, spender as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -301,8 +303,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (isNaN(idx) || idx < 0) {
         return reply.status(400).send({ error: "Invalid milestone index" });
       }
-      const result = await facade.getDispute(address as Address, idx);
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`dispute:${address.toLowerCase()}:${idx}`,
+        () => facade.getDispute(address as Address, idx), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -316,8 +320,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(address)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getChainState(address as Address);
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`state:${address.toLowerCase()}`,
+        () => facade.getChainState(address as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 

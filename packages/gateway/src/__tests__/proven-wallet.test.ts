@@ -390,7 +390,7 @@ describe("API key self-linked proven wallet", () => {
     expect((await app.inject({ method: "PATCH", url: `/api/operator/policy/${KERNEL}`, headers: header(), payload: { emergencyStop: false } })).statusCode).toBe(200);
     expect(audit).toHaveBeenCalled();
     const writes = getRepos().auditLog.query({ eventType: "http.write" });
-    for (const [method, url] of [["POST", "/api/operator/evidence"], ["PATCH", `/api/operator/policy/${KERNEL}`]]) {
+    for (const [method, url] of [["POST", "/api/operator/evidence"], ["PATCH", "/api/operator/policy/:kernelId"]]) {
       expect(writes.find(row => (row.metadata as Record<string, unknown> | null)?.url === url)).toMatchObject({
         eventType: "http.write", actor: OPERATOR, ip: "127.0.0.1", resourceType: "http",
         action: method!.toLowerCase(), metadata: { method, url, statusCode: 200 },

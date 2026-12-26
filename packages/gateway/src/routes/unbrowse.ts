@@ -21,18 +21,45 @@
  */
 
 import type { FastifyInstance } from "fastify";
+import { BoundedStore, StoreFullError } from "../services/bounded-store.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
 
 const UNBROWSE_URL = (process.env.UNBROWSE_URL ?? "http://localhost:6969").replace(/\/$/, "");
 
-/** Shared skill registry — skills agents have shared via the gateway */
-const sharedSkillRegistry: Map<string, {
+interface SharedSkill {
   skillId: string;
   domain: string;
   intent: string;
   discoveredBy: string;
   discoveredAt: string;
   usageCount: number;
-}> = new Map();
+}
+
+/**
+ * Shared skill registry — skills agents have shared via the gateway. Entries,
+ * bytes and age are bounded; a full registry refuses a new share with a named
+ * 503 and keeps every live entry. Only the caller who shared a skill (by the
+ * identity offerCaller proves) may share it again; the sharer is never listed.
+ */
+const sharedSkillRegistry = new BoundedStore<string, SharedSkill & { sharer: string | null }>(
+  "The shared skill registry",
+  { maxEntries: 10_000, maxBytes: 8 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 },
+);
+const SHARE_LIMITS = { skillId: 128, domain: 253, intent: 500, discoveredBy: 128 } as const;
+
+function listed({ sharer: _sharer, ...skill }: SharedSkill & { sharer: string | null }): SharedSkill {
+  return skill;
+}
+
+/** Test-only: empty the registry. */
+export function __resetSharedSkills(): void {
+  sharedSkillRegistry.clear();
+}
+
+/** Test-only: what the registry holds. */
+export function __sharedSkillStoreSize(): { entries: number; bytes: number } {
+  return { entries: sharedSkillRegistry.size, bytes: sharedSkillRegistry.heldBytes };
+}
 
 async function proxyToUnbrowse(path: string, init: RequestInit): Promise<{ status: number; body: unknown }> {
   try {
@@ -160,9 +187,10 @@ export async function unbrowseRoutes(app: FastifyInstance) {
 
   /** List all skills shared through this gateway */
   app.get("/api/unbrowse/skills", async (_req, reply) => {
+    const skills = [...sharedSkillRegistry.values()].map(listed);
     return reply.send({
-      skills: [...sharedSkillRegistry.values()],
-      total: sharedSkillRegistry.size,
+      skills,
+      total: skills.length,
     });
   });
 
@@ -175,19 +203,39 @@ export async function unbrowseRoutes(app: FastifyInstance) {
       discoveredBy: string;
     };
   }>("/api/unbrowse/skills/share", async (req, reply) => {
-    const { skillId, domain, intent, discoveredBy } = req.body;
+    const { skillId, domain, intent, discoveredBy } = (req.body ?? {}) as Partial<Record<keyof typeof SHARE_LIMITS, unknown>>;
     if (!skillId || !domain || !intent) {
       return reply.status(400).send({ error: "skillId, domain, and intent are required" });
     }
+    const fields = { skillId, domain, intent, discoveredBy } as Record<keyof typeof SHARE_LIMITS, unknown>;
+    for (const key of Object.keys(SHARE_LIMITS) as Array<keyof typeof SHARE_LIMITS>) {
+      const v = fields[key];
+      if (v === undefined || v === null) continue;
+      if (typeof v !== "string" || v.length > SHARE_LIMITS[key]) {
+        return reply.status(400).send({ error: "invalid_field", field: key, message: `\`${key}\` must be text of at most ${SHARE_LIMITS[key]} characters.` });
+      }
+    }
+    const id = skillId as string;
+    const sharer = offerCaller(req as never)?.identity ?? null;
+    const existing = sharedSkillRegistry.get(id);
+    if (existing && (existing.sharer === null || existing.sharer !== sharer)) {
+      return reply.status(409).send({ error: "skill_already_shared", skillId: id, message: `Skill ${id} is already shared.` });
+    }
 
-    sharedSkillRegistry.set(skillId, {
-      skillId,
-      domain,
-      intent,
-      discoveredBy: discoveredBy ?? "anonymous",
-      discoveredAt: new Date().toISOString(),
-      usageCount: 0,
-    });
+    try {
+      sharedSkillRegistry.set(id, {
+        skillId: id,
+        domain: domain as string,
+        intent: intent as string,
+        discoveredBy: (discoveredBy as string | undefined) ?? "anonymous",
+        discoveredAt: new Date().toISOString(),
+        usageCount: existing?.usageCount ?? 0,
+        sharer,
+      });
+    } catch (err) {
+      if (!(err instanceof StoreFullError)) throw err;
+      return reply.status(503).send({ error: "shared_skills_full", message: err.message });
+    }
 
     return reply.status(201).send({
       shared: true,

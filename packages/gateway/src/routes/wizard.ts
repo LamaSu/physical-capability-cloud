@@ -13,6 +13,7 @@
  * DELETE /api/wizard/sessions/:id          — Abandon a wizard session
  */
 
+import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 import type { FastifyInstance } from "fastify";
 import { v4 as uuidv4 } from "uuid";
 import type {
@@ -79,7 +80,12 @@ const VALID_TRACKS = Object.keys(TRACK_STEPS) as WizardTrack[];
 
 const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-const MAX_SESSIONS = 10_000; // Cap to prevent memory exhaustion
+const MAX_SESSIONS = 10_000; // A full store refuses a new session; no live one is dropped
+// Step data a session may hold (all steps together), and all sessions together.
+const SESSION_DATA_MAX_BYTES = 32 * 1024;
+const TOTAL_DATA_MAX_BYTES = 64 * 1024 * 1024;
+const sessionDataBytes = new Map<string, number>();
+let totalDataBytes = 0;
 
 // WizardSession extended with owner for access control
 interface OwnedWizardSession extends WizardSession {
@@ -111,21 +117,23 @@ function pruneExpiredSessions(): void {
   const now = new Date().toISOString();
   for (const [id, session] of sessions) {
     if (session.expiresAt < now) {
-      sessions.delete(id);
+      dropSession(id);
     }
   }
 }
 
-/** Enforce memory cap via LRU-style eviction on the oldest session */
-function enforceSessionCap(): void {
-  if (sessions.size < MAX_SESSIONS) return;
-  let oldest: string | null = null;
-  let oldestTime = Infinity;
-  for (const [id, s] of sessions) {
-    const t = Date.parse(s.updatedAt);
-    if (t < oldestTime) { oldestTime = t; oldest = id; }
-  }
-  if (oldest) sessions.delete(oldest);
+/** Removes a session and its share of the stored step data. */
+function dropSession(id: string): void {
+  sessions.delete(id);
+  totalDataBytes -= sessionDataBytes.get(id) ?? 0;
+  sessionDataBytes.delete(id);
+}
+
+/** True when the store has no place for a new session after expired ones are dropped. */
+function sessionStoreFull(): boolean {
+  if (sessions.size < MAX_SESSIONS) return false;
+  pruneExpiredSessions();
+  return sessions.size >= MAX_SESSIONS;
 }
 
 /** Check if the request's caller owns the session (or if session has no owner = legacy) */
@@ -182,8 +190,13 @@ export async function wizardRoutes(app: FastifyInstance) {
         });
       }
 
-      // Enforce session cap before inserting
-      enforceSessionCap();
+      // A full store refuses the new session.
+      if (sessionStoreFull()) {
+        return reply.code(503).send({
+          error: "wizard_sessions_full",
+          message: "Every wizard session place is in use; try again later.",
+        });
+      }
 
       const stepNames = TRACK_STEPS[track];
       const now = new Date().toISOString();
@@ -230,7 +243,7 @@ export async function wizardRoutes(app: FastifyInstance) {
 
       // Check TTL
       if (session.expiresAt < new Date().toISOString()) {
-        sessions.delete(req.params.id);
+        dropSession(req.params.id);
         return reply.code(404).send({ error: "session_expired" });
       }
 
@@ -256,7 +269,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       }
 
       if (session.expiresAt < new Date().toISOString()) {
-        sessions.delete(req.params.id);
+        dropSession(req.params.id);
         return reply.code(404).send({ error: "session_expired" });
       }
 
@@ -290,11 +303,30 @@ export async function wizardRoutes(app: FastifyInstance) {
       }
 
       const now = new Date().toISOString();
+      const mergedData = { ...session.steps[stepIndex].data, ...stepData };
+      const nextBytes = Buffer.byteLength(JSON.stringify(
+        session.steps.map((s, i) => (i === stepIndex ? mergedData : s.data)),
+      ), "utf8");
+      if (nextBytes > SESSION_DATA_MAX_BYTES) {
+        return reply.code(413).send({
+          error: "step_data_too_large",
+          message: `A wizard session holds at most ${SESSION_DATA_MAX_BYTES} bytes of step data.`,
+        });
+      }
+      const previousBytes = sessionDataBytes.get(session.id) ?? 0;
+      if (totalDataBytes - previousBytes + nextBytes > TOTAL_DATA_MAX_BYTES) {
+        return reply.code(503).send({
+          error: "wizard_store_full",
+          message: "The wizard store is full; try again later.",
+        });
+      }
+      totalDataBytes += nextBytes - previousBytes;
+      sessionDataBytes.set(session.id, nextBytes);
 
       // Update the step
       session.steps[stepIndex] = {
         ...session.steps[stepIndex],
-        data: { ...session.steps[stepIndex].data, ...stepData },
+        data: mergedData,
         completed: true,
         updatedAt: now,
       };
@@ -320,7 +352,7 @@ export async function wizardRoutes(app: FastifyInstance) {
       }
 
       if (session.expiresAt < new Date().toISOString()) {
-        sessions.delete(req.params.id);
+        dropSession(req.params.id);
         return reply.code(404).send({ error: "session_expired" });
       }
 
@@ -573,6 +605,17 @@ async function orchestrateMachineOnboarding(
     return { success: true, executedSteps };
   }
 
+  // The same switch as POST /api/onboard/register: while new sign-ups are paused, nothing is written.
+  if (!isFeatureEnabled("signups")) {
+    executedSteps.push({
+      name: "build-registration",
+      status: "skipped",
+      message: featurePaused("signups").message,
+      data: { registrationSubmitted: false },
+    });
+    return { success: false, executedSteps, error: featurePaused("signups").message };
+  }
+
   const registrationId = `reg-${uuidv4()}`;
   const nowIso = new Date().toISOString();
   try {
@@ -797,6 +840,8 @@ async function orchestrateDeviceBuilder(
 /** Clears all wizard sessions (test helper — do not call in production). */
 export function _clearSessionsForTesting(): void {
   sessions.clear();
+  sessionDataBytes.clear();
+  totalDataBytes = 0;
 }
 
 /** Returns current session count (test helper). */
