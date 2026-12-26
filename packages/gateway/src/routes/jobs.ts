@@ -134,7 +134,10 @@ export async function jobRoutes(app: FastifyInstance) {
     return buildJobExecutionDTO(sources, asOf);
   });
 
-  /** The parameters a job was created with: its recorded buyer and the admin read them. */
+  /**
+   * The parameters a job was created with are read by its buyer and the administrator; for
+   * everybody else (the machine's operator too) the job doesn't exist.
+   */
   app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/parameters", async (req, reply) => {
     const asOf = new Date().toISOString();
     const { jobId } = req.params;
@@ -150,7 +153,11 @@ export async function jobRoutes(app: FastifyInstance) {
     }
   });
 
-  /** A job's readings by evidence bundle: the job's parties read them through gateJobRead. */
+  /**
+   * A job's results (readings by evidence bundle) are read by its buyer, by the operator of the
+   * machine that produced them, and by the administrator; for everybody else the job doesn't
+   * exist. Each reading keeps its source: device, simulated or unknown.
+   */
   app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/results", async (req, reply) => {
     const asOf = new Date().toISOString();
     const { jobId } = req.params;
@@ -168,8 +175,8 @@ export async function jobRoutes(app: FastifyInstance) {
 
   /**
    * Update job status (and optional progress).
-   * Security: validates status against allowlist AND verifies caller ownership
-   * (must be the kernel operator assigned to the job OR the job submitter).
+   * Security: validates status against allowlist AND verifies the caller: the operator of the
+   * job's machine with its proof, or the administrator. The submitter does not move the status.
    */
   app.patch<{ Params: { jobId: string }; Body: { status: string; progress?: number } }>(
     "/api/jobs/:jobId/status",

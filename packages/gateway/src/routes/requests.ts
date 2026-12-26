@@ -313,7 +313,7 @@ const REQUEST_WRITE_REFUSAL = {
     "Only the request's creator, while this server remembers who created it, or the gateway admin can change, cancel, decompose, publish, assign or mark a request. After a restart of the server only the admin can.",
 } as const;
 
-/** How many of the newest requests the server remembers the creator of. */
+/** How many requests the server remembers the creator of, in all; the places are shared out between creators (below). */
 export const REQUEST_CREATORS_REMEMBERED = 10_000;
 
 /**

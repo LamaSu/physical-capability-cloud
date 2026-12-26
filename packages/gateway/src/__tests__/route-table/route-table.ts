@@ -388,6 +388,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "GET /api/status/live": { nobody: 401, stranger: 200, reason: "public status of a feature: which modes and settings are on, never a secret" },
   "GET /api/storage/:cid": { nobody: 401, stranger: 400 },
   "GET /api/storage/:cid/meta": { nobody: 401, stranger: 400 },
+  "GET /api/storage/space": { nobody: 401, stranger: 403 },
   "GET /api/subnet/metrics": { nobody: 401, stranger: 200, reason: "public status of a feature: which modes and settings are on, never a secret" },
   "GET /api/swf/accruals": { nobody: 401, stranger: 200, reason: "public overview the network publishes (counts, scores, open lists); evidence and owners are withheld" },
   "GET /api/swf/claims/:claimId": { nobody: 401, stranger: 404 },

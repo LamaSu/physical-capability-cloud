@@ -34,8 +34,11 @@ describe("wallet-link server config", () => {
 
   it("normalizes an existing gateway URL and rejects credential-bearing origins", () => {
     vi.stubEnv("PCC_PUBLIC_URL", "");
-    vi.stubEnv("PCC_GATEWAY_URL", "https://gateway.example:8443/some/path");
+    vi.stubEnv("PCC_GATEWAY_URL", "https://gateway.example:8443/");
     expect(walletLinkConfig().publicOrigin).toBe("https://gateway.example:8443");
+    vi.stubEnv("PCC_GATEWAY_URL", "https://gateway.example:8443/some/path");
+    expect(() => walletLinkConfig()).toThrow("invalid_wallet_public_origin");
+    vi.stubEnv("PCC_GATEWAY_URL", "https://gateway.example:8443/");
     vi.stubEnv("PCC_PUBLIC_URL", "https://user:password@gateway.example");
     expect(() => walletLinkConfig()).toThrow("invalid_wallet_public_origin");
   });

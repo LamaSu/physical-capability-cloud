@@ -286,7 +286,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     const party = isAdminCaller(req) || store.isParty(o.id, caller);
     if (!party) return { offer: publicViewOffer(o), events: publicViewEvents(store.getEvents(o.id)) };
     // When the claim lapses is the claimer's alone; the poster and the admin read the offer without it.
-    const claimer = store.isClaimerOf(o.id, caller) ? { claimLapsesAt: store.claimLapsesAtFor(o.id, caller) } : {};
+    const claimer = store.isClaimerOf(o.id, caller) ? store.claimDeadlineFor(o.id, caller) : {};
     return { offer: publicOffer(o), events: publicEvents(store.getEvents(o.id)), ...claimer };
   });
 
@@ -341,7 +341,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
     return {
       ok: true,
       offer: publicOffer((result as { ok: true; offer: JobOffer }).offer),
-      claimLapsesAt: store.claimLapsesAtFor(req.params.id, caller),
+      ...store.claimDeadlineFor(req.params.id, caller),
     };
   });
 
@@ -394,7 +394,7 @@ export async function jobOffersRoutes(app: FastifyInstance) {
           });
       }
     }
-    const claimer = store.isClaimerOf(req.params.id, caller) ? { claimLapsesAt: store.claimLapsesAtFor(req.params.id, caller) } : {};
+    const claimer = store.isClaimerOf(req.params.id, caller) ? store.claimDeadlineFor(req.params.id, caller) : {};
     return { ok: true, status: result.status, event: publicEvent(result.event), ...claimer };
   });
 

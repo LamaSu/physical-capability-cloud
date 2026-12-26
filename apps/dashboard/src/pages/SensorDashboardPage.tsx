@@ -66,7 +66,23 @@ export function SensorDashboardPage() {
     [selectedChannels, pushReading],
   );
 
-  useSSEStream({ url: sseUrl, onEvent: handleSSEEvent });
+  const stream = useSSEStream({ url: sseUrl, onEvent: handleSSEEvent });
+
+  // No stored record of readings exists: after a break the page says which time is missing.
+  const [gaps, setGaps] = React.useState<Array<{ from: number; to: number }>>([]);
+  const brokeAt = React.useRef<number | null>(null);
+  const wasOpen = React.useRef(false);
+  React.useEffect(() => { setGaps([]); brokeAt.current = null; wasOpen.current = false; }, [sseUrl]);
+  React.useEffect(() => {
+    if (stream.state === "open") {
+      const from = brokeAt.current;
+      if (from !== null) setGaps((prev) => [...prev, { from, to: Date.now() }]);
+      brokeAt.current = null;
+      wasOpen.current = true;
+    } else if (stream.state !== "idle" && wasOpen.current && brokeAt.current === null) {
+      brokeAt.current = Date.now();
+    }
+  }, [stream.state]);
 
   // Track streaming state based on SSE connection
   React.useEffect(() => {
@@ -97,6 +113,12 @@ export function SensorDashboardPage() {
           </div>
         </GlassPanel>
       )}
+
+      {gaps.map((g) => (
+        <p key={g.from} role="note" className="text-[11px] text-amber-400/70">
+          The connection was away from {new Date(g.from).toLocaleTimeString()} to {new Date(g.to).toLocaleTimeString()}; readings from then are missing here.
+        </p>
+      ))}
 
       <div className="grid grid-cols-4 gap-6">
         {/* Channel selector */}

@@ -17,6 +17,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
 
 const START_HTML = `<!doctype html>
 <html lang="en">
@@ -226,7 +227,9 @@ export async function startRoutes(app: FastifyInstance): Promise<void> {
       .header("content-type", "text/html; charset=utf-8")
       .header("access-control-allow-origin", "*")
       .header("cache-control", "public, max-age=300, s-maxage=300");
-    return START_HTML;
+    // The page names production; served, it names this installation.
+    const site = publicOrigin();
+    return START_HTML.split("https://capability.network").join(site.origin).split(">capability.network<").join(`>${site.host}<`);
   });
 
   // /quickstart/* — server-side redirects to the docs in the repo. These

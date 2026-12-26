@@ -94,14 +94,15 @@ describe("the summit page's save", () => {
     expect(page.bodies.at(-1)).toMatchObject({ completed: true });
   });
 
-  it("a later save covers an earlier one: a failed step stops trying once the next step is saved", async () => {
-    const page = loadPage([{ status: 503 }, { status: 200 }, { status: 200 }, { status: 200 }]);
+  it("one save at a time: a failed step holds the next ones, and after its wait the newest state is sent once", async () => {
+    const page = loadPage([{ status: 503 }, { status: 200 }]);
     await page.finish();
+    expect(page.title()).toBe("Saving...");
+    expect(page.bodies).toHaveLength(1);
+    expect(await page.runNextWait()).toBe(2000);
+    expect(page.bodies).toHaveLength(2);
+    expect(page.bodies[1]).toMatchObject({ email: "TEST_lead@example.org", completed: true });
     expect(page.title()).toBe("You're in.");
-    expect(page.timers).toHaveLength(1);
-    const sent = page.bodies.length;
-    await page.runNextWait();
-    expect(page.bodies).toHaveLength(sent);
-    expect(page.title()).toBe("You're in.");
+    expect(page.timers).toHaveLength(0);
   });
 });

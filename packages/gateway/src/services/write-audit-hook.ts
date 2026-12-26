@@ -10,13 +10,15 @@
  * route writes nothing. For a request that targets the public telemetry sink the
  * IP and User-Agent are never kept (services/telemetry-privacy.ts).
  *
- * Age: when PCC_WRITE_AUDIT_MAX_AGE_DAYS is set, a job started with the first
- * audited call deletes this hook's rows (event type "http.write") older than that
- * many days, once an hour, among them the rows of wallet set-up calls (action
- * "wallet_ceremony"). Rows that other services write are not touched. With the
- * setting absent no row is deleted. Between two batches the job gives way to other
- * work; a pass still running when the next hour comes is not joined by a second; a
- * failed pass writes one log line with its reason, and the next hour tries again.
+ * Age: when PCC_WRITE_AUDIT_MAX_AGE_DAYS is set, a job started with the server
+ * (startWriteAuditRetention) deletes this hook's rows (event type "http.write") older
+ * than that many days, at the start and once an hour, among them the rows of wallet
+ * set-up calls (action "wallet_ceremony"). Rows that other services write are not
+ * touched. Each pass writes one log line: how many rows went and how old the oldest
+ * kept row is. With the setting absent no row is deleted, and one line at the start
+ * says so. Between two batches the job gives way to other work; a pass still running
+ * when the next hour comes is not joined by a second; a failed pass writes one log
+ * line with its reason, and the next hour tries again.
  */
 
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -35,7 +37,9 @@ const RETENTION_INTERVAL_MS = 3_600_000;
 const RETENTION_BATCH = 5_000;
 const DAY_MS = 86_400_000;
 
-interface RawSqlite { prepare(sql: string): { run(...args: unknown[]): { changes?: number } } }
+interface RawSqlite {
+  prepare(sql: string): { run(...args: unknown[]): { changes?: number }; get(...args: unknown[]): unknown };
+}
 
 /** The configured age in days, or null when none is set. A malformed value is refused by name. */
 export function writeAuditMaxAgeDays(env: NodeJS.ProcessEnv = process.env): number | null {
@@ -43,9 +47,22 @@ export function writeAuditMaxAgeDays(env: NodeJS.ProcessEnv = process.env): numb
 }
 
 /** Deletes this hook's rows older than `maxAgeDays`, in batches. Returns how many went. */
-export async function pruneWriteAudit(maxAgeDays: number, now = Date.now(), handle?: RawSqlite): Promise<number> {
+async function auditHandle(handle?: RawSqlite): Promise<RawSqlite> {
   const sqlite = handle ?? ((await import("../db.js")).getStore().db as unknown as { $client?: RawSqlite }).$client;
   if (!sqlite) throw new Error("write audit age job: the store has no SQLite handle");
+  return sqlite;
+}
+
+/** The time of the oldest row of this hook that is kept, or null when none is. */
+function oldestKeptWriteAudit(sqlite: RawSqlite): string | null {
+  const row = sqlite.prepare("SELECT MIN(timestamp) AS oldest FROM audit_log WHERE event_type = 'http.write'").get() as
+    | { oldest: string | null }
+    | undefined;
+  return row?.oldest ?? null;
+}
+
+export async function pruneWriteAudit(maxAgeDays: number, now = Date.now(), handle?: RawSqlite): Promise<number> {
+  const sqlite = await auditHandle(handle);
   const cutoff = new Date(now - maxAgeDays * DAY_MS).toISOString();
   const stmt = sqlite.prepare(
     "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE event_type = 'http.write' AND timestamp < ? LIMIT ?)",
@@ -68,7 +85,11 @@ export async function runWriteAuditPass(maxAgeDays: number, handle?: RawSqlite):
   if (passRunning) return;
   passRunning = true;
   try {
-    await pruneWriteAudit(maxAgeDays, Date.now(), handle);
+    const now = Date.now();
+    const deleted = await pruneWriteAudit(maxAgeDays, now, handle);
+    const oldest = oldestKeptWriteAudit(await auditHandle(handle));
+    const age = oldest === null ? "no row is kept" : `the oldest kept row is ${Math.floor((now - Date.parse(oldest)) / DAY_MS)} days old`;
+    console.info(`[audit] Write audit age job: ${deleted} rows deleted, ${age}.`);
   } catch (err) {
     console.error(`[audit] write audit age job failed: ${(err as Error).message}`);
   } finally {
@@ -88,12 +109,20 @@ function ensureRetentionJob(): void {
     console.error(`[audit] ${(err as Error).message} No write-audit row is deleted.`);
     return;
   }
-  if (days === null) return;
+  if (days === null) {
+    console.info("[audit] PCC_WRITE_AUDIT_MAX_AGE_DAYS is not set, so no write-audit row is deleted.");
+    return;
+  }
   const maxAgeDays = days;
   const run = () => { void runWriteAuditPass(maxAgeDays); };
   run();
   retentionTimer = setInterval(run, RETENTION_INTERVAL_MS);
   retentionTimer.unref();
+}
+
+/** Starts the age job with the server; an audited call before it starts it too. Runs once per process. */
+export function startWriteAuditRetention(): void {
+  ensureRetentionJob();
 }
 
 /** Test-only: stop the age job so the next audited call starts it again. */

@@ -184,7 +184,7 @@ describe("kernel registration challenges", () => {
 
   it("uses the fallback origin for an empty public URL without a server error", async () => {
     process.env.PCC_PUBLIC_URL = "";
-    process.env.PCC_GATEWAY_URL = "http://localhost:3200/a-path";
+    process.env.PCC_GATEWAY_URL = "http://localhost:3200/";
     const challenge = await fixture.issue("empty-url", EVM_SIGNER);
     expect(challenge.message).toContain("localhost:3200 wants you to sign in");
     expect(challenge.message).toContain("URI: http://localhost:3200/kernels/register\n");

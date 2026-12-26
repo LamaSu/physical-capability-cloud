@@ -221,6 +221,8 @@ export async function operatorsPublicRoutes(app: FastifyInstance) {
       }
       const buyerId = `wallet:${buyerWallet}`;
 
+      // The look and the write below happen without a pause (no await between them), so in one
+      // server process a second rating of the same job, sent at the same moment, finds the first.
       const existing = repos.ratings.findByJob(body.jobId);
       if (existing) {
         return reply.status(409).send({

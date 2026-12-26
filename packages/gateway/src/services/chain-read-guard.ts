@@ -26,7 +26,7 @@ export type ChainReadRefusal =
   | { status: 503; retryAfterSeconds: number; body: { error: "chain_reads_busy"; message: string; retry_after_seconds: number } }
   | { status: 400; body: { error: "block_range_too_large"; message: string; smallest_from_block: string; latest_block: string } }
   | { status: 400; body: { error: "invalid_from_block"; message: string } }
-  | { status: 400; body: { error: "invalid_block_range"; message: string } }
+  | { status: 400; body: { error: "invalid_block_range"; message: string; from_block?: string; to_block?: string } }
   | { status: 503; retryAfterSeconds: number; body: { error: "chain_node_unavailable"; message: string; retry_after_seconds: number } };
 
 /** Seconds a caller waits before asking again when the chain node did not answer: a short outage, not a limit. */
@@ -172,6 +172,10 @@ export interface EventLogPiece {
   nextToBlock: bigint | null;
   /** Where the next later piece begins, or null when this piece ends at the newest block. */
   nextFromBlock: bigint | null;
+  /** The node's newest block when this piece was decided. */
+  latestBlock: bigint;
+  /** True for an empty look: nothing new since the caller's last read; no node call is made. */
+  empty: boolean;
 }
 
 const BLOCK_TEXT = /^\d{1,20}$/;
@@ -204,7 +208,38 @@ export async function eventLogPiece(
   if (typeof askedTo === "object") return { ok: false, refusal: askedTo };
   const read = await latestBlock();
   if (!read.ok) return read;
-  let toBlock = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
+  // A reversed pair. A start one past the end asked for, or one past the newest block, is the
+  // question of a reader that follows the log when nothing new has come: an empty look, answered
+  // with the bounds as asked (an end past the newest block answers as the newest block: blocks that
+  // don't exist yet are not called complete) and the block to ask from next time. Every other reversed pair is
+  // refused by name with both numbers. The tool and the command line pass such a pair on to here.
+  const upper = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
+  if (askedFrom !== undefined && askedFrom > upper) {
+    if (askedFrom === upper + 1n || askedFrom === read.latest + 1n) {
+      return {
+        ok: true,
+        piece: {
+          fromBlock: askedFrom, toBlock: upper, creationBlock: creationBlockOf(address.toLowerCase()) ?? null,
+          complete: true, nextToBlock: null, nextFromBlock: askedFrom, latestBlock: read.latest, empty: true,
+        },
+      };
+    }
+    const endName = askedTo === undefined || askedTo > read.latest ? "the newest block" : "toBlock";
+    return {
+      ok: false,
+      refusal: {
+        status: 400,
+        body: {
+          error: "invalid_block_range",
+          message: `fromBlock ${askedFrom} is after ${endName} ${upper}. Ask with fromBlock at most ${upper + 1n}; ` +
+            `fromBlock ${upper + 1n} is an empty look that names the block to ask from next time.`,
+          from_block: askedFrom.toString(),
+          to_block: upper.toString(),
+        },
+      },
+    };
+  }
+  let toBlock = upper;
   const creationBlock = creationBlockOf(address.toLowerCase()) ?? null;
   const floor = creationBlock ?? 0n;
   const smallest = smallestStart(toBlock);
@@ -233,6 +268,7 @@ export async function eventLogPiece(
       fromBlock, toBlock, creationBlock, complete,
       nextToBlock: reachesFloor ? null : fromBlock - 1n,
       nextFromBlock: toBlock < read.latest ? toBlock + 1n : null,
+      latestBlock: read.latest, empty: false,
     },
   };
 }

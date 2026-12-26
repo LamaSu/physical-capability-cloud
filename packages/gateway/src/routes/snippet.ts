@@ -18,6 +18,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
 
 export const SNIPPET_BODY = `I want to onboard to Physical Capability Cloud (PCC) at https://capability.network.
 
@@ -33,6 +34,9 @@ I'll tell you about my role and we'll go from there.
 export const SNIPPET_VERSION = "1";
 
 export async function snippetRoutes(app: FastifyInstance): Promise<void> {
+  // The text names production; served, it names this installation's public origin.
+  const ownSnippet = (): string => SNIPPET_BODY.split("https://capability.network").join(publicOrigin().origin);
+
   // /snippet.md — raw markdown for `curl`
   app.get("/snippet.md", async (_req, reply) => {
     reply
@@ -40,7 +44,7 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
       .header("access-control-allow-origin", "*")
       .header("cache-control", "public, max-age=300, s-maxage=300")
       .header("x-pcc-snippet-version", SNIPPET_VERSION);
-    return SNIPPET_BODY;
+    return ownSnippet();
   });
 
   // /onboard/snippet — alias, same payload
@@ -50,7 +54,7 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
       .header("access-control-allow-origin", "*")
       .header("cache-control", "public, max-age=300, s-maxage=300")
       .header("x-pcc-snippet-version", SNIPPET_VERSION);
-    return SNIPPET_BODY;
+    return ownSnippet();
   });
 
   // /onboard/snippet.json — for dashboard / programmatic consumers
@@ -58,10 +62,10 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
     reply.header("access-control-allow-origin", "*");
     return {
       version: SNIPPET_VERSION,
-      gateway: "https://capability.network",
-      body: SNIPPET_BODY,
+      gateway: publicOrigin().origin,
+      body: ownSnippet(),
       use: "Paste body into a tool-using AI chat, or fetch it with curl from /snippet.md. There is no package to install.",
-      docs: "https://capability.network",
+      docs: publicOrigin().origin,
     };
   });
 }

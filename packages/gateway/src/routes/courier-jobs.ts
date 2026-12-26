@@ -181,7 +181,7 @@ async function handleGetById(req: FastifyRequest<{ Params: { id: string } }>, re
   if (!party) return { job: publicViewCourierJob(j), events: publicViewEvents(store.getEvents(j.id)) };
   // When the claim lapses is the claimer's alone; the poster and the admin read the job without it.
   const offers = getJobOffersStore();
-  const claimer = offers.isClaimerOf(j.id, caller) ? { claimLapsesAt: offers.claimLapsesAtFor(j.id, caller) } : {};
+  const claimer = offers.isClaimerOf(j.id, caller) ? offers.claimDeadlineFor(j.id, caller) : {};
   return { job: publicCourierJob(j), events: publicEvents(store.getEvents(j.id)), ...claimer };
 }
 
@@ -265,7 +265,7 @@ export async function courierJobsRoutes(app: FastifyInstance) {
     return {
       ok: true,
       job: publicCourierJob((result as { ok: true; job: CourierJob }).job),
-      claimLapsesAt: getJobOffersStore().claimLapsesAtFor(req.params.id, caller),
+      ...getJobOffersStore().claimDeadlineFor(req.params.id, caller),
     };
   });
 
@@ -318,7 +318,7 @@ export async function courierJobsRoutes(app: FastifyInstance) {
       }
     }
     const offers = getJobOffersStore();
-    const claimer = offers.isClaimerOf(req.params.id, caller) ? { claimLapsesAt: offers.claimLapsesAtFor(req.params.id, caller) } : {};
+    const claimer = offers.isClaimerOf(req.params.id, caller) ? offers.claimDeadlineFor(req.params.id, caller) : {};
     return { ok: true, status: result.status, event: publicEvent(result.event), ...claimer };
   });
 

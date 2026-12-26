@@ -386,7 +386,7 @@ export function hasAdminScope(req: FastifyRequest): boolean {
 
 // ── Fastify Plugin ───────────────────────────────────────────────
 
-const DOCS_URL = "https://capability.network/whitepaper.md";
+const DOCS_URL = "/whitepaper.md";
 
 /** Sends the 403 insufficient_scope refusal for a matched rule the caller fails. */
 function denyMatchedRule(

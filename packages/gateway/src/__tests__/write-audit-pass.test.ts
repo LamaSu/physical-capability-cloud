@@ -14,6 +14,7 @@ function STAND_IN_HANDLE(order: string[], opts: { fail?: boolean } = {}) {
         order.push(`batch${calls}`);
         return { changes: calls < 3 ? 5_000 : 1 };
       },
+      get: () => ({ oldest: null }),
     }),
   };
 }

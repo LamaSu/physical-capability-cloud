@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { appendFileSync, readFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { SUMMIT_HTML } from "./summit-page.js";
+import { publicOrigin } from "../services/public-origin.js";
 import { reviewTokenOk } from "../auth/review-token.js";
 import { OwnerShareFullError, StoreFullError, fileShareStore, takeFileShare } from "../services/bounded-store.js";
 
@@ -224,7 +225,7 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
   loadTally(BETA_FILE, betaTally);
   // Mobile-first summit signup page (self-contained; public — mounted before apiGate).
   app.get("/summit", { config: { cspInlineScripts: true } }, async (_req, reply) => {
-    return reply.header("content-type", "text/html; charset=utf-8").send(SUMMIT_HTML);
+    return reply.header("content-type", "text/html; charset=utf-8").send(SUMMIT_HTML.split(">capability.network<").join(`>${publicOrigin().host}<`));
   });
 
   // Low-friction, progressive waitlist signup (PUBLIC). Only requirement: a valid email.

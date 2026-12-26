@@ -41,6 +41,7 @@ import {
 } from "./operation-policy.js";
 import { resolveMcpApiBase, mcpApiBaseUnavailableMessage } from "./mcp-api-base.js";
 import { endAfterLifetime } from "../sse/stream-slots.js";
+import { publicOrigin } from "../services/public-origin.js";
 import { addressKeyOf } from "../services/paid-call-budget.js";
 import { leastRecentlyUsedOf, placeForNewcomer } from "../services/fair-place.js";
 
@@ -614,7 +615,7 @@ function createMcpServer(pack: AgentPackage, surface: McpSurface, packSha256: st
       // pack, so a matching name proves nothing about what a call would do.
       version: `${pack.version}+sha256.${packSha256}`,
       description: pack.description,
-      icons: [{ src: PCC_MCP_ICON_URL, mimeType: "image/svg+xml" }],
+      icons: [{ src: PCC_MCP_ICON_URL.replace(PCC_PUBLIC_ORIGIN, publicOrigin().origin), mimeType: "image/svg+xml" }],
     },
     {
       capabilities: { tools: {}, resources: {} },

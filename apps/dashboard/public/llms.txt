@@ -85,6 +85,7 @@ CLI alternative: install this pinned commit, not a release from PyPI: `python3 -
 - Kernels (sites): `GET /api/kernels`, `GET /api/kernels/:id`, `POST /api/kernels`
 - Jobs: `POST /api/jobs/submit`, `GET /api/jobs/:id`, `PATCH /api/jobs/:id/status`
 - Escrow & settlement (Base Sepolia, USDC, milestone): `GET /api/escrow`, `GET /api/escrow/:escrowId`, `GET /api/escrow/chain/:address/state`, `GET /api/escrow/chain/:address/events`
+  - Escrow history (`GET /api/escrow/chain/:address/events`): `complete` means the window asked for was read down to its beginning (the escrow's creation or the fromBlock asked for), not everything up to now; `latestBlock` names the newest block at the time of reading and `chainId` the network. To read on backwards while complete is false, keep fromBlock (if you gave one) and pass nextToBlock as toBlock. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or one past the newest block, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done.
 - Evidence & compliance (ALCOA+, assurance tiers 0–3): `GET /api/jobs/:id/evidence`, `GET /api/capabilities/:id/compliance`, `GET /api/jobs/:id/drift-alerts`
 - Real-time: Server-Sent Events at `GET /sse/stream/job/:id`, `/sse/stream/kernel/:id`, `/sse/notifications`
 

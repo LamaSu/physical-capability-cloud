@@ -506,6 +506,11 @@ export class JobOffersStore {
    * none); at the latest FREE_CLAIM_MAX_HOLD_MS after the later of the claim and the time the work can begin.
    */
   private claimLapsesAtMs(offer: JobOffer): number | null {
+    return this.claimLapseOf(offer)?.ms ?? null;
+  }
+
+  /** claimLapsesAtMs with the end that comes first: the hour after the latest of those times, or the longest hold. */
+  private claimLapseOf(offer: JobOffer): { ms: number; because: "an_hour_without_a_step" | "longest_hold" } | null {
     if (offer.status !== "claimed" || !this.freeClaims.has(offer.id)) return null;
     const claimedMs = isoToMs(offer.claimedAt);
     if (claimedMs == null) return null;
@@ -517,7 +522,9 @@ export class JobOffersStore {
       const at = isoToMs(e.at) ?? 0;
       if (e.by === "claimer" && e.event !== NO_STEP_EVENT && at > lastMs) lastMs = at;
     }
-    return Math.min(lastMs + FREE_CLAIM_LAPSE_MS, holdFromMs + FREE_CLAIM_MAX_HOLD_MS);
+    const hourEndsMs = lastMs + FREE_CLAIM_LAPSE_MS;
+    const holdEndsMs = holdFromMs + FREE_CLAIM_MAX_HOLD_MS;
+    return hourEndsMs < holdEndsMs ? { ms: hourEndsMs, because: "an_hour_without_a_step" } : { ms: holdEndsMs, because: "longest_hold" };
   }
 
   /** True when the offer's free-name claim has lapsed (see claimLapsesAtMs). */
@@ -536,6 +543,16 @@ export class JobOffersStore {
     if (offer === undefined || !this.isClaimer(offer, caller) || this.claimLapsed(offer, this.nowMs())) return null;
     const ms = this.claimLapsesAtMs(offer);
     return ms === null ? null : new Date(ms).toISOString();
+  }
+
+  /**
+   * For the claimer alone: when its claim lapses (`claimLapsesAt`) and which end comes first (`claimLapsesBecause`);
+   * both null for anybody else and where nothing lapses. The offer's own end (`validUntil`) ends no claim.
+   */
+  claimDeadlineFor(id: string, caller: OfferCaller | null): { claimLapsesAt: string | null; claimLapsesBecause: "an_hour_without_a_step" | "longest_hold" | null } {
+    const claimLapsesAt = this.claimLapsesAtFor(id, caller);
+    const lapse = claimLapsesAt === null ? null : this.claimLapseOf(this.find(id)!);
+    return { claimLapsesAt, claimLapsesBecause: lapse?.because ?? null };
   }
 
   /** The claimer's free-name claims that are not finished: `claimed` and not lapsed, or `in_progress`. */

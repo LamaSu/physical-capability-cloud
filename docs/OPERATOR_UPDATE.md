@@ -12,7 +12,10 @@ The first start adds one small table (`store_upgrades`) and, once, before it che
 setting, compares eight rows about rights and corrects those of them whose rights differ
 (at most five). A row that somebody changed by hand stays as it is, and the log names it.
 Taking the update back needs no database step: the earlier server ignores the table, and
-the corrected rows change nothing there (it loads them but never applied them).
+the corrected rows change nothing there (it loads them but never applied them). On a new database the
+order matters: a start with the demo seed on (`PCC_SEED_DATA=true`) while no machine exists
+writes the seed's rights rows over any you changed, so change them after such a start or keep
+the seed off.
 
 ## Before the update: set these, in this order
 

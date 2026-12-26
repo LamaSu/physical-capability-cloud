@@ -8,7 +8,7 @@ import {
   sponsorClass,
   type OnboardEvent,
 } from "./activity-feed-logic.js";
-import { isRefusalStatus, refusalText } from "../../lib/refusal-text.js";
+import { outcomeSentence, readOutcome } from "../../lib/refusal-text.js";
 
 /**
  * Live integration feed (sidebar) for the onboard chat console.
@@ -74,16 +74,14 @@ export function ActivityFeed({
       try {
         const res = await fetch(`${endpoint}?since=${cursorRef.current}`, {
           credentials: "same-origin",
-        });
-        if (!res.ok) {
-          const refusal = !isRefusalStatus(res.status)
-            ? `The event feed can't be reached (${res.status}).`
-            : refusalText(await res.json().catch(() => null)) ?? `The server refused the event feed (${res.status}).`;
-          if (!cancelled) setRefused(refusal);
+        }).catch(() => null);
+        const outcome = await readOutcome(res);
+        if (outcome.kind !== "answered") {
+          if (!cancelled) setRefused(outcomeSentence(outcome, "event feed"));
           return;
         }
         if (!cancelled) setRefused(null);
-        const body = (await res.json()) as { events?: OnboardEvent[] };
+        const body = (outcome.body ?? {}) as { events?: OnboardEvent[] };
         const incoming = body.events ?? [];
         if (cancelled) return;
         setEvents((prev) => {

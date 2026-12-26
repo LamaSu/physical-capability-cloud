@@ -1,10 +1,10 @@
 import React from "react";
 import { GlassPanel, GlowBadge } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/gateway.js";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
-import { isRefusalStatus, refusalText } from "../lib/refusal-text.js";
+import { outcomeSentence, readOutcome } from "../lib/refusal-text.js";
 import { StaleNotice, UnavailableState } from "../components/ReadState.js";
 import { openRetryingStream, type StreamState } from "../lib/sse-retry.js";
 
@@ -136,13 +136,11 @@ const PHASE_LABELS: Record<PipelinePhase, string> = {
 class TelemetryReadRefused extends Error {}
 
 async function readTelemetry<T>(path: string, what: string): Promise<T> {
-  const res = await authorizedFetch(path);
-  if (!res.ok) {
-    if (!isRefusalStatus(res.status)) throw new Error(`The server couldn't answer the ${what} (${res.status}).`);
-    const body = await res.json().catch(() => null);
-    throw new TelemetryReadRefused(refusalText(body) ?? `The server refused the ${what} (${res.status}).`);
-  }
-  return res.json();
+  const outcome = await readOutcome(await authorizedFetch(path).catch(() => null));
+  if (outcome.kind === "answered") return outcome.body as T;
+  // Busy, off and refused are the server's answer and say so in its words; only no answer reads as unreachable.
+  if (outcome.kind === "unreachable") throw new Error(outcomeSentence(outcome, what));
+  throw new TelemetryReadRefused(outcomeSentence(outcome, what));
 }
 
 function fetchTelemetryActive(): Promise<{ active: ActiveJobSummary[]; count: number }> {
@@ -561,6 +559,10 @@ export function TelemetryPage() {
   const [liveLogEntries, setLiveLogEntries] = React.useState<LogEntry[]>([]);
   const [liveTelemetryEvents, setLiveTelemetryEvents] = React.useState<TelemetryEvent[]>([]);
   const [streamState, setStreamState] = React.useState<StreamState>("connecting");
+  const [readAgainAt, setReadAgainAt] = React.useState<number | null>(null);
+  // When the stored record couldn't be read again after a break: the time it covers.
+  const [gap, setGap] = React.useState<{ from: number; to: number } | null>(null);
+  const queryClient = useQueryClient();
 
   // ── Queries ──────────────────────────────────────────────────────────────
 
@@ -598,9 +600,29 @@ export function TelemetryPage() {
 
   React.useEffect(() => {
     // Bounded reconnects; one a minute while the stream does not open (lib/sse-retry.ts).
+    // After each reopening the stored record is read once again; the merge below keeps each entry once.
+    let wasOpen = false;
+    let brokeAt: number | null = null;
     const stream = openRetryingStream({
       url: "/api/telemetry/logs/stream",
-      onState: setStreamState,
+      onState: (state) => {
+        setStreamState(state);
+        if (state !== "open") {
+          if (wasOpen && brokeAt === null) brokeAt = Date.now();
+          return;
+        }
+        if (wasOpen) {
+          const from = brokeAt ?? Date.now();
+          brokeAt = null;
+          // refetchQueries doesn't reject: a read that failed leaves its query in error.
+          void queryClient.refetchQueries({ queryKey: ["telemetry"] }).then(() => {
+            const failed = queryClient.getQueryCache().findAll({ queryKey: ["telemetry"] }).some((q) => q.state.status === "error");
+            if (failed) { setReadAgainAt(null); setGap({ from, to: Date.now() }); }
+            else { setGap(null); setReadAgainAt(Date.now()); }
+          });
+        }
+        wasOpen = true;
+      },
       events: {
         log_entry: (e: MessageEvent) => {
           try {
@@ -619,7 +641,7 @@ export function TelemetryPage() {
       },
     });
     return () => stream.close();
-  }, []);
+  }, [queryClient]);
 
   // ── Derived data ─────────────────────────────────────────────────────────
 
@@ -649,7 +671,9 @@ export function TelemetryPage() {
   const sources = logsQuery.data?.sources ?? ["gateway", "kernel", "agent-broker"];
 
   // Live log entries that pass current filters
+  const serverLogIds = new Set(serverLogs.map((e) => e.id));
   const filteredLive = liveLogEntries.filter((e) => {
+    if (serverLogIds.has(e.id)) return false;
     if (levelFilter !== "all" && e.level !== levelFilter) return false;
     if (sourceFilter !== "all" && e.source !== sourceFilter) return false;
     if (logSearch && !(`${e.message} ${e.source}`).toLowerCase().includes(logSearch.toLowerCase())) return false;
@@ -765,6 +789,12 @@ export function TelemetryPage() {
                   <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
                   Streaming
                 </span>
+              )}
+              {readAgainAt !== null && (
+                <span>Read again at {new Date(readAgainAt).toLocaleTimeString()} after the connection came back.</span>
+              )}
+              {gap !== null && (
+                <span>The connection was away from {new Date(gap.from).toLocaleTimeString()} to {new Date(gap.to).toLocaleTimeString()}; entries from then are missing here.</span>
               )}
               {streamState === "unopened" && (
                 <span>The live log stream doesn't open right now; it is tried again each minute.</span>

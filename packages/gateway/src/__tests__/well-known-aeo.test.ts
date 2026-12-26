@@ -9,6 +9,8 @@ describe("public AEO discovery routes", () => {
 
   beforeAll(async () => {
     process.env.PCC_DB_PATH = ":memory:";
+    // These answers name the installation's configured public address; here it is the public network's.
+    process.env.PCC_PUBLIC_URL = "https://capability.network";
     initStore({ seed: true });
     app = Fastify({ logger: false });
     await app.register(wellKnownAeoRoutes);
@@ -19,6 +21,7 @@ describe("public AEO discovery routes", () => {
     await app.close();
     closeStore();
     delete process.env.PCC_DB_PATH;
+    delete process.env.PCC_PUBLIC_URL;
   });
 
   it("serves an RFC 9727 API catalog with only real discovery URLs", async () => {

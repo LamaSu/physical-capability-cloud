@@ -578,7 +578,7 @@
     },
     {
       "name": "get_escrow_events",
-      "description": "Get one piece of the on-chain event history for an escrow contract (funding, release, dispute, and bond events). Each answer covers a bounded block range and names it (fromBlock, toBlock); complete=true means nothing earlier exists. To read backwards, call again with toBlock=nextToBlock while complete is false; stop after 20 pieces for one question and say that earlier events may exist. To read forwards from a start block, call with fromBlock alone, then again with fromBlock=nextFromBlock until nextFromBlock is null (the newest block).",
+      "description": "Get one piece of the on-chain event history for an escrow contract (funding, release, dispute, and bond events). Each answer covers a bounded block range and names it (fromBlock, toBlock). `complete` means the window asked for was read down to its beginning (the escrow's creation or the fromBlock asked for), not everything up to now; `latestBlock` names the newest block at the time of reading and `chainId` the network. To read on backwards while complete is false, keep fromBlock (if you gave one) and pass nextToBlock as toBlock. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or one past the newest block, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done. Stop after 20 pieces for one question and say that earlier events may exist. To read forwards from a start block, call with fromBlock alone, then again with fromBlock=nextFromBlock until nextFromBlock is null (the newest block).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4278,7 +4278,7 @@
     },
     {
       "name": "attach_operator_channel",
-      "description": "Attach a notification/dispatch channel to an operator so PCC knows how to ping them when a job lands. The operator's onboarding agent calls this AFTER the conversation that produced the channel record. Transport is a small stable enum (webhook|email|sms|voice|push|mqtt|file|manual) \u2014 vendor specifics live in the free-form `describe` field, written by the operator's agent. PCC the substrate stays neutral. Returns the channel record with a generated id.",
+      "description": "Attach a notification/dispatch channel to an operator so PCC knows how to ping them when a job lands. The operator's onboarding agent calls this AFTER the conversation that produced the channel record. Transport is a small stable enum (webhook|email|sms|voice|push|mqtt|file|manual) \u2014 vendor specifics live in the free-form `describe` field, written by the operator's agent. PCC the substrate stays neutral. Returns the channel record with a generated id. Channels are kept until the server restarts (`kept` in the answer); attach them again after a restart.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4619,7 +4619,7 @@
     },
     {
       "name": "execute_composition",
-      "description": "Commit a proposed composition: drives the DAG through the workflow engine, each step records a reputation outcome, the composition's reputation is finalized when the run ends. When `PCC_COMPOSE_EXECUTE_REAL=true` is set on the gateway, steps submit real jobs via JobFacade and the workflow run is durable (@pcc/workflow). When the flag is off, the NOOP runner returns synthetic success \u2014 useful in dev/test. Re-executing an already-run composition replays the stored result (idempotent \u2014 reputation deltas are applied exactly once).",
+      "description": "Run a proposed composition as a simulation. The answer says `execution: \"simulated\"`: no machine did anything, no job was submitted, and nobody's reputation, finished jobs or ratings changed. Running steps as real jobs is refused (409 funded_order_required) because a composition carries no funded order. Re-executing an already-run composition replays the stored result, also marked simulated.",
       "input_schema": {
         "type": "object",
         "properties": {

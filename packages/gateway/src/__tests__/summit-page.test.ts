@@ -72,6 +72,21 @@ function reachFinal(page: ReturnType<typeof loadPage>) {
   page.submit("fCompany");
 }
 
+const answered = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** One save at a time: each step waits for the server's answer to the one before. */
+async function reachFinalAnswered(page: ReturnType<typeof loadPage>) {
+  page.type("email", "  ada@example.org  ");
+  page.submit("fEmail");
+  await answered();
+  page.type("name", "  Ada Lovelace  ");
+  page.submit("fName");
+  await answered();
+  page.type("company", "  Analytical Lab  ");
+  page.submit("fCompany");
+  await answered();
+}
+
 describe("summit page", () => {
   it("S1(a): sends nothing when an unsubmitted email is hidden", () => {
     const page = loadPage();
@@ -120,9 +135,9 @@ describe("summit page", () => {
     });
   });
 
-  it("S2(b): saves the role click and finishes with every submitted value", () => {
+  it("S2(b): saves the role click and finishes with every submitted value", async () => {
     const page = loadPage();
-    reachFinal(page);
+    await reachFinalAnswered(page);
     const beforeRole = page.calls.length;
     page.click('[data-side="operator"]');
     expect(page.calls).toHaveLength(beforeRole + 1);
@@ -131,6 +146,7 @@ describe("summit page", () => {
     });
     page.type("pitch", "  Run sample preparation  ");
     page.type("invite", "  SUMMIT  ");
+    await answered();
     page.submit("fRest");
     expect(page.calls.filter(({ method }) => method === "POST").at(-1)).toMatchObject({
       url: "/api/waitlist",
@@ -147,14 +163,17 @@ describe("summit page", () => {
     });
   });
 
-  it("S2(e): cuts each text to the waitlist's limit, so a long pitch never loses the final step", () => {
+  it("S2(e): cuts each text to the waitlist's limit, so a long pitch never loses the final step", async () => {
     const page = loadPage();
     page.type("email", "ada@example.org");
     page.submit("fEmail");
+    await answered();
     page.type("name", "n".repeat(300));
     page.submit("fName");
+    await answered();
     page.type("company", "c".repeat(300));
     page.submit("fCompany");
+    await answered();
     page.type("pitch", "p".repeat(1_500));
     page.type("invite", "i".repeat(300));
     page.submit("fRest");
@@ -171,9 +190,9 @@ describe("summit page", () => {
     for (const call of page.calls) expect(call.body ?? {}).not.toHaveProperty("useCase");
   });
 
-  it("S2(d): a role click sends the role without an unsubmitted pitch", () => {
+  it("S2(d): a role click sends the role without an unsubmitted pitch", async () => {
     const page = loadPage();
-    reachFinal(page);
+    await reachFinalAnswered(page);
     page.type("pitch", "Run sample preparation");
     const beforeRole = page.calls.length;
     page.click('[data-side="operator"]');
@@ -205,8 +224,8 @@ describe("summit page", () => {
     expect(page.document.getElementById("doneSub")!.textContent).toBe("Next: publish a capability.");
   });
 
-  it("S4: contains no hide listeners or count endpoint", () => {
-    expect(SUMMIT_HTML.match(/pagehide|visibilitychange|\/api\/waitlist\/count/g)).toBeNull();
+  it("S4: contains no visibility listener or count endpoint", () => {
+    expect(SUMMIT_HTML.match(/visibilitychange|\/api\/waitlist\/count/g)).toBeNull();
   });
 
   it("C1: submits notification consent without contact consent", () => {
@@ -248,11 +267,12 @@ describe("summit page", () => {
     expect(page.calls).toEqual([]);
   });
 
-  it("C4: carries submitted consent choices through the rest of the flow", () => {
+  it("C4: carries submitted consent choices through the rest of the flow", async () => {
     const page = loadPage();
     page.click("#notifyConsent");
-    reachFinal(page);
+    await reachFinalAnswered(page);
     page.click('[data-side="operator"]');
+    await answered();
     page.submit("fRest");
     const posts = page.calls.filter(({ method }) => method === "POST");
     expect(posts).toHaveLength(5);

@@ -102,12 +102,40 @@ export function isValidCid(s: string): boolean {
 // Media Type Detection (magic bytes)
 // ---------------------------------------------------------------------------
 
+/** How many first bytes the text check reads. */
+const TEXT_SNIFF_BYTES = 64;
+
 /**
- * Detect a media type from magic bytes. Returns "application/octet-stream" if
- * no signature matches.
+ * Do the first bytes read as text? Valid UTF-8 with no control character but tab, line feed and carriage return.
+ * When the file goes on past the bytes read (`totalBytes` larger), a sign that the last read byte cuts in two is
+ * no fault; when they are the whole file, it is broken UTF-8.
  */
-export function detectMediaType(bytes: Uint8Array): string {
-  if (bytes.length < 4) return "application/octet-stream";
+function readsAsText(bytes: Uint8Array, totalBytes: number): boolean {
+  const sniff = bytes.subarray(0, Math.min(TEXT_SNIFF_BYTES, bytes.length));
+  if (sniff.length === 0) return false;
+  let decoded: string;
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    decoded = decoder.decode(sniff, { stream: true });
+    if (totalBytes <= sniff.length) decoded += decoder.decode();
+  } catch {
+    return false;
+  }
+  for (const ch of decoded) {
+    const c = ch.codePointAt(0)!;
+    if (c === 0x09 || c === 0x0a || c === 0x0d) continue;
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return false;
+  }
+  return true;
+}
+
+/**
+ * Detect a media type from magic bytes, else text (readsAsText). Returns "application/octet-stream" if
+ * nothing matches. `totalBytes` is the length of the whole file when `bytes` is only its head.
+ */
+export function detectMediaType(bytes: Uint8Array, totalBytes: number = bytes.length): string {
+  // Below four bytes no signature is trusted; such a file is text or a download.
+  if (bytes.length < 4) return readsAsText(bytes, totalBytes) ? "text/plain" : "application/octet-stream";
 
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
@@ -142,16 +170,7 @@ export function detectMediaType(bytes: Uint8Array): string {
       bytes[0] === 0x73 && bytes[1] === 0x6f && bytes[2] === 0x6c && bytes[3] === 0x69 && bytes[4] === 0x64) {
     return "model/stl";
   }
-  // Plain ASCII text heuristic: first 64 bytes printable
-  const sniff = bytes.slice(0, Math.min(64, bytes.length));
-  let allPrintable = true;
-  for (const b of sniff) {
-    if (b < 0x09 || (b > 0x0d && b < 0x20) || b > 0x7e) {
-      allPrintable = false;
-      break;
-    }
-  }
-  if (allPrintable) return "text/plain";
+  if (readsAsText(bytes, totalBytes)) return "text/plain";
 
   return "application/octet-stream";
 }
@@ -172,11 +191,12 @@ export const SERVED_AS_STORED: ReadonlySet<string> = new Set([
  * The type a stored file is served with. The recorded type is kept only when it is on
  * SERVED_AS_STORED and the file's first bytes agree with it (a JSON file must read as text);
  * otherwise "application/octet-stream". The uploader's declared type never decides alone.
+ * `totalBytes` is the stored file's length when `head` is only its first bytes.
  */
-export function servedMediaType(recorded: string, head: Uint8Array): string {
+export function servedMediaType(recorded: string, head: Uint8Array, totalBytes: number = head.length): string {
   const type = recorded.split(";")[0]!.trim().toLowerCase();
   if (!SERVED_AS_STORED.has(type)) return "application/octet-stream";
-  const detected = detectMediaType(head);
+  const detected = detectMediaType(head, totalBytes);
   if (type === detected) return type;
   if (type === "application/json" && detected === "text/plain") return type;
   return "application/octet-stream";

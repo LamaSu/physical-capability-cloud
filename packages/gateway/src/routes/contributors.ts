@@ -593,7 +593,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    // 2. Provision an API key bound to this email.
+    // 2. Provision an API key bound to a handle this server makes (not to the e-mail, which is not proven).
     let apiKey: string;
     let keyId: string;
     try {

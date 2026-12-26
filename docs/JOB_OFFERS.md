@@ -183,12 +183,23 @@ claimer.
   `null` where nothing lapses: a claim under a kernel the caller operates, or
   work that has begun), in the answer to the claim, in the answer to each of
   its events, and in `GET /api/job-offers/:id`. Nobody else gets the field.
+- Which deadline counts for a claimed offer: a claimed offer has three ends.
+  The offer's own end (`validUntil`) ends no claim; it only decides whether the
+  offer reads `open` or `expired` once a claim has lapsed. A free-name claim
+  lapses an hour after the latest of the claim, the time the work can begin,
+  the claimer's arrival time (`etaMin`) and its last step, or at the longest
+  hold (24 hours after the later of the claim and the time the work can
+  begin), whichever comes first: `claimLapsesAt` names that time and
+  `claimLapsesBecause` which end it is (`an_hour_without_a_step` for the hour,
+  `longest_hold`), beside it wherever `claimLapsesAt` is given, on
+  `/api/job-offers` and `/api/courier-jobs` alike. Work that has
+  begun (`in_progress`) is ended by none of them: both fields are `null`.
 - `/api/courier-jobs/:id/claim` follows the same rules with `driverAgent` as
   the claimed name: a `driverAgent` that is a registered kernel is taken only
   by its operator, any other name is a free name. It claims only courier jobs
   (`courier.dispatch`); any other offer answers 404 `not_found`.
 
-Returns 200 with `{ ok: true, offer, claimLapsesAt }`. If already claimed/in_progress/
+Returns 200 with `{ ok: true, offer, claimLapsesAt, claimLapsesBecause }`. If already claimed/in_progress/
 delivered/cancelled/expired, returns 409 with `{ error: "not_open",
 currentStatus, claimedBy }`. The store serializes claims per-offer via a
 promise chain mutex — 10 concurrent claims yield exactly 1 × 200 + 9 ×

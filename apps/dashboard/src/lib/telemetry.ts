@@ -50,14 +50,15 @@ export function initTelemetry(): void {
     posthog.init(POSTHOG_KEY, {
       api_host: POSTHOG_HOST,
       capture_pageview: false, // We handle SPA page views via usePageTracking
-      capture_pageleave: true,
-      autocapture: true,
-      // Event night: 100% session recording, heatmaps, dead click detection
-      disable_session_recording: false,
-      enable_recording_console_log: true,
-      enable_heatmaps: true,
-      capture_dead_clicks: true,
-      capture_performance: true,
+      capture_pageleave: false, // an automatic leave event carries the full address, ids included
+      // Only named events with counted values: no automatic capture of clicks or
+      // page content, and no recording of sessions or console messages.
+      autocapture: false,
+      disable_session_recording: true,
+      enable_recording_console_log: false,
+      enable_heatmaps: false,
+      capture_dead_clicks: false,
+      capture_performance: false,
       session_recording: {
         recordCrossOriginIframes: true,
         // Never record request or response headers and bodies, whatever the

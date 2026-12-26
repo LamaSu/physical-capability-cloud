@@ -13,13 +13,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 const PUBLIC_ROOT = fileURLToPath(new URL("../../../../apps/dashboard/public/", import.meta.url));
 const PAGE_ORIGIN = new URL("http://localhost/").origin;
 
-// What cannot be repaired without a new dependency: these demonstration pages
-// draw their QR code with qrcodejs, which this server does not ship. Each entry
-// names the page and what is missing there; any other refusal fails.
-const KNOWN_REFUSALS = [
-  "/pizza-onboard-driver.html: script-src refuses https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js",
-  "/pizza-onboard-shop.html: script-src refuses https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js",
-  "/pizza-onboard-user.html: script-src refuses https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js",
+// Demonstration pages that can't work on this server: each says so in one line
+// at its top, links to the home page and hides what can't do anything. They load
+// nothing from another server, so no page is an exception to the policy.
+const UNAVAILABLE_DEMOS = [
+  "/pizza-onboard-driver.html",
+  "/pizza-onboard-shop.html",
+  "/pizza-onboard-user.html",
 ];
 
 type Policy = Map<string, string[]>;
@@ -336,12 +336,27 @@ describe("fixed pages load only what the served policy allows", () => {
     return refusals;
   }
 
-  it("serves every page and refuses nothing it loads, except the named exceptions", async () => {
+  it("serves every page and refuses nothing it loads", async () => {
     expect(PAGES.length).toBeGreaterThan(0);
     const refusals: string[] = [];
     for (const page of PAGES) refusals.push(...await refusalsOf(page));
-    expect(refusals).toEqual(KNOWN_REFUSALS);
+    expect(refusals).toEqual([]);
   }, 120_000);
+
+  it.each(UNAVAILABLE_DEMOS)("%s says at its top that the demo isn't available, links home and hides its controls", async (page) => {
+    const response = await gateway!.inject({ method: "GET", url: page });
+    expect(response.statusCode).toBe(200);
+    const doc = new JSDOM(response.body).window.document;
+    const isHidden = (el: Element | null): boolean => !!el && (el.hasAttribute("hidden") || isHidden(el.parentElement));
+    const main = doc.querySelector("main")!;
+    const first = [...main.children].find((el) => !isHidden(el))!;
+    expect(first.textContent?.replace(/\s+/g, " ").trim()).toBe("This demo isn't available right now. Go to the home page.");
+    expect(first.querySelector("a")?.getAttribute("href")).toBe("/");
+    const controls = [...doc.querySelectorAll("main button, main input, main select, main textarea, #stepper, #stepBody")];
+    expect(controls.length).toBeGreaterThan(0);
+    expect(controls.filter((el) => !isHidden(el))).toEqual([]);
+    expect(doc.querySelectorAll("script[src^='http']")).toHaveLength(0);
+  });
 
   it("links, for each typeface, exactly the weights its styles use (or the nearest this server has)", async () => {
     const mismatches: string[] = [];

@@ -21,6 +21,7 @@ import {
   releaseMilestoneV3,
   isWriteEnabled as escrowWriteEnabled,
   encodeApproveAndReleaseV3,
+  resolveChainConfig,
 } from "../contracts/escrow-client.js";
 import { withSignerLock } from "../contracts/signer-lock.js";
 import { getRepos, getStore } from "../db.js";
@@ -239,6 +240,14 @@ export async function escrowRoutes(app: FastifyInstance) {
    * earlier events may exist, and `nextToBlock`, the upper end of the next earlier piece. A start
    * block alone further back than one piece gets the piece that begins there; `nextFromBlock` names
    * where the next later piece begins (null at the newest block).
+   *
+   * `complete` means the window asked for was read down to its beginning; it does not mean
+   * "everything up to now": `latestBlock` names the newest block at the time of reading and
+   * `nextFromBlock` where later events have to be asked from. `chainId` names the network.
+   * A start one past the end (or one past the newest block) is an empty look: no events,
+   * complete, and `nextFromBlock` to ask from next time; any other start after the end is
+   * refused (400 invalid_block_range, naming both blocks). This is what the chain's log says for
+   * these blocks; by itself it doesn't prove that a payment is final or that work was done.
    */
   app.get<{ Params: { address: string }; Querystring: { fromBlock?: string; toBlock?: string } }>(
     "/api/escrow/chain/:address/events",
@@ -250,21 +259,24 @@ export async function escrowRoutes(app: FastifyInstance) {
       const range = await eventLogPiece(address, req.query.fromBlock, req.query.toBlock);
       if (!range.ok) return sendChainReadRefusal(reply, range.refusal);
       const piece = range.piece;
+      const window = {
+        chainId: resolveChainConfig().chain.id,
+        latestBlock: piece.latestBlock.toString(),
+        fromBlock: piece.fromBlock.toString(),
+        toBlock: piece.toBlock.toString(),
+        creationBlock: piece.creationBlock === null ? null : piece.creationBlock.toString(),
+        complete: piece.complete,
+        earlierMayExist: piece.nextToBlock !== null,
+        nextToBlock: piece.nextToBlock === null ? null : piece.nextToBlock.toString(),
+        nextFromBlock: piece.nextFromBlock === null ? null : piece.nextFromBlock.toString(),
+      };
+      if (piece.empty) return { events: [], ...window };
       const read = await guardedChainRead(`events:${address.toLowerCase()}:${piece.fromBlock}:${piece.toBlock}`,
         () => facade.getChainEvents(address as Address, piece.fromBlock, piece.toBlock), (r) => r.success);
       if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
       const result = read.answer;
       if (result.success) {
-        return {
-          events: result.data,
-          fromBlock: piece.fromBlock.toString(),
-          toBlock: piece.toBlock.toString(),
-          creationBlock: piece.creationBlock === null ? null : piece.creationBlock.toString(),
-          complete: piece.complete,
-          earlierMayExist: piece.nextToBlock !== null,
-          nextToBlock: piece.nextToBlock === null ? null : piece.nextToBlock.toString(),
-          nextFromBlock: piece.nextFromBlock === null ? null : piece.nextFromBlock.toString(),
-        };
+        return { events: result.data, ...window };
       }
       return sendResult(reply, result);
     },

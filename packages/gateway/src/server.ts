@@ -4,7 +4,7 @@ import { buildReportHint, decorateWithReportHint } from "./report-hint.js";
 initSentry();
 
 import { initPostHog, shutdownPostHog } from "./services/posthog-service.js";
-import { writeAuditHook } from "./services/write-audit-hook.js";
+import { writeAuditHook, startWriteAuditRetention } from "./services/write-audit-hook.js";
 import { GATEWAY_LOGGER_OPTIONS, telemetryLookalikeHook, isWalletRequest } from "./services/telemetry-privacy.js";
 import { walletsRoutes } from "./routes/wallets.js";
 import { walletFaucetRoutes } from "./routes/wallet-faucet.js";
@@ -404,7 +404,7 @@ export async function createGateway(port = 3200) {
         version: process.env.npm_package_version ?? "0.1.0",
         description:
           "Agent-native API for discovering and invoking physical capabilities. " +
-          "See https://capability.network/agent-package.json for the agent package.",
+          "See /agent-package.json for the agent package.",
       },
       components: {
         securitySchemes: {
@@ -471,6 +471,7 @@ export async function createGateway(port = 3200) {
   // POST/PUT/PATCH/DELETE requests to the audit log. The public telemetry sink's
   // audit rows omit the caller's IP and User-Agent (#458 round 1).
   app.addHook("onResponse", writeAuditHook);
+  startWriteAuditRetention();
   // An unrouted lookalike of the public telemetry sink gets a fixed 404 before the
   // default not-found handler can log its raw URL (#458 round 3).
   app.addHook("onRequest", telemetryLookalikeHook);

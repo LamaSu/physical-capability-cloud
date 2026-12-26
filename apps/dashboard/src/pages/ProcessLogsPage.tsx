@@ -25,9 +25,12 @@ const LEVEL_BADGE_COLORS: Record<ProcessLogEntry["level"], "green" | "gold" | "r
   fatal: "red",
 };
 
+/** A line between entries: the stream was away from `from` to `to`, and what came then isn't shown. */
+interface LogGap { gap: true; id: string; from: number; to: number }
+
 export function ProcessLogsPage() {
   const setPageMeta = useUIStore((s) => s.setPageMeta);
-  const [logs, setLogs] = React.useState<ProcessLogEntry[]>([]);
+  const [logs, setLogs] = React.useState<Array<ProcessLogEntry | LogGap>>([]);
   const [levelFilter, setLevelFilter] = React.useState<ProcessLogEntry["level"] | "all">("all");
   const [jobFilter, setJobFilter] = React.useState<string>("all");
   const [autoScroll, setAutoScroll] = React.useState(true);
@@ -56,7 +59,10 @@ export function ProcessLogsPage() {
   const [chosenKernel, setChosenKernel] = React.useState<string | null>(null);
   const kernels = machines.data ?? [];
   const kernelId = kernels.some((k) => k.kernelId === chosenKernel) ? chosenKernel : kernels[0]?.kernelId ?? null;
-  React.useEffect(() => { setLogs([]); }, [kernelId]);
+  // When the open stream broke, until it opens again; reset with the machine.
+  const brokeAt = React.useRef<number | null>(null);
+  const wasOpen = React.useRef(false);
+  React.useEffect(() => { setLogs([]); brokeAt.current = null; wasOpen.current = false; }, [kernelId]);
 
   // Stream process logs via SSE
   const handleSSEEvent = React.useCallback(
@@ -72,7 +78,23 @@ export function ProcessLogsPage() {
     url: kernelId ? `/sse/stream/kernel/${encodeURIComponent(kernelId)}` : null,
     onEvent: handleSSEEvent,
   });
+  React.useEffect(() => {
+    if (stream.state === "open") {
+      const from = brokeAt.current;
+      if (from !== null) {
+        const to = Date.now();
+        setLogs((prev) => [...prev, { gap: true, id: `gap-${from}`, from, to }]);
+      }
+      brokeAt.current = null;
+      wasOpen.current = true;
+    } else if (stream.state !== "idle" && wasOpen.current && brokeAt.current === null) {
+      brokeAt.current = Date.now();
+    }
+  }, [stream.state]);
+  const entries = logs.filter((l): l is ProcessLogEntry => !("gap" in l));
+  const lastEntry = entries[entries.length - 1];
   const shownName = kernels.find((k) => k.kernelId === kernelId)?.name;
+  const machineName = shownName ? `${shownName} (${kernelId})` : kernelId;
   const sourceLine = machines.isPending
     ? "Looking up your machines..."
     : machines.isError
@@ -81,7 +103,13 @@ export function ProcessLogsPage() {
         ? "You operate no machine yet, so there is no log to show."
         : stream.state === "unopened"
           ? `The log stream of ${kernelId} doesn't open right now; it is tried again each minute.`
-          : `Showing the logs of ${shownName ? `${shownName} (${kernelId})` : kernelId}.`;
+          : stream.state === "open"
+            ? `Live: the logs of ${machineName}.`
+            : stream.state === "retrying" || (stream.state === "connecting" && wasOpen.current)
+              ? lastEntry
+                ? `Reconnecting to ${machineName}; the last entry is from ${new Date(lastEntry.timestamp).toLocaleTimeString()}.`
+                : `Reconnecting to ${machineName}; no entry has come yet.`
+              : `Connecting to the logs of ${machineName}...`;
 
   // Auto-scroll
   React.useEffect(() => {
@@ -91,12 +119,13 @@ export function ProcessLogsPage() {
   }, [logs, autoScroll]);
 
   const filteredLogs = logs.filter((l) => {
+    if ("gap" in l) return true;
     if (levelFilter !== "all" && l.level !== levelFilter) return false;
     if (jobFilter !== "all" && l.jobId !== jobFilter) return false;
     return true;
   });
 
-  const jobIds = [...new Set(logs.map((l) => l.jobId))];
+  const jobIds = [...new Set(entries.map((l) => l.jobId))];
 
   return (
     <div className="space-y-4">
@@ -180,7 +209,7 @@ export function ProcessLogsPage() {
               />
               Auto-scroll
             </label>
-            <span className="text-[10px] text-white/20">{filteredLogs.length} entries</span>
+            <span className="text-[10px] text-white/20">{filteredLogs.filter((l) => !("gap" in l)).length} entries</span>
           </div>
         </div>
       </GlassPanel>
@@ -188,8 +217,8 @@ export function ProcessLogsPage() {
       {/* Phase progress bars */}
       <GlassPanel padding="sm">
         <div className="flex gap-4">
-          {[...new Set(logs.slice(-20).map((l) => l.phase))].slice(0, 4).map((phase) => {
-            const latest = logs.filter((l) => l.phase === phase).slice(-1)[0];
+          {[...new Set(entries.slice(-20).map((l) => l.phase))].slice(0, 4).map((phase) => {
+            const latest = entries.filter((l) => l.phase === phase).slice(-1)[0];
             return (
               <div key={phase} className="flex-1">
                 <div className="flex items-center justify-between text-[10px] mb-1">
@@ -214,7 +243,11 @@ export function ProcessLogsPage() {
           ref={containerRef}
           className="h-[600px] overflow-y-auto font-mono text-xs"
         >
-          {filteredLogs.map((log) => (
+          {filteredLogs.map((log) => "gap" in log ? (
+            <div key={log.id} role="note" className="px-4 py-1.5 border-b border-white/[0.03] text-[10px] text-amber-400/70">
+              The connection was away from {new Date(log.from).toLocaleTimeString()} to {new Date(log.to).toLocaleTimeString()}; entries from then are missing here.
+            </div>
+          ) : (
             <div
               key={log.id}
               className="flex items-start gap-3 px-4 py-1.5 border-b border-white/[0.03] hover:bg-white/[0.02]"

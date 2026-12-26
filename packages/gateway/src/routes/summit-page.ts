@@ -122,28 +122,33 @@ a{color:var(--grn);text-decoration:none}
     var idx=(s==="done")?3:parseInt(s,10);
     Array.prototype.forEach.call(document.querySelectorAll(".dot"),function(d){var di=parseInt(d.getAttribute("data-d"),10);d.classList.toggle("on",!isNaN(idx)&&di<=idx);});
   }
-  // Progressive save: each one sends the whole record, so a later save covers an earlier one. A save counts
-  // when the server answered 2xx; otherwise it tries again by itself, three times, after the server's
-  // Retry-After or 2, 5 and 15 seconds. The last screen says "You're in." only after a confirmed save.
+  // Progressive save: each one sends the whole record, one at a time. A save made while another is under
+  // way waits for its answer and then sends the newest state, so the server's last row is what the
+  // screen shows. A save counts when the server answered 2xx; otherwise it tries again by itself, three
+  // times, after the server's Retry-After or 2, 5 and 15 seconds. Leaving the page sends a waiting state.
+  // The last screen says "You're in." only after the newest state is confirmed.
   var WAITS=[2,5,15];
-  var seq=0,state="idle",finished=false;
+  var seq=0,sent=0,state="idle",finished=false,busy=false;
   function paint(){
     if(!finished)return;
     $("doneTitle").textContent=(state==="saved")?"You're in.":((state==="failed")?"This isn't saved yet.":"Saving...");
     $("retrySave").hidden=(state!=="failed");
   }
-  function attempt(mine,tries){
-    if(mine!==seq)return;
+  function post(body){return fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:body,keepalive:true});}
+  function attempt(tries){
+    busy=true;
+    var mine=seq;sent=mine;
     var body=JSON.stringify(data);
+    function next(){busy=false;if(seq!==mine){attempt(0);return true;}return false;}
     function retry(after){
-      if(mine!==seq)return;
-      if(tries>=WAITS.length){state="failed";paint();return;}
+      if(seq!==mine){attempt(0);return;}
+      if(tries>=WAITS.length){if(!next()){state="failed";paint();}return;}
       var wait=(after>0&&after<=3600)?after:WAITS[tries];
-      setTimeout(function(){attempt(mine,tries+1);},wait*1000);
+      setTimeout(function(){attempt(seq!==mine?0:tries+1);},wait*1000);
     }
     try{
-      fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:body,keepalive:true}).then(function(r){
-        if(r&&r.ok){if(mine===seq){state="saved";paint();}return;}
+      post(body).then(function(r){
+        if(r&&r.ok){if(!next()){state="saved";paint();}return;}
         var h=(r&&r.headers&&r.headers.get)?parseInt(r.headers.get("Retry-After"),10):NaN;
         retry(isNaN(h)?0:h);
       },function(){retry(0);});
@@ -152,8 +157,9 @@ a{color:var(--grn);text-decoration:none}
   function save(){
     if(!data.email)return;
     seq++;state="saving";paint();
-    attempt(seq,0);
+    if(!busy)attempt(0);
   }
+  window.addEventListener("pagehide",function(){if(busy&&sent!==seq){sent=seq;try{post(JSON.stringify(data));}catch(e){}}});
   $("retrySave").addEventListener("click",save);
 
   $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;data.notifyConsent=$("notifyConsent").checked;data.contactConsent=$("contactConsent").checked;save();show("1");});

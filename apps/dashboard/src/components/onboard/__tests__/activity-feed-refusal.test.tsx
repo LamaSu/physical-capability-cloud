@@ -41,10 +41,10 @@ describe("the onboarding activity feed", () => {
     expect(container.textContent).not.toContain("Waiting for events");
   });
 
-  it("names the status when the refusal carries no sentence", async () => {
+  it("an answer without the server's reason reads as unreachable and names the status", async () => {
     STAND_IN_fetch.mockImplementation(async () => new Response("", { status: 403 }));
     await show();
-    expect(container.textContent).toContain("The server refused the event feed (403).");
+    expect(container.textContent).toContain("The event feed can't be reached (403).");
   });
 
   it("a server error is not a refusal: it says the feed can't be reached", async () => {

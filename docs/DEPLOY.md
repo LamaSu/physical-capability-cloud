@@ -247,7 +247,7 @@ Writes under `/api/escrow/` and `/api/fiat-ramp/` need a key with the `settlemen
 
 ## Public address of the gateway (`PCC_PUBLIC_URL`)
 
-**Required in production.** `PCC_PUBLIC_URL` names the one address at which people and agents reach this installation: the scheme, host and port they type, plus a base path if the gateway is served under one. The gateway reads it from the setting and never from a request header (`Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
+**Required in production.** `PCC_PUBLIC_URL` names the one address at which people and agents reach this installation: the scheme, host and port they type. A path isn't supported: a value with one (`https://example.test/pcc`) refuses the start with `public_origin_unconfigured: PCC_PUBLIC_URL may not carry a path, …; set it to https://example.test`, while a closing slash alone is fine. The older name `PCC_GATEWAY_URL`, read while `PCC_PUBLIC_URL` is empty, is refused the same way and by its own name. The gateway reads it from the setting and never from a request header (`Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
 
 ```
 PCC_PUBLIC_URL=https://gateway.example

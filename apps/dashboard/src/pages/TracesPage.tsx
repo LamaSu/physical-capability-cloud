@@ -11,7 +11,7 @@ import { GlassPanel, GlowBadge } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { openRetryingStream } from "../lib/sse-retry.js";
-import { refusalText } from "../lib/refusal-text.js";
+import { outcomeSentence, readOutcome } from "../lib/refusal-text.js";
 
 /** Why the page shows no live traces, when it cannot show them. */
 type TraceStreamProblem = "sign_in" | "unreachable" | { refused: string } | null;
@@ -360,6 +360,9 @@ export function TracesPage() {
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [problem, setProblem] = useState<TraceStreamProblem>(null);
+  // After a reopened stream: when the stored record was read again, or the gap it couldn't fill.
+  const [readAgainAt, setReadAgainAt] = useState<number | null>(null);
+  const [gap, setGap] = useState<{ from: number; to: number } | null>(null);
 
   useEffect(() => {
     setPageMeta("Traces", "Real-time span waterfall viewer");
@@ -379,6 +382,15 @@ export function TracesPage() {
     });
   }, []);
 
+  // The stored record after a break: each trace once (by its id), newest first.
+  const mergeRecord = useCallback((record: Trace[]) => {
+    setTraces((prev) => {
+      const byId = new Map(prev.map((t) => [t.traceId, t]));
+      for (const t of record) byId.set(t.traceId, t);
+      return [...byId.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 50);
+    });
+  }, []);
+
   // Auto-select first trace when list becomes non-empty
   useEffect(() => {
     if (traces.length > 0 && selectedTraceId === null) {
@@ -391,24 +403,34 @@ export function TracesPage() {
   // missing right) stops the tries; any other reason is shown while the tries go on.
   useEffect(() => {
     let cancelled = false;
-    const explainRefusal = async () => {
-      try {
-        const res = await authorizedFetch("/api/traces?limit=1");
-        if (cancelled) return;
-        if (res.status === 401) { stream.close(); setProblem("sign_in"); return; }
-        if (res.ok) { setProblem({ refused: UNOPENED_TEXT }); return; }
-        const body = await res.json().catch(() => null);
-        if (cancelled) return;
-        if (res.status === 403) stream.close();
-        const reason = refusalText(body);
-        setProblem({
-          refused: res.status === 403
-            ? (reason ?? `The server refused the trace stream (${res.status}).`)
-            : `${reason ?? `The server answered ${res.status}.`} The trace stream is tried again each minute.`,
-        });
-      } catch {
-        if (!cancelled) setProblem("unreachable");
+    let wasOpen = false;
+    let brokeAt: number | null = null;
+    const readRecordAgain = async () => {
+      const from = brokeAt ?? Date.now();
+      brokeAt = null;
+      const res = await authorizedFetch("/api/traces?limit=50").catch(() => null);
+      if (cancelled) return;
+      const outcome = await readOutcome(res);
+      if (cancelled) return;
+      const record = outcome.kind === "answered" ? (outcome.body as { traces?: unknown } | null)?.traces : undefined;
+      if (Array.isArray(record)) {
+        mergeRecord(record as Trace[]);
+        setGap(null);
+        setReadAgainAt(Date.now());
+      } else {
+        setGap({ from, to: Date.now() });
       }
+    };
+    const explainRefusal = async () => {
+      const res = await authorizedFetch("/api/traces?limit=1").catch(() => null);
+      if (cancelled) return;
+      if (res?.status === 401) { stream.close(); setProblem("sign_in"); return; }
+      const outcome = await readOutcome(res);
+      if (cancelled) return;
+      if (outcome.kind === "answered") { setProblem({ refused: UNOPENED_TEXT }); return; }
+      if (outcome.kind === "unreachable") { setProblem("unreachable"); return; }
+      if (outcome.kind === "refused" && outcome.status === 403) { stream.close(); setProblem({ refused: outcome.text }); return; }
+      setProblem({ refused: `${outcomeSentence(outcome, "traces")} The trace stream is tried again each minute.` });
     };
     const stream = openRetryingStream({
       url: "/api/traces/stream",
@@ -423,7 +445,13 @@ export function TracesPage() {
         },
       },
       onState: (state) => {
-        if (state === "open") setProblem(null);
+        if (state === "open") {
+          setProblem(null);
+          if (wasOpen) void readRecordAgain();
+          wasOpen = true;
+        } else if (wasOpen && brokeAt === null) {
+          brokeAt = Date.now();
+        }
         if (state !== "open") setConnected(false);
         if (state === "unopened") void explainRefusal();
       },
@@ -432,7 +460,7 @@ export function TracesPage() {
       cancelled = true;
       stream.close();
     };
-  }, [mergeTrace]);
+  }, [mergeTrace, mergeRecord]);
 
   const selectedTrace = traces.find((t) => t.traceId === selectedTraceId);
 
@@ -457,8 +485,18 @@ export function TracesPage() {
         </div>
       </div>
 
+      {readAgainAt !== null && (
+        <p className="text-[11px] text-white/40">After the connection came back, the stored traces were read again at {new Date(readAgainAt).toLocaleTimeString()}.</p>
+      )}
+      {gap !== null && (
+        <p role="note" className="text-[11px] text-amber-400/70">
+          The connection was away from {new Date(gap.from).toLocaleTimeString()} to {new Date(gap.to).toLocaleTimeString()}; traces from then are missing here.
+        </p>
+      )}
+
       {/* Summary cards */}
-      <SummaryCards traces={traces} />
+      {/* No count stands for a stream that didn't answer. */}
+      {(problem === null || traces.length > 0) && <SummaryCards traces={traces} />}
 
       {/* Trace list + waterfall split */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_1fr]">
@@ -467,7 +505,7 @@ export function TracesPage() {
           <div className="p-4 space-y-1">
             <div className="flex items-center justify-between mb-3">
               <span className="text-sm font-medium text-white/70">Recent Traces</span>
-              <span className="text-xs font-mono text-white/30">{traces.length} traces</span>
+              {(problem === null || traces.length > 0) && <span className="text-xs font-mono text-white/30">{traces.length} traces</span>}
             </div>
 
             {/* Column headers */}

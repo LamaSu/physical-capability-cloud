@@ -5,18 +5,24 @@ import { loadAgentPackage, PCC_MCP_ICON_URL } from "../mcp/http-mcp-server.js";
 import { DOCS_MOUNT_PATH } from "../mcp/docs-mcp-server.js";
 import { getApiCapabilityTypes } from "./capabilities.js";
 import { LOCATION_CELL_RADIUS_METERS } from "../facades/populators/public-location.js";
+import { publicOrigin } from "../services/public-origin.js";
 
-const PUBLIC_BASE_URL = "https://capability.network";
+/** This installation's public origin, read when an answer is made (services/public-origin.ts). */
+const publicBase = (): string => publicOrigin().origin;
 const NLWEB_VERSION = "0.55";
-const MCP_DOCS_URL = `${PUBLIC_BASE_URL}${DOCS_MOUNT_PATH}`;
+const mcpDocsUrl = (): string => `${publicBase()}${DOCS_MOUNT_PATH}`;
+/** The fixed agent package names production; its texts in these answers name this installation instead. */
+const PRODUCTION_ORIGIN = "https://capability.network";
+const ownAddress = (text: string): string => text.split(PRODUCTION_ORIGIN).join(publicBase());
 
 /**
  * Registry-schema icon shape (MCP registry `icons` array convention: a list
  * of {src, mimeType} objects) for PCC's one served, verified-200 icon.
- * Shared by server-card.json and the MCP initialize handshake (see
- * http-mcp-server.ts's PCC_MCP_ICON_URL) so both surfaces name the same URL.
+ * server-card.json names it at this installation's own origin; the MCP initialize
+ * handshake (http-mcp-server.ts's PCC_MCP_ICON_URL) still names production's.
  */
-const PCC_MCP_ICONS = [{ src: PCC_MCP_ICON_URL, mimeType: "image/svg+xml" }];
+const pccMcpIconUrl = (): string => PCC_MCP_ICON_URL.replace(PRODUCTION_ORIGIN, publicBase());
+const PCC_MCP_ICONS = () => [{ src: pccMcpIconUrl(), mimeType: "image/svg+xml" }];
 
 type AskBody = {
   query?: string | { text?: unknown };
@@ -112,7 +118,7 @@ function areaServedOf(capability: CapabilityDTO): Record<string, unknown> | unde
 }
 
 function toNlwebResult(capability: CapabilityDTO) {
-  const url = `${PUBLIC_BASE_URL}/api/capabilities/${encodeURIComponent(String(capability.id))}`;
+  const url = `${publicBase()}/api/capabilities/${encodeURIComponent(String(capability.id))}`;
   const description =
     capability.description ??
     `PCC capability of type ${String(capability.type)}.`;
@@ -206,27 +212,27 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         .send({
           linkset: [
             {
-              anchor: PUBLIC_BASE_URL,
+              anchor: publicBase(),
               "service-desc": [
                 {
-                  href: `${PUBLIC_BASE_URL}/openapi.json`,
+                  href: `${publicBase()}/openapi.json`,
                   type: "application/json",
                   title: "PCC OpenAPI description",
                 },
                 {
-                  href: `${PUBLIC_BASE_URL}/agent-package.json`,
+                  href: `${publicBase()}/agent-package.json`,
                   type: "application/json",
                   title: "PCC agent tool package",
                 },
               ],
               "service-doc": [
                 {
-                  href: `${PUBLIC_BASE_URL}/docs`,
+                  href: `${publicBase()}/docs`,
                   type: "text/html",
                   title: "PCC documentation",
                 },
                 {
-                  href: `${PUBLIC_BASE_URL}/llms.txt`,
+                  href: `${publicBase()}/llms.txt`,
                   type: "text/plain",
                   title: "PCC instructions for language models",
                 },
@@ -257,7 +263,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         identifier: `urn:ai:capability.network:capability:${encodeURIComponent(capabilityType)}`,
         displayName: capabilityDisplayName(capabilityType),
         type: "application/pcc-capability+json",
-        url: `${PUBLIC_BASE_URL}/api/capabilities/by-type/${encodeURIComponent(capabilityType)}`,
+        url: `${publicBase()}/api/capabilities/by-type/${encodeURIComponent(capabilityType)}`,
         description: `Discover and hire ${capabilityType} capability on the PCC network.`,
       }));
 
@@ -272,7 +278,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             identifier: "urn:ai:capability.network:mcp",
             displayName: "PCC MCP Server",
             type: "application/mcp-server+json",
-            url: `${PUBLIC_BASE_URL}/mcp`,
+            url: `${publicBase()}/mcp`,
             description:
               "MCP server to discover, hire, and verify real-world physical capability.",
           },
@@ -280,7 +286,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             identifier: "urn:ai:capability.network:agent-package",
             displayName: "PCC Agent Package",
             type: "application/json",
-            url: `${PUBLIC_BASE_URL}/agent-package.json`,
+            url: `${publicBase()}/agent-package.json`,
             description:
               "Machine-readable PCC REST tools for discovering and invoking real-world physical capabilities.",
           },
@@ -288,7 +294,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             identifier: "urn:ai:capability.network:openapi",
             displayName: "PCC API",
             type: "application/openapi+json",
-            url: `${PUBLIC_BASE_URL}/openapi.json`,
+            url: `${publicBase()}/openapi.json`,
             description:
               "OpenAPI description of PCC's real HTTP endpoints for physical-capability discovery and orchestration.",
           },
@@ -296,7 +302,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             identifier: "urn:ai:capability.network:a2a",
             displayName: "PCC A2A Agent Card",
             type: "application/json",
-            url: `${PUBLIC_BASE_URL}/.well-known/agent-card.json`,
+            url: `${publicBase()}/.well-known/agent-card.json`,
             description:
               "A2A Agent Card for PCC's physical-capability discovery and task agent.",
           },
@@ -306,7 +312,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
           {
             identifier: "urn:ai:capability.network:catalog",
             displayName: "Full capability catalog",
-            url: `${PUBLIC_BASE_URL}/api/capabilities`,
+            url: `${publicBase()}/api/capabilities`,
             description:
               "The live, complete list of hireable physical capabilities.",
           },
@@ -336,25 +342,25 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             displayName: "Physical Capability Cloud",
             description:
               "Physical-capability discovery agent backed by PCC's live capability registry.",
-            agentCard: `${PUBLIC_BASE_URL}/.well-known/agent-card.json`,
+            agentCard: `${publicBase()}/.well-known/agent-card.json`,
             a2a: {
               method: "POST",
-              url: `${PUBLIC_BASE_URL}/a2a/tasks/send`,
+              url: `${publicBase()}/a2a/tasks/send`,
               transport: "JSON-RPC 2.0",
             },
             discovery: {
               naturalLanguage: {
                 method: "POST",
-                url: `${PUBLIC_BASE_URL}/ask`,
+                url: `${publicBase()}/ask`,
               },
               search: {
                 method: "GET",
-                url: `${PUBLIC_BASE_URL}/api/capabilities/search`,
+                url: `${publicBase()}/api/capabilities/search`,
                 queryParameter: "q",
               },
               types: {
                 method: "GET",
-                url: `${PUBLIC_BASE_URL}/api/capabilities/types`,
+                url: `${publicBase()}/api/capabilities/types`,
               },
             },
           },
@@ -377,7 +383,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
       const configuration = {
         command: "node",
         args: ["packages/mcp-server/dist/index.js"],
-        env: { PCC_URL: PUBLIC_BASE_URL },
+        env: { PCC_URL: publicBase() },
       };
 
       return sendPublicJson(reply, {
@@ -385,9 +391,9 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         description:
           "MCP tools for discovering, negotiating, and orchestrating real-world physical capabilities through PCC.",
         transport: "streamable-http",
-        url: `${PUBLIC_BASE_URL}/mcp`,
-        serverCard: `${PUBLIC_BASE_URL}/.well-known/mcp/server-card.json`,
-        serverCardUrl: `${PUBLIC_BASE_URL}/.well-known/mcp/server-card.json`,
+        url: `${publicBase()}/mcp`,
+        serverCard: `${publicBase()}/.well-known/mcp/server-card.json`,
+        serverCardUrl: `${publicBase()}/.well-known/mcp/server-card.json`,
         // Two real MCP surfaces: the product server (does things) and the
         // read-only docs server (learn things) — see docs-mcp-server.ts.
         servers: [
@@ -395,13 +401,13 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             name: "product",
             description:
               "Discover, negotiate, and settle real-world physical capability through PCC's tool catalog.",
-            url: `${PUBLIC_BASE_URL}/mcp`,
+            url: `${publicBase()}/mcp`,
           },
           {
             name: "docs",
             description:
               "Read-only PCC documentation as MCP resources (agent guide, API reference, quickstarts) plus a search_docs tool.",
-            url: MCP_DOCS_URL,
+            url: mcpDocsUrl(),
           },
         ],
         configuration: {
@@ -412,7 +418,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         transports: [
           {
             type: "streamable-http",
-            url: `${PUBLIC_BASE_URL}/mcp`,
+            url: `${publicBase()}/mcp`,
           },
           {
             type: "stdio",
@@ -421,7 +427,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
             configuration,
           },
         ],
-        documentation: `${PUBLIC_BASE_URL}/docs`,
+        documentation: `${publicBase()}/docs`,
       });
     },
   );
@@ -466,36 +472,36 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
       const stdioConfiguration = {
         command: "node",
         args: ["packages/mcp-server/dist/index.js"],
-        env: { PCC_URL: PUBLIC_BASE_URL },
+        env: { PCC_URL: publicBase() },
       };
 
       return sendPublicJson(reply, {
         name: `${agentPackage.name} MCP Server`,
         description: agentPackage.description,
         version: agentPackage.version,
-        serverUrl: `${PUBLIC_BASE_URL}/mcp`,
-        logo: `${PUBLIC_BASE_URL}/pcc-icon.svg`,
+        serverUrl: `${publicBase()}/mcp`,
+        logo: `${publicBase()}/pcc-icon.svg`,
         // `icon` (singular, MCP-registry-conventional) + `icons` (the
         // {src,mimeType} array shape some registries expect) alongside the
         // pre-existing `logo` — covers field-name variants. Same served,
         // verified-200 asset the /mcp initialize handshake's serverInfo.icons
         // references (see http-mcp-server.ts's PCC_MCP_ICON_URL).
-        icon: PCC_MCP_ICON_URL,
-        icons: PCC_MCP_ICONS,
+        icon: pccMcpIconUrl(),
+        icons: PCC_MCP_ICONS(),
         // Two real MCP surfaces — see the matching `servers` array on
         // /.well-known/mcp above.
         servers: [
-          { name: "product", url: `${PUBLIC_BASE_URL}/mcp` },
-          { name: "docs", url: MCP_DOCS_URL },
+          { name: "product", url: `${publicBase()}/mcp` },
+          { name: "docs", url: mcpDocsUrl() },
         ],
         transport: {
           type: "streamable-http",
-          url: `${PUBLIC_BASE_URL}/mcp`,
+          url: `${publicBase()}/mcp`,
         },
         transports: [
           {
             type: "streamable-http",
-            url: `${PUBLIC_BASE_URL}/mcp`,
+            url: `${publicBase()}/mcp`,
           },
           {
             type: "stdio",
@@ -504,7 +510,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         ],
         tools: agentPackage.tools.map(({ name, description }) => ({
           name,
-          description,
+          description: ownAddress(description),
         })),
       });
     },
@@ -527,7 +533,7 @@ export async function wellKnownAeoRoutes(app: FastifyInstance) {
         $schema: "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
         skills: agentPackage.tools.map(({ name, description }) => ({
           name,
-          description,
+          description: ownAddress(description),
         })),
       });
     },

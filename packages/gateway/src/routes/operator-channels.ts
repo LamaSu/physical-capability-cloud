@@ -797,7 +797,8 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
    * POST /api/operators/:slug/channels — add a channel.
    * Called by the operator's onboarding agent after it has had the
    * conversation that produced the channel record. PCC accepts any
-   * combination of fields that satisfies the envelope.
+   * combination of fields that satisfies the envelope. Kept until the server
+   * restarts (memory only); the answer says so.
    */
   app.post<{
     Params: { slug: string };
@@ -807,7 +808,12 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
     if (refused) return reply.status(refused.status).send(refused.body);
     try {
       const ch = attachChannel(req.params.slug, req.body ?? ({} as ChannelInput));
-      return reply.status(201).send({ channel: ch });
+      // Channels live in memory only: the answer says so, so the operator attaches them again after a restart.
+      return reply.status(201).send({
+        channel: ch,
+        kept: "until the server restarts",
+        keptNote: "Notification channels live in the server's memory. After a restart, attach this channel again.",
+      });
     } catch (e) {
       const err = e as Error & { code?: string };
       return reply.status(400).send({

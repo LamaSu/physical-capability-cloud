@@ -863,7 +863,7 @@ server.tool(
 
 server.tool(
   "pcc_csd_register",
-  "Register a new CSD (Capability StructureDefinition) in the PCC registry. Validates the document against the CSD schema before storing.",
+  "Register a new CSD (Capability StructureDefinition) in the PCC registry. Validates the document against the CSD schema before storing. Kept until the server restarts (`kept` in the answer): hand the same document in again after a restart; the same content gives the same `digest`.",
   {
     csd: z
       .record(z.unknown())

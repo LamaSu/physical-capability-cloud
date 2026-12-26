@@ -197,13 +197,14 @@ select{appearance:none;cursor:pointer;background-image:linear-gradient(45deg,tra
 </header>
 
 <main>
-  <div class="hero">
+  <div class="hero" id="demoUnavailable"><p role="status">This demo isn't available right now. <a href="/">Go to the home page</a>.</p></div>
+  <div class="hero" hidden>
     <div class="eyebrow">Pizza shop onboarding</div>
     <h1>Sell pizza to <span class="em">any agent</span> on the network.</h1>
     <p>Five quick steps. In under five minutes you get a working agent, your menu published as live capabilities, and a dashboard to run from your phone during the demo.</p>
   </div>
 
-  <div class="panel">
+  <div class="panel" hidden>
     <div class="stepper" id="stepper"></div>
     <div class="panel-pad">
       <div id="stepBody"></div>
@@ -219,7 +220,6 @@ select{appearance:none;cursor:pointer;background-image:linear-gradient(45deg,tra
 
 <div class="toast" id="toast"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="/demo-gate.js" data-base-param="api"></script>
 <script>
 /* ───────────────────────── config ───────────────────────── */

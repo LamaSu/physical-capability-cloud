@@ -74,7 +74,7 @@ describe("process logs page", () => {
     await render(<ProcessLogsPage />);
     expect(authorizedFetch).toHaveBeenCalledWith("/api/operator/work?limit=200", expect.anything());
     expect(STAND_IN_EventSource.all.map((es) => es.url)).toEqual(["/sse/stream/kernel/TEST_kernel_a"]);
-    expect(container.textContent).toContain("Showing the logs of TEST lathe (TEST_kernel_a).");
+    expect(container.textContent).toContain("Connecting to the logs of TEST lathe (TEST_kernel_a)...");
     await advance(10_000);
     expect(container.textContent).toContain("TEST heated");
     expect(container.textContent).not.toContain("Layer completed successfully"); // no invented history
@@ -103,7 +103,7 @@ describe("process logs page", () => {
     await act(async () => button.click());
     expect(STAND_IN_EventSource.all.map((es) => es.url)).toEqual(["/sse/stream/kernel/TEST_kernel_a", "/sse/stream/kernel/TEST_kernel_b"]);
     expect(STAND_IN_EventSource.open().map((es) => es.url)).toEqual(["/sse/stream/kernel/TEST_kernel_b"]);
-    expect(container.textContent).toContain("Showing the logs of TEST mill (TEST_kernel_b).");
+    expect(container.textContent).toContain("Connecting to the logs of TEST mill (TEST_kernel_b)...");
   });
 
   it("a stream that doesn't open: says so, tries once a minute, shows it as soon as it opens, and asks nothing after the page is left", async () => {
@@ -115,7 +115,7 @@ describe("process logs page", () => {
     STAND_IN_EventSource.reset("deliver");
     await advance(60_000);
     expect(STAND_IN_EventSource.all.length).toBe(1);
-    expect(container.textContent).toContain("Showing the logs of TEST_kernel_a.");
+    expect(container.textContent).toContain("Live: the logs of TEST_kernel_a.");
     await leave();
     await advance(TEN_MINUTES);
     expect(STAND_IN_EventSource.all.length).toBe(1);
@@ -142,7 +142,7 @@ describe("traces page", () => {
     expect(STAND_IN_EventSource.all.length).toBe(2);
     expect(container.textContent).toContain("Sign in to see your traces.");
     expect(container.textContent).not.toMatch(/trace-abc123|mock data|job\.lifecycle/);
-    expect(container.textContent).toContain("0 traces");
+    expect(container.textContent).not.toMatch(/\d+ traces/); // no count stands for a stream that didn't answer
   });
 
   it("no server: says it can't be reached", async () => {
@@ -164,7 +164,7 @@ describe("traces page", () => {
     authorizedFetch.mockImplementation(async () => json({ error: "TEST_busy", message: "TEST too many streams" }, 429));
     await render(<TracesPage />);
     await advance(TEN_MINUTES);
-    expect(container.textContent).toContain("TEST too many streams The trace stream is tried again each minute.");
+    expect(container.textContent).toContain("TEST too many streams The server is busy; try again later. The trace stream is tried again each minute.");
     expect(STAND_IN_EventSource.all.length).toBe(11);
     expect(authorizedFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/traces")).length).toBeLessThanOrEqual(2);
   });

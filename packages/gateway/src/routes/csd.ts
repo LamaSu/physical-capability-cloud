@@ -10,7 +10,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { loadBuiltinCsds, CsdRegistry, CsdSchema, dashboardV1Csd, buildContractRegistrySnapshot, type CSD, type CsdUsageRepository } from "@pcc/spec";
+import { loadBuiltinCsds, CsdRegistry, CsdSchema, dashboardV1Csd, buildContractRegistrySnapshot, computeContractDigest, type CSD, type CsdUsageRepository } from "@pcc/spec";
 import { getRepos } from "../db.js";
 import { gateCaller } from "../auth/ws-principal.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
@@ -194,7 +194,8 @@ export async function csdRoutes(app: FastifyInstance) {
   });
 
   // ── POST /api/csd ───────────────────────────────────────────────
-  // Register a new CSD; validates against schema first.
+  // Register a new CSD; validates against schema first. Kept until the server restarts (memory
+  // only); the answer says so and names the content's digest, which the same document gives again.
   app.post<{
     Body: {
       designerAddress?: string;
@@ -238,7 +239,13 @@ export async function csdRoutes(app: FastifyInstance) {
     }
     if (publisher === undefined) _publishers.set(url, writer.principal ?? "admin");
 
-    return { registered: true, url: parsed.data.url, storyIpSkipped: "register_via_capability" };
+    // Kept in memory only: after a restart the definition is handed in again; the same content gives the same digest.
+    return {
+      registered: true, url: parsed.data.url, storyIpSkipped: "register_via_capability",
+      digest: await computeContractDigest(parsed.data),
+      kept: "until the server restarts",
+      keptNote: "This definition lives in the server's memory. After a restart, hand in the same document again with POST /api/csd; the same content gives the same digest. Who handed it in is kept in memory too: after a restart, whoever first hands in a document at this URL holds it, so hand it in again soon after one.",
+    };
     });
   });
 

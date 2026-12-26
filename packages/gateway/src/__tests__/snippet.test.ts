@@ -18,6 +18,8 @@ describe("snippetRoutes", () => {
   let app: FastifyInstance;
 
   beforeEach(async () => {
+    // The served text names the installation's configured public address; here it is the public network's.
+    process.env.PCC_PUBLIC_URL = "https://capability.network";
     app = Fastify({ logger: false });
     await app.register(snippetRoutes);
     await app.ready();
@@ -25,6 +27,7 @@ describe("snippetRoutes", () => {
 
   afterEach(async () => {
     await app.close();
+    delete process.env.PCC_PUBLIC_URL;
   });
 
   describe("GET /snippet.md", () => {

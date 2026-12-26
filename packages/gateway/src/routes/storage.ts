@@ -37,8 +37,11 @@ import {
   computeCid,
   reserveStorageSpace,
   servedMediaType,
+  storageSpaceLimits,
 } from "../services/cid-blob-storage.js";
 import { authorityOf } from "../auth/kernel-authority.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { tenantOpts } from "../config/tenant-enforce.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -376,7 +379,7 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
         req.log.error({ err }, "[storage] backend getRange failed");
         return reply.code(404).send({ error: "not_found_in_backend" });
       }
-      const servedType = servedMediaType(row.media_type, head);
+      const servedType = servedMediaType(row.media_type, head, row.size_bytes);
 
       // Range support — single contiguous range only.
       const rangeStr = req.query.range ?? (req.headers["range"] as string | undefined);
@@ -452,6 +455,44 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
       };
     },
   );
+
+  // GET /api/storage/space — the administrator's view of stored space: for the whole and for each owner, the visible
+  // bytes, the deleted bytes that stay stored, the bytes counted against the limit (storedBytes, the very sum that
+  // uploads are checked with) and the limit (storageSpaceLimits).
+  app.get("/api/storage/space", { exposeHeadRoute: false }, async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      return reply.code(403).send({ error: "admin_required", message: "Only the administrator may read the stored space of every owner." });
+    }
+    const limits = storageSpaceLimits();
+    // Stored files carry no tenant: a tenant-scoped caller gets the totals, never the owners of every tenant.
+    const withheld = !!tenantOpts(req)?.tenantId;
+    const db = getStore().db;
+    const rows = db.all(sql`
+      SELECT uploaded_by AS owner,
+             COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size_bytes ELSE 0 END), 0) AS visible,
+             COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 0 ELSE size_bytes END), 0) AS deleted
+      FROM storage_blobs GROUP BY uploaded_by
+    `) as Array<{ owner: string; visible: number; deleted: number }>;
+    const owners = rows.map((r) => ({
+      owner: r.owner,
+      visible_bytes: Number(r.visible),
+      deleted_kept_bytes: Number(r.deleted),
+      counted_bytes: storedBytes(r.owner).owner,
+      limit_bytes: limits.ok ? limits.perCallerBytes : null,
+    })).sort((a, b) => b.counted_bytes - a.counted_bytes);
+    return {
+      total: {
+        visible_bytes: owners.reduce((n, o) => n + o.visible_bytes, 0),
+        deleted_kept_bytes: owners.reduce((n, o) => n + o.deleted_kept_bytes, 0),
+        counted_bytes: storedBytes("").total,
+        limit_bytes: limits.ok ? limits.totalBytes : null,
+      },
+      ...(withheld
+        ? { owners_withheld: "Stored files carry no tenant, so the owners of every tenant are not listed for a tenant-scoped caller." }
+        : { owners }),
+      ...(limits.ok ? {} : { limits_missing: limits.missing }),
+    };
+  });
 
   // DELETE /api/storage/:cid — soft-delete (owner only). The bytes stay stored, so they keep
   // counting toward the owner's allowance and the total (storedBytes); the answer says so.

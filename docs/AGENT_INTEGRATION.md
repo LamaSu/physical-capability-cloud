@@ -114,6 +114,8 @@ State machine: `CREATED -> CONFIGURING -> QUOTED -> REVIEWING -> COMMITTED`. Ses
 
 **Read access:** a job's record, status, evidence, drift alerts, execution and settlement (`GET /api/jobs/:jobId` and its `/status`, `/execution`, `/settlement`, `/evidence` and `/drift-alerts`, plus `GET /api/settlement/:jobId` and `GET /api/evidence/:jobId`) are readable only by an admin (`X-Admin-Key`), the operator of the job's kernel, or the job's recorded buyer. Anyone else gets the same 404 as for a job that does not exist; an unauthenticated caller gets 401.
 
+**Parameters and results:** the parameters a job was created with (`GET /api/jobs/:jobId/parameters`) are read by its buyer and the administrator. Its results, the readings by evidence bundle (`GET /api/jobs/:jobId/results`), are read by its buyer, by the operator of the machine that produced them, and by the administrator; each reading keeps its source (`device`, `simulated` or `unknown`). For everybody else the job doesn't exist.
+
 ### Operator Work
 
 Scoped to your kernels (kernels whose `operatorAddress` is your API key's operator id or your wallet). Every field is assigned by the gateway; a source that could not be read, or cannot be tied to you yet, is reported in `sources` instead of appearing as an empty list.
@@ -137,7 +139,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 |--------|----------|-------------|
 | GET | `/api/escrow` | List escrows. Optional `?status=`. Returns `{escrows: EscrowSummaryDTO[]}`. |
 | GET | `/api/escrow/:escrowId` | Get escrow by ID or on-chain address. |
-| GET | `/api/escrow/chain/:address/events` | One piece of the on-chain event log (at most 10,000 blocks). Optional `?fromBlock=` and `?toBlock=` (default: the newest block). The answer names `fromBlock`/`toBlock`, `complete`, and `nextToBlock`: ask again with `toBlock=nextToBlock` for the next earlier piece. |
+| GET | `/api/escrow/chain/:address/events` | One piece of the on-chain event log (at most 10,000 blocks). Optional `?fromBlock=` and `?toBlock=` (default: the newest block). The answer names `fromBlock`/`toBlock`, `complete`, `nextToBlock`, `nextFromBlock`, `latestBlock` and `chainId`. `complete` means the window asked for was read down to its beginning (the escrow's creation or the fromBlock asked for), not everything up to now; `latestBlock` names the newest block at the time of reading and `chainId` the network. To read on backwards while complete is false, keep fromBlock (if you gave one) and pass nextToBlock as toBlock. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or one past the newest block, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done. |
 | GET | `/api/escrow/chain/token/:tokenAddress/balance/:account` | ERC-20 balance check. |
 | POST | `/api/escrow/fund` | Fund an escrow with USDC. |
 | POST | `/api/escrow/:id/release` | Release a milestone. |

@@ -5,15 +5,18 @@
  * already read). In production a missing or unusable value is a named refusal at start and at
  * every use; outside production the default is the local listen address. Request headers
  * (`Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`) never decide which host a signed message,
- * a passkey or a generated link belongs to.
+ * a passkey or a generated link belongs to. A path is not supported: a value with one is
+ * refused by name, with the origin to set instead (a closing slash alone is no path).
  */
 
 export class PublicOriginUnconfiguredError extends Error {
   readonly code = "public_origin_unconfigured";
-  constructor(readonly reason: "missing" | "invalid") {
+  constructor(readonly reason: "missing" | "invalid" | "path", origin?: string, setting = "PCC_PUBLIC_URL") {
     super(reason === "missing"
       ? "public_origin_unconfigured: PCC_PUBLIC_URL must name this installation's public origin in production"
-      : "public_origin_unconfigured: PCC_PUBLIC_URL is not an http(s) origin without credentials");
+      : reason === "path"
+        ? `public_origin_unconfigured: ${setting} may not carry a path, because the server is served from the root of its address; set it to ${origin}`
+        : "public_origin_unconfigured: PCC_PUBLIC_URL is not an http(s) origin without credentials");
     this.name = "PublicOriginUnconfiguredError";
   }
 }
@@ -25,7 +28,7 @@ export interface PublicOrigin {
   host: string;
   /** host without port: the WebAuthn relying-party id. */
   hostname: string;
-  /** origin plus the configured base path, no trailing slash: the base of links the server hands out. */
+  /** The base of links the server hands out: always equal to `origin`, since a path is refused. */
   baseUrl: string;
 }
 
@@ -45,11 +48,14 @@ export function publicOrigin(env: NodeJS.ProcessEnv = process.env): PublicOrigin
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !url.hostname) {
     throw new PublicOriginUnconfiguredError("invalid");
   }
+  if (url.pathname.replace(/\/+$/, "") !== "") {
+    throw new PublicOriginUnconfiguredError("path", url.origin, env.PCC_PUBLIC_URL?.trim() ? "PCC_PUBLIC_URL" : "PCC_GATEWAY_URL");
+  }
   return {
     origin: url.origin,
     host: url.host.toLowerCase(),
     hostname: url.hostname.toLowerCase(),
-    baseUrl: `${url.origin}${url.pathname.replace(/\/+$/, "")}`,
+    baseUrl: url.origin,
   };
 }
 

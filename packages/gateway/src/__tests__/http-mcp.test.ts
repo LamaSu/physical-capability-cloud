@@ -9,11 +9,14 @@ describe("Streamable HTTP MCP server", () => {
   let protocolVersion: string;
 
   beforeAll(async () => {
+    // The handshake names the installation's configured public address; here it is the public network's.
+    process.env.PCC_PUBLIC_URL = "https://capability.network";
     await app.register(httpMcpRoutes);
     await app.ready();
   });
 
   afterAll(async () => {
+    delete process.env.PCC_PUBLIC_URL;
     await app.close();
   });
 

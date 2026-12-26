@@ -159,13 +159,14 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,va
 </header>
 
 <main>
-  <div class="hero">
+  <div class="hero" id="demoUnavailable"><p role="status">This demo isn't available right now. <a href="/">Go to the home page</a>.</p></div>
+  <div class="hero" hidden>
     <div class="eyebrow">Order pizza</div>
     <h1>Get an agent that <span class="em">orders pizza</span> for you.</h1>
     <p>Two steps. Drop your email, and you'll walk away with an agent you can paste straight into Claude or ChatGPT to order a real pizza through PCC.</p>
   </div>
 
-  <div class="panel">
+  <div class="panel" hidden>
     <div class="stepper" id="stepper"></div>
     <div class="panel-pad">
       <div id="stepBody"></div>
@@ -181,7 +182,6 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,va
 
 <div class="toast" id="toast"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="/demo-gate.js" data-base-param="api"></script>
 <script>
 const STEPS=["I'm hungry","Live"];

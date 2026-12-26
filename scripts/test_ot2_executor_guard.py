@@ -53,6 +53,8 @@ PUBLIC_BASES = [
     "https://pcc-gateway-staging.up.railway.app",
     "https://refer-proxy-joint-cleaning.trycloudflare.com",
     "http://8.8.8.8:8080",
+    # An address reserved for examples is no private network address, so even the flag does not open it.
+    "http://192.0.2.72:8080",
     "https://localhost.example.com",
     "http://capability.network.",
     "",
@@ -91,7 +93,6 @@ LOCAL_BASES = [
     "http://LOCALHOST:8080",
     "http://127.0.0.1:3000",
     "http://[::1]:8080",
-    "http://192.168.108.72:8080",
     "https://192.168.1.10:8443",
     "http://10.0.0.2",
     "http://172.16.5.4",

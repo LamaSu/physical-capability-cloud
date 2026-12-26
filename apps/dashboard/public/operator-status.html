@@ -126,7 +126,7 @@ document.getElementById('form').addEventListener('submit', async (e) => {
   try {
     const r = await fetch('/api/operators/'+encodeURIComponent(slug)+'/status');
     if (!r.ok) {
-      out.innerHTML = '<div class="error">HTTP '+r.status+': '+esc(await r.text())+'</div>';
+      out.innerHTML = '<div class="error">The status could not be read (HTTP '+r.status+'): '+esc(await r.text())+'</div>';
       return;
     }
     const d = await r.json();
@@ -134,7 +134,7 @@ document.getElementById('form').addEventListener('submit', async (e) => {
     // Update URL so this view is shareable
     history.replaceState(null, '', '?slug='+encodeURIComponent(slug));
   } catch (err) {
-    out.innerHTML = '<div class="error">Error: '+escape(err.message)+'</div>';
+    out.innerHTML = '<div class="error">The status could not be read: the server can\'t be reached ('+escape(err.message)+').</div>';
   }
 });
 
@@ -154,12 +154,14 @@ function render(d) {
   html.push('<div class="status-pill '+d.status+'"><span class="dot"></span>'+d.status+'</div>');
   html.push('</div>');
 
-  // Totals
+  // Totals: only numbers the server sent; a missing one is left out, never shown as 0.
+  const t = d.totals || {};
+  const num = v => typeof v === 'number' && Number.isFinite(v);
   html.push('<div class="totals">');
-  html.push(tot('kernels', d.totals.kernelCount));
-  html.push(tot('capabilities', d.totals.capabilityCount));
-  html.push(tot('channels', d.totals.channelCount+' / '+d.totals.enabledChannelCount+' on'));
-  html.push(tot('lanes', d.totals.humanLaneCount+'h / '+d.totals.machineLaneCount+'m'));
+  if (num(t.kernelCount)) html.push(tot('kernels', t.kernelCount));
+  if (num(t.capabilityCount)) html.push(tot('capabilities', t.capabilityCount));
+  if (num(t.channelCount) && num(t.enabledChannelCount)) html.push(tot('channels', t.channelCount+' / '+t.enabledChannelCount+' on'));
+  if (num(t.humanLaneCount) && num(t.machineLaneCount)) html.push(tot('lanes', t.humanLaneCount+'h / '+t.machineLaneCount+'m'));
   html.push('</div>');
   html.push('</div>');
 
@@ -176,8 +178,14 @@ function render(d) {
     html.push('<div class="missing" style="background:rgba(108,242,181,.08);border-color:rgba(108,242,181,.3)"><h3 style="color:var(--emerald)">All four slots wired ✓</h3><p style="margin:0;color:var(--fg);font-size:14px">Your run is verified. Your operator is A2A-callable. Other agents can discover you via the agent-card URL below.</p></div>');
   }
 
+  // An answered empty list says "none yet"; a list the server didn't send is left out.
+  const noneYet = (title) => { html.push('<h2>'+title+'</h2><div class="list"><div class="item"><div class="meta">none yet</div></div></div>'); };
+  if (Array.isArray(d.kernels) && !d.kernels.length) noneYet('Kernels');
+  if (Array.isArray(d.capabilities) && !d.capabilities.length) noneYet('Capabilities');
+  if (Array.isArray(d.channels) && !d.channels.length && t.channelCount === 0) noneYet('Channels');
+
   // Kernels
-  if (d.kernels.length) {
+  if (Array.isArray(d.kernels) && d.kernels.length) {
     html.push('<h2>Kernels <span class="count">'+d.kernels.length+'</span></h2>');
     html.push('<div class="list">');
     for (const k of d.kernels) {
@@ -187,7 +195,7 @@ function render(d) {
   }
 
   // Capabilities
-  if (d.capabilities.length) {
+  if (Array.isArray(d.capabilities) && d.capabilities.length) {
     html.push('<h2>Capabilities <span class="count">'+d.capabilities.length+'</span></h2>');
     html.push('<div class="list">');
     for (const c of d.capabilities) {
@@ -198,7 +206,7 @@ function render(d) {
   }
 
   // Channels
-  if (d.channels.length) {
+  if (Array.isArray(d.channels) && d.channels.length) {
     html.push('<h2>Channels <span class="count">'+d.channels.length+'</span></h2>');
     html.push('<div class="list">');
     for (const ch of d.channels) {
@@ -208,7 +216,7 @@ function render(d) {
   }
 
   // Agent-card URLs
-  if (d.agentCardUrls.length) {
+  if (Array.isArray(d.agentCardUrls) && d.agentCardUrls.length) {
     html.push('<h2>A2A Agent Cards</h2>');
     html.push('<div style="margin:8px 0 16px">');
     for (const u of d.agentCardUrls) html.push('<a href="'+esc(u)+'" class="acard-link" target="_blank">'+esc(u)+'</a>');
