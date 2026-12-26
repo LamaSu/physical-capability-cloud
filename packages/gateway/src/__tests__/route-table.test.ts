@@ -1,8 +1,8 @@
 /**
  * The table of every route (route-table/route-table.ts): the server's own list of registered
  * routes is walked as nobody signed in and as a stranger's signed-in wallet, with path values no
- * record has. Each route in the table must answer with the status it gives each caller, a route that
- * lets nobody or a stranger in must give its reason, and an entry for a route that is gone fails here.
+ * record has. Each route must be in the table with the status each caller gets, and a route that
+ * lets nobody or a stranger in must give its reason. A new route without an entry fails here.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -41,8 +41,9 @@ afterAll(async () => {
 });
 
 describe("the table of every route", () => {
-  it("has no entry for a route that is gone", () => {
+  it("has one entry for each registered route, and none for a route that is gone", () => {
     expect(keys.length).toBeGreaterThan(0);
+    expect(keys.filter((k) => !(k in ROUTE_TABLE)), "routes without an entry").toEqual([]);
     expect(Object.keys(ROUTE_TABLE).filter((k) => !keys.includes(k)), "entries without a route").toEqual([]);
   });
 

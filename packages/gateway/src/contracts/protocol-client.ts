@@ -34,6 +34,7 @@ import {
   getDeployment,
   getContractAddress,
 } from "@pcc/contracts";
+import { MilestoneEscrowV2ABI } from "@pcc/contracts/abi";
 
 // ---------------------------------------------------------------------------
 // Network-aware configuration
@@ -308,6 +309,32 @@ export async function createEscrowViaProtocol(
     abi: PCCProtocolABI,
     functionName: "createEscrow",
     args: [payer, arbiter, token, cwmId],
+  });
+
+  return { transactionHash: hash, status: "submitted" };
+}
+
+/**
+ * Resolve a disputed milestone on an escrow the protocol created, as its arbiter (the server's key).
+ * `challengerWon` true refunds the payer and returns the challenger's bond; false releases the
+ * milestone to its operator and keeps the challenger's bond in the payout. The MilestoneEscrowV2 ABI
+ * also serves V3 escrows here: resolveDispute(uint256,bool) is the same in both. Callers hold the
+ * signer's lock (routes/settlement.ts resolve-dispute).
+ */
+export async function resolveEscrowDispute(
+  escrow: Address,
+  milestoneIndex: number,
+  challengerWon: boolean,
+): Promise<ProtocolWriteResult> {
+  const wallet = getWalletClient();
+
+  const hash = await wallet.writeContract({
+    chain: resolveChainConfig().chain,
+    account: getAccount(),
+    address: escrow,
+    abi: MilestoneEscrowV2ABI,
+    functionName: "resolveDispute",
+    args: [BigInt(milestoneIndex), challengerWon],
   });
 
   return { transactionHash: hash, status: "submitted" };

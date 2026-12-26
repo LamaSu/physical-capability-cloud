@@ -50,6 +50,7 @@ import { nonCanonicalTargetReason, NON_CANONICAL_REFUSAL } from "./canonical-req
 import { getRepos } from "../db.js";
 import { parseStoredScopes, SELF_SERVICE_OPERATOR_SCOPE } from "../auth/key-scopes.js";
 import { ownIdentityOfKey } from "../auth/api-key-auth.js";
+import { SERVER_SPEND_MONEY_PATHS } from "../services/server-spend.js";
 export { SELF_SERVICE_OPERATOR_SCOPE, SELF_SERVICE_KEY_SCOPES } from "../auth/key-scopes.js";
 
 // ── The right to settle ──────────────────────────────────────────
@@ -137,6 +138,19 @@ const DEFAULT_SCOPE_REQUIREMENTS: Array<{
   { method: "PUT",    pattern: "/api/fiat-ramp/**",                 scopes: MONEY_SCOPES },
   { method: "PATCH",  pattern: "/api/fiat-ramp/**",                 scopes: MONEY_SCOPES },
   { method: "DELETE", pattern: "/api/fiat-ramp/**",                 scopes: ["admin"] },
+  // Spends of the server's own funds (services/server-spend.ts): the administrator's, or a caller's
+  // for an order of its own, which the route decides from what the caller has proven.
+  { method: "*",      pattern: "/api/faucet/**",                    scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/protocol/**",                  scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/submit",            scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/flush",             scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/release",           scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/resolve-dispute",   scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/capture/anchor",               scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/zk/anchor-starknet",           scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/verification/subnet-submit",   scopes: ["admin"] },
+  // A signed-in wallet provisions for a kernel it operates; the route checks the operator and the spend limits.
+  { method: "POST",   pattern: "/api/lit/provision",                scopes: ["operator", "admin", SELF_SERVICE_OPERATOR_SCOPE, "wallet-session"] },
 ];
 
 export const DEFAULT_SCOPE_RULES = Object.freeze(DEFAULT_SCOPE_REQUIREMENTS.map((rule) =>
@@ -150,7 +164,7 @@ export const DEFAULT_SCOPE_RULES = Object.freeze(DEFAULT_SCOPE_REQUIREMENTS.map(
  * an unlisted route here is a bug, not an intentionally-public endpoint. Keep
  * this list and the money-path requirements above in sync.
  */
-const MONEY_PATH_PREFIXES = ["/api/escrow/", "/api/fiat-ramp/", "/api/settlement/"];
+const MONEY_PATH_PREFIXES = ["/api/escrow/", "/api/fiat-ramp/", "/api/settlement/", ...SERVER_SPEND_MONEY_PATHS];
 
 /** Methods that can move funds. Default-deny applies to these only. */
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);

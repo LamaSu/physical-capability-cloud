@@ -1,8 +1,8 @@
 /**
- * The routes whose answers are settled, and what each caller gets when the route's path names
+ * Every route the gateway registers, and what each caller gets when the route's path names
  * records that do not exist: nobody signed in, and a stranger's signed-in wallet. 0 is a
  * stream that opened and stays open. A route that lets nobody or a stranger in says why.
- * route-table.test.ts walks the server's own route list against this table; a route joins it here.
+ * route-table.test.ts walks the server's own route list against this table.
  */
 export interface RouteRow {
   nobody: number;
@@ -200,6 +200,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "GET /api/evidence/grants/:address": { nobody: 401, stranger: 200, reason: "only the records the caller may read, an empty answer for a stranger" },
   "GET /api/evidence/ipfs/:cid": { nobody: 401, stranger: 404 },
   "GET /api/evidence/lit-status": { nobody: 401, stranger: 200, reason: "public status of a feature: which modes and settings are on, never a secret" },
+  "GET /api/faucet/usdc": { nobody: 401, stranger: 403 },
   "GET /api/fiat-ramp/cdp/wallet/:address/balance": { nobody: 401, stranger: 200, reason: "a public chain balance of the named address" },
   "GET /api/fiat-ramp/coinbase/onramp-url": { nobody: 401, stranger: 200, reason: "says which query value is missing; the address is built for the wallet the caller names" },
   "GET /api/fiat-ramp/sessions": { nobody: 401, stranger: 200, reason: "only the records the caller may read, an empty answer for a stranger" },
@@ -369,6 +370,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "GET /api/sensors/channels/:kernelId": { nobody: 401, stranger: 200, reason: "public catalogue of what the network offers" },
   "GET /api/sensors/readings/:channel": { nobody: 401, stranger: 200, reason: "public overview the network publishes (counts, scores, open lists); evidence and owners are withheld" },
   "GET /api/settlement/:jobId": { nobody: 401, stranger: 404 },
+  "GET /api/settlement/:jobId/dispute/:milestoneIndex": { nobody: 401, stranger: 404 },
   "GET /api/settlement/epochs": { nobody: 401, stranger: 200, reason: "public overview the network publishes (counts, scores, open lists); evidence and owners are withheld" },
   "GET /api/settlement/status": { nobody: 401, stranger: 200, reason: "public status of a feature: which modes and settings are on, never a secret" },
   "GET /api/settlement/units/:unitId/lifecycle": { nobody: 401, stranger: 404 },
@@ -711,6 +713,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "POST /api/onboard/start": { nobody: 401, stranger: 401 },
   "POST /api/operator/approvals": { nobody: 401, stranger: 401 },
   "POST /api/operator/approvals/:id/approve": { nobody: 401, stranger: 401 },
+  "POST /api/operator/approvals/:id/consume": { nobody: 401, stranger: 401 },
   "POST /api/operator/approvals/:id/reject": { nobody: 401, stranger: 401 },
   "POST /api/operator/diagnostics": { nobody: 401, stranger: 401 },
   "POST /api/operator/diagnostics/decrypt": { nobody: 401, stranger: 401 },
@@ -771,6 +774,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "POST /api/settlement/agent-plans/accept": { nobody: 401, stranger: 401 },
   "POST /api/settlement/flush": { nobody: 401, stranger: 401 },
   "POST /api/settlement/release": { nobody: 401, stranger: 401 },
+  "POST /api/settlement/resolve-dispute": { nobody: 401, stranger: 401 },
   "POST /api/settlement/submit": { nobody: 401, stranger: 401 },
   "POST /api/setup/check-identification": { nobody: 401, stranger: 401 },
   "POST /api/setup/generate-config": { nobody: 401, stranger: 401 },

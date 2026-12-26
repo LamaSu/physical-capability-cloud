@@ -1,0 +1,76 @@
+# Taking this update: a page for the person who runs the server
+
+This page is for whoever runs the server, and it assumes no programming. It lists every
+setting this update needs, in the order to set them, and for each one: what happens
+without it, and how to see that it is right. The last part says how to take the update
+back.
+
+It names settings only. You choose the values: an address you control, a number that
+fits your server. Nothing here is a value to copy.
+
+This update changes no table and no column of the database. Taking it back needs no
+database step.
+
+## Before the update: set these, in this order
+
+Set each one in the hosting platform's settings for the gateway, then deploy.
+
+| # | Setting | Without it | How you see it is right |
+|---|---------|------------|-------------------------|
+| 1 | `PCC_PUBLIC_URL` | In production the server does not start. Its log names `public_origin_unconfigured`. | The server starts, and signing in with a wallet on the public address works. |
+| 2 | `PCC_TRUSTED_PROXY_HOPS` | In production the server does not start. | The server starts. Limits apply to each visitor, not to everyone at once. |
+| 3 | `PCC_TREASURY_ADDRESS` (and `TEMPO_RECIPIENT` if you take payments on Tempo) | Priced routes answer 503 `payments_not_configured` and charge nobody. | The agent card at `/.well-known/agent-card.json` shows your address as the recipient. |
+| 4 | `PCC_SERVER_SPEND_PER_CALLER`, `PCC_SERVER_SPEND_ALL`, `PCC_SERVER_SPEND_WINDOW_MS` | Anything the server pays for itself (letters, labels, encryption keys, the faucet) answers 503 `server_spend_limits_unset`. | Sending a letter or label works, until a caller reaches your limit. |
+| 5 | `PCC_STORAGE_QUOTA_PER_CALLER_MB`, `PCC_STORAGE_QUOTA_TOTAL_MB` | Uploads answer 503 `storage_space_not_configured`. Files already stored can still be read. | An upload works. Deleting a file does **not** free its space, because its bytes stay stored; the deletion answer says so. |
+| 6 | `PCC_DIAGNOSTIC_BUNDLES_PER_OWNER`, `PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS` | Uploading or fetching a diagnostic bundle answers 503 and names the missing setting. | A machine's diagnostic upload works. |
+| 7 | `PCC_CAPTURE_MODELS`, `PCC_CAPTURE_RUNNER_TIMEOUT_MS` | A 3D capture run is refused by name. Other captures go on. | A 3D capture run starts. |
+| 8 | `BASE_RPC_URL` | The gasless status names no address. | The gasless status shows an address. |
+| 9 | `PCC_X402_ENABLED`, `PCC_X402_CHAIN`, `PCC_AGGREGATOR_TREASURY` | With the gate off, the aggregator's paid tools are free, as before. With the gate on and a chain or payee that can't be used, paid tools answer 503 `payment_gate_misconfigured`. | A paid tool asks for payment. |
+| 10 | `PCC_SETTLEMENT_OPERATORS` | Nobody can move money through `/api/escrow/` and `/api/fiat-ramp/` writes, except the administrator. Every other route goes on. | A wallet on your list signs in and makes a key, and the answer says `settlement` was granted. To take a wallet's right away, remove it from the list. That works on its next request, without revoking its key. |
+| 11 | `WAITLIST_ADMIN_TOKEN` (unchanged) | The waitlist review pages refuse. | The review pages open with your token. After 10 wrong tokens in an hour from one address, or 50 from everybody, they refuse for an hour, and the log says so. |
+
+## Bounds that protect the server's memory (optional)
+
+These have defaults. Set one only if your server needs a different size. A value that is
+not a whole number above zero stops the start, and the log names the setting.
+
+| Setting | Default | What it bounds |
+|---------|---------|----------------|
+| `PCC_ANOMALY_STORE_MB` | 16 | Megabytes all anomaly reports may hold together. When full, a new report gets 429 `anomaly_store_full` until reports are resolved. |
+| `PCC_RELAY_MAX_CONVERSATIONS` | 10,000 | Conversations the agent relay keeps. The oldest gives way to a new one. |
+| `PCC_RELAY_MAX_QUEUED_AGENTS` | 10,000 | Offline agents the relay holds messages for. A message for one more offline agent is not queued. |
+| `PCC_RELAY_MAX_HELD_MB` | 64 | Megabytes all relay messages may hold together. |
+| `PCC_WRITE_AUDIT_MAX_AGE_DAYS` | keep all | Days write-audit rows are kept. |
+| `PCC_FEEDBACK_GLOBAL_RATE_MAX` | 600 | Feedback reports per minute, for everybody together. |
+| `PCC_REGISTRY_SNAPSHOT_KEEP` | 500 | Registry snapshot files kept. |
+
+## What your own machines need
+
+Your printer, plate reader, robot and their programs keep working with the keys they
+have. That includes old keys made with an e-mail address, or with a wallet they only
+named. Heartbeats, announcements, polls, claims and job status updates go on as before.
+
+Handing in evidence (`POST /api/operator/evidence`) needs a key for the operator's
+**proven** wallet: a key made after signing in with that wallet. This is the same rule
+as before this update. A key that only names a wallet gets 403 there.
+
+## What people using the server notice
+
+- A request for a record the caller has no right to gets the same answer as a record that doesn't exist (404).
+- Three stores make room for a new entry by dropping an older one: the agent relay drops its oldest conversation, the photo store drops the oldest photo of the same owner, and the diagnostic store drops the oldest bundle of the same owner (never another owner's). Every other full store refuses a new entry by name and keeps the older ones. One submitter can hold at most a quarter of the human verification requests, and past that gets 429 `verification_share_full`. In the same way, one address can add at most a quarter of the waitlist file's size (429 `waitlist_share_full`), and one caller at most a quarter of the feedback file's size (429 `feedback_share_full`). Each count starts again once a day passes with nothing new from that address or caller. The counts are kept in memory, so a restart starts them again too.
+- `/onboard/snippet.json` no longer names a package to install. It says to paste the snippet into an AI chat, or to fetch it from `/snippet.md`.
+- Deleting a stored file doesn't give its space back (see setting 5).
+
+## Order of the update
+
+1. Set settings 1 to 11 above, and any bound you want to change.
+2. Deploy the new image.
+3. Check the server starts. If it doesn't, its log names the missing or wrong setting.
+4. Go through the "How you see it is right" column.
+
+## Taking the update back
+
+1. Put the previous image back. In this pipeline that means retagging the previous good build as `prod`; see "Rollback" in `DEPLOY.md`.
+2. You can leave the settings in place. The previous version ignores the ones it does not know.
+3. No database step is needed, because this update changed no table or column.
+4. Know what comes back with the previous version. It doesn't read `PCC_SETTLEMENT_OPERATORS`. Its money writes under `/api/escrow/` and `/api/fiat-ramp/` are again open to every key with the `operator` right or with all rights, and the `settlement` right means nothing to it. The other refusals of this update go away too.

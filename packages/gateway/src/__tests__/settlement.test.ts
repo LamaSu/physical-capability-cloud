@@ -52,6 +52,8 @@ vi.mock("../contracts/escrow-client.js", () => ({
     status: "submitted",
   }),
   isWriteEnabled: vi.fn().mockReturnValue(false), // default: no private key configured
+  // A release counts only once its receipt is mined: the stand-in reports a mined, successful one.
+  waitForReceipt: vi.fn().mockResolvedValue({ status: "success", blockNumber: 1 }),
   getSignerAddress: vi.fn().mockReturnValue(undefined),
   // Batch settlement re-exports from the same mock
   isBatchEnabled: vi.fn().mockReturnValue(false),
@@ -457,6 +459,60 @@ describe("SettlementService", () => {
       const job = repos.jobs.findById("job-001");
       expect(job?.status).toBe("settled");
     });
+
+    it("a reverted release fails and leaves the job unsettled", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      vi.mocked(escrowMod.waitForReceipt).mockResolvedValueOnce({ status: "reverted", blockNumber: 2 });
+
+      const result = await getSettlementService().releaseMilestone("job-001", 0, mkAttestation(), "0xDeAdBeEf00000000000000000000000000000001");
+
+      expect(result).toMatchObject({ status: "failed", error: "release_reverted", txHash: "0xtest_release_tx456" });
+      const { getRepos } = await import("../db.js");
+      expect(getRepos().jobs.findById("job-001")?.status).not.toBe("settled");
+    });
+
+    it("a release not seen mined is only submitted and leaves the job unsettled", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      vi.mocked(escrowMod.waitForReceipt).mockResolvedValueOnce({ status: "timeout", blockNumber: 0 });
+
+      const result = await getSettlementService().releaseMilestone("job-001", 0, mkAttestation(), "0xDeAdBeEf00000000000000000000000000000001");
+
+      expect(result.status).toBe("submitted");
+      const { getRepos } = await import("../db.js");
+      expect(getRepos().jobs.findById("job-001")?.status).not.toBe("settled");
+    });
+
+    it("the release waits for the signer's lock before it sends", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      const { withSignerLock, __resetSignerLockForTests } = await import("../contracts/signer-lock.js");
+      __resetSignerLockForTests();
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      vi.mocked(escrowMod.releaseMilestone).mockClear();
+      let release!: () => void;
+      const held = withSignerLock(() => new Promise<void>((resolve) => { release = resolve; }));
+      const pending = getSettlementService().releaseMilestone("job-001", 0, mkAttestation(), "0xDeAdBeEf00000000000000000000000000000001");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(escrowMod.releaseMilestone).not.toHaveBeenCalled();
+      release();
+      await held;
+      expect((await pending).status).toBe("released");
+      expect(escrowMod.releaseMilestone).toHaveBeenCalledTimes(1);
+    });
+
+    it("a job already settled is not released again", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      const { getRepos } = await import("../db.js");
+      getRepos().jobs.updateStatus("job-001", "settled");
+      vi.mocked(escrowMod.releaseMilestone).mockClear();
+
+      const result = await getSettlementService().releaseMilestone("job-001", 0, mkAttestation(), "0xDeAdBeEf00000000000000000000000000000001");
+
+      expect(result).toMatchObject({ status: "failed", error: "already_settled" });
+      expect(escrowMod.releaseMilestone).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -531,10 +587,48 @@ describe("Settlement Routes", () => {
   // ── POST /api/settlement/release ─────────────────────────────────────────
 
   describe("POST /api/settlement/release", () => {
+    const ADMIN = { "x-admin-key": "TEST_settlement_admin_key" };
+    const JOB_ESCROW = "0xDeAdBeEf00000000000000000000000000000001";
+
+    beforeEach(async () => {
+      vi.stubEnv("PCC_ADMIN_KEY", "TEST_settlement_admin_key");
+      vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "1000");
+      vi.stubEnv("PCC_SERVER_SPEND_ALL", "1000");
+      vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+      // job-001's own escrow: its negotiation session names a CWM whose escrow row holds the address.
+      const { getRepos, getStore } = await import("../db.js");
+      const { schema } = await import("@pcc/store");
+      const now = new Date().toISOString();
+      getStore().db.insert(schema.negotiationSessions).values({
+        id: "sess-release-test", status: "committed", userAgentId: "TEST_buyer", kernelId: "kernel-nyc",
+        capabilityType: "fdm", selections: {}, operatorConstraints: {}, transitions: [], jobId: "job-001", cwmId: "cwm-release-test",
+        createdAt: now, expiresAt: now,
+      } as never).run();
+      getRepos().escrows.insert({
+        id: "esc-release-test", cwmId: "cwm-release-test", contractAddress: JOB_ESCROW, payer: "TEST_buyer",
+        totalAmount: "10.00", currency: "USDC", status: "funded", createdAt: now, deadline: now, version: "v2",
+      });
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it("refuses a caller who is not the administrator, and sends nothing", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/settlement/release",
+        payload: { jobId: "job-001", milestoneIndex: 0, attestation: mkAttestationBody() },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error).toBe("admin_required");
+      expect(escrowMod.releaseMilestone).not.toHaveBeenCalled();
+    });
+
     it("returns 400 when jobId is missing", async () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/settlement/release",
+        headers: ADMIN,
         payload: { milestoneIndex: 0 },
       });
       expect(res.statusCode).toBe(400);
@@ -549,6 +643,7 @@ describe("Settlement Routes", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/settlement/release",
+        headers: ADMIN,
         payload: { jobId: "job-001", milestoneIndex: 0, attestation: mkAttestationBody() },
       });
       expect(res.statusCode).toBe(502);
@@ -556,17 +651,18 @@ describe("Settlement Routes", () => {
       expect(body.error).toBe("release_failed");
     });
 
-    it("returns 200 with txHash when release succeeds", async () => {
+    it("returns 200 with txHash when the job's own escrow release is mined", async () => {
       const escrowMod = await import("../contracts/escrow-client.js");
       vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
 
       const res = await app.inject({
         method: "POST",
         url: "/api/settlement/release",
+        headers: ADMIN,
         payload: {
           jobId: "job-001",
           milestoneIndex: 0,
-          contractAddress: "0xDeAdBeEf00000000000000000000000000000001",
+          contractAddress: JOB_ESCROW,
           attestation: mkAttestationBody(),
         },
       });
@@ -576,6 +672,55 @@ describe("Settlement Routes", () => {
       expect(body.status).toBe("released");
       expect(body.jobId).toBe("job-001");
       expect(body.milestoneIndex).toBe(0);
+      expect(vi.mocked(escrowMod.releaseMilestone).mock.calls[0]?.[2]).toBe(JOB_ESCROW);
+    });
+
+    it("an escrow that is not the job's own is answered like a missing one, sends nothing, and a later right call still releases", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      const other = "0x00000000000000000000000000000000000000AA";
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/settlement/release",
+        headers: ADMIN,
+        payload: { jobId: "job-001", milestoneIndex: 0, contractAddress: other, attestation: { ...mkAttestationBody(), escrowAddress: other } },
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error).toBe("job_escrow_not_found");
+      const missing = await app.inject({
+        method: "POST",
+        url: "/api/settlement/release",
+        headers: ADMIN,
+        payload: { jobId: "job-unknown", milestoneIndex: 0, attestation: mkAttestationBody() },
+      });
+      expect(missing.statusCode).toBe(404);
+      expect(missing.json()).toEqual(res.json());
+      expect(escrowMod.releaseMilestone).not.toHaveBeenCalled();
+
+      const right = await app.inject({
+        method: "POST",
+        url: "/api/settlement/release",
+        headers: ADMIN,
+        payload: { jobId: "job-001", milestoneIndex: 0, attestation: mkAttestationBody() },
+      });
+      expect(right.statusCode).toBe(200);
+      expect(right.json().status).toBe("released");
+    });
+
+    it("a release sent but not seen mined answers 202 and does not settle the job", async () => {
+      const escrowMod = await import("../contracts/escrow-client.js");
+      vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
+      vi.mocked(escrowMod.waitForReceipt).mockResolvedValueOnce({ status: "timeout", blockNumber: 0 });
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/settlement/release",
+        headers: ADMIN,
+        payload: { jobId: "job-001", milestoneIndex: 0, attestation: mkAttestationBody() },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json().status).toBe("submitted");
+      const { getRepos } = await import("../db.js");
+      expect(getRepos().jobs.findById("job-001")?.status).not.toBe("settled");
     });
 
     it("a released milestone changes nothing in the SWF ledger: behavior, not spelling (astra EC2 F5)", async () => {
@@ -590,7 +735,8 @@ describe("Settlement Routes", () => {
       const res = await app.inject({
         method: "POST",
         url: "/api/settlement/release",
-        payload: { jobId: "job-001", milestoneIndex: 0, contractAddress: "0xDeAdBeEf00000000000000000000000000000001", attestation: mkAttestationBody() },
+        headers: ADMIN,
+        payload: { jobId: "job-001", milestoneIndex: 0, contractAddress: JOB_ESCROW, attestation: mkAttestationBody() },
       });
       expect(res.statusCode).toBe(200);
       expect(res.json<{ status: string }>().status).toBe("released");

@@ -32,6 +32,7 @@ import { receiptsRoutes } from "./receipts.js";
 import { randomBytes } from "node:crypto";
 import { agntcyAdminRoutes } from "./agntcy.js";
 import { checkOutboundUrl } from "../../services/outbound-url-guard.js";
+import { configuredRecipient } from "../../middleware/x402-gate.js";
 
 /**
  * A tool's upstreamUrl was named by whoever listed it (a crawled directory, a manifest), and the
@@ -65,38 +66,58 @@ export function _resetAggregatorRegistryForTests(): void {
 /** Process-singleton x402 gate config — built once from env at first use. */
 let _x402Gate: X402GateConfig | undefined;
 
+/** The gate is enabled, but its chain or payee is not usable: paid tools are refused. */
+export interface X402GateMisconfigured {
+  readonly misconfigured: true;
+  /** One per problem; names the setting, never its value. */
+  readonly reasons: readonly string[];
+}
+
+export function isX402GateMisconfigured(state: X402GateConfig | X402GateMisconfigured | undefined): state is X402GateMisconfigured {
+  return state !== undefined && "misconfigured" in state;
+}
+
+const KNOWN_X402_CHAINS = new Set(["base-mainnet", "base", "base-sepolia"]);
+
 /**
  * Build (or return cached) X402GateConfig from environment.
  *
  * Env vars consumed:
  *   PCC_X402_ENABLED           — "true" to enable, anything else disables (default off)
  *   PCC_X402_FACILITATOR_URL   — facilitator base URL (default x402.org testnet)
- *   PCC_X402_CHAIN             — "base-mainnet" | "base-sepolia" (default base-sepolia)
- *   PCC_AGGREGATOR_TREASURY    — payee address (required when enabled)
+ *   PCC_X402_CHAIN             — "base-mainnet" | "base" | "base-sepolia" (unset: base-sepolia)
+ *   PCC_AGGREGATOR_TREASURY    — payee address (required when enabled; configuredRecipient's rule)
  *   PCC_X402_HMAC_KEY          — 32-byte hex for price-tag HMAC
  *   PCC_AGGREGATOR_HMAC_KEY    — fallback HMAC key (re-uses receipt-signer's key)
  *   CDP_API_KEY_ID/SECRET      — production Coinbase facilitator credentials
  *
- * Returns undefined when disabled.
+ * Returns undefined when disabled. When enabled with an unknown chain or an unusable payee it returns
+ * X402GateMisconfigured, and a paid tool is refused (503) rather than called for free:
+ *
+ *   setting                      | PCC_X402_ENABLED | result for a paid tool
+ *   -----------------------------|------------------|-----------------------------------------
+ *   off                          | not "true"       | free (the gate is off)
+ *   right chain and payee        | "true"           | 402 challenge, then the paid call
+ *   wrong chain or payee         | "true"           | 503 payment_gate_misconfigured, no call
+ *
+ * Free tools are called in every row.
  */
-export function getX402GateConfig(): X402GateConfig | undefined {
+export function getX402GateConfig(): X402GateConfig | X402GateMisconfigured | undefined {
   if (_x402Gate) return _x402Gate;
   const enabled = (process.env.PCC_X402_ENABLED ?? "").toLowerCase() === "true";
   if (!enabled) return undefined;
   const chain = (process.env.PCC_X402_CHAIN ?? "base-sepolia").toLowerCase();
+  const payTo = configuredRecipient(process.env.PCC_AGGREGATOR_TREASURY) as Address | null;
+  const reasons = [
+    ...(KNOWN_X402_CHAINS.has(chain) ? [] : ["PCC_X402_CHAIN is not base-mainnet, base or base-sepolia"]),
+    ...(payTo ? [] : ["PCC_AGGREGATOR_TREASURY is not a usable payee address"]),
+  ];
+  // Not cached, so a corrected environment is read on the next call.
+  if (reasons.length > 0 || !payTo) return { misconfigured: true, reasons };
   const { network, usdcAddress, defaultFacilitatorUrl } =
     resolveChainConfig(chain);
   const facilitatorUrl =
     process.env.PCC_X402_FACILITATOR_URL ?? defaultFacilitatorUrl;
-  const payTo = (process.env.PCC_AGGREGATOR_TREASURY ?? "") as Address;
-  if (!payTo || !/^0x[a-fA-F0-9]{40}$/.test(payTo)) {
-    // Misconfigured: log + treat as disabled so we don't gate calls with no payee.
-    // eslint-disable-next-line no-console
-    console.warn(
-      "[x402] PCC_X402_ENABLED=true but PCC_AGGREGATOR_TREASURY is missing or invalid; gate disabled",
-    );
-    return undefined;
-  }
   const hmacSecretHex = resolveHmacKey();
   _x402Gate = {
     enabled,

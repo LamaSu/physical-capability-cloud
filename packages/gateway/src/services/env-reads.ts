@@ -22,6 +22,8 @@ export const COMPUTED_READS: { names: string[]; prefixes: string[] } = {
     "PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB",
     // middleware/scope-checker.ts: process.env[SETTLEMENT_OPERATORS_SETTING]
     "PCC_SETTLEMENT_OPERATORS",
+    // services/server-spend.ts: process.env[name], LIMIT_NAMES
+    "PCC_SERVER_SPEND_PER_CALLER", "PCC_SERVER_SPEND_ALL", "PCC_SERVER_SPEND_WINDOW_MS",
     // routes/setup.ts: process.env[v.name], the ENV_VAR_CHECKS keys
     "PCC_NETWORK", "PCC_GATEWAY_PRIVATE_KEY", "ESCROW_CONTRACT_ADDRESS",
     "ENTRY_POINT_ADDRESS", "KERNEL_FACTORY_ADDRESS", "PAYMASTER_ADDRESS",

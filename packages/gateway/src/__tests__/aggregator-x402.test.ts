@@ -38,10 +38,12 @@ import {
   priceTagHmac,
   type PriceTagFields,
 } from "@pcc/aggregator";
+import { TEST_PAYMENT_RECIPIENT } from "./helpers/payment-recipient.js";
 
 const SHA = "sha256:" + "a".repeat(64);
 const HMAC = "deadbeef".repeat(8); // 64 hex chars
-const TREASURY = "0x1111111111111111111111111111111111111111";
+// A usable payee: the gate refuses a repeated-digit address.
+const TREASURY = TEST_PAYMENT_RECIPIENT;
 const PAYER = "0x2222222222222222222222222222222222222222";
 
 function makePaidTool(perCallUsdc = "0.01"): IndexedTool {

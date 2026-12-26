@@ -5,6 +5,13 @@ import { filterListedCapabilities } from "../facades/capability.facade.js";
 import { schema, eq } from "@pcc/store";
 import { signAgentCard, type AgentCard } from "@pcc/a2a-signing";
 import { getActiveSigningKey } from "../signing-key.js";
+import { paymentGateSettings } from "../middleware/x402-gate.js";
+
+/** The recipient and protocol of the payment gate, from the gate's own settings. Null when there is none. */
+function gatePayment(): { recipient: `0x${string}` | null; protocol: "mpp" | "x402" } {
+  const { recipient, runs } = paymentGateSettings();
+  return { recipient, protocol: runs };
+}
 
 /**
  * /.well-known/ routes for discovery:
@@ -86,8 +93,9 @@ export async function wellKnownRoutes(app: FastifyInstance) {
   // A2A Agent Card — Google A2A protocol discovery
   // -----------------------------------------------------------------------
 
-  // MPP is the default; x402 is legacy opt-in via PCC_X402_LEGACY=true
-  const mppEnabled = process.env.PCC_X402_LEGACY !== "true";
+  // MPP is the default; the gate runs x402 when it is chosen or MPP has no secret.
+  const { recipient, protocol } = gatePayment();
+  const mppEnabled = protocol === "mpp";
 
   app.get(
     "/.well-known/agent-card.json",
@@ -182,8 +190,12 @@ export async function wellKnownRoutes(app: FastifyInstance) {
           "x-payment-protocol": mppEnabled ? "mpp" : "x402",
           "x-network": "eip155:84532",
           "x-currency": "USDC",
-          "x-recipient": process.env.TEMPO_RECIPIENT ?? process.env.PCC_TREASURY_ADDRESS ?? "0x0000000000000000000000000000000000000001",
-          description: `Micropayment via ${mppEnabled ? "MPP/Tempo" : "x402 (Coinbase)"} on Base Sepolia. Price declared in WWW-Authenticate header on 402 response.`,
+          // The recipient the payment gate asks for, or null with the reason when there is none.
+          "x-recipient": recipient,
+          ...(recipient ? {} : { "x-recipient-status": "not_configured" }),
+          description: recipient
+            ? `Micropayment via ${mppEnabled ? "MPP/Tempo" : "x402 (Coinbase)"} on Base Sepolia. Price declared in WWW-Authenticate header on 402 response.`
+            : "No payment recipient is configured (PCC_TREASURY_ADDRESS, or TEMPO_RECIPIENT for MPP), so this gateway asks for no payment: with payments on, a priced route answers 503 payments_not_configured.",
         },
       },
 

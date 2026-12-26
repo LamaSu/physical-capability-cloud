@@ -207,7 +207,7 @@ export interface PolicyEvaluation {
 
 // ── Pending Approval ──────────────────────────────────────────────
 
-export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired" | "consumed";
 
 export interface PendingApproval {
   id: Id;

@@ -20,7 +20,9 @@ import {
   submitEvidence as onChainSubmitEvidence,
   releaseMilestone as onChainReleaseMilestone,
   isWriteEnabled,
+  waitForReceipt,
 } from "../contracts/escrow-client.js";
+import { withSignerLock } from "../contracts/signer-lock.js";
 import { Sentry } from "../sentry.js";
 import { traceCollector, TraceCollector } from "../trace-collector.js";
 import { pipelineTelemetry } from "../telemetry.js";
@@ -44,7 +46,8 @@ export interface SettlementResult {
 export interface ReleaseResult {
   jobId: string;
   txHash: string;
-  status: "released" | "failed";
+  /** "released" only for a mined, successful receipt; "submitted" when it was sent but not seen mined. */
+  status: "released" | "submitted" | "failed";
   error?: string;
 }
 
@@ -453,6 +456,10 @@ export class SettlementService {
    * attestation fails the release even if the challenge window trivially
    * expires. Caller is responsible for retaining the attestation returned
    * by the oracle client between submitAttestation and releaseMilestone.
+   *
+   * `contractAddress` is the job's own escrow; without one nothing is sent. The send and its receipt
+   * wait run inside the signer's lock, and a job already settled is not released again. The job
+   * counts as settled only when the release's receipt is mined and successful.
    */
   async releaseMilestone(
     jobId: string,
@@ -470,45 +477,56 @@ export class SettlementService {
     }
 
     if (!contractAddress) {
-      const defaultAddr = process.env.ESCROW_CONTRACT_ADDRESS;
-      if (!defaultAddr) {
-        return {
-          jobId,
-          txHash: "",
-          status: "failed",
-          error: "no_contract_address",
-        };
-      }
-      contractAddress = defaultAddr;
-    }
-
-    try {
-      const writeResult = await onChainReleaseMilestone(
-        milestoneIndex,
-        attestation,
-        contractAddress as Address,
-      );
-
-      try {
-        const repos = getRepos();
-        repos.jobs.updateStatus(jobId, "settled");
-      } catch {
-        // DB update non-fatal
-      }
-
-      return {
-        jobId,
-        txHash: writeResult.transactionHash,
-        status: "released",
-      };
-    } catch (err) {
       return {
         jobId,
         txHash: "",
         status: "failed",
-        error: err instanceof Error ? err.message : "release_failed",
+        error: "no_contract_address",
       };
     }
+
+    return withSignerLock(async (): Promise<ReleaseResult> => {
+      try {
+        if (getRepos().jobs.findById(jobId)?.status === "settled") {
+          return { jobId, txHash: "", status: "failed", error: "already_settled" };
+        }
+      } catch {
+        return { jobId, txHash: "", status: "failed", error: "job_unreadable" };
+      }
+
+      let txHash: string;
+      try {
+        const writeResult = await onChainReleaseMilestone(
+          milestoneIndex,
+          attestation,
+          contractAddress as Address,
+        );
+        txHash = writeResult.transactionHash;
+      } catch (err) {
+        return {
+          jobId,
+          txHash: "",
+          status: "failed",
+          error: err instanceof Error ? err.message : "release_failed",
+        };
+      }
+
+      let mined: Awaited<ReturnType<typeof waitForReceipt>>["status"];
+      try {
+        mined = (await waitForReceipt(txHash as `0x${string}`)).status;
+      } catch {
+        return { jobId, txHash, status: "submitted", error: "receipt_unavailable" };
+      }
+      if (mined === "reverted") return { jobId, txHash, status: "failed", error: "release_reverted" };
+      if (mined !== "success") return { jobId, txHash, status: "submitted", error: "receipt_not_seen" };
+
+      try {
+        getRepos().jobs.updateStatus(jobId, "settled");
+      } catch {
+        // DB update non-fatal: the mined receipt is the record of the release.
+      }
+      return { jobId, txHash, status: "released" };
+    });
   }
 }
 

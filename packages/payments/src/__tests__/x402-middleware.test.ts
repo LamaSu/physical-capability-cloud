@@ -46,9 +46,10 @@ describe("X402Middleware", () => {
       expect(result.requiresPayment).toBe(false);
     });
 
-    it("returns requiresPayment=false when payment header provided", () => {
-      const result = mw.checkPayment("POST", "/api/quote", "some-payment-data");
-      expect(result.requiresPayment).toBe(false);
+    it("a payment header it cannot verify is not payment: the protected route still requires payment", () => {
+      const result = mw.checkPayment("POST", "/api/quote", "TEST_payment_header");
+      expect(result.requiresPayment).toBe(true);
+      expect(mw.checkPayment("GET", "/api/health", "TEST_payment_header").requiresPayment).toBe(false);
     });
 
     it("parses price correctly for $0.50", () => {
@@ -77,7 +78,7 @@ describe("X402Middleware", () => {
   });
 
   describe("verifyPayment", () => {
-    it("mock always returns valid", async () => {
+    it("refuses every payload: there is no facilitator or secret to verify it against", async () => {
       const mockPayload = {
         x402Version: 2 as const,
         resource: { url: "/api/quote", description: "test" },
@@ -102,13 +103,14 @@ describe("X402Middleware", () => {
         },
       };
       const result = await mw.verifyPayment(mockPayload);
-      expect(result.valid).toBe(true);
-      expect(result.payer).toBe(mockPayload.payload.authorization.from);
+      expect(result.valid).toBe(false);
+      expect(result.error).toBe("payment_verification_unavailable");
+      expect(result.payer).toBeUndefined();
     });
   });
 
   describe("settlePayment", () => {
-    it("mock always returns success", async () => {
+    it("reports no settlement and no transaction", async () => {
       const mockPayload = {
         x402Version: 2 as const,
         resource: { url: "/api/quote", description: "test" },
@@ -133,7 +135,9 @@ describe("X402Middleware", () => {
         },
       };
       const result = await mw.settlePayment(mockPayload);
-      expect(result.success).toBe(true);
+      expect(result.success).toBe(false);
+      expect(result.errorReason).toBe("payment_settlement_unavailable");
+      expect(result.transaction).toBe("");
       expect(result.network).toBe("eip155:84532");
     });
   });

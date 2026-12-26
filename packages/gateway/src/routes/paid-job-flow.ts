@@ -20,7 +20,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import crypto from "node:crypto";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Result, Signature } from "@pcc/spec";
 import { createWalletClient, createPublicClient, http, keccak256, toBytes, decodeEventLog, parseUnits } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -90,6 +90,8 @@ import { gateJobRead, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { bindBuyer } from "../auth/buyer-identity.js";
 import { isMockSettlement } from "../services/settlement-mode.js";
 import { BuyerFundingSelectionError, commitBuyerFundingSelection } from "../services/buyer-funding-prepare.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { ADMIN_SPEND_CALLER, takeServerSpend, type SpendRefusal } from "../services/server-spend.js";
 import { ESCROW_BUYER_FUNDED } from "../services/buyer-funded-escrow.js";
 import {
   acceptanceFor,
@@ -289,8 +291,93 @@ export function mintedScopeStatus(kernelId: string, buyer: string, escrowId: str
   return buyerFundingRefusal(getRepos().escrows.findById(escrowId), buyer) === null ? "active" : SCOPE_AWAITING_FUNDING;
 }
 
+/** The refusal for an order whose escrow the server would create and pay for itself. */
+export const SERVER_PAID_ORDER_ADMIN_ONLY = "server_paid_order_admin_only";
+
+function serverPaidOrderMessage(kernelId: string): string {
+  return `Kernel ${kernelId} does not take the buyer's own funding yet, and an order the server pays for itself is opened only by the administrator. Nothing was created.`;
+}
+
+type ServerPaidRefusalAnswer = SpendRefusal | { status: number; body: { error: string; kernelId: string; message: string } };
+
+/** A milestone amount the chain takes: a decimal of at most six places, not negative. */
+const CHAIN_AMOUNT = /^\d+(\.\d{1,6})?$/;
+
+/**
+ * Thrown before any write when the server would pay and the order may not be opened: the opener is
+ * not the administrator (409 by name), or the administrator reached a server-spend limit (that
+ * limit's own answer). `status` and `body` are the answer a route gives for it.
+ */
+export class ServerPaidOrderRefused extends BuyerFundingSelectionError {
+  readonly refusal: string;
+  readonly status: number;
+  readonly body: ServerPaidRefusalAnswer["body"];
+  constructor(readonly kernelId: string, answer?: ServerPaidRefusalAnswer) {
+    super("buyer_funding_unavailable");
+    this.name = "ServerPaidOrderRefused";
+    this.status = answer?.status ?? 409;
+    this.body = answer?.body ?? { error: SERVER_PAID_ORDER_ADMIN_ONLY, kernelId, message: serverPaidOrderMessage(kernelId) };
+    this.refusal = this.body.error;
+    this.message = this.body.message;
+  }
+}
+
+/**
+ * Who opens an order: the request itself, or, for a caller that has only the route's own finding
+ * (the A2A dispatch), whether that request proved the administrator.
+ */
+export type ServerPaidOrderProof = FastifyRequest | { readonly admin: boolean } | undefined;
+
+function proofIsAdmin(proof: ServerPaidOrderProof): boolean {
+  if (!proof) return false;
+  return "headers" in proof ? isAdminCaller(proof) : proof.admin === true;
+}
+
+/** Marks an opener the route has already checked and counted (see openServerPaidOrder). */
+const SERVER_PAID_CLEARED: unique symbol = Symbol("server-paid-order-cleared");
+type ServerPaidOpener = ServerPaidOrderProof | typeof SERVER_PAID_CLEARED;
+
+/**
+ * Null when opening an order on `kernelId` for `buyer` spends nothing of the server's (mock settlement,
+ * or the kernel takes the buyer's own funding), or when the administrator opens it within the
+ * server-spend limits. Otherwise the refusal: 409 by name for everybody else, the limit's own answer
+ * for the administrator. Reads only; writes nothing.
+ */
+export function serverPaidOrderRefusal(kernelId: string, buyer: string, opener: ServerPaidOrderProof): ServerPaidRefusalAnswer | null {
+  if (isMockSettlement()) return null;
+  try {
+    if (commitBuyerFundingSelection(kernelId, buyer) !== null) return null;
+  } catch {
+    // A selection that cannot be committed is refused by createJobFromSession itself, before any write.
+    return null;
+  }
+  if (!proofIsAdmin(opener)) {
+    return { status: 409, body: { error: SERVER_PAID_ORDER_ADMIN_ONLY, kernelId, message: serverPaidOrderMessage(kernelId) } };
+  }
+  return takeServerSpend("server_paid_order", ADMIN_SPEND_CALLER);
+}
+
+/**
+ * The check every way into createJobFromSession makes before it writes anything of the order: the
+ * refusal to answer, or the opener to hand to createJobFromSession (the administrator counted once).
+ */
+export function openServerPaidOrder(
+  kernelId: string, buyer: string, proof: ServerPaidOrderProof,
+): { ok: true; opener: ServerPaidOpener } | ({ ok: false } & ServerPaidRefusalAnswer) {
+  const refusal = serverPaidOrderRefusal(kernelId, buyer, proof);
+  if (refusal) return { ok: false, ...refusal };
+  return { ok: true, opener: proofIsAdmin(proof) ? SERVER_PAID_CLEARED : proof };
+}
+
+/**
+ * Creates the order's escrow, job and scope. When the server would pay for the escrow itself (real
+ * settlement, and the kernel takes no buyer funding), only the administrator may open it: `opener`
+ * is the request, and without one, or for anybody else, it throws ServerPaidOrderRefused before
+ * anything is written.
+ */
 export async function createJobFromSession(
   session: typeof negotiationSessions.$inferSelect,
+  opener?: ServerPaidOpener,
 ): Promise<{
   jobId: string;
   scopeId: string;
@@ -348,6 +435,20 @@ export async function createJobFromSession(
   // (keccak256(bytes(jobId)) is stored per-milestone for EAS payload validation).
   const jobId = session.jobId ?? `job-${crypto.randomUUID().slice(0, 12)}`;
   const buyerFunding = commitBuyerFundingSelection(session.kernelId, buyer);
+  if (buyerFunding === null && !isMockSettlement() && opener !== SERVER_PAID_CLEARED) {
+    const refusal = serverPaidOrderRefusal(session.kernelId, buyer, opener);
+    if (refusal) throw new ServerPaidOrderRefused(session.kernelId, refusal);
+  }
+  if (buyerFunding === null && !isMockSettlement()) {
+    // Every amount the server would sign is checked before anything is built or sent.
+    const bad = normalizedMilestones.find((ms) => !CHAIN_AMOUNT.test(String(ms.amount).trim()) || !CHAIN_AMOUNT.test(String(ms.bondAmount ?? "0").trim()));
+    if (bad) {
+      throw new ServerPaidOrderRefused(session.kernelId, {
+        status: 400,
+        body: { error: "invalid_amount", kernelId: session.kernelId, message: `A milestone of this order has an amount the chain does not take (a decimal of at most six places). Nothing was created.` },
+      });
+    }
+  }
 
   // ── 1. Create or reference escrow ──────────────────────────────────
   const escrowId = `esc-${crypto.randomUUID().slice(0, 12)}`;
@@ -535,7 +636,7 @@ export async function createJobFromSession(
             nonce: nonce++,
             gas: GAS_LIMITS.createEscrow,
           });
-          const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+          const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash, timeout: 90_000 });
           const addr = extractEscrowCreatedAddress(receipt.logs, factoryAbi as typeof PCCProtocolV2ABI);
           lastAddr = addr;
           console.log(
@@ -956,6 +1057,11 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
         committedAt: now.toISOString(),
       };
 
+      // An order the server pays for itself is the administrator's; anybody else is refused by name
+      // after the order is checked and before anything (session, escrow, job, scope) is written.
+      const serverPaid = serverPaidOrderRefusal(String(kernelId), userAgentId, req);
+      if (serverPaid) return reply.status(serverPaid.status).send(serverPaid.body);
+
       db.insert(negotiationSessions).values(session as any).run();
 
       // ── Wire: create escrow + job + scope ───────────────────────────
@@ -968,7 +1074,7 @@ export async function paidJobFlowRoutes(app: FastifyInstance) {
         return reply.status(500).send({ error: "Failed to create session" });
       }
 
-      const result = await createJobFromSession(sessionRow);
+      const result = await createJobFromSession(sessionRow, isAdminCaller(req) ? SERVER_PAID_CLEARED : req);
 
       pipelineTelemetry.emit(result.jobId, "job_accepted", "completed", {
         metadata: {

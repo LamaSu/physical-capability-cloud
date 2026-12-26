@@ -6,13 +6,20 @@
  *   PCC_X402_LEGACY=true -> x402 (legacy, deprecated)
  *   MPP_ENABLED=true    -> backwards-compat alias for MPP (same as default now)
  *
- * x402 mode: mock (always verifies). Set PCC_X402_FACILITATOR_URL for real.
+ * x402 mode: verifies and settles nothing itself (packages/payments refuses both without a
+ * facilitator); a paid route stays at 402. PCC_X402_FACILITATOR_URL names the facilitator.
  * MPP mode: uses mppx with Tempo charge method + WWW-Authenticate headers.
+ *
+ * Recipient: x402 asks for payment to PCC_TREASURY_ADDRESS; MPP to TEMPO_RECIPIENT when it is
+ * set, else PCC_TREASURY_ADDRESS. There is no default: with payments on and no configured
+ * recipient (a well-formed address outside the zero range, not one repeated digit, not an account
+ * of the public test mnemonic), every priced route answers 503 payments_not_configured.
  *
  * @deprecated x402 path — activate with PCC_X402_LEGACY=true
  */
 import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { isAddress } from "viem";
 import { X402Middleware, type RoutePaymentMap, type X402Config } from "@pcc/payments";
 import { MppMiddleware } from "@pcc/payments";
 import { hasValidAdminKey } from "../readmodels/job-execution.js";
@@ -51,34 +58,92 @@ export const PAYMENT_ROUTES: Record<string, RoutePricing> = {
 // Configuration
 // ---------------------------------------------------------------------------
 
-const PCC_TREASURY = (process.env.PCC_TREASURY_ADDRESS ?? "0x0000000000000000000000000000000000000001") as `0x${string}`;
 const NETWORK = "eip155:84532"; // Base Sepolia
 const USDC_ADDRESS = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia USDC
 
-const x402Config: X402Config = {
-  facilitatorUrl: process.env.PCC_X402_FACILITATOR_URL ?? "http://localhost:4020",
-  network: NETWORK,
-  usdcAddress: USDC_ADDRESS,
-  treasuryAddress: PCC_TREASURY,
-};
+/** The accounts of the public test mnemonic (#0 to #9): their keys are published, so anybody can take what is paid to them. */
+const PUBLIC_TEST_ACCOUNTS: ReadonlySet<string> = new Set([
+  "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+  "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+  "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65", "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "0x976EA74026E726554dB657fA54763abd0C3a0aa9", "0x14dC79964da2C08b23698B3D3cc7Ca32193d9955",
+  "0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8F", "0xa0Ee7A142d267C1f36714E4a8F75612F20a79720",
+].map((a) => a.toLowerCase()));
+
+/**
+ * `raw` as a payment recipient, or null: it must be a well-formed address (a mixed-case one with a
+ * valid checksum), outside the zero range (below 0x10000), not one hex digit repeated, and not an
+ * account of the public test mnemonic.
+ */
+export function configuredRecipient(raw: string | undefined): `0x${string}` | null {
+  const value = (raw ?? "").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(value) || !isAddress(value, { strict: true })) return null;
+  const lower = value.toLowerCase();
+  if (/^0x0{36}/.test(lower) || /^0x([0-9a-f])\1{39}$/.test(lower) || PUBLIC_TEST_ACCOUNTS.has(lower)) return null;
+  return value as `0x${string}`;
+}
+
+/**
+ * The settings the payment gate runs on, read when it registers. Payments are on with
+ * PCC_PAYMENT_ENABLED=true (or the older PCC_X402_ENABLED=true). MPP is the default protocol;
+ * x402 is chosen with PCC_X402_LEGACY=true, or with MPP_ENABLED=false (MPP_ENABLED=true is the
+ * older opt-in name). MPP without MPP_SECRET_KEY falls back to x402, which pays
+ * PCC_TREASURY_ADDRESS; with the secret and TEMPO_RECIPIENT set, MPP pays TEMPO_RECIPIENT, and a
+ * TEMPO_RECIPIENT that is not a real address does not fall back to the treasury. `runs` is the
+ * protocol priced routes answer with. The agent card reads the same function.
+ */
+export function paymentGateSettings(): {
+  enabled: boolean;
+  useMpp: boolean;
+  mppSecret: string | undefined;
+  recipient: `0x${string}` | null;
+  runs: "mpp" | "x402";
+} {
+  const enabled = process.env.PCC_PAYMENT_ENABLED === "true" || process.env.PCC_X402_ENABLED === "true";
+  const x402Legacy =
+    process.env.PCC_X402_LEGACY === "true" ||
+    (process.env.MPP_ENABLED === undefined && process.env.PCC_X402_LEGACY === undefined
+      ? false
+      : process.env.MPP_ENABLED === "false");
+  const useMpp = !x402Legacy;
+  const mppSecret = useMpp && enabled ? process.env.MPP_SECRET_KEY : undefined;
+  const tempoSet = (process.env.TEMPO_RECIPIENT ?? "").trim() !== "";
+  const recipient = mppSecret && tempoSet
+    ? configuredRecipient(process.env.TEMPO_RECIPIENT)
+    : configuredRecipient(process.env.PCC_TREASURY_ADDRESS);
+  return { enabled, useMpp, mppSecret, recipient, runs: useMpp && (!enabled || mppSecret) ? "mpp" : "x402" };
+}
+
+/** The refusal of a priced route while no recipient is configured. */
+export const PAYMENTS_NOT_CONFIGURED = Object.freeze({
+  error: "payments_not_configured",
+  message: "This route is priced, and this gateway has no payment recipient configured (PCC_TREASURY_ADDRESS, or TEMPO_RECIPIENT for MPP). It asks for no payment until one is set.",
+});
+
+function x402ConfigFor(treasury: `0x${string}`): X402Config {
+  return {
+    facilitatorUrl: process.env.PCC_X402_FACILITATOR_URL ?? "http://localhost:4020",
+    network: NETWORK,
+    usdcAddress: USDC_ADDRESS,
+    treasuryAddress: treasury,
+  };
+}
 
 /** Build the x402 RoutePaymentMap from the shared PAYMENT_ROUTES constant. */
-function buildX402Routes(): RoutePaymentMap {
+function buildX402Routes(payTo: `0x${string}`): RoutePaymentMap {
   const result: RoutePaymentMap = {};
   for (const [routeKey, { price, description }] of Object.entries(PAYMENT_ROUTES)) {
-    const [, ...pathParts] = routeKey.split(" ");
     result[routeKey] = {
       price,
       scheme: "exact",
       network: NETWORK,
-      payTo: PCC_TREASURY,
+      payTo,
       description,
     };
   }
   return result;
 }
 
-const TEMPO_RECIPIENT = (process.env.TEMPO_RECIPIENT ?? PCC_TREASURY) as `0x${string}`;
 const TEMPO_CURRENCY = (process.env.TEMPO_CURRENCY ?? USDC_ADDRESS) as `0x${string}`;
 
 /** Build the MPP route map from the shared PAYMENT_ROUTES constant. */
@@ -97,14 +162,11 @@ function buildMppRoutes(): import("@pcc/spec").MppRouteMap {
 // Derived route maps (built from PAYMENT_ROUTES)
 // ---------------------------------------------------------------------------
 
-const protectedRoutes: RoutePaymentMap = buildX402Routes();
 const mppRoutes = buildMppRoutes();
 
 // ---------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------
-
-const middleware = new X402Middleware(x402Config, protectedRoutes);
 
 /**
  * The route a payment was for, as the app declared it (N107): its pattern, never the caller's path.
@@ -136,34 +198,30 @@ const stats: PaymentStats = {
 };
 
 export async function paymentGate(app: FastifyInstance) {
-  // Payment gate is controlled by env var — disabled by default for dev
-  // Support both old (PCC_X402_ENABLED) and new (PCC_PAYMENT_ENABLED) names
-  const enabled =
-    process.env.PCC_PAYMENT_ENABLED === "true" ||
-    process.env.PCC_X402_ENABLED === "true";
-
-  // MPP is the default. x402 is legacy — opt-in with PCC_X402_LEGACY=true.
-  // MPP_ENABLED=true is a backwards-compat alias (was the opt-in flag before the inversion).
-  const x402Legacy =
-    process.env.PCC_X402_LEGACY === "true" ||
-    (process.env.MPP_ENABLED === undefined && process.env.PCC_X402_LEGACY === undefined
-      ? false // new default: MPP
-      : process.env.MPP_ENABLED === "false"); // explicit opt-out of MPP = x402 legacy
-
-  const useMpp = !x402Legacy;
+  const { enabled, useMpp, mppSecret, recipient } = paymentGateSettings();
   const protocol = useMpp ? "mpp" : "x402";
+  if (enabled && !recipient) {
+    app.log.error("[payment-gate] payments are on and no payment recipient is configured; priced routes answer 503 payments_not_configured.");
+    app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
+      if (PAYMENT_ROUTES[`${req.method} ${req.url.split("?")[0]}`]) {
+        return reply.status(503).send(PAYMENTS_NOT_CONFIGURED);
+      }
+    });
+  }
+  const payTo = recipient ?? ("0x" as `0x${string}`); // used only when a recipient is configured
+  const middleware = new X402Middleware(x402ConfigFor(payTo), buildX402Routes(payTo));
 
   // Lazily create MPP middleware only when MPP is requested
   let mppMiddleware: MppMiddleware | null = null;
-  if (useMpp && enabled) {
-    const secretKey = process.env.MPP_SECRET_KEY;
+  if (useMpp && enabled && recipient) {
+    const secretKey = mppSecret;
     if (!secretKey) {
       app.log.warn("[payment-gate] MPP is the default but MPP_SECRET_KEY is not set — falling back to x402. Set MPP_SECRET_KEY or use PCC_X402_LEGACY=true to silence this warning.");
     } else {
       mppMiddleware = new MppMiddleware({
         secretKey,
         realm: process.env.MPP_REALM,
-        recipient: TEMPO_RECIPIENT,
+        recipient,
         currency: TEMPO_CURRENCY,
         testnet: process.env.MPP_TESTNET !== "false",
         routes: mppRoutes,
@@ -243,14 +301,14 @@ export async function paymentGate(app: FastifyInstance) {
   // --- x402 path (legacy, deprecated) ---
   // @deprecated Use MPP (default) instead. Activate with PCC_X402_LEGACY=true.
   if (!mppMiddleware) {
-    if (x402Legacy && enabled) {
+    if (!useMpp && enabled) {
       app.log.warn(
         "[payment-gate] x402 is deprecated. Set MPP_SECRET_KEY and remove PCC_X402_LEGACY=true to upgrade to MPP.",
       );
     }
 
     app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
-      if (!enabled) return; // payment disabled — all routes free
+      if (!enabled || !recipient) return; // payment disabled — all routes free (no recipient: refused above)
 
       stats.totalRequests++;
 
@@ -332,8 +390,9 @@ export async function paymentGate(app: FastifyInstance) {
       protocol: "x402",
       deprecated: true,
       x402Version: 2,
-      network: x402Config.network,
-      payTo: x402Config.treasuryAddress,
+      network: NETWORK,
+      // No recipient configured: none is named, and priced routes answer payments_not_configured.
+      payTo: enabled ? recipient : configuredRecipient(process.env.PCC_TREASURY_ADDRESS),
       routes: Object.entries(PAYMENT_ROUTES).map(([key, rc]) => ({
         method: key.split(" ")[0],
         path: key.split(" ")[1],

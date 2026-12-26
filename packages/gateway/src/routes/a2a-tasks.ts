@@ -60,7 +60,7 @@ import {
   principalFromA2AAuth,
   type CapturePrincipal,
 } from "../services/unmet-capture.js";
-import { createJobFromSession } from "./paid-job-flow.js";
+import { createJobFromSession, openServerPaidOrder, ServerPaidOrderRefused, type ServerPaidOrderProof } from "./paid-job-flow.js";
 import { assertSessionLive } from "./session-liveness.js";
 import { resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
 import { gateJobRead } from "../readmodels/job-read-gate.js";
@@ -458,6 +458,8 @@ export async function createPccQuote(
 
 export async function commitPccSession(
   sessionId: string,
+  /** Whether the dispatching request proved the administrator: an order the server would pay for is only theirs. */
+  proof?: ServerPaidOrderProof,
 ): Promise<{ status: SessionStatus; artifacts: A2AArtifact[] }> {
   const { db } = getStore();
   const row = db
@@ -494,6 +496,8 @@ export async function commitPccSession(
   if (quote.validUntil && new Date(quote.validUntil) < new Date()) {
     throw new Error("Quote expired — re-quote before commit");
   }
+  const open = openServerPaidOrder(row.kernelId, row.userAgentId, proof);
+  if (!open.ok) throw new ServerPaidOrderRefused(row.kernelId, open);
   const stepId = `step-${crypto.randomUUID().slice(0, 8)}`;
   const contractTerms = {
     milestones: [
@@ -556,7 +560,7 @@ export async function commitPccSession(
       .from(negotiationSessions)
       .where(eq(negotiationSessions.id, sessionId))
       .get();
-    if (committedRow) paidJob = await createJobFromSession(committedRow);
+    if (committedRow) paidJob = await createJobFromSession(committedRow, open.opener);
   } catch {
     // best-effort
   }
@@ -804,6 +808,7 @@ async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams, caller:
   // who's adopting which templates. Silent no-op if no CSD matches.
   const csdRegistry = getCsdRegistry();
   const adoptedCsdUrl = csdRegistry.findUrlByType(p.type);
+  // Adopters are listed publicly: the kernel's public operator wallet, or else the kernel's id.
   if (adoptedCsdUrl) {
     csdRegistry.recordUsage(adoptedCsdUrl, kernelOperator ?? `kernel:${kernelId}`);
   }
@@ -1074,7 +1079,7 @@ async function dispatchTasksSend(
         const bound = bindA2ABuyer(skillParams, principal, admin);
         if (!bound.ok) return rpcError(rpcId, -32001, bound.body.message, { skill, reason: bound.body.reason });
         const quote = await createPccQuote(bound.params as unknown as PccSubmitParams);
-        const commit = await commitPccSession(quote.sessionId);
+        const commit = await commitPccSession(quote.sessionId, { admin });
         void emitAtomicSessionIntent(skillParams as PccSubmitParams, userAgentId, principal);
         const task: A2ATask = {
           ...baseTask,

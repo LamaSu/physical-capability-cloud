@@ -21,6 +21,7 @@ import { getRepos, getStore } from "../db.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { canProvision } from "../middleware/security-hardening.js";
+import { takeServerSpend } from "../services/server-spend.js";
 import { classifyChainError } from "../services/chain-error-code.js";
 import {
   registerAgentOnChain,
@@ -41,6 +42,21 @@ export function provenOwnerAddress(req: FastifyRequest): string | null {
 
   const key = req.apiKeyId ? getRepos().apiKeys.findById(req.apiKeyId) : undefined;
   return siweSessionKeyAddress(key ?? null);
+}
+
+/** The identity already written on the chain for another key of this operator id, if any. */
+function writtenIdentityOf(operatorId: string, exceptKeyId: string):
+  | { agentId: string; txHash: string; registryAddress: string; chainId: number }
+  | undefined {
+  try {
+    const row = getStore().db.select().from(schema.apiKeys)
+      .where(sql`lower(${schema.apiKeys.operatorId}) = ${operatorId.toLowerCase()} AND ${schema.apiKeys.onchainStatus} = 'written' AND ${schema.apiKeys.id} <> ${exceptKeyId}`)
+      .get();
+    if (!row?.onchainAgentId || !row.onchainTxHash || !row.onchainRegistryAddress || row.onchainChainId == null) return undefined;
+    return { agentId: row.onchainAgentId, txHash: row.onchainTxHash, registryAddress: row.onchainRegistryAddress, chainId: Number(row.onchainChainId) };
+  } catch {
+    return undefined;
+  }
 }
 
 export async function provisionRoutes(app: FastifyInstance) {
@@ -191,14 +207,38 @@ export async function provisionRoutes(app: FastifyInstance) {
       // on-chain identity is eventually-consistent. If this write fails
       // (network, gas, RPC), the row stays onchain_status='pending' and
       // the retry sweeper will pick it up. Never fail the HTTP request.
+      //
+      // It runs after every limit (the sign-up limit above, then the server-spend limits per caller
+      // and for all callers). The caller is what the request proves: a signed-in wallet, else the
+      // address it comes from; never the identifier the body names. A caller who proved the
+      // wallet it signs up gets the identity already written for that wallet, and nothing is sent again.
       let onchainAttempted = false;
       let onchainResult:
         | { agentId: string; txHash: string; registryAddress: string; chainId: number }
         | undefined;
-      if (isIdentityWriteEnabled()) {
+      const provenWallet = provenOwnerAddress(req);
+      const spendCaller = provenWallet ?? `ip:${addressKeyOf(req.ip)}`;
+      const earlier = isIdentityWriteEnabled() && provenWallet === operatorId.toLowerCase()
+        ? writtenIdentityOf(operatorId, record.id)
+        : undefined;
+      if (earlier) {
         onchainAttempted = true;
-        const gatewayUrl =
-          process.env.PCC_GATEWAY_URL ?? `${req.protocol}://${req.hostname}`;
+        try {
+          getRepos().apiKeys.recordOnchainSuccess(record.id, earlier);
+        } catch {
+          // Non-fatal: the earlier key keeps the record of the identity.
+        }
+        onchainResult = earlier;
+      }
+      const spendRefusal = isIdentityWriteEnabled() && !earlier ? takeServerSpend("identity_registration", spendCaller) : null;
+      if (spendRefusal) {
+        // Not sent now: the key stays pending, and the identity sweeper takes it in its own batches.
+        onchainAttempted = true;
+      }
+      if (isIdentityWriteEnabled() && !earlier && !spendRefusal) {
+        onchainAttempted = true;
+        // The older setting keeps its place first; without it, the configured public URL.
+        const gatewayUrl = process.env.PCC_GATEWAY_URL?.trim() || publicOrigin().baseUrl;
         const agentDid =
           operatorId.startsWith("0x") && /^0x[0-9a-fA-F]{40}$/.test(operatorId)
             ? `did:pcc:${operatorId.toLowerCase()}`

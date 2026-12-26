@@ -48,7 +48,7 @@ import {
   type GateVerdict,
 } from "@pcc/aggregator";
 import { evaluateReceipt } from "@pcc/verifier";
-import { getAggregatorRegistry, getX402GateConfig } from "./index.js";
+import { getAggregatorRegistry, getX402GateConfig, isX402GateMisconfigured } from "./index.js";
 import { getRepos } from "../../db.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
@@ -194,7 +194,15 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
 
     // ---- x402 payment gate ------------------------------------------------
     let gateVerdict: GateVerdict = { kind: "free" };
-    const gateConfig = getX402GateConfig();
+    const gateState = getX402GateConfig();
+    if (isX402GateMisconfigured(gateState) && isPaidPrice(tool.pricing?.perCallUsdc)) {
+      return reply.status(503).send({
+        error: "payment_gate_misconfigured",
+        message: `This tool is paid, and the server's payment settings are not usable: ${gateState.reasons.join("; ")}.`,
+      });
+    }
+    // A free tool under a misconfigured gate is called as with the gate off.
+    const gateConfig = isX402GateMisconfigured(gateState) ? undefined : gateState;
     if (gateConfig) {
       gateVerdict = await requirePayment(
         tool,

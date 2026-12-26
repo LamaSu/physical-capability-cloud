@@ -5,7 +5,8 @@
  * GET  /api/protocol/fee/:amount    — Calculate fee for a given amount
  * GET  /api/protocol/escrow/:addr/fees — Fees collected from a specific escrow
  * GET  /api/protocol/token/:addr/fees  — Total fees for a token across all escrows
- * POST /api/protocol/create-escrow  — Create an escrow via the protocol factory
+ * POST /api/protocol/create-escrow  — Create an escrow via the protocol factory (the administrator's;
+ *                                     sent inside the signer's lock, within the server-spend limits)
  */
 
 import type { FastifyInstance } from "fastify";
@@ -20,6 +21,9 @@ import {
   isWriteEnabled,
   getProtocolAddress,
 } from "../contracts/protocol-client.js";
+import { withSignerLock } from "../contracts/signer-lock.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { ADMIN_SPEND_CALLER, adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
 
 export async function pccProtocolRoutes(app: FastifyInstance) {
   // ── Read routes ────────────────────────────────────────────────────
@@ -157,6 +161,11 @@ export async function pccProtocolRoutes(app: FastifyInstance) {
   }>(
     "/api/protocol/create-escrow",
     async (req, reply) => {
+      // The server's key pays for this escrow, so only the administrator may ask for it.
+      if (!isAdminCaller(req)) {
+        const refusal = adminOnlySpend("protocol_escrow");
+        return reply.status(refusal.status).send(refusal.body);
+      }
       const body = req.body as {
         payer?: string;
         arbiter?: string;
@@ -193,14 +202,18 @@ export async function pccProtocolRoutes(app: FastifyInstance) {
         });
       }
 
+      const limited = takeServerSpend("protocol_escrow", ADMIN_SPEND_CALLER);
+      if (limited) return reply.status(limited.status).send(limited.body);
+
       try {
-        const result = await createEscrowViaProtocol(
+        // Inside the signer's lock, so its nonce never collides with another write of the same key.
+        const result = await withSignerLock(() => createEscrowViaProtocol(
           body.payer as Address,
           body.arbiter as Address,
           body.token as Address,
           body.cwmId as `0x${string}`,
           address,
-        );
+        ));
         return {
           ...result,
           action: "createEscrow",

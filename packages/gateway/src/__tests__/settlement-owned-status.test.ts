@@ -19,7 +19,7 @@ import { negotiationRoutes } from "../routes/negotiation.js";
 import { jobRoutes } from "../routes/jobs.js";
 import { operatorRelayRoutes } from "../routes/operator-relay.js";
 import { settlementRoutes } from "../routes/settlement.js";
-import { resetSettlementService } from "../services/settlement-service.js";
+import { getSettlementService, resetSettlementService } from "../services/settlement-service.js";
 import { closeWorkflowStore } from "../workflow-store.js";
 import { isWriteEnabled } from "../contracts/escrow-client.js";
 import { initStore, closeStore, getRepos, getStore } from "../db.js";
@@ -42,6 +42,7 @@ vi.mock("@pcc/kernel/evidence-storage-factory", () => ({
 vi.mock("../contracts/escrow-client.js", () => ({
   submitEvidence: vi.fn().mockResolvedValue({ transactionHash: "0xtest_evidence_tx", status: "submitted" }),
   releaseMilestone: vi.fn().mockResolvedValue({ transactionHash: "0xtest_release_tx", status: "submitted" }),
+  waitForReceipt: vi.fn().mockResolvedValue({ status: "success" }),
   isWriteEnabled: vi.fn().mockReturnValue(false),
   getSignerAddress: vi.fn().mockReturnValue(undefined),
   isBatchEnabled: vi.fn().mockReturnValue(false),
@@ -297,17 +298,18 @@ describe("astra, round 1 of #475: jobs settled without a session or escrow link,
     signature: "0x",
   });
 
-  it("F1: a job the release route settled (no session, no escrow link) cannot be re-opened", async () => {
+  it("F1: a job the settlement service settled by a mined release (no session, no escrow link) cannot be re-opened", async () => {
     const { db } = getStore();
     expect(db.select().from(schema.escrows).all().some((e) => e.cwmId === getRepos().jobs.findById("job-bio-42")!.cwmId)).toBe(false);
     vi.mocked(isWriteEnabled).mockReturnValue(true);
-    const released = await app.inject({
-      method: "POST",
-      url: "/api/settlement/release",
-      payload: { jobId: "job-bio-42", milestoneIndex: 0, contractAddress: "0xDeAdBeEf00000000000000000000000000000001", attestation: attestation() },
-    });
+    const released = await getSettlementService().releaseMilestone(
+      "job-bio-42",
+      0,
+      attestation() as never,
+      "0xDeAdBeEf00000000000000000000000000000001",
+    );
     vi.mocked(isWriteEnabled).mockReturnValue(false);
-    expect(released.statusCode).toBe(200);
+    expect(released.status).toBe("released");
     expect(statusOf("job-bio-42")).toBe("settled");
     expect((await patch("job-bio-42", "queued")).statusCode).toBe(409);
     expect((await relay("job-bio-42", "in_progress")).statusCode).toBe(409);

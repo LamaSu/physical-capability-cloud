@@ -5,6 +5,7 @@
  * payment gate runs unchanged.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { TEST_PAYMENT_RECIPIENT } from "./helpers/payment-recipient.js";
 import Fastify, { type FastifyInstance } from "fastify";
 
 const charges = vi.hoisted(() => ({ next: [] as Array<"402" | "ok" | "throw"> }));
@@ -46,6 +47,8 @@ let app: FastifyInstance;
 beforeAll(async () => {
   process.env.PCC_ADMIN_KEY = ADMIN;
   process.env.PCC_PAYMENT_ENABLED = "true";
+  // The gate asks for payment only to a configured recipient: an invented one, derived from a TEST_ value.
+  process.env.PCC_TREASURY_ADDRESS = TEST_PAYMENT_RECIPIENT;
   process.env.MPP_SECRET_KEY = ["n107mpp", "secret", "value"].join("-");
   delete process.env.PCC_X402_LEGACY;
   delete process.env.MPP_ENABLED;
@@ -59,6 +62,7 @@ afterAll(async () => {
   await app?.close();
   delete process.env.PCC_ADMIN_KEY;
   delete process.env.PCC_PAYMENT_ENABLED;
+  delete process.env.PCC_TREASURY_ADDRESS;
   delete process.env.MPP_SECRET_KEY;
 });
 

@@ -2,8 +2,10 @@ import type { FastifyInstance } from "fastify";
 import type { OperatorPolicy } from "@pcc/spec";
 import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 import { getStore } from "../db.js";
-import { schema, eq, and } from "@pcc/store";
-import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
+import { schema, eq, and, or } from "@pcc/store";
+import {
+  AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, provenByCookieOnly, refuseKernelAction,
+} from "../auth/kernel-authority.js";
 import { SCOPE_AWAITING_ACCEPTANCE, SCOPE_AWAITING_FUNDING, scopeFundingVerdict } from "../services/scope-acceptance.js";
 import { reconcileAnswer, reconcileFundingRefusal, reconcilePaidScope, type ReconcileResult } from "../services/reconcile-paid-scope.js";
 import { paidScopeActivationTerms } from "../services/paid-scope-activation-terms.js";
@@ -251,7 +253,9 @@ export async function operatorRoutes(app: FastifyInstance) {
           })
           .run();
 
-        // Cancel all pending approvals for this kernel
+        // Reject every approval of this kernel that has not run: the pending ones, and the approved
+        // ones no machine has consumed yet, so an approval made before the stop does not run after
+        // the resume. Consumed ones have already been handed to the machine.
         db.update(pendingApprovals)
           .set({
             status: "rejected",
@@ -260,7 +264,7 @@ export async function operatorRoutes(app: FastifyInstance) {
           })
           .where(and(
             eq(pendingApprovals.kernelId, kernelId),
-            eq(pendingApprovals.status, "pending"),
+            or(eq(pendingApprovals.status, "pending"), eq(pendingApprovals.status, "approved")),
           ))
           .run();
 
@@ -535,6 +539,86 @@ export async function operatorRoutes(app: FastifyInstance) {
         return { approval: row, rejected: true };
       } catch {
         return reply.status(500).send({ error: "Failed to reject" });
+      }
+    },
+  );
+
+  /**
+   * POST /api/operator/approvals/:id/consume: the machine takes an approved job, once. A node
+   * (scripts/ot2-agent.py) lists GET /api/operator/approvals?status=approved&kernelId=... and runs
+   * a job only after this answers 200 {consumed: true}; every later consume of the same approval
+   * answers 409, and the approved listing no longer shows it.
+   *
+   * Who: the gateway admin, or a caller with the right to read the kernel's approvals (the same
+   * right as the listing that hands out the id: a wallet proven to be the kernel's operator, or the
+   * key of the sign-up the kernel is registered under), carried by a key or a bearer session: the
+   * operator's sign-in cookie alone gets 403 explicit_credential_required, as approve does. Anyone
+   * else gets the answer of an approval that does not exist.
+   *
+   * The stop, the expiry and the move from approved to consumed are one write: an IMMEDIATE
+   * transaction takes the database's write lock before the stop is read, so no stop, in this
+   * process or another one on the same file, commits between the check and the update.
+   *   - 409 kernel_emergency_stopped while the kernel's stop is engaged; 503 policy_unavailable
+   *     when its policy cannot be read. Nothing is consumed. POST /api/operator/emergency-stop
+   *     rejects the kernel's approved approvals in its own write, so one approved before the stop
+   *     answers 409 approval_not_consumable after the resume.
+   *   - 409 approval_expired once its expiry has passed or cannot be read.
+   *   - 409 approval_not_consumable with the current status for anything not approved.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/api/operator/approvals/:id/consume",
+    async (req, reply) => {
+      const authority = authorityOf(req);
+      if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+      const notFound = { error: "approval_not_found", message: "No approval with this id is recorded." };
+      try {
+        const { db } = getStore();
+        const target = db.select({ kernelId: pendingApprovals.kernelId }).from(pendingApprovals)
+          .where(eq(pendingApprovals.id, req.params.id))
+          .get();
+        if (!target) return reply.status(404).send(notFound);
+        // A refused caller learns only what a missing approval says; a failed kernel read stays a 503.
+        const refusal = refuseKernelAction(req, authority, target.kernelId, "read");
+        if (refusal) return reply.code(refusal.status === 503 ? 503 : 404).send(refusal.status === 503 ? refusal.body : notFound);
+        // A state change, so the operator's sign-in cookie alone does not carry it, as for approve.
+        if (provenByCookieOnly(authority)) return reply.code(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
+
+        type Outcome =
+          | { kind: "stop"; state: "stopped" | "unavailable" }
+          | { kind: "expired" }
+          | { kind: "not_consumable"; status: string }
+          | { kind: "consumed" };
+        const outcome = db.transaction((tx): Outcome => {
+          const stop = emergencyStopState(target.kernelId);
+          if (stop !== "clear") return { kind: "stop", state: stop };
+          const row = tx.select({ status: pendingApprovals.status, expiresAt: pendingApprovals.expiresAt })
+            .from(pendingApprovals).where(eq(pendingApprovals.id, req.params.id)).get();
+          if (!row) return { kind: "not_consumable", status: "unknown" };
+          if (row.status !== "approved") return { kind: "not_consumable", status: row.status };
+          // An expiry that can't be read is an expired one.
+          if (scopeExpiryMs(row.expiresAt) <= Date.now()) return { kind: "expired" };
+          const { changes } = tx.update(pendingApprovals)
+            .set({ status: "consumed" })
+            .where(and(eq(pendingApprovals.id, req.params.id), eq(pendingApprovals.status, "approved")))
+            .run();
+          return changes === 1 ? { kind: "consumed" } : { kind: "not_consumable", status: "unknown" };
+        }, { behavior: "immediate" });
+
+        if (outcome.kind === "stop") return stopRefusal(reply, outcome.state);
+        if (outcome.kind === "expired") {
+          return reply.status(409).send({ error: "approval_expired", message: "This approval has expired; this request changed nothing." });
+        }
+        if (outcome.kind === "not_consumable") {
+          return reply.status(409).send({
+            error: "approval_not_consumable",
+            status: outcome.status,
+            message: `This approval is ${outcome.status}, not approved; this request changed nothing.`,
+          });
+        }
+        return { consumed: true, approvalId: req.params.id };
+      } catch (err) {
+        req.log.warn({ approvalId: req.params.id, err }, "approval consume failed");
+        return reply.status(500).send({ error: "consume_failed", message: "The approval could not be consumed; nothing changed." });
       }
     },
   );

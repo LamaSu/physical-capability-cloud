@@ -17,6 +17,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { paidJobFlowRoutes } from "../routes/paid-job-flow.js";
 import { negotiationRoutes } from "../routes/negotiation.js";
@@ -140,12 +141,18 @@ describe("negotiation /commit — fail loud on real-settlement failure", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    // The administrator's server-paid order runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
     app = await buildApp();
   });
 
   afterEach(async () => {
     await app.close();
     closeStore();
+    vi.unstubAllEnvs();
     // Restore settlement-mode env so we don't leak into other tests.
     if (ORIG.mock === undefined) delete process.env.MOCK_SETTLEMENT;
     else process.env.MOCK_SETTLEMENT = ORIG.mock;

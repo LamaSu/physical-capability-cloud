@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { adminOpener } from "./helpers/admin-opener.js";
 import {
   encodeFunctionData,
   decodeFunctionData,
@@ -561,7 +562,7 @@ describe("createJobFromSession V2 on-chain wiring (mocked wallet, real store)", 
         committedAt: new Date().toISOString(),
       } as any;
 
-      const result = await createJobFromSession(session);
+      const result = await createJobFromSession(session, adminOpener());
       // Address compare is checksum-case-insensitive (viem returns EIP-55 mixed
       // case from decodeEventLog; the literal is lowercase).
       expect(result.escrowAddress.toLowerCase()).toBe(NEW_ESCROW.toLowerCase());

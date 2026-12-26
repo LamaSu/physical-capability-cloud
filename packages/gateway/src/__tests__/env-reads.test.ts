@@ -55,6 +55,7 @@ describe("env-read scanner", () => {
       "services/capture-runner-guard.ts:process.env[CAPTURE_RUNNER_ENV.models]": { names: ["PCC_CAPTURE_MODELS"], prefixes: [] },
       "services/capture-runner-guard.ts:process.env[CAPTURE_RUNNER_ENV.timeoutMs]": { names: ["PCC_CAPTURE_RUNNER_TIMEOUT_MS"], prefixes: [] },
       "services/cid-blob-storage.ts:env[name]": { names: ["PCC_STORAGE_QUOTA_PER_CALLER_MB", "PCC_STORAGE_QUOTA_TOTAL_MB"], prefixes: [] },
+      "services/server-spend.ts:process.env[name]": { names: ["PCC_SERVER_SPEND_PER_CALLER", "PCC_SERVER_SPEND_ALL", "PCC_SERVER_SPEND_WINDOW_MS"], prefixes: [] },
       "routes/operator-channels.ts:process.env[`PCC_VAULT_${vaultKeyFor(ref)}`]": { names: [], prefixes: ["PCC_VAULT_"] },
       "routes/setup.ts:process.env[v.name]": { names: ["PCC_NETWORK", "PCC_GATEWAY_PRIVATE_KEY", "ESCROW_CONTRACT_ADDRESS", "ENTRY_POINT_ADDRESS", "KERNEL_FACTORY_ADDRESS", "PAYMASTER_ADDRESS", "PORT", "NODE_ENV", "PCC_DB_PATH", "KERNEL_CONFIG", "KERNEL_CONFIG_FILE", "KERNEL_ID", "EVIDENCE_STORAGE", "STORACHA_PROOF", "STORACHA_SPACE_DID", "LIT_PROTOCOL_REAL", "STARKNET_ACCOUNT_ADDRESS", "STARKNET_PRIVATE_KEY", "STARKNET_NETWORK", "X402_ENABLED", "X402_FACILITATOR_URL", "SERVE_DASHBOARD"], prefixes: [] },
       "services/wallet-faucet/client.ts:env[name]": { names: ["CDP_API_KEY_ID", "CDP_API_KEY_NAME", "CDP_API_KEY_SECRET", "CDP_WALLET_SECRET"], prefixes: [] },

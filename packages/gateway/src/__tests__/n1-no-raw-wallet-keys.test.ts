@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createDatabase, migrateDatabase, sql } from "@pcc/store";
 
@@ -40,6 +41,11 @@ describe("provisioning stores no operator wallet key", () => {
   beforeEach(async () => {
     vi.resetAllMocks();
     vi.stubEnv("PCC_DB_PATH", ":memory:");
+    // The sign-up's chain write runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
     vi.stubEnv("DATABASE_URL", "");
     vi.stubEnv("RAILWAY_VOLUME_MOUNT_PATH", "");
     delete process.env.DATABASE_URL;

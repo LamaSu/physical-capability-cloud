@@ -34,7 +34,7 @@ import type {
   DemandEnvelope,
 } from "@pcc/spec";
 import { DEFAULT_OPERATOR_POLICY, SESSION_TTL_MS, computeCompositionSignature, budgetToBand } from "@pcc/spec";
-import { createJobFromSession, isMockSettlement } from "./paid-job-flow.js";
+import { createJobFromSession, isMockSettlement, openServerPaidOrder } from "./paid-job-flow.js";
 import { authorityOf } from "../auth/kernel-authority.js";
 import { bindBuyer } from "../auth/buyer-identity.js";
 import { getEventBus } from "../services/event-bus.js";
@@ -677,6 +677,10 @@ export async function negotiationRoutes(app: FastifyInstance) {
           return reply.status(410).send({ error: "Quote expired — re-quote before commit" });
         }
 
+        // An order the server would pay for itself is the administrator's: refused by name before the session is written.
+        const open = openServerPaidOrder(row.kernelId, row.userAgentId, req);
+        if (!open.ok) return reply.status(open.status).send(open.body);
+
         const jobId = `job-${crypto.randomUUID().slice(0, 12)}`;
         const cwmId = `cwm-${crypto.randomUUID().slice(0, 12)}`;
         const now = new Date().toISOString();
@@ -710,7 +714,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
             .where(eq(negotiationSessions.id, req.params.id))
             .get();
           if (committedRow) {
-            paidJobResult = await createJobFromSession(committedRow);
+            paidJobResult = await createJobFromSession(committedRow, open.opener);
           }
         } catch (err) {
           settlementError = err instanceof Error ? err.message : String(err);
@@ -863,6 +867,8 @@ export async function negotiationRoutes(app: FastifyInstance) {
         }
 
         // ── 3. Safe to (re-)mint. Mirror /commit: mark committed, then wire. ─────
+        const open = openServerPaidOrder(row.kernelId, row.userAgentId, req);
+        if (!open.ok) return reply.status(open.status).send(open.body);
         const now = new Date().toISOString();
         const jobId = row.jobId ?? `job-${crypto.randomUUID().slice(0, 12)}`;
         const cwmId = row.cwmId ?? `cwm-${crypto.randomUUID().slice(0, 12)}`;
@@ -885,7 +891,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           const committedRow = db.select().from(negotiationSessions)
             .where(eq(negotiationSessions.id, req.params.id))
             .get();
-          if (committedRow) paidJobResult = await createJobFromSession(committedRow);
+          if (committedRow) paidJobResult = await createJobFromSession(committedRow, open.opener);
         } catch (err) {
           settlementError = err instanceof Error ? err.message : String(err);
           console.warn("[negotiation] retry-settlement wiring failed:", settlementError);

@@ -10,6 +10,9 @@ import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
 import { litEncryptionService } from "../services.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
+import { refuseKernelRequest } from "./operator-relay.js";
+import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED } from "../auth/kernel-authority.js";
+import { ADMIN_SPEND_CALLER, takeServerSpend } from "../services/server-spend.js";
 
 const LIT_API_URL =
   process.env.LIT_API_URL ?? "https://api.dev.litprotocol.com/core/v1";
@@ -18,7 +21,8 @@ const LIT_ACCOUNT_KEY = process.env.LIT_API_KEY ?? "";
 export async function litProvisionRoutes(app: FastifyInstance) {
   // ── POST /api/lit/provision ─────────────────────────────────────
   // Provisions a scoped Lit usage key for an operator.
-  // Uses the ACCOUNT key (LIT_API_KEY) to create a limited usage key.
+  // Uses the ACCOUNT key (LIT_API_KEY) to create a limited usage key, so only the kernel's proven
+  // operator wallet or the administrator may ask, within the server-spend limits.
   app.post("/api/lit/provision", async (req, reply) => {
     if (!isFeatureEnabled("key_minting")) return reply.code(409).send(featurePaused("key_minting"));
     const refusal = refuseCookieCredentialWrite(req);
@@ -35,6 +39,14 @@ export async function litProvisionRoutes(app: FastifyInstance) {
       });
     }
 
+    // The kernel's operator decides: its proven wallet or the administrator, never a claimed identity.
+    // A kernel the caller does not operate is answered like one that does not exist.
+    const notOwner = refuseKernelRequest(req, String(body.kernelId), "decide");
+    if (notOwner) {
+      if (notOwner.status !== 403 || notOwner.body === EXPLICIT_CREDENTIAL_REQUIRED) return reply.status(notOwner.status).send(notOwner.body);
+      return reply.status(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+    }
+
     if (!LIT_ACCOUNT_KEY) {
       console.log("[LIT] provision failed — no LIT_API_KEY configured");
       return reply.status(503).send({
@@ -43,6 +55,10 @@ export async function litProvisionRoutes(app: FastifyInstance) {
           "Lit Protocol account key is not configured. Set LIT_API_KEY env var.",
       });
     }
+
+    const authority = authorityOf(req);
+    const limited = takeServerSpend("lit_usage_key", authority.admin ? ADMIN_SPEND_CALLER : authority.provenWallet ?? "");
+    if (limited) return reply.status(limited.status).send(limited.body);
 
     try {
       const provisionBody = JSON.stringify({
@@ -84,7 +100,7 @@ export async function litProvisionRoutes(app: FastifyInstance) {
           );
           return reply.status(502).send({
             error: "lit_api_error",
-            message: `Lit API returned ${res.status}: ${text.slice(0, 200)}`,
+            message: `Lit API returned ${res.status}.`,
           });
         }
 
@@ -110,7 +126,7 @@ export async function litProvisionRoutes(app: FastifyInstance) {
         console.log(`[LIT] provision network error: ${fetchErr.message}`);
         return reply.status(502).send({
           error: "lit_network_error",
-          message: `Could not reach Lit API: ${fetchErr.message}`,
+          message: "Could not reach Lit API.",
         });
       }
 
@@ -142,7 +158,7 @@ export async function litProvisionRoutes(app: FastifyInstance) {
       console.log(`[LIT] provision unexpected error: ${err.message}`);
       return reply.status(500).send({
         error: "provision_failed",
-        message: err.message ?? "Unknown error during Lit key provisioning",
+        message: "Lit key provisioning failed.",
       });
     }
   });

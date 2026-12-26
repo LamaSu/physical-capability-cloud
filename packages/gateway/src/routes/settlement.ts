@@ -1,11 +1,11 @@
 /**
  * Settlement routes — batch settlement via ERC-4337 + evidence-to-settlement flow.
  *
- * POST /api/settlement/submit        — Submit a settlement intent to the batch queue
- * POST /api/settlement/flush         — Manually flush all pending intents (epoch settlement)
+ * POST /api/settlement/submit        — Submit a settlement intent to the batch queue (administrator)
+ * POST /api/settlement/flush         — Manually flush all pending intents (epoch settlement; administrator)
  * GET  /api/settlement/status        — Queue status (pending ops, total value, age)
  * GET  /api/settlement/epochs        — Epoch history (past settlements)
- * POST /api/settlement/release       — Manually release a milestone escrow for a job
+ * POST /api/settlement/release       — Release a milestone of the job's own escrow (administrator)
  * GET  /api/settlement/:jobId        — Settlement status for a completed job
  * GET  /api/evidence/:jobId          — Evidence bundle details for a job
  */
@@ -22,7 +22,13 @@ import {
   isEvidenceHashForm,
 } from "../services/evidence-envelope.js";
 import { getSettlementFacade } from "../facades/index.js";
-import { releaseMilestoneByJobActivity } from "../activities/escrow.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { escrowForJob } from "../services/scope-acceptance.js";
+import { isBuyerFundedEscrowRow } from "../services/buyer-funded-escrow.js";
+import { withSignerLock } from "../contracts/signer-lock.js";
+import { resolveEscrowDispute } from "../contracts/protocol-client.js";
+import { getDisputeV2, getEscrowStateV2, getMilestoneV2, isWriteEnabled, waitForReceipt } from "../contracts/escrow-client.js";
+import { ADMIN_SPEND_CALLER, adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
 import { buildSettlementStatusRead, loadLegacySettlement } from "../readmodels/legacy-settlement.js";
 import { JOB_READ_REFUSAL } from "../readmodels/job-execution.js";
 import { gateJobRead, refuseJobRead } from "../readmodels/job-read-gate.js";
@@ -34,6 +40,67 @@ import {
   getQueueStatus,
   getEpochHistory,
 } from "../contracts/batch-settlement.js";
+
+type JobEscrowLookup =
+  | { ok: true; address: string; version: string | null }
+  | { ok: false; status: number; body: Record<string, string> };
+
+const JOB_ESCROW_NOT_FOUND = { error: "job_escrow_not_found", message: "No on-chain escrow of this server belongs to this job." };
+
+/**
+ * The on-chain escrow this server created for `jobId`, found through its negotiation session's CWM
+ * (escrowForJob). A `named` address that is not that escrow is answered like a missing one. Reads only.
+ */
+function jobOwnEscrow(jobId: string, named?: unknown): JobEscrowLookup {
+  let escrow: ReturnType<typeof escrowForJob>;
+  try {
+    escrow = escrowForJob(jobId);
+  } catch {
+    return { ok: false, status: 503, body: { error: "escrow_lookup_unavailable", message: "The job's escrow could not be read. Nothing was sent." } };
+  }
+  const address = escrow?.contractAddress;
+  if (!escrow || typeof address !== "string" || !isAddress(address, { strict: false })) {
+    return { ok: false, status: 404, body: JOB_ESCROW_NOT_FOUND };
+  }
+  if (named !== undefined && (typeof named !== "string" || named.toLowerCase() !== address.toLowerCase())) {
+    return { ok: false, status: 404, body: JOB_ESCROW_NOT_FOUND };
+  }
+  const version = (escrow as { version?: string | null }).version ?? null;
+  if (isBuyerFundedEscrowRow({ version })) {
+    return { ok: false, status: 409, body: { error: "escrow_buyer_funded", message: "Buyer-funded escrows do not use gateway-key settlement writes." } };
+  }
+  return { ok: true, address, version };
+}
+
+const sameAddress = (a: unknown, b: string) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+
+/**
+ * The on-chain dispute of one milestone of a job's escrow, and whether its challenger has a part in
+ * the order: the escrow's payer, its arbiter, or the milestone's operator. Anybody else filed it
+ * from outside the order.
+ */
+async function readJobDispute(address: string, milestoneIndex: number) {
+  const [state, milestone, dispute] = await Promise.all([
+    getEscrowStateV2(address as Address),
+    getMilestoneV2(milestoneIndex, address as Address),
+    getDisputeV2(milestoneIndex, address as Address),
+  ]);
+  const disputed = milestone.statusName === "Disputed" || !/^0x0{40}$/i.test(dispute.challenger);
+  const party = [state.payer, state.arbiter, milestone.operator].some((p) => sameAddress(dispute.challenger, p));
+  return {
+    milestoneStatus: milestone.statusName,
+    dispute: disputed
+      ? {
+          challenger: dispute.challenger,
+          filedBy: party ? ("party" as const) : ("outside_the_order" as const),
+          bond: dispute.challengerBond,
+          reason: dispute.reason,
+          resolved: dispute.resolved,
+          challengerWon: dispute.challengerWon,
+        }
+      : null,
+  };
+}
 
 function sendResult<T>(reply: FastifyReply, result: Result<T>): unknown {
   if (result.success) return result.data;
@@ -83,6 +150,10 @@ export async function settlementRoutes(app: FastifyInstance) {
       usdcValue?: string;
     };
   }>("/api/settlement/submit", async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("settlement_batch");
+      return reply.status(refusal.status).send(refusal.body);
+    }
     if (!isBatchEnabled()) {
       return reply.status(503).send({
         error: "batch_disabled",
@@ -156,6 +227,13 @@ export async function settlementRoutes(app: FastifyInstance) {
       attestation: OracleAttestation;
     };
   }>("/api/settlement/release", async (req, reply) => {
+    // The server's key sends the release, so only the administrator may ask, and only for the
+    // escrow that belongs to the job. Every check runs before anything is sent or recorded, so a
+    // refused call leaves nothing behind.
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("settlement_release");
+      return reply.status(refusal.status).send(refusal.body);
+    }
     const body = req.body as {
       jobId?: string;
       milestoneIndex?: number;
@@ -163,7 +241,7 @@ export async function settlementRoutes(app: FastifyInstance) {
       attestation?: OracleAttestation;
     } | undefined;
 
-    if (!body?.jobId) {
+    if (typeof body?.jobId !== "string" || body.jobId.length === 0) {
       return reply.status(400).send({ error: "jobId is required" });
     }
     if (!body.attestation || !body.attestation.escrowAddress) {
@@ -173,31 +251,39 @@ export async function settlementRoutes(app: FastifyInstance) {
           "An oracle-signed attestation is required. Submit the same struct that was used for submitAttestation.",
       });
     }
-
     const milestoneIndex = body.milestoneIndex ?? 0;
-
-    const activityResult = await releaseMilestoneByJobActivity.invoke({
-      workflowRunId: `settlement:${body.jobId}`,
-      activityId: `release:${body.jobId}:${milestoneIndex}`,
-      input: [body.jobId, milestoneIndex, body.attestation, body.contractAddress] as const,
-      actorId: "system",
-    });
-
-    if (!activityResult.ok) {
-      return reply.status(502).send({
-        error: "release_failed",
-        message: activityResult.error.message,
-        jobId: body.jobId,
-      });
+    if (!Number.isSafeInteger(milestoneIndex) || milestoneIndex < 0) {
+      return reply.status(400).send({ error: "invalid_milestone_index", message: "milestoneIndex must be a whole number from 0." });
     }
 
-    const result = activityResult.value;
+    const own = jobOwnEscrow(body.jobId, body.contractAddress);
+    if (!own.ok) return reply.status(own.status).send(own.body);
+    const jobEscrow = own.address;
+    if (own.version === "v3") {
+      return reply.status(409).send({ error: "escrow_version_unsupported", message: "This job's escrow releases through its own approval route, not this one." });
+    }
+    if (!sameAddress(body.attestation.escrowAddress, jobEscrow)) {
+      return reply.status(400).send({ error: "attestation_escrow_mismatch", message: "The attestation names another escrow than the job's own." });
+    }
+    try {
+      if (getRepos().jobs.findById(body.jobId)?.status === "settled") {
+        return reply.status(409).send({ error: "already_settled", message: "This job is already settled." });
+      }
+    } catch {
+      return reply.status(503).send({ error: "job_unreadable", message: "The job could not be read. Nothing was sent." });
+    }
+
+    const limited = takeServerSpend("settlement_release", ADMIN_SPEND_CALLER);
+    if (limited) return reply.status(limited.status).send(limited.body);
+
+    const result = await getSettlementService().releaseMilestone(body.jobId, milestoneIndex, body.attestation, jobEscrow);
 
     if (result.status === "failed") {
-      return reply.status(502).send({
-        error: "release_failed",
+      return reply.status(result.error === "already_settled" ? 409 : 502).send({
+        error: result.error === "already_settled" ? "already_settled" : "release_failed",
         message: result.error,
         jobId: result.jobId,
+        ...(result.txHash ? { txHash: result.txHash } : {}),
       });
     }
 
@@ -205,12 +291,104 @@ export async function settlementRoutes(app: FastifyInstance) {
     // so any accrual would record money that never moved (this used to accrue a constant 1000 for every
     // release, whatever was paid). The SWF's accrual helper (routes/swf.ts) is for a real flow into the fund, once one exists.
 
-    return {
+    // "released" only for a mined, successful receipt; "submitted" when it was sent but not seen mined (202).
+    return reply.status(result.status === "released" ? 200 : 202).send({
       txHash: result.txHash,
       status: result.status,
       jobId: result.jobId,
       milestoneIndex,
-    };
+      escrowAddress: jobEscrow,
+    });
+  });
+
+  // ── Disputes on a job's own escrow ─────────────────────────────────
+  //
+  // GET shows a milestone's on-chain dispute to the job's parties and the administrator, with
+  // `filedBy: "outside_the_order"` when its challenger is none of the escrow's payer, arbiter or the
+  // milestone's operator. POST resolve-dispute is the administrator's one route to resolve such a
+  // dispute on the chain, as the escrow's arbiter; it is sent inside the signer's lock and counts as
+  // resolved only once its receipt is mined.
+
+  app.get<{ Params: { jobId: string; milestoneIndex: string } }>("/api/settlement/:jobId/dispute/:milestoneIndex", async (req, reply) => {
+    const { jobId } = req.params;
+    const gate = gateJobRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, JOB_ESCROW_NOT_FOUND);
+    const milestoneIndex = Number(req.params.milestoneIndex);
+    if (!/^[0-9]+$/.test(req.params.milestoneIndex) || !Number.isSafeInteger(milestoneIndex)) {
+      return reply.status(400).send({ error: "invalid_milestone_index", message: "milestoneIndex must be a whole number from 0." });
+    }
+    const own = jobOwnEscrow(jobId);
+    if (!own.ok) return reply.status(own.status).send(own.body);
+    try {
+      return { jobId, milestoneIndex, escrowAddress: own.address, ...(await readJobDispute(own.address, milestoneIndex)) };
+    } catch {
+      return reply.status(502).send({ error: "dispute_read_failed", message: "The escrow's dispute could not be read from the chain." });
+    }
+  });
+
+  app.post<{
+    Body: { jobId?: string; milestoneIndex?: number; outcome?: "release" | "refund" };
+  }>("/api/settlement/resolve-dispute", async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("dispute_resolution");
+      return reply.status(refusal.status).send(refusal.body);
+    }
+    const body = (req.body ?? {}) as { jobId?: unknown; milestoneIndex?: unknown; outcome?: unknown };
+    if (typeof body.jobId !== "string" || body.jobId.length === 0) {
+      return reply.status(400).send({ error: "jobId is required" });
+    }
+    const milestoneIndex = body.milestoneIndex ?? 0;
+    if (typeof milestoneIndex !== "number" || !Number.isSafeInteger(milestoneIndex) || milestoneIndex < 0) {
+      return reply.status(400).send({ error: "invalid_milestone_index", message: "milestoneIndex must be a whole number from 0." });
+    }
+    if (body.outcome !== "release" && body.outcome !== "refund") {
+      return reply.status(400).send({
+        error: "outcome_required",
+        message: 'outcome must be "release" (the milestone goes to its operator) or "refund" (the payer is refunded).',
+      });
+    }
+    const own = jobOwnEscrow(body.jobId);
+    if (!own.ok) return reply.status(own.status).send(own.body);
+    if (!isWriteEnabled()) {
+      return reply.status(503).send({ error: "write_disabled", message: "Write operations are not available — PCC_GATEWAY_PRIVATE_KEY is not configured." });
+    }
+
+    // The dispute is read inside the signer's lock, so a call that waited for it sees a dispute that
+    // the call before it resolved, and sends nothing.
+    const challengerWon = body.outcome === "refund";
+    type Outcome = { refused: { status: number; body: Record<string, string> } } | { txHash: string; mined: string } | null;
+    const result: Outcome = await withSignerLock(async (): Promise<Outcome> => {
+      let read: Awaited<ReturnType<typeof readJobDispute>>;
+      try {
+        read = await readJobDispute(own.address, milestoneIndex);
+      } catch {
+        return { refused: { status: 502, body: { error: "dispute_read_failed", message: "The escrow's dispute could not be read from the chain. Nothing was sent." } } };
+      }
+      if (!read.dispute || read.milestoneStatus !== "Disputed" || read.dispute.resolved) {
+        return { refused: { status: 409, body: { error: "no_open_dispute", message: "This milestone has no open dispute." } } };
+      }
+      if (read.dispute.filedBy !== "outside_the_order") {
+        return { refused: { status: 409, body: { error: "dispute_filed_by_party", message: "This dispute was filed by a party to the order; this route resolves only a dispute filed from outside it." } } };
+      }
+      const sent = await resolveEscrowDispute(own.address as Address, milestoneIndex, challengerWon);
+      const mined = await waitForReceipt(sent.transactionHash as Hex);
+      return { txHash: sent.transactionHash, mined: mined.status };
+    }).catch(() => null);
+    if (!result) {
+      return reply.status(502).send({ error: "resolve_failed", message: "The resolution could not be sent." });
+    }
+    if ("refused" in result) return reply.status(result.refused.status).send(result.refused.body);
+    if (result.mined === "reverted") {
+      return reply.status(502).send({ error: "resolve_reverted", message: "The resolution was mined and reverted.", txHash: result.txHash });
+    }
+    return reply.status(result.mined === "success" ? 200 : 202).send({
+      jobId: body.jobId,
+      milestoneIndex,
+      escrowAddress: own.address,
+      outcome: body.outcome,
+      txHash: result.txHash,
+      status: result.mined === "success" ? "resolved" : "submitted",
+    });
   });
 
   // ── Settlement status for a job ───────────────────────────────────
@@ -312,6 +490,10 @@ export async function settlementRoutes(app: FastifyInstance) {
   // ── Flush (manual epoch settlement) ───────────────────────────────
 
   app.post("/api/settlement/flush", async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("settlement_batch");
+      return reply.status(refusal.status).send(refusal.body);
+    }
     if (!isBatchEnabled()) {
       return reply.status(503).send({
         error: "batch_disabled",
