@@ -39,6 +39,7 @@ import { schema, eq } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
 import { offerCaller, identityDigest } from "../services/job-offer-event-rules.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { overlongList, overlongListMessage } from "../services/body-lists.js";
 
 // ---------------------------------------------------------------------------
 // Store access — see compose.ts for the lazy-init rationale.
@@ -232,6 +233,8 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/skills/register", async (req, reply) => {
     const owner = callerDid(req);
     if (!owner) return reply.status(401).send(IDENTITY_REQUIRED);
+    const tooLong = overlongList(req.body, { certifications: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     // The owner is the caller; a humanDid in the body is replaced by it.
     const parsed = SkillRegistrationSchema.safeParse({ ...((req.body as object | null) ?? {}), humanDid: owner });
     if (!parsed.success) {

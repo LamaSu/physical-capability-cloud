@@ -47,6 +47,7 @@ import {
 import { schema, eq } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
 import { resolveApiKey } from "../auth/api-key-auth.js";
+import { namedFaults, overlongList, overlongListMessage } from "../services/body-lists.js";
 
 // ---------------------------------------------------------------------------
 // Legacy share-slug rotation + expiring aliases (R4 PR4 / D13)
@@ -596,6 +597,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     const caller = resolveCaller(req);
     if (!caller) return unauthorized(reply);
 
+    const tooLong = overlongList(req.body, { capabilityTypes: 64, composeRefs: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     const parsed = CreateUiArtifactSchema.safeParse(req.body);
     if (!parsed.success) {
       // A key baked into the manifest fails the schema's no-key refine here.
@@ -603,7 +606,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
         error: "invalid_body",
         message:
           "Invalid artifact body — the manifest must conform to the dashboard schema and must not contain an API key.",
-        details: parsed.error.flatten(),
+        details: namedFaults(parsed.error.issues),
       });
     }
     const keyReject = rejectIfBodyHasKey(reply, parsed.data);
@@ -736,13 +739,15 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     if (!a || a.status === "retired") return notFound(reply, req.params.id);
     if (a.owner !== caller) return forbidden(reply, "Only the owner may modify this artifact.");
 
+    const tooLong = overlongList(req.body, { capabilityTypes: 64, composeRefs: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     const parsed = UpdateUiArtifactSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_body",
         message:
           "Invalid update body — the manifest must conform to the dashboard schema and must not contain an API key.",
-        details: parsed.error.flatten(),
+        details: namedFaults(parsed.error.issues),
       });
     }
     const keyReject = rejectIfBodyHasKey(reply, parsed.data);

@@ -35,6 +35,14 @@ async function settle(ms = 50) {
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms / 5)); });
 }
 
+// A 429's wait holds every later call of the pages (lib/api.ts): those cases start an hour apart.
+let clock = Date.now();
+function ownHour() {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime((clock += 3_600_000));
+  });
+}
 beforeEach(() => {
   STAND_IN_authorizedFetch.mockReset();
   vi.stubGlobal("EventSource", STAND_IN_EventSource);
@@ -45,6 +53,7 @@ afterEach(() => {
   root = null;
   host?.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("one reading of an answer", () => {
@@ -73,6 +82,7 @@ describe("one reading of an answer", () => {
 });
 
 describe("the telemetry page", () => {
+  ownHour();
   it("a 429 with the server's words shows those words and when to try again, no total and no 'can't be reached'", async () => {
     STAND_IN_authorizedFetch.mockImplementation(async () => json(429, { error: "TEST_telemetry_busy" }, { "retry-after": "20" }));
     await mount(<TelemetryPage />);
@@ -105,6 +115,7 @@ describe("the telemetry page", () => {
 });
 
 describe("the activity feed", () => {
+  ownHour();
   const realFetch = globalThis.fetch;
   afterEach(() => { globalThis.fetch = realFetch; });
 

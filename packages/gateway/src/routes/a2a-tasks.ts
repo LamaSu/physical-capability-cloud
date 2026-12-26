@@ -71,7 +71,7 @@ import { authorityOf, type KernelAuthority } from "../auth/kernel-authority.js";
 import { bindBuyer, type BuyerBinding } from "../auth/buyer-identity.js";
 import { canAnonA2aDiscover } from "../middleware/security-hardening.js";
 import {
-  attachChannel, mayAttachChannelAs, OPERATOR_NOT_FOUND,
+  attachChannel, channelKeptNotice, mayAttachChannelAs, OPERATOR_NOT_FOUND,
   getChannelsByOperator,
   serializeAvailability,
   type ChannelInput,
@@ -841,6 +841,7 @@ async function handlePccAuthorIntegration(p: PccAuthorIntegrationParams, caller:
       created: cr.data.created,
       channelsAttached: attached.length,
       channels: attached,
+      ...(attached.length ? channelKeptNotice(operatorSlug) : {}),
       ...(channelErrors.length ? { channelErrors } : {}),
       availability: p.availability ?? null,
       agentCardUrl,
@@ -976,6 +977,7 @@ async function handlePccAttachChannel(p: PccAttachChannelParams): Promise<A2AArt
       operatorSlug: p.operatorSlug,
       attached,
       totalChannelsNow: getChannelsByOperator(p.operatorSlug).length,
+      ...(attached.length ? channelKeptNotice(p.operatorSlug) : {}),
       ...(errors.length ? { errors } : {}),
       testDispatch: `POST /api/operators/${p.operatorSlug}/channels/test — fire a synthetic job at every enabled channel to verify`,
     },

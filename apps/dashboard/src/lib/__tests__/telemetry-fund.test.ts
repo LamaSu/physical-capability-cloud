@@ -37,16 +37,21 @@ describe("funding telemetry", () => {
       expect(mocks.replay).not.toHaveBeenCalled();
     },
   );
-  it.each([["/fund/abc", "/fund/:jobId"], ["/fund/abc/", "/fund/:jobId"], ["/fund/a%2Fb", "/fund/:jobId"], ["/wallets", "/wallets"], ["/fund/abc/x", "/fund/abc/x"]])(
-    "C14: page view %s becomes %s", async (path, expected) => {
+  it.each([["/fund/abc", "/fund/:jobId"], ["/fund/abc/", "/fund/:jobId"], ["/fund/a%2Fb", "/fund/:jobId"], ["/wallets", "/wallets"], ["/fund/abc/x", null]])(
+    "C14: page view %s becomes %s (an address no page declares isn't sent)", async (path, expected) => {
       const { trackPageView } = await import("../telemetry.js");
       const gtag = vi.fn();
       window.gtag = gtag;
       trackPageView(path);
+      if (expected === null) {
+        expect(mocks.capture).not.toHaveBeenCalled();
+        expect(gtag).not.toHaveBeenCalled();
+        return;
+      }
       expect(mocks.capture).toHaveBeenCalledTimes(1);
       expect(mocks.capture).toHaveBeenCalledWith("$pageview", { $current_url: window.location.origin + expected });
-      expect(gtag).toHaveBeenCalledTimes(1);
       expect(gtag).toHaveBeenCalledWith("event", "page_view", { page_path: expected, page_title: document.title });
+      expect(gtag).toHaveBeenCalledWith("set", { page_location: window.location.origin + expected, page_referrer: "" });
     },
   );
 });

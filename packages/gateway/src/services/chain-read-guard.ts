@@ -208,14 +208,15 @@ export async function eventLogPiece(
   if (typeof askedTo === "object") return { ok: false, refusal: askedTo };
   const read = await latestBlock();
   if (!read.ok) return read;
-  // A reversed pair. A start one past the end asked for, or one past the newest block, is the
-  // question of a reader that follows the log when nothing new has come: an empty look, answered
-  // with the bounds as asked (an end past the newest block answers as the newest block: blocks that
-  // don't exist yet are not called complete) and the block to ask from next time. Every other reversed pair is
-  // refused by name with both numbers. The tool and the command line pass such a pair on to here.
+  // A reversed pair. A start one past the end asked for, or past the newest block (a saved place
+  // that the node hasn't reached yet) without an end asked for below the newest block, is the question of a reader that follows the log when nothing
+  // new has come: an empty look, answered with the bounds as asked (an end past the newest block
+  // answers as the newest block: blocks that don't exist yet are not called complete) and the
+  // caller's start kept as the block to ask from next time. Every other reversed pair is refused by
+  // name with both numbers. The tool and the command line pass such a pair on to here.
   const upper = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
   if (askedFrom !== undefined && askedFrom > upper) {
-    if (askedFrom === upper + 1n || askedFrom === read.latest + 1n) {
+    if (askedFrom === upper + 1n || (askedFrom > read.latest && (askedTo === undefined || askedTo >= read.latest))) {
       return {
         ok: true,
         piece: {

@@ -10,7 +10,7 @@ export const MAX_EVENT_PIECES = 20;
 
 /** How to read an escrow's history and what an answer says: the same words in every served copy. */
 export const ESCROW_HISTORY_READING =
-  "`complete` means the window asked for was read down to its beginning (the escrow's creation or the fromBlock asked for), not everything up to now; `latestBlock` names the newest block at the time of reading and `chainId` the network. To read on backwards while complete is false, keep fromBlock (if you gave one) and pass nextToBlock as toBlock. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or one past the newest block, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done.";
+  "`complete` means the window asked for was read down to its beginning (the escrow's creation or the fromBlock asked for), not everything up to now; `latestBlock` names the newest block at the time of reading and `chainId` the network. To read on backwards while complete is false, keep fromBlock (if you gave one) and pass nextToBlock as toBlock. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or past the newest block without a toBlock below it, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done.";
 
 export const ESCROW_EVENTS_DESCRIPTION =
   "Get the on-chain event log for an escrow contract by address (Funded, MilestoneReleased, Disputed, EvidenceSubmitted, etc.). " +

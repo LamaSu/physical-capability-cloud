@@ -42,6 +42,7 @@ import { getStore, initStore } from "../db.js";
 import { planComposition } from "./compose.js";
 import { authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
 import type { FastifyRequest } from "fastify";
+import { overlongList, overlongListMessage } from "../services/body-lists.js";
 
 // ---------------------------------------------------------------------------
 // Who owns a budget
@@ -259,6 +260,8 @@ export async function assetOutboundRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string } }>(
     "/api/assets/:id/budget",
     async (req, reply) => {
+      const tooLong = overlongList(req.body, { allowedCapabilityTypes: 64 });
+      if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
       const parsed = SetAssetBudgetSchema.safeParse(req.body);
       if (!parsed.success) {
         return reply.status(400).send({

@@ -122,8 +122,9 @@ function removeLeftovers(dbPath: string, log: (line: string) => void): void {
 }
 
 /**
- * Run on the open connection before the first change of a table. Never throws for a copy that can't be made; only a
- * malformed commit, which no caller should hand in, is refused.
+ * Run on the open connection before the first change of a table. Never throws for a copy that can't be made; it throws
+ * for a malformed commit, which no caller should hand in, and when the opening of this version can't be recorded
+ * (store_open_unrecorded), so that the changes don't begin.
  */
 export function copyBeforeUpdate(sqlite: BetterSqlite3.Database, options: CopyBeforeUpdateOptions): CopyBeforeUpdateResult {
   const log = options.log ?? ((line: string) => console.log(line));
@@ -144,7 +145,18 @@ export function copyBeforeUpdate(sqlite: BetterSqlite3.Database, options: CopyBe
     lock.exec("BEGIN IMMEDIATE");
   } catch (error) {
     lock?.close();
-    log(`[store] no copy before the update of ${dbPath}: its write lock could not be taken within ${LOCK_WAIT_MS / 1000} s (${(error as Error).message}); the update goes on`);
+    const cause = (failure: unknown): string => `${String((failure as { code?: unknown }).code ?? "no code")}: ${(failure as Error).message}`;
+    log(`[store] no copy before the update of ${dbPath}: its write lock could not be taken within ${LOCK_WAIT_MS / 1000} s (${cause(error)})`);
+    // The opening is recorded before any change all the same, so that a later start of this version never keeps the
+    // state it changed as the copy "before" it. Without the record the changes don't begin.
+    try {
+      sqlite.exec("CREATE TABLE IF NOT EXISTS store_upgrades (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL)");
+      sqlite.prepare("INSERT OR IGNORE INTO store_upgrades (id, applied_at) VALUES (?, ?)").run(opened, new Date((options.now ?? Date.now)()).toISOString());
+    } catch (markError) {
+      throw new Error(`store_open_unrecorded: ${dbPath} could not record that this version opened it (${cause(markError)}). ` +
+        "If another program holds its write lock, stop that program; then start the server again. The update has not begun.");
+    }
+    log(`[store] ${dbPath}: the opening of this version is recorded; the update goes on`);
     return { made: false, reason: (error as { code?: unknown }).code === "SQLITE_BUSY" ? "busy" : "failed" };
   }
   try {

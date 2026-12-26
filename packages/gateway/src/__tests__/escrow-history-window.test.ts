@@ -62,9 +62,21 @@ describe("escrow history: the window asked for", () => {
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "invalid_block_range", from_block: "20005", to_block: "20000" });
     expect(res.json().message).toMatch(/fromBlock 20005 is after toBlock 20000/);
-    const future = await get("fromBlock=50005");
-    expect(future.statusCode).toBe(400);
-    expect(future.json().message).toMatch(/fromBlock 50005 is after the newest block 50000/);
+    expect(STAND_IN_calls.events).toBe(0);
+  });
+
+  it("a saved place several blocks past the newest block is an empty, complete look that keeps the place to go on from", async () => {
+    const res = await get("fromBlock=50005");
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ events: [], fromBlock: "50005", toBlock: "50000", complete: true, nextToBlock: null, nextFromBlock: "50005", latestBlock: "50000" });
+    expect(STAND_IN_calls.events).toBe(0);
+  });
+
+  it("a start past the newest block with an end asked for below the newest block is a reversed pair and refused by name", async () => {
+    const res = await get("fromBlock=50005&toBlock=20000");
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "invalid_block_range", from_block: "50005", to_block: "20000" });
+    expect(res.json().message).toMatch(/fromBlock 50005 is after toBlock 20000/);
     expect(STAND_IN_calls.events).toBe(0);
   });
 

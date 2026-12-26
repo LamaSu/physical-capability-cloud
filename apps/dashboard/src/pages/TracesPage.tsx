@@ -362,7 +362,8 @@ export function TracesPage() {
   const [problem, setProblem] = useState<TraceStreamProblem>(null);
   // After a reopened stream: when the stored record was read again, or the gap it couldn't fill.
   const [readAgainAt, setReadAgainAt] = useState<number | null>(null);
-  const [gap, setGap] = useState<{ from: number; to: number } | null>(null);
+  // `answered`: the record was read but doesn't reach back to the break (a restart, or more than it keeps).
+  const [gap, setGap] = useState<{ from: number; to: number; answered?: boolean } | null>(null);
 
   useEffect(() => {
     setPageMeta("Traces", "Real-time span waterfall viewer");
@@ -382,11 +383,12 @@ export function TracesPage() {
     });
   }, []);
 
-  // The stored record after a break: each trace once (by its id), newest first.
-  const mergeRecord = useCallback((record: Trace[]) => {
+  // The stored record after a break: each trace once (by its id), newest first. A trace the stream
+  // brought after the reading began (`keep`) is newer than the record's copy and stays.
+  const mergeRecord = useCallback((record: Trace[], keep: ReadonlySet<string>) => {
     setTraces((prev) => {
       const byId = new Map(prev.map((t) => [t.traceId, t]));
-      for (const t of record) byId.set(t.traceId, t);
+      for (const t of record) if (!keep.has(t.traceId)) byId.set(t.traceId, t);
       return [...byId.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 50);
     });
   }, []);
@@ -405,18 +407,26 @@ export function TracesPage() {
     let cancelled = false;
     let wasOpen = false;
     let brokeAt: number | null = null;
+    // The reading under way, and the traces the stream brought since it began.
+    let reading = 0;
+    let streamedSince = new Set<string>();
     const readRecordAgain = async () => {
       const from = brokeAt ?? Date.now();
       brokeAt = null;
+      const mine = ++reading;
+      const keep = (streamedSince = new Set<string>());
       const res = await authorizedFetch("/api/traces?limit=50").catch(() => null);
-      if (cancelled) return;
+      if (cancelled || mine !== reading) return; // a later reading overtook this one
       const outcome = await readOutcome(res);
-      if (cancelled) return;
+      if (cancelled || mine !== reading) return;
       const record = outcome.kind === "answered" ? (outcome.body as { traces?: unknown } | null)?.traces : undefined;
       if (Array.isArray(record)) {
-        mergeRecord(record as Trace[]);
-        setGap(null);
-        setReadAgainAt(Date.now());
+        mergeRecord(record as Trace[], keep);
+        // The server keeps its newest traces in memory only: the break is covered only when the
+        // record still holds a trace that began at or before it.
+        const covered = (record as Trace[]).some((t) => typeof t?.startTime === "number" && t.startTime <= from);
+        if (covered) { setGap(null); setReadAgainAt(Date.now()); }
+        else { setReadAgainAt(null); setGap({ from, to: Date.now(), answered: true }); }
       } else {
         setGap({ from, to: Date.now() });
       }
@@ -438,7 +448,9 @@ export function TracesPage() {
         connected: () => { setConnected(true); setProblem(null); },
         trace_update: (e: MessageEvent) => {
           try {
-            mergeTrace(JSON.parse(e.data) as Trace);
+            const trace = JSON.parse(e.data) as Trace;
+            streamedSince.add(trace.traceId);
+            mergeTrace(trace);
           } catch {
             // malformed JSON — ignore
           }
@@ -490,7 +502,9 @@ export function TracesPage() {
       )}
       {gap !== null && (
         <p role="note" className="text-[11px] text-amber-400/70">
-          The connection was away from {new Date(gap.from).toLocaleTimeString()} to {new Date(gap.to).toLocaleTimeString()}; traces from then are missing here.
+          The connection was away from {new Date(gap.from).toLocaleTimeString()} to {new Date(gap.to).toLocaleTimeString()}; {gap.answered
+            ? "the server's stored traces don't reach back that far (it keeps its newest 50, and none from before a restart), so traces from then may be missing here."
+            : "traces from then are missing here."}
         </p>
       )}
 

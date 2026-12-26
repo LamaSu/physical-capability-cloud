@@ -22,7 +22,9 @@ function STAND_IN_fetch(first: Response) {
   return vi.fn().mockResolvedValueOnce(first).mockImplementation(async () => new Response('{"ok":true}', { status: 200 }));
 }
 
-beforeEach(() => { vi.useFakeTimers(); queryClient.clear(); });
+// A 429's wait holds every later call (lib/api.ts): each case starts an hour after the last.
+let clock = Date.parse("2026-01-01T10:00:00Z");
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime((clock += 3_600_000)); queryClient.clear(); });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); queryClient.clear(); });
 
 describe("the page's query client and Retry-After", () => {

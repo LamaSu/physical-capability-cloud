@@ -111,6 +111,49 @@ describe("the summit form keeps the last word", () => {
     expect(page.sent.map((b) => b.name ?? null)).toEqual([null, "TEST_Old Name", "TEST_New Name"]);
   });
 
+  it("a name and a company typed, then cleared after going back: the exported record holds neither", async () => {
+    const page = loadPage([]);
+    page.type("email", "TEST_lead@example.org");
+    page.submit("fEmail");
+    for (let i = 0; i < 5; i++) await tick();
+    page.type("name", "TEST_Removed Name");
+    page.submit("fName");
+    for (let i = 0; i < 5; i++) await tick();
+    page.type("company", "TEST_Removed Company");
+    page.submit("fCompany");
+    for (let i = 0; i < 5; i++) await tick();
+    expect(await exported()).toEqual([expect.objectContaining({ name: "TEST_Removed Name", company: "TEST_Removed Company" })]);
+    // Back to the company and the name, both cleared, then on to the end.
+    (page.document.querySelector('[data-back="3"]') as HTMLElement).click();
+    page.type("company", "");
+    (page.document.querySelector('[data-back="2"]') as HTMLElement).click();
+    page.type("name", "   ");
+    page.submit("fName");
+    for (let i = 0; i < 5; i++) await tick();
+    page.submit("fCompany");
+    for (let i = 0; i < 5; i++) await tick();
+    page.submit("fRest");
+    for (let i = 0; i < 10; i++) await tick();
+    const rows = await exported();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ email: "test_lead@example.org", completed: true });
+    expect(rows[0]).not.toHaveProperty("name");
+    expect(rows[0]).not.toHaveProperty("company");
+    expect(page.title()).toBe("You're in.");
+  });
+
+  it("an older page that does not send a field keeps the earlier value; one sent empty removes it", async () => {
+    const post = (body: Record<string, unknown>) => app.inject({ method: "POST", url: "/api/waitlist", payload: body, remoteAddress: "127.0.0.1" });
+    const lead = { email: "TEST_older@example.org", leadId: "TEST_lead_older" };
+    expect((await post({ ...lead, name: "TEST_Kept Name", company: "TEST_Kept Company" })).statusCode).toBe(200);
+    expect((await post({ ...lead, role: "user" })).statusCode).toBe(200);
+    expect((await exported())[0]).toMatchObject({ name: "TEST_Kept Name", company: "TEST_Kept Company", role: "user" });
+    expect((await post({ ...lead, company: "" })).statusCode).toBe(200);
+    const row = (await exported())[0]!;
+    expect(row).toMatchObject({ name: "TEST_Kept Name", role: "user" });
+    expect(row).not.toHaveProperty("company");
+  });
+
   it("leaving the page while a newer state waits sends that state", async () => {
     const page = loadPage([false, true]);
     page.type("email", "TEST_lead@example.org");

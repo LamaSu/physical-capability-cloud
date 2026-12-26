@@ -635,7 +635,10 @@ export function createHost(deps: HostDeps): {
         scheduleWatcher(backoff(decision));
       } else if (decision.value.stop.proceed !== true) {
         stopReason(decision.value.stop);
-        controller.abort();
+        // Only an explicit stop ends a running print; an unread or unknown stop
+        // state is asked again after the same growing backoff as a failed poll.
+        if (decision.value.stop.why === "stopped") controller.abort();
+        else scheduleWatcher(backoff({ ok: false, code: "unavailable", status: 200 }));
       } else {
         await heartbeat();
         scheduleWatcher();

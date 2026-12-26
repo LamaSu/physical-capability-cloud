@@ -249,10 +249,11 @@ export async function escrowRoutes(app: FastifyInstance) {
    * block alone further back than one piece gets the piece that begins there; `nextFromBlock` names
    * where the next later piece begins (null at the newest block).
    *
-   * `complete` means the window asked for was read down to its beginning; it does not mean
+   * `complete` means the piece reaches the beginning of the history (the escrow's creation block,
+   * else block 0) or is an empty look (below); a fromBlock above it is answered with `nextToBlock`. It does not mean
    * "everything up to now": `latestBlock` names the newest block at the time of reading and
    * `nextFromBlock` where later events have to be asked from. `chainId` names the network.
-   * A start one past the end (or one past the newest block) is an empty look: no events,
+   * A start one past the end (or past the newest block, without an end below it) is an empty look: no events,
    * complete, and `nextFromBlock` to ask from next time; any other start after the end is
    * refused (400 invalid_block_range, naming both blocks). This is what the chain's log says for
    * these blocks; by itself it doesn't prove that a payment is final or that work was done.

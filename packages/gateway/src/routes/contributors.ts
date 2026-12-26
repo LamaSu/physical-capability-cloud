@@ -37,6 +37,7 @@ import { isAdminCaller } from "../auth/admin-caller.js";
 import { z } from "zod";
 import { getRepos } from "../db.js";
 import { newSignupHandle, provisionApiKey } from "../auth/api-key-auth.js";
+import { namedFaults, overlongList, overlongListMessage } from "../services/body-lists.js";
 import { getEmbeddedWalletAdapter } from "../auth/embedded-wallet.js";
 import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
 import {
@@ -105,11 +106,20 @@ const RegisterProfileBodySchema = z.object({
  * client-side and want to gate-check) MAY include `scheduleHash`; if it
  * mismatches the recomputed value we reject 400.
  */
+/** The most segments of a schedule, and the most datasets of a training manifest. */
+const MAX_LIST_ENTRIES = 64;
+
+/** A list over its limit, refused before the schema reads the body. */
+function overlongListRefusal(body: unknown, limits: Record<string, number>) {
+  const list = overlongList(body, limits);
+  return list ? { error: "invalid_request", field: list.path, max: list.max, message: overlongListMessage(list) } : null;
+}
+
 const PublishScheduleBodySchema = z.object({
   publishedBy: AddressSchema,
   schedule: z.object({
     version: z.number().int().min(1),
-    segments: z.array(RateSegmentSchema).min(1),
+    segments: z.array(RateSegmentSchema).min(1).max(MAX_LIST_ENTRIES),
     notes: z.string().optional(),
     scheduleHash: ScheduleHashSchema.optional(),
     publishedAt: z.string().optional(),
@@ -125,7 +135,7 @@ const EvaluateScheduleBodySchema = z.object({
 const TrainingManifestBodySchema = z.object({
   modelIpId: z.string().min(1),
   baseModelIpId: z.string().min(1).optional(),
-  datasetWeights: z.array(TrainingDatasetEntrySchema).min(1),
+  datasetWeights: z.array(TrainingDatasetEntrySchema).min(1).max(MAX_LIST_ENTRIES),
   methodologyHash: z
     .string()
     .regex(/^0x[a-f0-9]{64}$/i)
@@ -162,7 +172,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
@@ -285,7 +295,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(400).send({
           error: "invalid_request",
           message: bodyParse.error.issues[0]?.message ?? "validation failed",
-          details: bodyParse.error.issues,
+          details: namedFaults(bodyParse.error.issues),
         });
       }
 
@@ -331,20 +341,22 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors/schedules ─────────────────────────────────────
 
   app.post("/api/contributors/schedules", async (req, reply) => {
+    // The publisher is the caller's proven wallet; the administrator may publish for anybody.
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
+    const tooLong = overlongListRefusal(req.body, { "schedule.segments": MAX_LIST_ENTRIES });
+    if (tooLong) return reply.code(400).send(tooLong);
     const parse = PublishScheduleBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
     const { publishedBy, schedule } = parse.data;
-    // The publisher is the caller's proven wallet; the administrator may publish for anybody.
-    const admin = isAdminCaller(req);
-    const wallet = provenWalletOf(req);
-    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
     if (!admin && publishedBy.toLowerCase() !== wallet) {
       return reply.code(403).send({
         error: "schedule_not_callers",
@@ -445,12 +457,14 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/contributors/training-manifests", async (req, reply) => {
     const admin = isAdminCaller(req);
     if (!admin && !provenWalletOf(req)) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
+    const tooLong = overlongListRefusal(req.body, { datasetWeights: MAX_LIST_ENTRIES });
+    if (tooLong) return reply.code(400).send(tooLong);
     const parse = TrainingManifestBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
@@ -574,7 +588,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 

@@ -15,10 +15,11 @@ export interface LogEntry {
 
 export class StructuredLogger {
   private entries: LogEntry[] = [];
+  private seq = 0; // two lines in the same millisecond still get two ids
 
   log(level: string, message: string, extra: Partial<Omit<LogEntry, "id" | "timestamp" | "message" | "level">> = {}) {
     this.entries.push({
-      id: `log_${Date.now().toString(36)}`,
+      id: `log_${Date.now().toString(36)}_${(this.seq++).toString(36)}`,
       timestamp: new Date().toISOString(),
       level,
       message,

@@ -150,6 +150,8 @@ function loadTally(file: string, tally: Tally): void {
   tally.leads = new Set(rows.map((row, i) => leadKey(row, i)));
   tally.leadIds = new Set(rows.map(storedLeadId).filter((id): id is string => id !== null));
 }
+/** Fields the summit page sends empty when the person cleared them: stored as "", read as removed. */
+const CLEARED_BY_EMPTY = new Set(["name", "company"]);
 /** A text field is absent, or a string within its limit; anything else names the field. */
 function textField(b: Record<string, unknown>, key: string): { ok: true; value: string | null } | { ok: false } {
   const v = b[key];
@@ -205,7 +207,8 @@ function readCoalesced(file: string): Record<string, any>[] {
     for (const k of Object.keys(row)) {
       if (k === "ip") continue; // a caller address in a row stored before signups stopped recording one is not exported
       const v = row[k];
-      if (v !== null && v !== undefined && v !== "") merged[k] = v;
+      if (v === "" && CLEARED_BY_EMPTY.has(k)) delete merged[k];
+      else if (v !== null && v !== undefined && v !== "") merged[k] = v;
     }
   }
   return order.map((k) => byKey.get(k)!);
@@ -249,7 +252,8 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
       if (!field.ok) {
         return reply.code(400).send({ error: "bad_request", field: key, message: `\`${key}\` must be text of at most ${TEXT_FIELDS[key]} characters.` });
       }
-      text[key] = field.value;
+      // A name or company sent empty is the last word (the person cleared it); one not sent keeps the earlier value.
+      text[key] = field.value ?? (CLEARED_BY_EMPTY.has(key) && typeof b[key] === "string" ? "" : null);
     }
     const leadId = text.leadId;
     const rec = {

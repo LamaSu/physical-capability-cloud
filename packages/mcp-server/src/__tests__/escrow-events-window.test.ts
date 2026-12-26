@@ -11,7 +11,7 @@ function STAND_IN_gateway() {
     const to = q.toBlock === undefined ? LATEST : Math.min(Number(q.toBlock), LATEST);
     if (q.fromBlock !== undefined && Number(q.fromBlock) > to) {
       const from = Number(q.fromBlock);
-      if (from === to + 1 || from === LATEST + 1) {
+      if (from === to + 1 || (from > LATEST && (q.toBlock === undefined || Number(q.toBlock) >= LATEST))) {
         return { events: [], fromBlock: q.fromBlock, toBlock: String(to), complete: true, nextToBlock: null, nextFromBlock: q.fromBlock, chainId: 31337, latestBlock: String(LATEST) };
       }
       const endName = q.toBlock === undefined || Number(q.toBlock) > LATEST ? "the newest block" : "toBlock";
@@ -36,7 +36,7 @@ describe("escrow history: the tool uses the gateway's decision on the window", (
     const h = await readEscrowHistory(gw.fetchPiece, { fromBlock: "50001", toBlock: "60000" });
     expect(h).toMatchObject({ events: [], fromBlock: "50001", toBlock: "50000", complete: true, nextFromBlock: "50001" });
     expect(gw.asked.at(-1)).toEqual({ fromBlock: "50001", toBlock: "60000" });
-    await expect(readEscrowHistory(STAND_IN_gateway().fetchPiece, { fromBlock: "50005" })).rejects.toThrow(/fromBlock 50005 is after the newest block 50000/);
+    expect(await readEscrowHistory(STAND_IN_gateway().fetchPiece, { fromBlock: "50005" })).toMatchObject({ events: [], fromBlock: "50005", toBlock: "50000", complete: true, nextFromBlock: "50005" });
   });
 
   it("a start one above the end asked for is passed to the gateway and answered with both bounds as asked", async () => {
@@ -66,7 +66,7 @@ describe("escrow history: the tool uses the gateway's decision on the window", (
 });
 
 describe("escrow history: every served copy carries the same reading", () => {
-  it("the tool, the agent package, its pinned copy in the ADK, llms.txt and the guide say how to read on and what complete means", async () => {
+  it("the tool says what complete means for it; the agent package, its pinned copy in the ADK, llms.txt and the guide say what it means over HTTP", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
     const { ESCROW_EVENTS_DESCRIPTION, ESCROW_HISTORY_READING } = await import("../tools/escrow-events.js");
@@ -82,7 +82,15 @@ describe("escrow history: every served copy carries the same reading", () => {
       llms: llms.split("\n").find((l) => l.includes("Escrow history"))!,
       guide: guideRow.replace(/\\\|/g, "|"),
     };
-    for (const [where, text] of Object.entries(copies)) expect(text, where).toContain(ESCROW_HISTORY_READING);
+    expect(copies.tool).toContain(ESCROW_HISTORY_READING);
     expect(ESCROW_HISTORY_READING).toContain("keep fromBlock (if you gave one) and pass nextToBlock as toBlock");
+    // Over HTTP a window above the escrow's beginning is not complete; reading on drops fromBlock.
+    const http = copies.pack.slice(copies.pack.indexOf("Over HTTP"), copies.pack.indexOf("`latestBlock` names"));
+    expect(http).toContain("answers `complete: false` with nextToBlock (fromBlock minus 1)");
+    expect(http).toContain("ask again without fromBlock and with toBlock=nextToBlock");
+    for (const [where, text] of Object.entries(copies).filter(([w]) => w !== "tool")) {
+      expect(text, where).toContain(http);
+      expect(text, where).not.toContain("keep fromBlock (if you gave one)");
+    }
   });
 });

@@ -237,14 +237,69 @@ describe("how the copy is made", () => {
     const holder = new Database(dbPath);
     holder.exec("BEGIN IMMEDIATE");
     const t0 = Date.now();
+    const releaseOnRefusal = (line: string) => {
+      lines.push(line);
+      if (holder.inTransaction) holder.exec("ROLLBACK");
+    };
     try {
-      expect(copyOnly(TEST_COMMIT_A)).toEqual({ made: false, reason: "busy" });
+      expect(copyOnly(TEST_COMMIT_A, { log: releaseOnRefusal })).toEqual({ made: false, reason: "busy" });
+    } finally {
+      if (holder.inTransaction) holder.exec("ROLLBACK");
+      holder.close();
+    }
+    expect(Date.now() - t0).toBeLessThan(60_000);
+    expect(lines).toEqual([
+      expect.stringMatching(/write lock could not be taken within .*\(SQLITE_BUSY: .*\)$/),
+      expect.stringMatching(/the opening of this version is recorded; the update goes on$/),
+    ]);
+  }, 180_000);
+
+  it("a lock released after the copy was given up: the opening is still recorded before the changes, and the next start of the version copies nothing", () => {
+    earlierDatabase();
+    const holder = new Database(dbPath);
+    holder.exec("BEGIN IMMEDIATE");
+    const releaseOnRefusal = (line: string) => {
+      lines.push(line);
+      if (holder.inTransaction) holder.exec("ROLLBACK");
+    };
+    try {
+      start(TEST_COMMIT_A, { log: releaseOnRefusal });
+    } finally {
+      if (holder.inTransaction) holder.exec("ROLLBACK");
+      holder.close();
+    }
+    expect(lines).toEqual([
+      expect.stringMatching(/write lock could not be taken within .*\(SQLITE_BUSY: .*\)$/),
+      expect.stringMatching(/the opening of this version is recorded; the update goes on$/),
+    ]);
+    expect(tables(dbPath).length).toBeGreaterThan(2); // the migrations ran
+    expect(existsSync(copyOf(TEST_COMMIT_A))).toBe(false);
+    lines = [];
+    start(TEST_COMMIT_A);
+    expect(existsSync(copyOf(TEST_COMMIT_A))).toBe(false);
+    expect(readdirSync(work).filter((n) => n.includes(".before-"))).toEqual([]);
+    expect(lines).toEqual([]);
+  }, 180_000);
+
+  it("a lock still held when the opening should be recorded stops the start by name, before any change, and says what to do", () => {
+    earlierDatabase();
+    const holder = new Database(dbPath);
+    holder.exec("BEGIN IMMEDIATE");
+    const t0 = Date.now();
+    try {
+      expect(() => start(TEST_COMMIT_A)).toThrow(/store_open_unrecorded: .*\(SQLITE_BUSY: .*\)\. If another program holds its write lock, stop that program; then start the server again\. The update has not begun\./);
     } finally {
       holder.exec("ROLLBACK");
       holder.close();
     }
     expect(Date.now() - t0).toBeLessThan(60_000);
-    expect(lines).toEqual([expect.stringContaining("write lock could not be taken")]);
+    expect(lines.join("\n")).not.toMatch(/the update goes on/);
+    expect(tables(dbPath)).toEqual(["TEST_rows"]);
+    lines = [];
+    start(TEST_COMMIT_A);
+    expect(existsSync(copyOf(TEST_COMMIT_A))).toBe(true);
+    expect(rowCount(copyOf(TEST_COMMIT_A))).toBe(50);
+    expect(tables(copyOf(TEST_COMMIT_A))).toEqual(["TEST_rows"]);
   }, 180_000);
 
   it("starts at the same time harm neither the database nor the copy", async () => {

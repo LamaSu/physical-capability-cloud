@@ -755,6 +755,42 @@ describe("print-host run loop", () => {
     expect(await states(setup)).not.toContain("print_failed");
   });
 
+  it.each(["unavailable", "absent", "malformed", "reader_unavailable"] as const)(
+    "a mid-print poll whose stop state reads %s keeps printing, asks again after the backoff and finishes without a cancel",
+    async (why) => {
+      const setup = await fixture();
+      setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll())
+        .mockResolvedValueOnce(poll([], { proceed: false, why })).mockResolvedValue(poll());
+      setup.adapter.scriptStart({ outcome: "success", jobId: 305 });
+      const tick = setup.host.runOnce();
+      await finishedWithin(setup.adapter.started());
+      await setup.timers.advance(5_000);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+      expect(setup.logs).toContain(why);
+      expect(setup.adapter.cancels).toEqual([]);
+      await setup.timers.advance(4_999);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+      await setup.timers.advance(1);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(4);
+      expect(setup.adapter.cancels).toEqual([]);
+      setup.adapter.emit("execution_started", { ippJobId: 305 });
+      setup.adapter.emit("execution_completed", { ippJobId: 305, totalPages: 2 });
+      await finishedWithin(tick);
+      expect(setup.adapter.cancels).toEqual([]);
+      expect(await states(setup)).toEqual(["claimed", "in_progress_reported", "printing", "printed", "bundle_saved", "evidence_stored"]);
+      expect(setup.timers.count).toBe(0);
+    },
+  );
+
+  it("a poll whose stop state reads unavailable before the print starts still blocks the start", async () => {
+    const setup = await fixture();
+    setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll([jobId], { proceed: false, why: "unavailable" }));
+    const result = await setup.host.runOnce();
+    expect(result.kind).toBe("blocked");
+    expect(setup.adapter.commands).toEqual([]);
+    expect(await states(setup)).toEqual(["claimed", "in_progress_reported"]);
+  });
+
   it.each([2, 4])("the watcher keeps polling after clear and aborts at watcher poll %i with signed failure evidence", async (stopAt) => {
     const shutdown = new AbortController();
     const setup = await fixture({ stopSignal: shutdown.signal });

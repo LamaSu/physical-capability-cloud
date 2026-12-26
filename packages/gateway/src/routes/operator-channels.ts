@@ -790,6 +790,19 @@ export function mayAttachChannelAs(admin: boolean, provenWallet: string | null, 
   }
 }
 
+/**
+ * What every answer that attaches a channel says, over HTTP and over A2A alike: channels live in
+ * memory only, and the two ways to attach one again after a restart.
+ */
+export function channelKeptNotice(operatorSlug: string): { kept: string; keptNote: string } {
+  return {
+    kept: "until the server restarts",
+    keptNote: "Notification channels live in the server's memory. After a restart, attach this channel again: " +
+      `POST /api/operators/${encodeURIComponent(operatorSlug)}/channels with the same body, ` +
+      `or A2A tasks/send with skill pcc-attach-channel and operatorSlug "${operatorSlug}".`,
+  };
+}
+
 // ── HTTP routes ────────────────────────────────────────────────────────────
 
 export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void> {
@@ -809,11 +822,7 @@ export async function operatorChannelsRoutes(app: FastifyInstance): Promise<void
     try {
       const ch = attachChannel(req.params.slug, req.body ?? ({} as ChannelInput));
       // Channels live in memory only: the answer says so, so the operator attaches them again after a restart.
-      return reply.status(201).send({
-        channel: ch,
-        kept: "until the server restarts",
-        keptNote: "Notification channels live in the server's memory. After a restart, attach this channel again.",
-      });
+      return reply.status(201).send({ channel: ch, ...channelKeptNotice(req.params.slug) });
     } catch (e) {
       const err = e as Error & { code?: string };
       return reply.status(400).send({

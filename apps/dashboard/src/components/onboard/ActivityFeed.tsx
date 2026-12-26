@@ -9,6 +9,7 @@ import {
   type OnboardEvent,
 } from "./activity-feed-logic.js";
 import { outcomeSentence, readOutcome } from "../../lib/refusal-text.js";
+import { askAgainAfter, heldSentence, noteRetryAfter } from "../../lib/api.js";
 
 /**
  * Live integration feed (sidebar) for the onboard chat console.
@@ -72,9 +73,16 @@ export function ActivityFeed({
 
     async function poll() {
       try {
+        // The server's last 429 holds this feed as well (lib/api.ts): no call before its time.
+        const held = askAgainAfter();
+        if (held) {
+          if (!cancelled) setRefused(heldSentence(held));
+          return;
+        }
         const res = await fetch(`${endpoint}?since=${cursorRef.current}`, {
           credentials: "same-origin",
         }).catch(() => null);
+        noteRetryAfter(res);
         const outcome = await readOutcome(res);
         if (outcome.kind !== "answered") {
           if (!cancelled) setRefused(outcomeSentence(outcome, "event feed"));

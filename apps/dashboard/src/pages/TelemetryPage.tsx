@@ -4,6 +4,7 @@ import { useUIStore } from "../stores/ui-store.js";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/gateway.js";
 import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { ApiError, askAgainAfter, heldError, heldSentence, noteRetryAfter } from "../lib/api.js";
 import { outcomeSentence, readOutcome } from "../lib/refusal-text.js";
 import { StaleNotice, UnavailableState } from "../components/ReadState.js";
 import { openRetryingStream, type StreamState } from "../lib/sse-retry.js";
@@ -133,14 +134,21 @@ const PHASE_LABELS: Record<PipelinePhase, string> = {
 // ---------------------------------------------------------------------------
 
 /** A telemetry read the server refused. Its message is the server's own sentence, never a stand-in number. */
-class TelemetryReadRefused extends Error {}
+// It carries the status and the seconds the server gave, so the query client waits them (lib/api.ts).
+class TelemetryReadRefused extends ApiError {}
 
 async function readTelemetry<T>(path: string, what: string): Promise<T> {
-  const outcome = await readOutcome(await authorizedFetch(path).catch(() => null));
+  const held = askAgainAfter();
+  if (held) throw new TelemetryReadRefused(heldSentence(held), 429, heldError(held).retryAfterS);
+  const res = await authorizedFetch(path).catch(() => null);
+  noteRetryAfter(res);
+  const now = Date.now();
+  const outcome = await readOutcome(res, now);
   if (outcome.kind === "answered") return outcome.body as T;
   // Busy, off and refused are the server's answer and say so in its words; only no answer reads as unreachable.
   if (outcome.kind === "unreachable") throw new Error(outcomeSentence(outcome, what));
-  throw new TelemetryReadRefused(outcomeSentence(outcome, what));
+  const retryAt = outcome.kind === "busy" ? outcome.retryAt : null;
+  throw new TelemetryReadRefused(outcomeSentence(outcome, what), res!.status, retryAt === null ? null : Math.max(0, (retryAt.getTime() - now) / 1000));
 }
 
 function fetchTelemetryActive(): Promise<{ active: ActiveJobSummary[]; count: number }> {
@@ -422,7 +430,11 @@ function LogViewer({
   }, [liveEntries.length]);
 
   const allLevels: LogLevel[] = ["debug", "info", "warn", "error"];
-  const display = [...logs, ...liveEntries].slice(-200);
+  // Joined by id, ordered by time, then cut: the newest lines stay whatever the two lists overlap.
+  const byId = new Map<string, LogEntry>();
+  for (const e of [...logs, ...liveEntries]) if (!byId.has(e.id)) byId.set(e.id, e);
+  const at = (e: LogEntry) => Date.parse(e.timestamp) || 0;
+  const display = [...byId.values()].sort((a, b) => at(a) - at(b)).slice(-200);
 
   return (
     <div className="space-y-3">
