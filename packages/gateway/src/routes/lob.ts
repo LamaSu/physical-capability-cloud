@@ -34,6 +34,9 @@ import {
   type LobLetterStatus,
 } from "../services/lob-letter-store.js";
 import { getJobFacade, getKernelFacade } from "../facades/index.js";
+import { authorityOf, EXPLICIT_CREDENTIAL_REQUIRED, mayDecide, provenByCookieOnly, recordedKernelOperator } from "../auth/kernel-authority.js";
+import { takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 
 // NOTE: must agree with routes/carrier.ts's identical augmentation — TS merges
 // these declarations and rejects conflicting types (that exact conflict broke
@@ -158,6 +161,32 @@ async function buildLobEvidenceEvent(
   return { id: randomUUID(), ...withoutHash, hash };
 }
 
+/** What a request of these routes needs and lacks at this moment (the start's line of missing settings reads it too). */
+export function missingLobSettings(): string[] {
+  const keyMode = lobKeyMode(process.env.LOB_API_KEY);
+  const production = isCarrierProductionEnv();
+  // Real-money posture follows the KEY, not the deployment label: a live_ key under NODE_ENV=test/development can still charge the real
+  // Lob account, so the money-path requirements apply whenever one is present.
+  // (EasyPost cannot get this rule — it documents no key prefixes; Lob does.)
+  const realMoneyPossible = keyMode === "live";
+  if (!production && !realMoneyPossible) return [];
+  const missing: string[] = [];
+  if (production) {
+    if (keyMode === "mock") {
+      missing.push("LOB_API_KEY (no key at all means MOCK letters — fabricated evidence)");
+    } else if (keyMode !== "live") {
+      missing.push("LOB_API_KEY (a live_ key is required in production — test_/unrecognized prefixes are Lob's sandbox)");
+    }
+  }
+  if (!process.env.LOB_WEBHOOK_SECRET) {
+    missing.push("LOB_WEBHOOK_SECRET (letter lifecycle events would be unauthenticatable)");
+  }
+  if (!getLobLetterStore().isDurable) {
+    missing.push("durable letter store (in-memory records + a 24h provider idempotency window cannot guarantee one-job-one-charge across restarts)");
+  }
+  return missing;
+}
+
 export async function lobRoutes(app: FastifyInstance) {
   /**
    * Production configuration requirements for the Lob capability — recomputed FRESH on
@@ -187,31 +216,7 @@ export async function lobRoutes(app: FastifyInstance) {
    *    this leg is operator_self_report tier and the event payloads now carry that
    *    provenance machine-readably.
    */
-  const computeMissingLobConfig = (): string[] => {
-    const keyMode = lobKeyMode(process.env.LOB_API_KEY);
-    const production = isCarrierProductionEnv();
-    // Real-money posture follows the KEY, not the deployment label (sol lob round 2,
-    // NEW-4): a live_ key under NODE_ENV=test/development can still charge the real
-    // Lob account, so the money-path requirements apply whenever one is present.
-    // (EasyPost cannot get this rule — it documents no key prefixes; Lob does.)
-    const realMoneyPossible = keyMode === "live";
-    if (!production && !realMoneyPossible) return [];
-    const missing: string[] = [];
-    if (production) {
-      if (keyMode === "mock") {
-        missing.push("LOB_API_KEY (no key at all means MOCK letters — fabricated evidence)");
-      } else if (keyMode !== "live") {
-        missing.push("LOB_API_KEY (a live_ key is required in production — test_/unrecognized prefixes are Lob's sandbox)");
-      }
-    }
-    if (!process.env.LOB_WEBHOOK_SECRET) {
-      missing.push("LOB_WEBHOOK_SECRET (letter lifecycle events would be unauthenticatable)");
-    }
-    if (!getLobLetterStore().isDurable) {
-      missing.push("durable letter store (in-memory records + a 24h provider idempotency window cannot guarantee one-job-one-charge across restarts)");
-    }
-    return missing;
-  };
+  const computeMissingLobConfig = missingLobSettings;
 
   {
     const missingAtBoot = computeMissingLobConfig();
@@ -368,12 +373,21 @@ export async function lobRoutes(app: FastifyInstance) {
         .code(kernelRes.error.httpStatus === 404 ? 404 : 502)
         .send({ error: kernelRes.error.httpStatus === 404 ? "kernel_not_found" : "kernel_lookup_failed" });
     }
-    const owner = (kernelRes.data as { operatorAddress?: string }).operatorAddress;
+    // The recorded operator, not the kernel's public answer, which shows only a wallet operator.
+    const owner = recordedKernelOperator(b.kernelId!)?.operatorAddress;
     if (!owner || owner === ZERO_ADDRESS) {
       return reply.code(403).send({ error: "kernel_unowned" }); // no principal to authorize — fail closed
     }
-    if (owner.toLowerCase() !== caller.toLowerCase()) {
-      return reply.code(403).send({ error: "not_kernel_operator" });
+    // Mailing spends on the gateway's Lob account, so it takes the label's proof (routes/carrier.ts):
+    // the proven operator wallet carried by a key or bearer session, the key of the sign-up handle the
+    // kernel is registered under, or the admin; an operator id that only names the operator proves nothing.
+    const authority = authorityOf(req);
+    if (provenByCookieOnly(authority)) return reply.code(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
+    if (!mayDecide(authority, owner)) {
+      return reply.code(403).send({
+        error: "not_kernel_operator",
+        message: "Sending a letter needs proof that you control this kernel's operator wallet (wallet sign-in), the key of the sign-up the kernel is registered under, or the gateway admin secret.",
+      });
     }
 
     const letterParams: CreateLetterParams = {
@@ -416,8 +430,29 @@ export async function lobRoutes(app: FastifyInstance) {
       return reply.code(200).send({ ...toLetterDTO(existing), note: "already created for this jobId" });
     }
 
+    // A letter sent earlier whose answer was lost: Lob answers the identical retry by its idempotency
+    // key, so it is a lookup and takes no place; the same ownership and body rules hold as for a record.
+    const sent = store.sentOf(b.jobId!);
+    if (sent) {
+      if (sent.ownerId.toLowerCase() !== caller.toLowerCase() || sent.kernelId !== b.kernelId) {
+        return reply.code(409).send({ error: "lob_record_ownership_mismatch" });
+      }
+      if (sent.requestDigest !== requestDigest) {
+        return reply.code(409).send({
+          error: "idempotency_conflict",
+          message: "A letter was already sent for this jobId with a DIFFERENT request body. One job mails one document to one destination.",
+        });
+      }
+    } else {
+      // Counted only now: every check passed and no stored letter answers; a refusal leaves nothing behind.
+      const limited = takeServerSpend("mail_letter", serverSpendCallerOf(req));
+      if (limited) return reply.code(limited.status).send(limited.body);
+    }
+
     try {
       const client = getLobClient();
+      // Kept until the letter is recorded: a send whose answer is lost may have been charged.
+      if (!sent) store.markSent(b.jobId!, { kernelId: b.kernelId!, ownerId: caller, requestDigest });
       const result = await client.createLetter(letterParams);
       const record = store.create({
         jobId: b.jobId!,
@@ -434,6 +469,7 @@ export async function lobRoutes(app: FastifyInstance) {
         requestDigest,
         simulated: result.simulated,
       });
+      store.clearSent(b.jobId!);
       return reply.code(201).send(toLetterDTO(record));
     } catch (err) {
       return reply.code(502).send({

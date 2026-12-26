@@ -21,6 +21,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { adminOpener } from "./helpers/admin-opener.js";
 import {
   encodeFunctionData,
   decodeFunctionData,
@@ -344,7 +345,7 @@ describe("createJobFromSession V3 Mode-A on-chain wiring (mocked wallet, real st
         committedAt: new Date().toISOString(),
       } as any;
 
-      const result = await createJobFromSession(session);
+      const result = await createJobFromSession(session, adminOpener());
       expect(result.escrowAddress.toLowerCase()).toBe(NEW_ESCROW.toLowerCase());
       // Mode A funds upfront -> escrow status is "funded", not "created".
       expect(result.escrowStatus).toBe("funded");

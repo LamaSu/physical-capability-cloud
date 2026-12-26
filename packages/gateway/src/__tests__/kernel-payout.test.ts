@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { createHash, randomUUID } from "node:crypto";
@@ -112,12 +113,12 @@ async function buildApp(publicClient?: PublicClient) {
 }
 
 async function signIn(app: FastifyInstance, account = OWNER) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address.toLowerCase(),
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({
@@ -164,7 +165,7 @@ describe("kernel payout record", () => {
     const revoked = await revoke(app, foreign.headers);
     expect(revoked.statusCode).toBe(403);
     expect(revoked.json()).toEqual({ error: "forbidden", reason: "operator_proof_required",
-      message: "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof." });
+      message: "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server." });
     expect(bindings()).toEqual([]);
   });
 

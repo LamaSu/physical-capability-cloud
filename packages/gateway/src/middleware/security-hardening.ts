@@ -10,7 +10,9 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isIrBindablePath } from "../mcp/dashboard-ir.js";
+import { PAID_CALL_LIMITS, PAID_CALL_WINDOW_MS, __resetPaidCallBudgetForTest } from "../services/paid-call-budget.js";
 import { projectIrRead } from "../mcp/dashboard-ir-read-projection.js";
+import { addressKeyOf, MAX_COUNTED_ADDRESSES, setCounted } from "./address-key.js";
 
 declare module "fastify" {
   interface FastifyContextConfig {
@@ -25,15 +27,32 @@ declare module "fastify" {
 
 // ── CORS Allowlist ──────────────────────────────────────────────────────────
 
-/** Origins allowed to make credentialed requests */
-const ALLOWED_ORIGINS = new Set([
+/** The site's own origins: allowed to make credentialed requests in every mode. */
+const SITE_ORIGINS = new Set([
   "https://capability.network",
   "https://lamasu.github.io",   // GitHub Pages landing site — feedback form POSTs to /api/feedback
+]);
+
+/** Local development origins: allowed only when NODE_ENV is development or test. */
+const DEVELOPMENT_ORIGINS = new Set([
   "http://localhost:5173",      // Vite dev server
   "http://localhost:3200",      // Local gateway
   "http://127.0.0.1:5173",
   "http://127.0.0.1:3200",
 ]);
+
+/** Whether `origin` is a local development origin and the gateway runs in development or test mode. */
+export function isDevelopmentOrigin(origin: string): boolean {
+  const mode = process.env.NODE_ENV;
+  return (mode === "development" || mode === "test") && DEVELOPMENT_ORIGINS.has(origin);
+}
+
+/** Whether `origin` may make credentialed requests in the current mode. */
+export function isAllowedOrigin(origin: string): boolean {
+  return SITE_ORIGINS.has(origin) || isDevelopmentOrigin(origin);
+}
+
+const ALLOWED_ORIGINS = { has: isAllowedOrigin };
 
 /**
  * Strict CORS origin validator.
@@ -138,16 +157,19 @@ const sseConnectionsPerIp = new Map<string, number>();
 const MAX_SSE_PER_IP = 20;
 
 export function canOpenSSE(ip: string): boolean {
+  ip = addressKeyOf(ip);
   const count = sseConnectionsPerIp.get(ip) ?? 0;
   return count < MAX_SSE_PER_IP;
 }
 
 export function trackSSEOpen(ip: string): void {
+  ip = addressKeyOf(ip);
   const count = sseConnectionsPerIp.get(ip) ?? 0;
   sseConnectionsPerIp.set(ip, count + 1);
 }
 
 export function trackSSEClose(ip: string): void {
+  ip = addressKeyOf(ip);
   const count = sseConnectionsPerIp.get(ip) ?? 0;
   if (count <= 1) {
     sseConnectionsPerIp.delete(ip);
@@ -170,11 +192,12 @@ const PROVISION_LIMIT = 5;       // max provisions per IP
 const PROVISION_WINDOW_MS = 3600_000; // 1 hour
 
 export function canProvision(ip: string): boolean {
+  ip = addressKeyOf(ip);
   const now = Date.now();
   const entry = provisionAttempts.get(ip);
 
   if (!entry || now - entry.windowStart > PROVISION_WINDOW_MS) {
-    provisionAttempts.set(ip, { count: 1, windowStart: now });
+    setCounted(provisionAttempts, ip, { count: 1, windowStart: now });
     return true;
   }
 
@@ -195,10 +218,11 @@ const SIWE_VERIFY_LIMIT = 30;
 const SIWE_VERIFY_WINDOW_MS = 60_000; // 1 minute
 
 export function canSiweVerify(ip: string): boolean {
+  ip = addressKeyOf(ip);
   const now = Date.now();
   const entry = siweVerifyAttempts.get(ip);
   if (!entry || now - entry.windowStart > SIWE_VERIFY_WINDOW_MS) {
-    siweVerifyAttempts.set(ip, { count: 1, windowStart: now });
+    setCounted(siweVerifyAttempts, ip, { count: 1, windowStart: now });
     return true;
   }
   if (entry.count >= SIWE_VERIFY_LIMIT) return false;
@@ -221,10 +245,11 @@ const ANON_A2A_DISCOVER_LIMIT = 60;
 const ANON_A2A_DISCOVER_WINDOW_MS = 60_000; // 1 minute
 
 export function canAnonA2aDiscover(ip: string): boolean {
+  ip = addressKeyOf(ip);
   const now = Date.now();
   const entry = anonA2aDiscoverAttempts.get(ip);
   if (!entry || now - entry.windowStart > ANON_A2A_DISCOVER_WINDOW_MS) {
-    anonA2aDiscoverAttempts.set(ip, { count: 1, windowStart: now });
+    setCounted(anonA2aDiscoverAttempts, ip, { count: 1, windowStart: now });
     return true;
   }
   if (entry.count >= ANON_A2A_DISCOVER_LIMIT) return false;
@@ -237,17 +262,18 @@ export function __resetAnonA2aDiscoverForTest(): void {
   anonA2aDiscoverAttempts.clear();
 }
 
-// Bounds onboarding-chat model calls on PCC's key, per address. Every POST
-// counts, including refused messages. The operator sets the limit and window.
+// Bounds onboarding-chat messages per address. Every POST counts, including
+// refused messages; each model call is counted again in the paid-call budget.
 const onboardChatAttempts = new Map<string, { count: number; windowStart: number }>();
 const ONBOARD_CHAT_LIMIT = 20;
 const ONBOARD_CHAT_WINDOW_MS = 600_000;
 
 export function canOnboardChat(ip: string): boolean {
+  ip = addressKeyOf(ip);
   const now = Date.now();
   const entry = onboardChatAttempts.get(ip);
   if (!entry || now - entry.windowStart > ONBOARD_CHAT_WINDOW_MS) {
-    onboardChatAttempts.set(ip, { count: 1, windowStart: now });
+    setCounted(onboardChatAttempts, ip, { count: 1, windowStart: now });
     return true;
   }
   if (entry.count >= ONBOARD_CHAT_LIMIT) return false;
@@ -255,27 +281,16 @@ export function canOnboardChat(ip: string): boolean {
   return true;
 }
 
-// Bounds onboarding-chat model calls on PCC's key across all addresses, per
-// process: each gateway process keeps its own count. The operator sets the numbers.
-export const ONBOARD_CHAT_GLOBAL_LIMIT = 60;
-export const ONBOARD_CHAT_GLOBAL_WINDOW_MS = 3_600_000;
-let onboardChatGlobal: { count: number; windowStart: number } | null = null;
+// The onboarding chat's model calls are counted in the shared paid-call budget
+// (services/paid-call-budget.ts): each model call, for the caller and for the
+// process. These names stay for the routes and tests that read them.
+export const ONBOARD_CHAT_GLOBAL_LIMIT = PAID_CALL_LIMITS.onboard_chat;
+export const ONBOARD_CHAT_GLOBAL_WINDOW_MS = PAID_CALL_WINDOW_MS;
 
-export function canOnboardChatGlobally(): boolean {
-  const now = Date.now();
-  if (!onboardChatGlobal || now - onboardChatGlobal.windowStart > ONBOARD_CHAT_GLOBAL_WINDOW_MS) {
-    onboardChatGlobal = { count: 1, windowStart: now };
-    return true;
-  }
-  if (onboardChatGlobal.count >= ONBOARD_CHAT_GLOBAL_LIMIT) return false;
-  onboardChatGlobal.count++;
-  return true;
-}
-
-/** Test hook — clears both chat windows so suites don't bleed into each other. */
+/** Test hook — clears the per-address window and the chat's paid-call counts. */
 export function __resetOnboardChatForTest(): void {
   onboardChatAttempts.clear();
-  onboardChatGlobal = null;
+  __resetPaidCallBudgetForTest("onboard_chat");
 }
 
 // Cleanup stale onboarding-chat entries periodically
@@ -325,6 +340,18 @@ export function isBrokerOperator(operatorId: string | undefined | null): boolean
 // limiters. Tracks per (operatorId, endpointKey) tuple.
 
 const callerRateMap = new Map<string, { count: number; windowStart: number }>();
+let maxCountedCallers = MAX_COUNTED_ADDRESSES;
+
+/** Test hook: clears the per-caller windows and sets their upper size (the default when omitted). */
+export function __resetCallerRateForTest(limits?: { maxCallers?: number }): void {
+  callerRateMap.clear();
+  maxCountedCallers = limits?.maxCallers ?? MAX_COUNTED_ADDRESSES;
+}
+
+/** Test hook: how many caller windows are kept right now. */
+export function __callerRateCountForTest(): number {
+  return callerRateMap.size;
+}
 
 export function checkCallerRate(
   operatorId: string,
@@ -336,7 +363,7 @@ export function checkCallerRate(
   const now = Date.now();
   const entry = callerRateMap.get(key);
   if (!entry || now - entry.windowStart > windowMs) {
-    callerRateMap.set(key, { count: 1, windowStart: now });
+    setCounted(callerRateMap, key, { count: 1, windowStart: now }, maxCountedCallers);
     return true;
   }
   if (entry.count >= limit) return false;

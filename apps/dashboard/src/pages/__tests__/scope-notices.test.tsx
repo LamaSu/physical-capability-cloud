@@ -15,7 +15,7 @@ import { scopeErrorMessage } from "../../lib/scope-notice.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const FUNDS_NOTICE = "Moving funds needs a key issued by PCC; your wallet sign-in can do everything else.";
+const FUNDS_NOTICE = "Moving money needs the right to settle, which this server gives to its administrator and to the wallets that it names.";
 const CONTRIBUTOR_NOTICE = "Publishing a rate schedule needs your contributor key with schedule:publish permission.";
 const ADDRESS = `0x${"1".repeat(40)}`;
 const wallet = { walletAddress: ADDRESS, network: "base", smartAccount: true };
@@ -187,12 +187,16 @@ describe("money action notices", () => {
       await action.run();
       expect(shown()).not.toContain(FUNDS_NOTICE);
 
-      await resetView();
-      target = action.path; responseStatus = 403; responseBody = { error: "insufficient_scope", message: "Request refused" };
-      await action.run();
-      expect(calls.some((call) => call.path === target && call.method !== "GET"), "requested action").toBe(true);
-      expect(shown()).toContain(FUNDS_NOTICE);
-      expect(shown().split(FUNDS_NOTICE)).toHaveLength(2);
+      // The notice is the same whatever reason the refusal gives.
+      for (const reason of [undefined, "wildcard_not_settlement", "no_scope_rule", "TEST_unknown_reason"]) {
+        await resetView();
+        target = action.path; responseStatus = 403;
+        responseBody = { error: "insufficient_scope", message: "Request refused", ...(reason ? { reason } : {}) };
+        await action.run();
+        expect(calls.some((call) => call.path === target && call.method !== "GET"), `requested action (${reason})`).toBe(true);
+        expect(shown(), `reason ${reason}`).toContain(FUNDS_NOTICE);
+        expect(shown().split(FUNDS_NOTICE)).toHaveLength(2);
+      }
 
       if (action.name === "WalletPage Stripe") {
         for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {

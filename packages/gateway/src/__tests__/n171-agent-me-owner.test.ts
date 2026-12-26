@@ -159,10 +159,20 @@ describe("N171 /api/agent/me scopes operator sections to a proven owner", () => 
     const issued = await app.inject({ method: "POST", url: "/api/auth/provision", payload: { walletAddress: owner } });
     expect(issued.statusCode).toBe(201);
     const caller = issued.json<{ api_key: string; key_id: string; operator_id: string; scopes: string[] }>();
-    expect(caller.operator_id).toBe(owner);
+    // Sign-up records a named wallet only as a remark: the key's operator is a handle of its own.
+    expect(caller.operator_id).toMatch(/^signup_[0-9a-f]{32}$/);
     const body = await me(app, bearer(caller.api_key));
     expectWithheld(body);
-    expect(body.identity).toEqual({ operator: owner, key_id: caller.key_id, key_name: null, scopes: caller.scopes });
+    expect(body.identity).toEqual({ operator: caller.operator_id, key_id: caller.key_id, key_name: null, scopes: caller.scopes });
+  });
+
+  it("a key made before sign-up recorded proof, naming the owner's wallet, still gets operator sections withheld", async () => {
+    const app = await buildApp();
+    key();
+    const legacy = provisionApiKey({ operatorId: owner, metadata: { source: "landing-page" } });
+    const body = await me(app, bearer(legacy.rawKey));
+    expectWithheld(body);
+    expect(body.identity).toMatchObject({ operator: owner, key_id: legacy.record!.id });
   });
 
   it("does not perform any operator-scoped reads for an unproven key", async () => {

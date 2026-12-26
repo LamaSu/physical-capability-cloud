@@ -4,7 +4,7 @@ Every PCCP capability is exposed as a REST API endpoint that any AI agent can ca
 
 ## Base URL
 - **Local**: `http://localhost:3200`
-- **Production**: `https://pcc-gateway-production.up.railway.app`
+- **Production**: `https://capability.network`
 
 ---
 

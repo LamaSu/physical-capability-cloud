@@ -20,7 +20,8 @@
  *
  * Behaviour:
  *   - Requests without a principal are not checked; a wallet session holds no scopes.
- *   - Wildcard scope ("*") grants access to all endpoints. Unchanged.
+ *   - Wildcard scope ("*") grants access to every endpoint except a write under /api/escrow or
+ *     /api/fiat-ramp, which needs the settlement scope or admin (SETTLEMENT_SCOPE).
  *   - MONEY-PATH routes (MONEY_PATH_PREFIXES) are DEFAULT-DENY for MUTATING
  *     methods (POST/PUT/PATCH/DELETE): if NEITHER a default NOR a row rule
  *     matches, access is REFUSED. A new money-moving route is therefore closed
@@ -28,27 +29,68 @@
  *     remembers a rule. Money-path READS stay open — the dashboard does GET
  *     /api/escrow and no GET requirement covers it; the exposure closed here
  *     is funds MOVEMENT.
- *   - All other routes remain open-by-default when NEITHER layer matches
- *     (backwards compatibility — see the note below on why this is not yet global).
+ *   - All other routes remain open-by-default when NEITHER layer matches, for a wallet
+ *     session and for a key holding a broad role scope (BROAD_SCOPES). A key holding only
+ *     narrow scopes is refused there, except on SELF_ROUTES (who it is, its own keys).
  *   - If a requirement exists and the caller lacks all required scopes → 403.
  *
  * Returns 403 with a descriptive error including the required scopes.
  *
- * ── Why money-path-only default-deny, and not global ──────────────
- * Global default-deny is the correct end state but is NOT a safe single step:
- * `routes/contributors.ts` issues live keys scoped
- * ["contributor:read","contributor:write","schedule:read","schedule:publish"],
- * and most routes have no requirement entry, so a global flip would 403 those
- * keys across the API. Narrowing to the money path closes the actual exposure
- * (funds movement) with no breakage, and leaves the global flip as a follow-up
- * that needs a per-route requirement sweep first.
+ * ── Why the default-deny is for narrow keys, and not global ───────
+ * Most authenticated routes have no requirement entry, and self-service keys
+ * (operator:basic) and wallet sessions use them, so refusing every unlisted
+ * route would refuse the dashboard and the published tools. A key that holds
+ * only narrow scopes, such as the contributor keys `routes/contributors.ts`
+ * issues (["contributor:read","contributor:write","schedule:read","schedule:publish"]),
+ * reaches only the routes whose rules name its scopes, plus SELF_ROUTES.
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { nonCanonicalTargetReason, NON_CANONICAL_REFUSAL } from "./canonical-request-target.js";
 import { getRepos } from "../db.js";
 import { parseStoredScopes, SELF_SERVICE_OPERATOR_SCOPE } from "../auth/key-scopes.js";
+import { ownIdentityOfKey } from "../auth/api-key-auth.js";
+import { SERVER_SPEND_MONEY_PATHS } from "../services/server-spend.js";
 export { SELF_SERVICE_OPERATOR_SCOPE, SELF_SERVICE_KEY_SCOPES } from "../auth/key-scopes.js";
+
+// ── The right to settle ──────────────────────────────────────────
+
+/**
+ * The right to call the escrow and money-ramp writes. It is its own scope: the operator scope runs
+ * a shop and does not carry it, and neither does "*". Only a key made for a wallet the call proved,
+ * and that stands on PCC_SETTLEMENT_OPERATORS, receives it (settlementGrantFor); no route lets a
+ * caller choose its own scopes. It counts only while that wallet stays on the list
+ * (getCallerScopes). Escrow writes that sign on chain still need the admin secret
+ * (escrowRelayTarget in routes/escrow.ts); this scope does not replace it.
+ */
+export const SETTLEMENT_SCOPE = "settlement";
+/** The scopes that open a write under SETTLEMENT_WRITE_PREFIXES. */
+const MONEY_SCOPES = [SETTLEMENT_SCOPE, "admin"];
+/** Where a write moves money for whoever holds the right to settle; "*" does not stand for it here. */
+const SETTLEMENT_WRITE_PREFIXES = ["/api/escrow/", "/api/fiat-ramp/"];
+
+/** The setting that lists the wallets whose keys receive the right to settle. */
+export const SETTLEMENT_OPERATORS_SETTING = "PCC_SETTLEMENT_OPERATORS";
+
+export type SettlementGrant =
+  | { granted: true }
+  | { granted: false; reason: "wallet_not_proven" | "setting_unset" | "setting_malformed" | "wallet_not_listed" };
+
+/**
+ * Whether a key made now for `provenWallet` receives the right to settle. `provenWallet` is the
+ * wallet the call proved (provenOwnerAddress in routes/provision.ts), never one the caller only
+ * named. The setting is a comma-separated list of 0x addresses; when it is unset or empty nobody
+ * receives the right, and when one entry is not an address nobody does either.
+ */
+export function settlementGrantFor(provenWallet: string | null): SettlementGrant {
+  if (!provenWallet || !/^0x[0-9a-fA-F]{40}$/.test(provenWallet)) return { granted: false, reason: "wallet_not_proven" };
+  const entries = (process.env[SETTLEMENT_OPERATORS_SETTING] ?? "").split(",").map((e) => e.trim()).filter(Boolean);
+  if (entries.length === 0) return { granted: false, reason: "setting_unset" };
+  if (entries.some((e) => !/^0x[0-9a-fA-F]{40}$/.test(e))) return { granted: false, reason: "setting_malformed" };
+  return entries.some((e) => e.toLowerCase() === provenWallet.toLowerCase())
+    ? { granted: true }
+    : { granted: false, reason: "wallet_not_listed" };
+}
 
 // ── Default Scope Requirements ───────────────────────────────────
 
@@ -85,18 +127,30 @@ const DEFAULT_SCOPE_REQUIREMENTS: Array<{
   // Auditor endpoints — read-only audit and compliance access
   { method: "GET",    pattern: "/api/audit/*",                      scopes: ["auditor", "admin"] },
   { method: "GET",    pattern: "/api/compliance/*",                 scopes: ["auditor", "operator", "admin", SELF_SERVICE_OPERATOR_SCOPE] },
-  // ── Money path — WRITES move funds. Previously had NO requirement at all,
-  // so any authenticated key could fund/release/dispute an escrow or trigger a
-  // fiat withdrawal/payout. Reads are deliberately left ungated here to avoid
-  // breaking the dashboard; the exposure being closed is funds MOVEMENT.
-  { method: "POST",   pattern: "/api/escrow/**",                    scopes: ["operator", "admin"] },
-  { method: "PUT",    pattern: "/api/escrow/**",                    scopes: ["operator", "admin"] },
-  { method: "PATCH",  pattern: "/api/escrow/**",                    scopes: ["operator", "admin"] },
+  // ── Money path — WRITES move funds: the right to settle or the administrator (MONEY_SCOPES).
+  // Neither the operator scope nor a "*" key opens them (see SETTLEMENT_WRITE_PREFIXES). Reads
+  // stay without a rule so the dashboard can list them; deleting is the administrator's.
+  { method: "POST",   pattern: "/api/escrow/**",                    scopes: MONEY_SCOPES },
+  { method: "PUT",    pattern: "/api/escrow/**",                    scopes: MONEY_SCOPES },
+  { method: "PATCH",  pattern: "/api/escrow/**",                    scopes: MONEY_SCOPES },
   { method: "DELETE", pattern: "/api/escrow/**",                    scopes: ["admin"] },
-  { method: "POST",   pattern: "/api/fiat-ramp/**",                 scopes: ["operator", "admin"] },
-  { method: "PUT",    pattern: "/api/fiat-ramp/**",                 scopes: ["operator", "admin"] },
-  { method: "PATCH",  pattern: "/api/fiat-ramp/**",                 scopes: ["operator", "admin"] },
+  { method: "POST",   pattern: "/api/fiat-ramp/**",                 scopes: MONEY_SCOPES },
+  { method: "PUT",    pattern: "/api/fiat-ramp/**",                 scopes: MONEY_SCOPES },
+  { method: "PATCH",  pattern: "/api/fiat-ramp/**",                 scopes: MONEY_SCOPES },
   { method: "DELETE", pattern: "/api/fiat-ramp/**",                 scopes: ["admin"] },
+  // Spends of the server's own funds (services/server-spend.ts): the administrator's, or a caller's
+  // for an order of its own, which the route decides from what the caller has proven.
+  { method: "*",      pattern: "/api/faucet/**",                    scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/protocol/**",                  scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/submit",            scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/flush",             scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/release",           scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/settlement/resolve-dispute",   scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/capture/anchor",               scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/zk/anchor-starknet",           scopes: ["admin"] },
+  { method: "POST",   pattern: "/api/verification/subnet-submit",   scopes: ["admin"] },
+  // A signed-in wallet provisions for a kernel it operates; the route checks the operator and the spend limits.
+  { method: "POST",   pattern: "/api/lit/provision",                scopes: ["operator", "admin", SELF_SERVICE_OPERATOR_SCOPE, "wallet-session"] },
 ];
 
 export const DEFAULT_SCOPE_RULES = Object.freeze(DEFAULT_SCOPE_REQUIREMENTS.map((rule) =>
@@ -110,13 +164,50 @@ export const DEFAULT_SCOPE_RULES = Object.freeze(DEFAULT_SCOPE_REQUIREMENTS.map(
  * an unlisted route here is a bug, not an intentionally-public endpoint. Keep
  * this list and the money-path requirements above in sync.
  */
-const MONEY_PATH_PREFIXES = ["/api/escrow/", "/api/fiat-ramp/", "/api/settlement/"];
+const MONEY_PATH_PREFIXES = ["/api/escrow/", "/api/fiat-ramp/", "/api/settlement/", ...SERVER_SPEND_MONEY_PATHS];
 
 /** Methods that can move funds. Default-deny applies to these only. */
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 function isMoneyPath(path: string): boolean {
   return MONEY_PATH_PREFIXES.some((p) => path === p.slice(0, -1) || path.startsWith(p));
+}
+
+/** A write that needs the right to settle or the administrator, whatever else the key holds. */
+function isSettlementWrite(method: string, path: string): boolean {
+  return MUTATING_METHODS.has(method.toUpperCase()) &&
+    SETTLEMENT_WRITE_PREFIXES.some((p) => path === p.slice(0, -1) || path.startsWith(p));
+}
+
+/**
+ * Scopes that carry a broad role. A key holding one keeps the open default on an authenticated route
+ * with no rule; a key holding none of them (a contributor, verifier, auditor or template-author key)
+ * is refused there, because nothing says such a key needs that route.
+ */
+const BROAD_SCOPES = new Set(["*", "admin", "operator", SELF_SERVICE_OPERATOR_SCOPE, "requestor", "agent"]);
+
+/** Routes with no rule that every key may call about itself: who it is, and its own keys. */
+const SELF_ROUTES: ReadonlyArray<{ method: string; pattern: string }> = [
+  { method: "GET", pattern: "/api/auth/validate" },
+  { method: "GET", pattern: "/api/auth/keys" },
+  { method: "DELETE", pattern: "/api/auth/keys/*" },
+  { method: "GET", pattern: "/api/agent/me" },
+];
+
+/**
+ * True when the key holds scopes and all of them are narrow, and the route is not one of SELF_ROUTES.
+ * A key with no scopes at all keeps the open default: keys stored with an empty list predate scopes.
+ * Nobody is worse off with a key than without one: what the gate lets through without a credential
+ * (isPublicRoute with this method) is open to a narrow key too.
+ */
+async function refusesNarrowKey(callerScopes: string[], method: string, url: string): Promise<boolean> {
+  if (callerScopes.length === 0 || callerScopes.some((s) => BROAD_SCOPES.has(s))) return false;
+  // Loaded when first needed: api-gate.ts reaches this module back through auth/siwe-auth.ts.
+  // An offer's detail read is the gate's one public read that it authenticates as a private read once a
+  // key is presented; it keeps the refusal.
+  const { isPublicRoute, isOfferDetailRead } = await import("./api-gate.js");
+  if (isPublicRoute(url, method) && !isOfferDetailRead(url, method)) return false;
+  return !SELF_ROUTES.some((r) => matchRoute(method, url, r.method, r.pattern));
 }
 
 // ── Scope Cache ──────────────────────────────────────────────────
@@ -203,8 +294,16 @@ function patternToRegex(pattern: string): RegExp {
   // followed by a single segment — it could never cross a slash. "**" has
   // therefore never behaved as its docstring describes. Caught by the
   // money-path rules below, which are the first "**" patterns in this table.
-  const reStr = escaped.replace(/\*\*|\*/g, (m) => (m === "**" ? ".*" : "[^/]*"));
+  // A ":name" segment (the route syntax the governance rows use) matches exactly one non-empty
+  // segment, as Fastify routes it; before, it was matched as literal text and never matched a path.
+  const reStr = escaped.replace(/\*\*|\*|(?<=\/):[A-Za-z_][A-Za-z0-9_]*(?=\/|$)/g, (m) =>
+    (m === "**" ? ".*" : m === "*" ? "[^/]*" : "[^/]+"));
   return new RegExp(`^${reStr}(?:\\?.*)?$`);
+}
+
+/** Wildcards in a pattern ("**", "*" and ":name" segments); fewer means more specific. */
+function wildcardCount(pattern: string): number {
+  return (pattern.match(/\*/g) ?? []).length + (pattern.match(/(?<=\/):[A-Za-z_][A-Za-z0-9_]*(?=\/|$)/g) ?? []).length;
 }
 
 /**
@@ -237,11 +336,7 @@ function firstMatch(
   reqMethod: string,
   reqUrl: string,
 ): ScopeRequirement | undefined {
-  const sorted = [...rules].sort((a, b) => {
-    const wildA = (a.pattern.match(/\*/g) ?? []).length;
-    const wildB = (b.pattern.match(/\*/g) ?? []).length;
-    return wildA - wildB;
-  });
+  const sorted = [...rules].sort((a, b) => wildcardCount(a.pattern) - wildcardCount(b.pattern));
   for (const rule of sorted) {
     if (matchRoute(reqMethod, reqUrl, rule.method, rule.pattern)) return rule;
   }
@@ -253,6 +348,12 @@ function firstMatch(
 /**
  * Extract scopes from the API key record; missing or unreadable scopes grant nothing.
  */
+/**
+ * What a rule names to admit a signed-in wallet without a key (the governance read rows). It is
+ * matched only for such a caller; a key that lists it holds nothing by it.
+ */
+const WALLET_SESSION_SCOPE = "wallet-session";
+
 export function getCallerScopes(req: FastifyRequest): string[] {
   if (!req.apiKeyId) return [];
 
@@ -260,7 +361,13 @@ export function getCallerScopes(req: FastifyRequest): string[] {
     const keyRecord = getRepos().apiKeys.findById(req.apiKeyId);
     if (!keyRecord) return [];
 
-    return parseStoredScopes(keyRecord.scopes);
+    const scopes = parseStoredScopes(keyRecord.scopes).filter((s) => s !== WALLET_SESSION_SCOPE);
+    // The right to settle counts only while the wallet the key holds by proof stands on
+    // PCC_SETTLEMENT_OPERATORS: taking a wallet off the list, or clearing it, ends the right at once.
+    if (scopes.includes(SETTLEMENT_SCOPE) && !settlementGrantFor(ownIdentityOfKey(keyRecord)).granted) {
+      return scopes.filter((s) => s !== SETTLEMENT_SCOPE);
+    }
+    return scopes;
   } catch {
     // Non-fatal
   }
@@ -279,7 +386,7 @@ export function hasAdminScope(req: FastifyRequest): boolean {
 
 // ── Fastify Plugin ───────────────────────────────────────────────
 
-const DOCS_URL = "https://capability.network/whitepaper.md";
+const DOCS_URL = "/whitepaper.md";
 
 /** Sends the 403 insufficient_scope refusal for a matched rule the caller fails. */
 function denyMatchedRule(
@@ -315,8 +422,10 @@ async function scopeCheckerImpl(app: FastifyInstance) {
     const hasApiKey = !!req.apiKeyId;
     const callerScopes = getCallerScopes(req);
 
-    // Wildcard scope grants access to everything. Unchanged.
-    if (callerScopes.includes("*")) return;
+    // "*" opens every route except a write that moves money (isSettlementWrite): there the key is
+    // judged by the rules like any other, and "*" names neither settlement nor admin.
+    const settlementWrite = isSettlementWrite(req.method, req.url.split("?")[0]);
+    if (callerScopes.includes("*") && !settlementWrite) return;
 
     // Admin routes always need the admin scope, whatever the scope table holds (#490): an
     // endpoint_scopes row can add a requirement to an admin route, never weaken this one. Every
@@ -353,10 +462,23 @@ async function scopeCheckerImpl(app: FastifyInstance) {
     const matchedRow = firstMatch(scopeCache, req.method, req.url);
 
     // The caller must satisfy EACH rule that matched — not just one of them.
+    const matchingScopes = hasApiKey ? callerScopes : [WALLET_SESSION_SCOPE];
     for (const matched of [matchedDefault, matchedRow]) {
       if (!matched) continue;
-      const hasScope = matched.scopes.some((s) => callerScopes.includes(s));
+      const hasScope = matched.scopes.some((s) => matchingScopes.includes(s));
       if (hasScope) continue;
+      if (settlementWrite && hasApiKey && callerScopes.includes("*")) {
+        return reply.status(403).send({
+          error: "insufficient_scope",
+          reason: "wildcard_not_settlement",
+          message:
+            `This write moves money and needs one of the following scopes: ${matched.scopes.join(", ")}. ` +
+            "A key with \"*\" does not carry the right to settle; only a key made after a wallet sign-in, for a wallet on the settlement list, does.",
+          required_scopes: matched.scopes,
+          caller_scopes: callerScopes,
+          docs: DOCS_URL,
+        });
+      }
       return denyMatchedRule(reply, matched.scopes, callerScopes, hasApiKey);
     }
 
@@ -368,7 +490,19 @@ async function scopeCheckerImpl(app: FastifyInstance) {
     //     note on why the global flip is a separate, sweep-gated change).
     if (!matchedDefault && !matchedRow) {
       const path = req.url.split("?")[0];
-      if (!isMoneyPath(path) || !MUTATING_METHODS.has(req.method.toUpperCase())) return;
+      if (!isMoneyPath(path) || !MUTATING_METHODS.has(req.method.toUpperCase())) {
+        if (!hasApiKey || !(await refusesNarrowKey(callerScopes, req.method, req.url))) return;
+        return reply.status(403).send({
+          error: "insufficient_scope",
+          reason: "no_scope_rule",
+          message:
+            `This route has no scope rule, so a key limited to ${callerScopes.join(", ") || "no scopes"} cannot call it. ` +
+            "Use a key with the operator scope, or sign in with your wallet.",
+          required_scopes: ["operator", SELF_SERVICE_OPERATOR_SCOPE, "admin"],
+          caller_scopes: callerScopes,
+          docs: DOCS_URL,
+        });
+      }
 
       return reply.status(403).send({
         error: "insufficient_scope",
@@ -376,7 +510,7 @@ async function scopeCheckerImpl(app: FastifyInstance) {
           "This money-path endpoint has no scope requirement configured and is " +
           "therefore denied by default. If this route is legitimate, add an " +
           "explicit requirement for it.",
-        required_scopes: ["operator", "admin"],
+        required_scopes: MONEY_SCOPES,
         caller_scopes: callerScopes,
         docs: DOCS_URL,
       });

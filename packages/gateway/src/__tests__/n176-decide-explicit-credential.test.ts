@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance, type InjectOptions } from "fastify";
 import cookie from "@fastify/cookie";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 import { schema, sql } from "@pcc/store";
 import { provisionApiKey } from "../auth/api-key-auth.js";
 import { authorityOf } from "../auth/kernel-authority.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { __resetNonceLimitsForTests, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker } from "../middleware/scope-checker.js";
@@ -46,6 +47,7 @@ const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 let apps: FastifyInstance[];
 
 beforeEach(() => {
+  __resetNonceLimitsForTests(); // each test signs in many times from one address
   vi.stubEnv("PCC_DB_PATH", ":memory:");
   vi.stubEnv("PCC_PUBLIC_URL", "https://capability.network");
   vi.stubEnv("PCC_ADMIN_KEY", ADMIN);
@@ -54,6 +56,10 @@ beforeEach(() => {
     delete process.env[name];
   }
   vi.stubEnv("LIT_API_KEY", randomUUID());
+  // A Lit usage key spends the server's account; its limits must be set for it to be issued.
+  vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+  vi.stubEnv("PCC_SERVER_SPEND_ALL", "1000");
+  vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
   closeStore();
   initStore({ seed: false });
   __resetScopeCacheForTests();
@@ -105,12 +111,12 @@ async function buildApp(routesBeforeGate = false, carrierlessProof = false) {
 
 // Use the real EIP-4361 nonce/signature flow and real session-key endpoint, as N173 does.
 async function signIn(app: FastifyInstance, account = OWNER) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address.toLowerCase(),
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({
@@ -176,6 +182,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const embedded = vi.spyOn(embeddedWallet, "getEmbeddedWalletAdapter");
     const persistGrant = vi.spyOn(getRepos().encryption, "insertGrant").mockReturnValue(undefined);
     if (issuer === "evidence grant") {
+      vi.spyOn(getRepos().evidence, "findById").mockReturnValue({ id: "n176-bundle", jobId: "n176-job", kernelId: KERNEL } as never); vi.spyOn(getRepos().jobs, "findById").mockReturnValue({ id: "n176-job", kernelId: KERNEL } as never);
       vi.spyOn(getRepos().encryption, "findEncryptedByBundleId").mockReturnValue({
         id: "n176-encrypted", bundleId: "n176-bundle", bundleHash: "fixture", ciphertext: "fixture",
         iv: "fixture", authTag: "fixture", encryptedAt: new Date().toISOString(),
@@ -227,6 +234,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const owner = await registerOwner(app);
     vi.spyOn(getRepos().encryption, "insertGrant").mockReturnValue(undefined);
     if (issuer === "evidence grant") {
+      vi.spyOn(getRepos().evidence, "findById").mockReturnValue({ id: "n176-bundle", jobId: "n176-job", kernelId: KERNEL } as never); vi.spyOn(getRepos().jobs, "findById").mockReturnValue({ id: "n176-job", kernelId: KERNEL } as never);
       vi.spyOn(getRepos().encryption, "findEncryptedByBundleId").mockReturnValue({
         id: "n176-encrypted", bundleId: "n176-bundle", bundleHash: "fixture", ciphertext: "fixture",
         iv: "fixture", authTag: "fixture", encryptedAt: new Date().toISOString(),
@@ -424,7 +432,7 @@ describe("N176 explicit credentials for kernel decisions", () => {
     const app = await buildApp();
     const owner = await registerOwner(app);
     seedScope("n176-read-scope", FOREIGN.address.toLowerCase());
-    for (const url of [PROOF_URL, `/api/operator/policy/${KERNEL}`, "/api/operator/approvals",
+    for (const url of [PROOF_URL, `/api/operator/policy/${KERNEL}`, `/api/operator/approvals?kernelId=${KERNEL}`,
       `/api/relay/${KERNEL}/manifest`, `/api/relay/${KERNEL}/chat/messages`,
       `/api/relay/${KERNEL}/scope/n176-read-scope`, `/api/relay/${KERNEL}/scope/n176-read-scope/audit`]) {
       const response = await app.inject({ url, headers: owner.cookie });
@@ -701,7 +709,7 @@ describe("N176 batch operator decisions", () => {
       expect(anonymous.json()).toEqual({
         error: "api_key_required",
         message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.",
-        provision_url: "/api/auth/provision", docs: "https://capability.network/whitepaper.md",
+        provision_url: "/api/auth/provision", docs: "/whitepaper.md",
       });
       const unproven = await app.inject({ method: "POST", url, payload, headers: bearer(claimed.rawKey) });
       expect(unproven.statusCode, unproven.body).toBe(403);

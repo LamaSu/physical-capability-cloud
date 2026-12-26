@@ -14,8 +14,12 @@ import { initStore, closeStore, getRepos } from "../db.js";
 import { JOB_STATUSES } from "../config/job-status.js";
 import { actAsJobParty, SEED_OPERATORS } from "./helpers/job-read-party.js";
 
+// A job's status is moved by its kernel's operator or the admin; these tests move it as the admin.
+const TEST_ADMIN_KEY = "TEST_job_status_vocab_admin";
+
 async function buildApp(): Promise<FastifyInstance> {
   process.env.PCC_DB_PATH = ":memory:";
+  process.env.PCC_ADMIN_KEY = TEST_ADMIN_KEY;
   initStore({ seed: true });
 
   const app = Fastify({ logger: false });
@@ -34,6 +38,7 @@ async function patchStatus(
   return app.inject({
     method: "PATCH",
     url: `/api/jobs/${jobId}/status`,
+    headers: { "x-admin-key": TEST_ADMIN_KEY },
     payload: { status },
   });
 }

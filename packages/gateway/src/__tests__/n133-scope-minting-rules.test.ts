@@ -9,7 +9,7 @@
  *      gateway-funded one.
  *   4. Mock settlement is on only when MOCK_SETTLEMENT is exactly "true".
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { paidJobFlowRoutes, createJobFromSession, mintedScopeStatus } from "../routes/paid-job-flow.js";
@@ -692,6 +692,14 @@ describe("N133 rule 4: mock settlement is on only when MOCK_SETTLEMENT is exactl
 
   it("with it unset even the admin's fast-track mints no mock escrow (real settlement, unconfigured here)", async () => {
     delete process.env.MOCK_SETTLEMENT;
+    // The administrator's server-paid order needs the server-spend limits set; with them set, it reaches
+    // the real settlement path.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
     const res = await submit(asAdmin(), BUYER);
     expect(res.statusCode).toBe(500);
     expect(res.json().error).toBe("fast_track_failed");
@@ -720,10 +728,11 @@ describe("N133 r1 HIGH (astra): a mock escrow never funds a physical write outsi
     setPolicy(KERNEL, { ...basePolicy(), approvalMode: "auto" });
     await withNodeEnv("production", async () => {
       const res = await submit(asKey(BUYER), BUYER);
-      // Mock settlement is refused in production: the real path runs, and with no settlement key
-      // here it mints nothing.
-      expect(res.statusCode).toBe(500);
-      expect(res.json().error).toBe("fast_track_failed");
+      // Mock settlement is refused in production, so the order would be paid by the server itself:
+      // a buyer who is not the administrator is refused by name and nothing is minted.
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe("server_paid_order_admin_only");
+      expect(db().select().from(schema.escrows).where(eq(schema.escrows.payer, BUYER)).all()).toHaveLength(0);
       expect(activeScopesOf(BUYER)).toHaveLength(0);
       expect(queued()).toHaveLength(0);
     });

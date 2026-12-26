@@ -47,6 +47,16 @@ export function offerCaller(req: { provenWallet?: unknown; provenWalletVia?: unk
   return null;
 }
 
+/**
+ * The refusal of a post by a caller who proved nothing: an offer is held by a proven wallet or an API key,
+ * and its poster's limit is counted by that identity. A session cookie beside a key the server doesn't know
+ * proves neither.
+ */
+export const POSTER_IDENTITY_REQUIRED = {
+  error: "poster_identity_required",
+  message: "Posting needs a proven poster: a valid API key (Authorization: Bearer) or a wallet sign-in. This request proved neither; a session cookie beside a key this server doesn't know proves nothing.",
+} as const;
+
 export function identityDigest(identity: string): string {
   return createHash("sha256").update(identity, "utf8").digest("hex");
 }

@@ -1,8 +1,10 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { EquipmentClass, MarketSnapshot, ROIProjection, MarketplaceListing, MarketplaceOrder, MarketplaceCategory } from "@pcc/spec";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
 import { gateDemoRoutes, notAvailable } from "../config/demo-routes.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 const mockClasses: EquipmentClass[] = [
   {
@@ -237,6 +239,21 @@ export const MARKETPLACE_N43_WRITES = [
   "POST /api/marketplace/orders",
 ] as const;
 
+/**
+ * The buyer identity a caller has proven (a proven wallet, or its API key record), or null.
+ * An order records this as its buyer and is shown to that buyer and the admin only.
+ */
+function provenBuyerOf(req: FastifyRequest): string | null {
+  const caller = offerCaller(req as unknown as { provenWallet?: unknown; provenWalletVia?: unknown; apiKeyId?: unknown });
+  return caller ? (caller.wallet ?? caller.identity) : null;
+}
+
+function mayReadOrder(req: FastifyRequest, order: MarketplaceOrder): boolean {
+  if (isAdminCaller(req)) return true;
+  const buyer = provenBuyerOf(req);
+  return buyer !== null && order.buyerId.toLowerCase() === buyer.toLowerCase();
+}
+
 export async function marketplaceRoutes(app: FastifyInstance) {
   gateDemoRoutes(app, MARKETPLACE_NOT_AVAILABLE, { except: MARKETPLACE_N43_WRITES });
   // List equipment classes with market snapshots
@@ -364,9 +381,6 @@ export async function marketplaceRoutes(app: FastifyInstance) {
     mockListings.push(listing);
     trackServerEvent("marketplace_listing_created", {
       listingId: listing.id,
-      category: listing.category,
-      pricePerUnit: listing.pricePerUnit,
-      currency: listing.currency,
     }, (req as any).operatorId);
     auditService.log({
       eventType: "marketplace.listing_created",
@@ -424,7 +438,8 @@ export async function marketplaceRoutes(app: FastifyInstance) {
     const order: MarketplaceOrder = {
       id: `ord-${Date.now()}`,
       listingId: body.listingId,
-      buyerId: body.buyerId ?? "unknown",
+      // The buyer is the caller's proven identity, never a body field.
+      buyerId: provenBuyerOf(req) ?? "unknown",
       sellerId: listing.sellerId,
       quantity: body.quantity,
       totalPrice: listing.pricePerUnit * body.quantity,
@@ -438,7 +453,6 @@ export async function marketplaceRoutes(app: FastifyInstance) {
       orderId: order.id,
       listingId: order.listingId,
       quantity: order.quantity,
-      totalPrice: order.totalPrice,
     }, (req as any).operatorId);
     auditService.log({
       eventType: "marketplace.order_placed",
@@ -456,7 +470,7 @@ export async function marketplaceRoutes(app: FastifyInstance) {
   // GET /api/marketplace/orders — list orders (by buyerId or sellerId query param)
   app.get("/api/marketplace/orders", async (req) => {
     const q = req.query as Record<string, string>;
-    let results = [...mockOrders];
+    let results = mockOrders.filter((o) => mayReadOrder(req, o));
     if (q.buyerId) results = results.filter((o) => o.buyerId === q.buyerId);
     if (q.sellerId) results = results.filter((o) => o.sellerId === q.sellerId);
     if (q.status) results = results.filter((o) => o.status === q.status);
@@ -465,7 +479,8 @@ export async function marketplaceRoutes(app: FastifyInstance) {
 
   // GET /api/marketplace/orders/:id — order details
   app.get<{ Params: { id: string } }>("/api/marketplace/orders/:id", async (req, reply) => {
-    const order = mockOrders.find((o) => o.id === req.params.id);
+    const found = mockOrders.find((o) => o.id === req.params.id);
+    const order = found && mayReadOrder(req, found) ? found : undefined;
     if (!order) {
       return reply.status(404).send({ error: "order_not_found" });
     }

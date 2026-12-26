@@ -12,7 +12,8 @@ compose execution.
 > Companion docs: `docs/DEPLOY.md` (build-once / deploy-many pipeline,
 > Railway env mapping, Conventional Commit + release-please rules) and
 > `docs/WORKFLOW_RUNTIME.md` §5.1 (volume mount for the workflow SQLite
-> file — required before `PCC_COMPOSE_EXECUTE_REAL=true`).
+> file). Leave `PCC_COMPOSE_EXECUTE_REAL` unset: set to `true`, it only makes
+> `/api/compose/:id/execute` refuse with 409 `funded_order_required` (step 4).
 
 ## Prerequisites
 
@@ -213,7 +214,7 @@ The gateway service (`pcc-gateway` on Railway project
 |---|---|---|
 | `PCC_USE_EAS_V2` | `true` | Enables the V2 attestation-bridge path in `paid-job-flow.ts:72` |
 | `MOCK_SETTLEMENT` | `false` | Real escrow interactions. Off unless exactly `true`, and ignored when `NODE_ENV=production` (N133, `services/settlement-mode.ts`) |
-| `PCC_COMPOSE_EXECUTE_REAL` | `true` | Wires `/api/compose/execute` to real `@pcc/workflow` jobs (`compose.ts:615`) |
+| `PCC_COMPOSE_EXECUTE_REAL` | leave unset | `true` makes `/api/compose/:id/execute` refuse with 409 `funded_order_required` (real jobs need a funded order per step); unset, the route runs a simulated composition that submits no job |
 | `PCC_ORACLE_URL` | `https://<oracle-railway-url>` | From step 3 |
 | `PCC_ORACLE_KEY` | matching shared secret from step 3 | Without it, oracle-client.ts falls back to mock |
 | `PCC_EVIDENCE_SCHEMA_UID` | `0x...` from step 1 | Used by gateway's oracle-client encoder |
@@ -239,7 +240,7 @@ railway service use pcc-gateway
 
 railway variables set PCC_USE_EAS_V2=true
 railway variables set MOCK_SETTLEMENT=false
-railway variables set PCC_COMPOSE_EXECUTE_REAL=true
+# PCC_COMPOSE_EXECUTE_REAL stays unset: =true only makes /api/compose/:id/execute refuse (409 funded_order_required)
 railway variables set PCC_ORACLE_URL=https://<oracle-railway-url>
 railway variables set PCC_ORACLE_KEY=<shared-secret>
 railway variables set PCC_EVIDENCE_SCHEMA_UID=0x...
@@ -354,10 +355,11 @@ The V2 cutover is reversible at three layers, in order of speed (fastest first):
   back to mock when the key is missing (`oracle-client.ts:73`). Verify
   the env var landed: `railway variables get PCC_ORACLE_KEY`.
 
-- **Compose execute hangs after `PCC_COMPOSE_EXECUTE_REAL=true`**: workflow
-  store cannot open SQLite at `WORKFLOW_DB_PATH`. Confirm the volume is
-  mounted (`railway logs | grep -i 'workflow.*sqlite\|EACCES\|ENOENT'`).
-  See `docs/WORKFLOW_RUNTIME.md` §5.1.
+- **Compose execute answers 409 `funded_order_required`**:
+  `PCC_COMPOSE_EXECUTE_REAL` is `true`. With it set, the route refuses every
+  run, because a composition carries no funded order for its steps; nothing
+  is submitted. Remove it from the service's variables
+  and the route runs its simulated composition again.
 
 ## References
 

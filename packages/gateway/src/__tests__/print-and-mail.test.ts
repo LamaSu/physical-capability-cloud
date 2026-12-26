@@ -18,7 +18,7 @@
  * the documented CarrierBridge seam.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import {
@@ -45,6 +45,19 @@ import {
   buildHandoffEvidence,
   evaluateMailLeg,
 } from "../services/print-and-mail-handoff.js";
+
+import { closeStore, initStore } from "../db.js";
+
+// A courier claim reads the kernel registry to tell a registered kernel from a free name.
+// The store's setting is put back after the file.
+beforeAll(() => {
+  vi.stubEnv("PCC_DB_PATH", ":memory:");
+  initStore({ seed: false });
+});
+afterAll(() => {
+  closeStore();
+  vi.unstubAllEnvs();
+});
 
 // ── Time controller ──────────────────────────────────────────────────────────
 
@@ -163,6 +176,8 @@ async function makeCarrierPickupEvent(opts: {
 // job records no proven party. These tests read it as the admin.
 const ADMIN_KEY = "print-and-mail-test-admin";
 const ADMIN = { "x-admin-key": ADMIN_KEY };
+// The handoff is filed by the caller who holds the claim (postAndClaim claims with this key).
+const CLAIMER = { "x-test-key": "claimer" };
 
 beforeEach(() => {
   _resetCourierJobsStoreForTests();
@@ -234,6 +249,7 @@ describe("POST /api/print-and-mail/:jobId/handoff", () => {
       const res = await app.inject({
         method: "POST",
         url: `/api/print-and-mail/${jobId}/handoff`,
+        headers: CLAIMER,
         payload: validHandoffBody(),
       });
       expect(res.statusCode).toBe(201);
@@ -278,6 +294,7 @@ describe("POST /api/print-and-mail/:jobId/handoff", () => {
       const res = await app.inject({
         method: "POST",
         url: `/api/print-and-mail/${jobId}/handoff`,
+        headers: CLAIMER,
         payload: validHandoffBody({ printJobId: undefined, photo: { capturedAt: "2026-08-27T12:00:00.000Z" } }),
       });
       expect(res.statusCode).toBe(400);
@@ -294,8 +311,8 @@ describe("POST /api/print-and-mail/:jobId/handoff", () => {
     const app = await buildApp();
     try {
       const jobId = await createAndClaimJob(app, { jobId: "job-3" });
-      const first = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
-      const second = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
+      const first = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
+      const second = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
       expect(first.statusCode).toBe(201);
       expect(second.statusCode).toBe(409);
       expect(second.json().error).toBe("handoff_already_recorded");
@@ -344,6 +361,7 @@ describe("handoff reuses the courier-jobs claim state", () => {
       const res = await app.inject({
         method: "POST",
         url: `/api/print-and-mail/${jobId}/handoff`,
+        headers: CLAIMER,
         payload: validHandoffBody({ driverAgent: "did:pcc:driver-impostor" }),
       });
       expect(res.statusCode).toBe(403);
@@ -395,7 +413,7 @@ describe("NEGATIVE CONTROL: the photo can never close the mail leg", () => {
     const app = await buildApp();
     try {
       const jobId = await createAndClaimJob(app, { jobId: "job-5" });
-      await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
+      await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
       const res = await app.inject({ method: "GET", url: `/api/print-and-mail/${jobId}`, headers: ADMIN });
       expect(res.statusCode).toBe(200);
       expect(res.json().mailLeg.closed).toBe(false);
@@ -466,7 +484,7 @@ describe("with the CarrierBridge wired (post-merge behaviour)", () => {
     try {
       const jobId = await createAndClaimJob(app, { jobId: "job-6" });
       wireBridge(jobId, []);
-      const res = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
+      const res = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
       expect(res.statusCode).toBe(201);
       expect(res.json().handoff.commitmentVerified).toBe(true);
     } finally {
@@ -479,7 +497,7 @@ describe("with the CarrierBridge wired (post-merge behaviour)", () => {
     try {
       const jobId = await createAndClaimJob(app, { jobId: "job-7" });
       wireBridge(jobId, [], { hash: "9".repeat(64), trackingCode: TRACKING });
-      const res = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
+      const res = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
       expect(res.statusCode).toBe(409);
       expect(res.json().error).toBe("commitment_mismatch");
     } finally {
@@ -492,7 +510,7 @@ describe("with the CarrierBridge wired (post-merge behaviour)", () => {
     try {
       const jobId = await createAndClaimJob(app, { jobId: "job-8" });
       wireBridge(jobId, []);
-      await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, payload: validHandoffBody() });
+      await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
 
       // Now a real carrier scan arrives — rewire the bridge to return it.
       const carrier = await makeCarrierPickupEvent({ jobId });
@@ -508,4 +526,37 @@ describe("with the CarrierBridge wired (post-merge behaviour)", () => {
       await app.close();
     }
   });
+});
+
+// ── Every print-and-mail route with a stranger's wallet and with nobody signed in ──────────
+
+describe("print-and-mail routes refuse whoever doesn't hold the claim", () => {
+  const TEST_STRANGER = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"; // local chain 31337, account 1
+  const callers: Array<[string, Record<string, string>]> = [
+    ["a stranger's wallet", { "x-test-wallet": TEST_STRANGER }],
+    ["a stranger's key", { "x-test-key": "TEST_stranger" }],
+    ["the poster", { "x-test-key": "poster" }],
+    ["nobody signed in", {}],
+  ];
+  for (const [who, headers] of callers) {
+    it(`${who}: the handoff naming the real driver is refused and records nothing; the evidence read is refused`, async () => {
+      const app = await buildApp();
+      try {
+        const jobId = await createAndClaimJob(app, { jobId: "job-TEST-stranger", driver: DRIVER });
+        const res = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers, payload: validHandoffBody() });
+        expect(res.statusCode).toBe(403);
+        expect(res.json().error).toBe("not_claimant");
+        const read = await app.inject({ method: "GET", url: `/api/print-and-mail/${jobId}`, headers });
+        expect(read.statusCode).toBeGreaterThanOrEqual(401);
+        expect(read.body).not.toContain(DRIVER);
+        // The real driver can still file it.
+        const real = await app.inject({ method: "POST", url: `/api/print-and-mail/${jobId}/handoff`, headers: CLAIMER, payload: validHandoffBody() });
+        expect(real.statusCode).toBe(201);
+        const health = await app.inject({ method: "GET", url: "/api/print-and-mail/healthz", headers });
+        expect(health.statusCode).toBe(200);
+      } finally {
+        await app.close();
+      }
+    });
+  }
 });

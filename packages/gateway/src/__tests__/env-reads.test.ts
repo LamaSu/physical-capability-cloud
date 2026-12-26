@@ -45,10 +45,18 @@ describe("env-read scanner", () => {
   });
   it("S3 drift: every computed gateway read is pinned by file and expression and covered", () => {
     const expected: Record<string, { names: string[]; prefixes: string[] }> = {
+      "config/memory-bounds.ts:env[name]": { names: ["PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB"], prefixes: [] },
       "mcp/mcp-api-base.ts:process.env[MCP_API_BASE_ENV]": { names: ["PCC_API_BASE_URL"], prefixes: [] },
+      "middleware/scope-checker.ts:process.env[SETTLEMENT_OPERATORS_SETTING]": { names: ["PCC_SETTLEMENT_OPERATORS"], prefixes: [] },
       "mcp/mcp-app-view.ts:process.env[MCP_APP_DOMAIN_ENV]": { names: ["PCC_MCP_APP_DOMAIN"], prefixes: [] },
       "mcp/mcp-app-view.ts:process.env[envVarOverride]": { names: ["PCC_UI_KIT_PATH", "PCC_IR_KIT_PATH", "PCC_DASHBOARD_SCHEMA_PATH", "PCC_DOC_AGENT_GUIDE_PATH", "PCC_DOC_QUICKSTART_PATH"], prefixes: [] },
+      "routes/diagnostic-logs.ts:process.env[name]": { names: ["PCC_DIAGNOSTIC_BUNDLES_PER_OWNER", "PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS"], prefixes: [] },
       "routes/operator-channels.ts:process.env[CHANNEL_CREDENTIALS_ENV]": { names: ["PCC_CHANNEL_CREDENTIALS"], prefixes: [] },
+      "services/capture-runner-guard.ts:process.env[CAPTURE_RUNNER_ENV.models]": { names: ["PCC_CAPTURE_MODELS"], prefixes: [] },
+      "services/capture-runner-guard.ts:process.env[CAPTURE_RUNNER_ENV.timeoutMs]": { names: ["PCC_CAPTURE_RUNNER_TIMEOUT_MS"], prefixes: [] },
+      "services/cid-blob-storage.ts:env[name]": { names: ["PCC_STORAGE_QUOTA_PER_CALLER_MB", "PCC_STORAGE_QUOTA_TOTAL_MB"], prefixes: [] },
+      "services/missing-settings.ts:process.env[name]": { names: ["LIT_API_KEY", "COINBASE_APP_ID", "EASYPOST_WEBHOOK_SECRET", "LOB_WEBHOOK_SECRET", "DEPLOYER_PRIVATE_KEY", "PCC_GATEWAY_PRIVATE_KEY"], prefixes: [] },
+      "services/server-spend.ts:process.env[name]": { names: ["PCC_SERVER_SPEND_PER_CALLER", "PCC_SERVER_SPEND_ALL", "PCC_SERVER_SPEND_WINDOW_MS"], prefixes: [] },
       "routes/operator-channels.ts:process.env[`PCC_VAULT_${vaultKeyFor(ref)}`]": { names: [], prefixes: ["PCC_VAULT_"] },
       "routes/setup.ts:process.env[v.name]": { names: ["PCC_NETWORK", "PCC_GATEWAY_PRIVATE_KEY", "ESCROW_CONTRACT_ADDRESS", "ENTRY_POINT_ADDRESS", "KERNEL_FACTORY_ADDRESS", "PAYMASTER_ADDRESS", "PORT", "NODE_ENV", "PCC_DB_PATH", "KERNEL_CONFIG", "KERNEL_CONFIG_FILE", "KERNEL_ID", "EVIDENCE_STORAGE", "STORACHA_PROOF", "STORACHA_SPACE_DID", "LIT_PROTOCOL_REAL", "STARKNET_ACCOUNT_ADDRESS", "STARKNET_PRIVATE_KEY", "STARKNET_NETWORK", "X402_ENABLED", "X402_FACILITATOR_URL", "SERVE_DASHBOARD"], prefixes: [] },
       "services/wallet-faucet/client.ts:env[name]": { names: ["CDP_API_KEY_ID", "CDP_API_KEY_NAME", "CDP_API_KEY_SECRET", "CDP_WALLET_SECRET"], prefixes: [] },

@@ -30,10 +30,14 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * surface against an in-memory better-sqlite3 store.
  */
 
-import type { FastifyInstance } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { z } from "zod";
 import { getRepos } from "../db.js";
-import { provisionApiKey } from "../auth/api-key-auth.js";
+import { newSignupHandle, provisionApiKey } from "../auth/api-key-auth.js";
+import { namedFaults, overlongList, overlongListMessage } from "../services/body-lists.js";
 import { getEmbeddedWalletAdapter } from "../auth/embedded-wallet.js";
 import { refuseCookieCredentialWrite } from "../auth/explicit-session.js";
 import {
@@ -102,11 +106,20 @@ const RegisterProfileBodySchema = z.object({
  * client-side and want to gate-check) MAY include `scheduleHash`; if it
  * mismatches the recomputed value we reject 400.
  */
+/** The most segments of a schedule, and the most datasets of a training manifest. */
+const MAX_LIST_ENTRIES = 64;
+
+/** A list over its limit, refused before the schema reads the body. */
+function overlongListRefusal(body: unknown, limits: Record<string, number>) {
+  const list = overlongList(body, limits);
+  return list ? { error: "invalid_request", field: list.path, max: list.max, message: overlongListMessage(list) } : null;
+}
+
 const PublishScheduleBodySchema = z.object({
   publishedBy: AddressSchema,
   schedule: z.object({
     version: z.number().int().min(1),
-    segments: z.array(RateSegmentSchema).min(1),
+    segments: z.array(RateSegmentSchema).min(1).max(MAX_LIST_ENTRIES),
     notes: z.string().optional(),
     scheduleHash: ScheduleHashSchema.optional(),
     publishedAt: z.string().optional(),
@@ -122,7 +135,7 @@ const EvaluateScheduleBodySchema = z.object({
 const TrainingManifestBodySchema = z.object({
   modelIpId: z.string().min(1),
   baseModelIpId: z.string().min(1).optional(),
-  datasetWeights: z.array(TrainingDatasetEntrySchema).min(1),
+  datasetWeights: z.array(TrainingDatasetEntrySchema).min(1).max(MAX_LIST_ENTRIES),
   methodologyHash: z
     .string()
     .regex(/^0x[a-f0-9]{64}$/i)
@@ -133,20 +146,43 @@ const TrainingManifestBodySchema = z.object({
 // Route plugin
 // ---------------------------------------------------------------------------
 
+/**
+ * A contributor's profile and rate schedules are written by that contributor: the profile's
+ * address and the schedule's publisher are the caller's proven wallet. A model's training manifest (its dataset revenue split) is written once by a
+ * proven wallet; replacing it needs the administrator. The administrator may write either.
+ */
+const CONTRIBUTOR_WALLET_REQUIRED = {
+  error: "proven_wallet_required",
+  message: "This write needs a signed-in wallet, or a key minted from one.",
+} as const;
+
+function provenWalletOf(req: FastifyRequest): string | null {
+  return gateCaller(req)?.authority.provenWallet?.toLowerCase() ?? null;
+}
+
 export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors ───────────────────────────────────────────────
 
   app.post("/api/contributors", async (req, reply) => {
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
     const parse = RegisterProfileBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
     const body = parse.data;
+    if (!admin && body.address.toLowerCase() !== wallet) {
+      return reply.code(403).send({
+        error: "profile_not_callers",
+        message: "A contributor profile is written by the wallet it names.",
+      });
+    }
     const repos = getRepos();
 
     // The `id` is a deterministic composite of address + role + (tokenId or
@@ -259,7 +295,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(400).send({
           error: "invalid_request",
           message: bodyParse.error.issues[0]?.message ?? "validation failed",
-          details: bodyParse.error.issues,
+          details: namedFaults(bodyParse.error.issues),
         });
       }
 
@@ -305,16 +341,28 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors/schedules ─────────────────────────────────────
 
   app.post("/api/contributors/schedules", async (req, reply) => {
+    // The publisher is the caller's proven wallet; the administrator may publish for anybody.
+    const admin = isAdminCaller(req);
+    const wallet = provenWalletOf(req);
+    if (!admin && !wallet) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
+    const tooLong = overlongListRefusal(req.body, { "schedule.segments": MAX_LIST_ENTRIES });
+    if (tooLong) return reply.code(400).send(tooLong);
     const parse = PublishScheduleBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
     const { publishedBy, schedule } = parse.data;
+    if (!admin && publishedBy.toLowerCase() !== wallet) {
+      return reply.code(403).send({
+        error: "schedule_not_callers",
+        message: "A rate schedule is published by the wallet it names.",
+      });
+    }
 
     // A schedule is sealed immutably under its hash, so a malformed one can never be corrected. Refuse
     // overlapping, out-of-order and unreachable segments, and numbers the economics compiler could not
@@ -407,16 +455,26 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
   // ── POST /api/contributors/training-manifests ────────────────────────────
 
   app.post("/api/contributors/training-manifests", async (req, reply) => {
+    const admin = isAdminCaller(req);
+    if (!admin && !provenWalletOf(req)) return reply.code(403).send(CONTRIBUTOR_WALLET_REQUIRED);
+    const tooLong = overlongListRefusal(req.body, { datasetWeights: MAX_LIST_ENTRIES });
+    if (tooLong) return reply.code(400).send(tooLong);
     const parse = TrainingManifestBodySchema.safeParse(req.body);
     if (!parse.success) {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
     const { modelIpId, baseModelIpId, datasetWeights, methodologyHash } = parse.data;
+    if (!admin && getRepos().contributors.getTrainingManifest(modelIpId)) {
+      return reply.code(409).send({
+        error: "training_manifest_exists",
+        message: "This model's training manifest is already recorded; replacing it needs the administrator.",
+      });
+    }
 
     const totalBps = datasetWeights.reduce((sum, d) => sum + d.weightBps, 0);
     if (totalBps > 10000) {
@@ -530,7 +588,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({
         error: "invalid_request",
         message: parse.error.issues[0]?.message ?? "validation failed",
-        details: parse.error.issues,
+        details: namedFaults(parse.error.issues),
       });
     }
 
@@ -549,12 +607,12 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    // 2. Provision an API key bound to this email.
+    // 2. Provision an API key bound to a handle this server makes (not to the e-mail, which is not proven).
     let apiKey: string;
     let keyId: string;
     try {
       const result = provisionApiKey({
-        operatorId: body.email,
+        operatorId: newSignupHandle(), // the e-mail is not proven here; it stays in the key's name
         name: body.name ?? body.email,
         description: `Contributor quickstart (${body.role})`,
         scopes: [
@@ -656,7 +714,7 @@ export async function contributorRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const baseUrl = `${req.protocol}://${req.hostname}`;
+    const baseUrl = publicOrigin().origin;
 
     return reply.code(201).send({
       apiKey,

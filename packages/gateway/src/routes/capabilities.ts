@@ -1,10 +1,12 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
 import { getAllTemplates, getRegisteredTypes, getTemplate } from "@pcc/contract-builder";
 import type { Result, ParamDef, CapabilityTemplate } from "@pcc/spec";
 import { getCapabilityFacade, type CreateCapabilityInput } from "../facades/index.js";
 import { JOB_STATUSES } from "../config/job-status.js";
 import { getCsdRegistry } from "./csd.js";
 import { recordOperatorStage } from "../services/funnel-tracker.js";
+import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
 
 // ── POST /api/capabilities — accepted top-level body fields ─────────────────
 //
@@ -173,6 +175,14 @@ export async function getApiCapabilityTypes(
   }
 
   return [...merged].sort();
+}
+
+/**
+ * One argument of the button's command line: a plain word stays as it is; any other text is
+ * put in single quotes, so a shell reads it as one argument and runs nothing from it.
+ */
+export function shellWord(value: string): string {
+  return /^[A-Za-z0-9._:@\/-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 export async function capabilityRoutes(app: FastifyInstance) {
@@ -467,10 +477,10 @@ export async function capabilityRoutes(app: FastifyInstance) {
       if (!result.success) return sendResult(reply, result);
 
       const cap = result.data;
-      const gatewayUrl = process.env.PCC_GATEWAY_URL ?? "https://capability.network";
+      const gatewayUrl = publicOrigin().baseUrl;
 
       const label = req.query.label ?? "Run on Claude Code";
-      const command = `pcc negotiate --capability ${cap.type} --kernel ${cap.kernelId}`;
+      const command = `pcc negotiate --capability ${shellWord(cap.type)} --kernel ${shellWord(cap.kernelId)}`;
       const kernelDisplay = cap.kernelName ?? cap.kernelId;
       const capDisplay = cap.name ?? cap.type;
       const prompt =
@@ -563,8 +573,7 @@ export async function capabilityRoutes(app: FastifyInstance) {
       if (!result.success) return sendResult(reply, result);
       const cap = result.data;
 
-      const gatewayUrl =
-        process.env.PCC_GATEWAY_URL ?? "https://capability.network";
+      const gatewayUrl = publicOrigin().baseUrl;
       const template = getTemplate(cap.type);
       const inputSchema = buildExecuteInputSchema(template);
 
@@ -719,14 +728,24 @@ export async function capabilityRoutes(app: FastifyInstance) {
    * exists (POST never updates one) — includes `ignoredFields` (every
    * provided key except id/kernelId/type) and a `note` pointing at the
    * dedicated availability-update endpoint.
-   * Returns 400 when kernelId or type is missing.
+   * Returns 400 when kernelId or type is missing, or an id has not the kernel-id form.
+   * Only the kernel's operator publishes on it ("operate" in auth/kernel-authority.ts): the
+   * kernel's own principal (the key its operator registered it with), a wallet proven to be its
+   * operator, or the admin. Nobody signed in gets 401; anybody else 403, or 404 for a kernel
+   * that is not registered.
    * Returns 500 on DB failure with { error, message }.
    */
   app.post<{ Body: CreateCapabilityInput }>("/api/capabilities", async (req, reply) => {
-    const { kernelId, type } = req.body;
-    if (!kernelId || !type) {
+    const { kernelId, type } = req.body ?? ({} as CreateCapabilityInput);
+    if (!kernelId || !type || typeof kernelId !== "string" || typeof type !== "string") {
       return reply.code(400).send({ error: "kernelId and type required" });
     }
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const refused = refuseKernelAction(req, authority, kernelId, "operate");
+    // A kernel the caller may not act on answers like a kernel that is not registered.
+    if (refused?.status === 403 && refused.body.error === "forbidden") return reply.code(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+    if (refused) return reply.code(refused.status).send(refused.body);
     const bodyKeys = Object.keys(req.body ?? {});
     const result = await facade.create(req.body);
     if (!result.success) {

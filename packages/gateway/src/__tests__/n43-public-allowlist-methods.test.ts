@@ -356,13 +356,13 @@ describe("N43 F1: artifact-detail HEAD preserves SIWE ownership", () => {
     expect({ status: res.statusCode, body: res.body }).toEqual({ status: 200, body: "" });
   });
 
-  it("a different SIWE principal gets master's 403 HEAD of the PRIVATE artifact", async () => {
+  it("a different SIWE principal gets the not-found HEAD of the PRIVATE artifact", async () => {
     const res = await send("anonymous", {
       method: "HEAD",
       url: `/api/artifacts/${privateId}`,
       headers: { authorization: `Bearer ${otherSiweToken}` },
     });
-    expect({ status: res.statusCode, body: res.body }).toEqual({ status: 403, body: "" });
+    expect({ status: res.statusCode, body: res.body }).toEqual({ status: 404, body: "" });
   });
 
   it("an anonymous detail HEAD is refused by apiGate (401), even for a PUBLIC artifact", async () => {
@@ -377,9 +377,9 @@ describe("N43 F1: artifact-detail HEAD preserves SIWE ownership", () => {
   });
 
   // Pins a known pre-existing availability bug tracked in bus #7534 so a future fix flips it knowingly.
-  it("a SIWE owner's GET of their own PRIVATE artifact returns 403 (pins known pre-existing availability bug, bus #7534)", async () => {
+  it("a SIWE owner's GET of their own PRIVATE artifact returns the not-found answer (pins a known availability bug)", async () => {
     const res = await send("a SIWE session", { method: "GET", url: `/api/artifacts/${privateId}` });
-    expect({ status: res.statusCode, error: body(res).error }).toEqual({ status: 403, error: "forbidden" });
+    expect({ status: res.statusCode, error: body(res).error }).toEqual({ status: 404, error: "not_found" });
   });
 });
 

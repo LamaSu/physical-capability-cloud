@@ -18,14 +18,15 @@ import { lobRoutes } from "../routes/lob.js";
 import { LobClient, _setLobClientForTests } from "../services/lob-client.js";
 import { _resetLobLetterStoreForTests, getLobLetterStore } from "../services/lob-letter-store.js";
 import { initStore, closeStore } from "../db.js";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import { getJobFacade, getKernelFacade } from "../facades/index.js";
 
 const WEBHOOK_SECRET = "whsec_test_lob_suite";
 
 // Real seeded job/kernel + real facade authz (carrier-parity hardening): the money
 // route now requires the caller to be the operator of the job's assigned kernel.
-const OWNER = "0x1111lob0000000000000000000000000000owner";
-const STRANGER = "0x2222lob00000000000000000000000000stranger";
+const OWNER = "0x1111111111111111111111111111111111111111";
+const STRANGER = "0x2222222222222222222222222222222222222222";
 const asOwner = { "x-test-operator": OWNER };
 
 beforeAll(async () => {
@@ -36,7 +37,7 @@ beforeAll(async () => {
     OWNER,
   );
   if (!k.success) throw new Error(`kernel register failed: ${JSON.stringify(k.error)}`);
-  const j = await getJobFacade().submit({ jobId: "job-print-mail-1", stepId: "step-print-mail", kernelId: "kernel-hp-printer", capabilityId: "cap-test-print-mail" }, OWNER);
+  const j = await getJobFacade().submit({ jobId: "job-print-mail-1", stepId: "step-print-mail", kernelId: "kernel-hp-printer", capabilityId: "cap-test-print-mail" }, "decide");
   if (!j.success) throw new Error(`job submit failed: ${JSON.stringify(j.error)}`);
 });
 
@@ -54,11 +55,11 @@ function signHeaders(body: string, timestamp = Date.now().toString()) {
 
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
-  // Same test-auth hook carrier.test.ts uses: apiGate is not mounted here, so the
-  // x-test-operator header stands in for a validated bearer key's operatorId.
-  app.addHook("onRequest", async (req) => {
+  // Same stand-in for apiGate as carrier.test.ts: X-Test-Operator is a key minted from a wallet
+  // sign-in (operatorId and the proven wallet, carried by the key).
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
     const h = req.headers["x-test-operator"];
-    if (typeof h === "string" && h) (req as unknown as { operatorId?: string }).operatorId = h;
+    if (typeof h === "string" && h) Object.assign(req as object, { operatorId: h, provenWallet: h, provenWalletCarrier: "key" });
   });
   await app.register(lobRoutes);
   await app.ready();
@@ -73,14 +74,21 @@ const validBody = {
   file: "<html><body>Official document</body></html>",
 };
 
+// A letter is a spend of the server's: its limits are set, as an operator must.
+const SPEND_LIMITS = { PCC_SERVER_SPEND_PER_CALLER: "1000", PCC_SERVER_SPEND_ALL: "1000", PCC_SERVER_SPEND_WINDOW_MS: "3600000" };
+
 beforeEach(() => {
   _resetLobLetterStoreForTests();
   _setLobClientForTests(undefined);
+  Object.assign(process.env, SPEND_LIMITS);
+  __resetServerSpendForTests();
 });
 
 afterEach(() => {
   _resetLobLetterStoreForTests();
   _setLobClientForTests(undefined);
+  for (const name of Object.keys(SPEND_LIMITS)) delete process.env[name];
+  __resetServerSpendForTests();
 });
 
 // Builds a Lob Event webhook body for a given letter id + event type.

@@ -13,6 +13,7 @@
  *   GET  /api/near/intent/:id     — Check intent status
  */
 
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import {
   fetchOneClickQuote,
@@ -25,6 +26,55 @@ import {
 } from "../contracts/near-client.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { auditService } from "../services/audit-service.js";
+import { BoundedStore, OWNER_SHARE_OF, OwnerShareFullError, StoreFullError } from "../services/bounded-store.js";
+import { addressKeyOf } from "../middleware/address-key.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+
+// Who submitted each intent (offerCaller's proven identity), held as long as the
+// intent store holds intents. Only that caller or the administrator reads an
+// intent's status; anybody else gets the answer of an intent that does not exist.
+// One caller holds at most its share (OWNER_SHARE_OF) of this store and of the
+// client's quote and intent stores; past it the route answers 429 near_share_full.
+const INTENT_OWNER_BOUNDS = { maxEntries: 10_000, maxBytes: 4 * 1024 * 1024 };
+const intentOwners = new BoundedStore<string, string>("The NEAR intent store", { ...INTENT_OWNER_BOUNDS, ttlMs: 24 * 60 * 60 * 1000, ownerShare: OWNER_SHARE_OF(INTENT_OWNER_BOUNDS) });
+
+/** Whom a stored entry counts for: the proven identity (offerCaller), else the caller's network. */
+function nearOwnerOf(req: unknown): string {
+  return offerCaller(req as never)?.identity ?? addressKeyOf((req as { ip?: string }).ip);
+}
+
+/** Empties the owner store (tests only). */
+export function __resetNearIntentOwners(): void {
+  intentOwners.clear();
+}
+
+// Text limits per field. A full quote or intent store refuses with a named 503,
+// and a remote service's error body is never copied into a reply.
+const NEAR_LIMITS: Record<string, number> = {
+  fromChain: 64, fromAsset: 128, toChain: 64, toAsset: 128, amount: 78, recipient: 128,
+  quoteId: 128, workflowId: 128,
+};
+
+function badNearField(body: Record<string, unknown>, fields: string[]): string | null {
+  for (const field of fields) {
+    const v = body[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string" || v.length > NEAR_LIMITS[field]) return field;
+  }
+  return null;
+}
+
+/** The reply for a failed call: local messages pass, a remote body never does. */
+function nearFailure(err: unknown, error: string, fallback: string): { status: number; body: Record<string, unknown> } {
+  if (err instanceof OwnerShareFullError) return { status: 429, body: { error: "near_share_full", message: err.message } };
+  if (err instanceof StoreFullError) return { status: 503, body: { error: "near_store_full", message: err.message } };
+  const msg = err instanceof Error ? err.message : "";
+  const remote = /^1Click \S+ failed (\d+)/.exec(msg);
+  if (remote) return { status: 502, body: { error, message: `The 1Click service answered ${remote[1]}.` } };
+  if (/^(Quote|Intent) \S+ not found/.test(msg)) return { status: 502, body: { error, message: msg } };
+  return { status: 502, body: { error, message: fallback } };
+}
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -82,6 +132,10 @@ export async function nearRoutes(app: FastifyInstance) {
     if (!body?.fromChain) {
       return reply.status(400).send({ error: "fromChain is required" });
     }
+    const badQuoteField = badNearField(body as unknown as Record<string, unknown>, ["fromChain", "fromAsset", "toChain", "toAsset", "amount", "recipient"]);
+    if (badQuoteField) {
+      return reply.status(400).send({ error: "invalid_field", field: badQuoteField, message: `\`${badQuoteField}\` must be text of at most ${NEAR_LIMITS[badQuoteField]} characters.` });
+    }
     if (!body.fromAsset) {
       return reply.status(400).send({ error: "fromAsset is required" });
     }
@@ -109,14 +163,9 @@ export async function nearRoutes(app: FastifyInstance) {
         toAsset: body.toAsset,
         amount: body.amount,
         recipient: body.recipient,
-      });
+      }, nearOwnerOf(req));
 
-      trackServerEvent("near_quote_requested", {
-        fromChain: body.fromChain,
-        toChain: body.toChain,
-        fromAsset: body.fromAsset,
-        toAsset: body.toAsset,
-      }, (req as any).operatorId);
+      trackServerEvent("near_quote_requested", {}, (req as any).operatorId);
       return {
         quote,
         _meta: {
@@ -126,10 +175,8 @@ export async function nearRoutes(app: FastifyInstance) {
         },
       };
     } catch (err) {
-      return reply.status(502).send({
-        error: "quote_failed",
-        message: err instanceof Error ? err.message : "Failed to fetch quote from 1Click",
-      });
+      const failure = nearFailure(err, "quote_failed", "Failed to fetch quote from 1Click");
+      return reply.status(failure.status).send(failure.body);
     }
   });
 
@@ -157,13 +204,33 @@ export async function nearRoutes(app: FastifyInstance) {
     if (!body.workflowId) {
       return reply.status(400).send({ error: "workflowId is required" });
     }
+    const badIntentField = badNearField(body as unknown as Record<string, unknown>, ["quoteId", "workflowId", "recipient"]);
+    if (badIntentField) {
+      return reply.status(400).send({ error: "invalid_field", field: badIntentField, message: `\`${badIntentField}\` must be text of at most ${NEAR_LIMITS[badIntentField]} characters.` });
+    }
+    const caller = offerCaller(req as never);
+    if (!caller) {
+      return reply.status(403).send({ error: "proven_identity_required", message: "Submitting an intent needs an API key or a signed-in wallet." });
+    }
 
+    // The owner's place is taken before 1Click is asked, so a full store refuses
+    // before an intent exists upstream. The place moves to the intent's id after
+    // the call (same value, so it always fits) and is given back on a failure.
+    const pending = `pending:${randomUUID()}`;
+    try {
+      intentOwners.set(pending, caller.identity, { owner: caller.identity });
+    } catch (err) {
+      const failure = nearFailure(err, "intent_failed", "Failed to submit intent to 1Click");
+      return reply.status(failure.status).send(failure.body);
+    }
     try {
       const intent = await submitOneClickIntent({
         quoteId: body.quoteId,
         workflowId: body.workflowId,
         recipient: body.recipient,
-      });
+      }, caller.identity);
+      intentOwners.delete(pending);
+      intentOwners.set(intent.intentId, caller.identity, { owner: caller.identity });
 
       trackServerEvent("near_intent_submitted", {
         quoteId: body.quoteId,
@@ -192,10 +259,9 @@ export async function nearRoutes(app: FastifyInstance) {
         },
       };
     } catch (err) {
-      return reply.status(502).send({
-        error: "intent_failed",
-        message: err instanceof Error ? err.message : "Failed to submit intent to 1Click",
-      });
+      intentOwners.delete(pending);
+      const failure = nearFailure(err, "intent_failed", "Failed to submit intent to 1Click");
+      return reply.status(failure.status).send(failure.body);
     }
   });
 
@@ -214,6 +280,10 @@ export async function nearRoutes(app: FastifyInstance) {
       if (!intentId || intentId.trim() === "") {
         return reply.status(400).send({ error: "intentId is required" });
       }
+      const owner = intentOwners.get(intentId);
+      if (!isAdminCaller(req) && (owner === undefined || owner !== offerCaller(req as never)?.identity)) {
+        return reply.status(404).send({ error: "intent_not_found", intentId });
+      }
 
       try {
         const status = await getOneClickIntentStatus(intentId);
@@ -230,10 +300,8 @@ export async function nearRoutes(app: FastifyInstance) {
         if (msg.includes("not found")) {
           return reply.status(404).send({ error: "intent_not_found", intentId });
         }
-        return reply.status(502).send({
-          error: "status_failed",
-          message: msg,
-        });
+        const failure = nearFailure(err, "status_failed", "Failed to read intent status from 1Click");
+        return reply.status(failure.status).send(failure.body);
       }
     },
   );

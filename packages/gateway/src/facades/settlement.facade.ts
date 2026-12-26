@@ -134,12 +134,15 @@ export class SettlementFacade extends BaseFacade {
   async listEscrows(
     filters?: EscrowFilters,
     ctx?: Partial<PopulationContext>,
+    /** When given, only the escrows it accepts are listed. */
+    mayRead?: (escrow: { id: string; cwmId: string; contractAddress: string; payer: string }) => boolean,
   ): Promise<Result<EscrowSummaryDTO[]>> {
     return this.execute("listEscrows", async () => {
       const context = this.defaultContext(ctx);
-      const escrows = filters?.status
+      const all = filters?.status
         ? this.repos.escrows.findByStatus(filters.status)
         : this.repos.escrows.findAll();
+      const escrows = mayRead ? all.filter((e: any) => mayRead(e)) : all;
 
       // Batch-load milestones (prevents N+1): one IN-list query for all
       // escrow ids, grouped in memory. Every escrow gets an entry (possibly
@@ -168,6 +171,8 @@ export class SettlementFacade extends BaseFacade {
   async getEscrow(
     escrowId: string,
     ctx?: Partial<PopulationContext>,
+    /** When given, a stored escrow it refuses is answered as one that is not stored. */
+    mayRead?: (escrow: { id: string; cwmId: string; contractAddress: string; payer: string }) => boolean,
   ): Promise<Result<{ escrow: unknown; source: "on-chain" | "db" }>> {
     return this.execute("getEscrow", async () => {
       // On-chain path: if escrowId looks like an Ethereum address.
@@ -182,7 +187,7 @@ export class SettlementFacade extends BaseFacade {
 
       // DB path
       const escrow = this.repos.escrows.findById(escrowId);
-      if (!escrow) {
+      if (!escrow || (mayRead && !mayRead(escrow as any))) {
         throw new NotFoundError("escrow", escrowId);
       }
       const milestones = this.repos.escrows.findMilestonesByEscrow(escrowId);
@@ -203,13 +208,14 @@ export class SettlementFacade extends BaseFacade {
   async getChainEvents(
     address: Address,
     fromBlock?: bigint,
+    toBlock?: bigint,
   ): Promise<Result<unknown[]>> {
     return this.execute("getChainEvents", async () => {
       this.validateAddress(address);
       // V2 emits events (e.g. MilestoneAdded w/ token) the V1 ABI mis-decodes.
       return useEasV2()
-        ? getEventsV2(address, fromBlock)
-        : getEscrowEvents(address, fromBlock);
+        ? getEventsV2(address, fromBlock, toBlock)
+        : getEscrowEvents(address, fromBlock, toBlock);
     });
   }
 
@@ -319,7 +325,7 @@ export class SettlementFacade extends BaseFacade {
         ? await chainFundEscrowV2(address)
         : await chainFundEscrow(address);
       pipelineTelemetry.emit(address, "escrow_fund", "completed", { metadata: { escrow: address } });
-      trackServerEvent("escrow_funded", { amount: result?.toString?.() ?? address }, actorId);
+      trackServerEvent("escrow_funded", {}, actorId);
       auditService.log({
         eventType: "escrow.funded",
         actor: actorId,

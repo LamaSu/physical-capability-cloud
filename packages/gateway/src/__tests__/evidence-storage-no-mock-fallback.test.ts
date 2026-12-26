@@ -14,6 +14,16 @@ vi.mock("@pcc/kernel/evidence-storage-factory", () => ({ createEvidenceStorage }
 vi.mock("@pcc/kernel/storacha-storage", () => ({ StorachaStorageService }));
 vi.mock("../services/posthog-service.js", () => ({ trackServerEvent: vi.fn() }));
 
+// Archiving needs the operator of the evidence's job machine or the admin. These cases check
+// storage failure, not authority, so the admin key stands in for the operator.
+const ARCHIVE_ADMIN = "TEST_archive_admin";
+const PREV_ADMIN_KEY = process.env.PCC_ADMIN_KEY;
+process.env.PCC_ADMIN_KEY = ARCHIVE_ADMIN;
+afterAll(() => {
+  if (PREV_ADMIN_KEY === undefined) delete process.env.PCC_ADMIN_KEY;
+  else process.env.PCC_ADMIN_KEY = PREV_ADMIN_KEY;
+});
+
 let services: typeof import("../services.js");
 let db: typeof import("../db.js");
 let app: FastifyInstance;
@@ -107,11 +117,14 @@ describe("evidence storage without a mock fallback", () => {
     const backend = fakeBackend();
     backend.init.mockRejectedValue(new Error("helia down"));
     createEvidenceStorage.mockResolvedValue(backend);
+    // The archive is the stored copy of the named bundle.
+    vi.spyOn(db.getRepos().evidence, "findById").mockReturnValue({ id: "b1", jobId: "j1", kernelId: "k1" } as never);
 
     const response = await app.inject({
       method: "POST",
       url: "/api/evidence/archive",
-      payload: { bundle: { jobId: "j1" } },
+      headers: { "x-admin-key": ARCHIVE_ADMIN },
+      payload: { bundle: { id: "b1", jobId: "j1" } },
     });
 
     expect(response.statusCode).toBe(500);
@@ -146,7 +159,9 @@ describe("evidence storage without a mock fallback", () => {
     vi.spyOn(repos.encryption, "findCapsulesForBundle").mockReturnValue([]);
     const updateEncryptedBundle = vi.spyOn(repos.encryption, "updateEncryptedBundle");
 
-    const response = await app.inject({ method: "POST", url: "/api/evidence/b1/archive" });
+    vi.spyOn(repos.evidence, "findById").mockReturnValue({ id: "b1", jobId: "j1", kernelId: "k1" } as never);
+
+    const response = await app.inject({ method: "POST", url: "/api/evidence/b1/archive", headers: { "x-admin-key": ARCHIVE_ADMIN } });
 
     expect(response.statusCode).toBe(500);
     expect(response.json()).toMatchObject({ error: "archive_failed" });

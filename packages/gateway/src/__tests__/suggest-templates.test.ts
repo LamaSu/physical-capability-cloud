@@ -347,6 +347,7 @@ describe("pcc-author-integration auto-records CSD adoption", () => {
   beforeAll(async () => {
     process.env.PCC_DB_PATH = ":memory:";
     process.env.PCC_A2A_AUTH_DISABLED = "true";
+    process.env.PCC_ADMIN_KEY = "TEST_suggest_admin_key";
     initStore({ seed: true });
     app = Fastify({ logger: false });
     await app.register(a2aTasksRoutes);
@@ -357,6 +358,7 @@ describe("pcc-author-integration auto-records CSD adoption", () => {
     await app.close();
     closeStore();
     delete process.env.PCC_A2A_AUTH_DISABLED;
+    delete process.env.PCC_ADMIN_KEY;
   });
 
   beforeEach(() => {
@@ -380,11 +382,12 @@ describe("pcc-author-integration auto-records CSD adoption", () => {
             name: "My Prusa MK4",
             type: "fdm",
             location: { lat: 0, lng: 0 },
-            operatorAddress: "0xtest-adopter",
+            operatorAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
           },
         },
       }),
-      headers: { "content-type": "application/json" },
+      // Registering a kernel needs a caller; the admin may name its operator.
+      headers: { "content-type": "application/json", "x-admin-key": "TEST_suggest_admin_key" },
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().result.state).toBe("COMPLETED");
@@ -407,7 +410,7 @@ describe("pcc-author-integration auto-records CSD adoption", () => {
     const fdmSuggestion = suggestions.find((s: { url: string }) => s.url === "pcc://capabilities/fdm/v2");
     expect(fdmSuggestion).toBeDefined();
     expect(fdmSuggestion!.usage.count).toBe(1);
-    expect(fdmSuggestion!.usage.recentAdopters).toContain("0xtest-adopter");
+    expect(fdmSuggestion!.usage.recentAdopters).toContain("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
   });
 
   it("does NOT bump usage for capability types with no matching CSD", async () => {

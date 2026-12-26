@@ -109,15 +109,15 @@ describe("RF-1 — artifacts behind apiGate: public reads, gated mutations", () 
     expect(res.json().id).toBe(a.id);
   });
 
-  it("anonymous GET of a PRIVATE artifact → 403, NOT 401 and NOT leaked", async () => {
+  it("anonymous GET of a PRIVATE artifact gets the not-found answer, NOT 401 and NOT leaked", async () => {
     // The read path is public in apiGate, but the route's own visibility check
     // still runs: with no operatorId (gate skipped) and no Bearer, the caller
-    // is anonymous, so a private artifact is refused. 403 forbidden — never a
-    // 200 that would leak the manifest.
+    // is anonymous, so a private artifact is answered as one that does not
+    // exist — never a 200 that would leak the manifest.
     const a = seed({ visibility: "private", owner: "op_secret" });
     const res = await app.inject({ method: "GET", url: `/api/artifacts/${a.id}` });
-    expect(res.statusCode).toBe(403);
-    expect(res.json().error).toBe("forbidden");
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toBe("not_found");
   });
 
   it("anonymous POST /api/artifacts stays Bearer-gated → 401 (apiGate blocks)", async () => {

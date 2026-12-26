@@ -149,8 +149,8 @@ export async function registrySnapshotRoutes(app: FastifyInstance): Promise<void
   });
 
   // ── GET /api/compose/registry-snapshot/:registryDigest ──────────────
-  // Return the exact stored artifact for a digest (an already-funded job's ABI
-  // is always recoverable). 404 when the digest was never served/stored.
+  // Return the exact stored artifact for a digest. 404 when the digest was never
+  // served/stored, or when PCC_REGISTRY_SNAPSHOT_KEEP is set and its file is older than the newest ones kept.
   app.get<{ Params: { registryDigest: string } }>(
     "/api/compose/registry-snapshot/:registryDigest",
     async (req, reply) => {

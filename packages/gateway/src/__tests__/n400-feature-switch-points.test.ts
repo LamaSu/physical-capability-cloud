@@ -76,7 +76,8 @@ function snapshot() {
 }
 function invoke(p: Point) {
   vi.stubEnv("PCC_COMPOSE_EXECUTE_REAL", p.realCompose ? "true" : "false");
-  return app.inject({ method: p.method, url: p.url, ...(p.method === "POST" ? { payload: p.skill ? { jsonrpc: "2.0", id: ++sequence, method: "tasks/send", params: { skill: p.skill, params: { userAgentId: "unproved-buyer" } } } : {} } : {}) });
+  // The commentary stream carries only what its caller may read, so its cells call as the admin.
+  return app.inject({ method: p.method, url: p.url, ...(p.feature === "commentary" ? { headers: { "x-admin-key": secret } } : {}), ...(p.method === "POST" ? { payload: p.skill ? { jsonrpc: "2.0", id: ++sequence, method: "tasks/send", params: { skill: p.skill, params: { userAgentId: "unproved-buyer" } } } : {} } : {}) });
 }
 function expectPaused(response: Awaited<ReturnType<typeof app.inject>>, p: Point) {
   if (p.skill) {
@@ -210,12 +211,12 @@ describe.each(["create", "decompose"])("N400 request_planner %s", (verb) => {
     const baseline = await app.inject({ method: "POST", url: "/api/requests", payload: plannerBody });
     expect(baseline.statusCode).toBe(201);
     const requestId = baseline.json().request.id;
-    const expected = verb === "create" ? baseline : await app.inject({ method: "POST", url: `/api/requests/${requestId}/decompose` });
+    const expected = verb === "create" ? baseline : await app.inject({ method: "POST", url: `/api/requests/${requestId}/decompose`, headers: { "x-admin-key": secret } });
     vi.stubEnv("PCC_AGENTIC_DECOMPOSE_DISABLED", "0");
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'request_planner'`);
     else setRaw("request_planner", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    const actual = await app.inject({ method: "POST", url: verb === "create" ? "/api/requests" : `/api/requests/${requestId}/decompose`, ...(verb === "create" ? { payload: plannerBody } : {}) });
+    const actual = await app.inject({ method: "POST", url: verb === "create" ? "/api/requests" : `/api/requests/${requestId}/decompose`, ...(verb === "create" ? { payload: plannerBody } : { headers: { "x-admin-key": secret } }) });
     expect(actual.statusCode).toBe(verb === "create" ? 201 : 200);
     expect(withoutGeneratedFields(actual.json())).toEqual(withoutGeneratedFields(expected.json()));
     expect(llm.planSteps).not.toHaveBeenCalled();
@@ -230,7 +231,7 @@ describe.each(["create", "decompose"])("N400 request_planner %s", (verb) => {
     const first = await app.inject({ method: "POST", url: "/api/requests", payload: plannerBody });
     expect(llm.planSteps).not.toHaveBeenCalled();
     const url = verb === "create" ? "/api/requests" : `/api/requests/${first.json().request.id}/decompose`;
-    const run = () => app.inject({ method: "POST", url, ...(verb === "create" ? { payload: plannerBody } : {}) });
+    const run = () => app.inject({ method: "POST", url, ...(verb === "create" ? { payload: plannerBody } : { headers: { "x-admin-key": secret } }) });
     expect((await adminSet("request_planner", true)).statusCode).toBe(200);
     expect((await run()).statusCode).toBe(verb === "create" ? 201 : 200);
     expect(llm.planSteps).toHaveBeenCalledTimes(1);
@@ -245,21 +246,24 @@ it.each(["off", "missing", "dropped", "two", "text"])("T5: open commentary close
   narrator._resetAnthropicCache();
   const chunks: narrator.CommentaryChunk[] = [];
   vi.useFakeTimers();
-  const session = narrator.startCommentarySession({ windowMs: 250 }, (chunk) => { chunks.push(chunk); });
+  const session = narrator.startCommentarySession({ windowMs: narrator.COMMENTARY_MIN_WINDOW_MS, keep: () => true }, (chunk) => { chunks.push(chunk); });
   try {
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2));
+    // The session starts its timers once the SDK, imported at its first use, has loaded.
+    expect(narrator._anthropicLoadForTests()).not.toBeNull();
+    await narrator._anthropicLoadForTests();
+    await vi.advanceTimersByTimeAsync(0);
     const timerCount = vi.getTimerCount();
     expect(timerCount).toBeGreaterThanOrEqual(2);
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-event-1", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-job" } });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(models.stream).toHaveBeenCalledTimes(1);
     models.stream.mockClear();
     streamHub.publish([{ type: "global", id: "*" }], { id: "n400-event-2", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-next-job" } });
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'commentary'`);
     else setRaw("commentary", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     await session.done;
     expect(chunks.at(-1)).toEqual({ type: "error", ts: expect.any(String), message: "Live commentary is paused.", error: "feature_paused", feature: "commentary" });
     expect(new Date(chunks.at(-1)!.ts).toISOString()).toBe(chunks.at(-1)!.ts);
@@ -346,21 +350,26 @@ it.each(["off", "missing", "dropped", "two", "text"])("R5: an open stream ends a
     yield { type: "content_block_delta", delta: { text: "Synthetic delayed narration." } };
   });
   vi.useFakeTimers();
-  const session = narrator.startCommentarySession({ windowMs: 250 }, (chunk) => { chunks.push(chunk); });
+  const session = narrator.startCommentarySession({ windowMs: narrator.COMMENTARY_MIN_WINDOW_MS, keep: () => true }, (chunk) => { chunks.push(chunk); });
   let done = false;
   void session.done.then(() => { done = true; });
   try {
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2));
+    // The session starts its timers once the SDK, imported at its first use, has loaded.
+    expect(narrator._anthropicLoadForTests()).not.toBeNull();
+    await narrator._anthropicLoadForTests();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
+    streamHub.publish([{ type: "global", id: "*" }], { id: "n400-inflight-event", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-inflight-job" } });
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
+    expect(models.stream).toHaveBeenCalledTimes(1);
+    // Counted after a whole window, when the session's two timers are the ones it started.
     const timerCount = vi.getTimerCount();
     expect(timerCount).toBeGreaterThanOrEqual(2);
-    streamHub.publish([{ type: "global", id: "*" }], { id: "n400-inflight-event", type: "job.started", timestamp: new Date().toISOString(), topic: { type: "global", id: "*" }, payload: { jobId: "synthetic-inflight-job" } });
-    await vi.advanceTimersByTimeAsync(250);
-    expect(models.stream).toHaveBeenCalledTimes(1);
     if (state === "dropped") getStore().db.run(sql`DROP TABLE feature_switches`);
     else if (state === "missing") getStore().db.run(sql`DELETE FROM feature_switches WHERE name = 'commentary'`);
     else setRaw("commentary", state === "two" ? 2 : state === "text" ? "yes" : 0);
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(narrator.COMMENTARY_MIN_WINDOW_MS);
     expect(chunks.at(-1)).toEqual({ type: "error", ts: expect.any(String), message: "Live commentary is paused.", error: "feature_paused", feature: "commentary" });
     expect(new Date(chunks.at(-1)!.ts).toISOString()).toBe(chunks.at(-1)!.ts);
     expect(chunks.filter((c) => c.error === "feature_paused")).toHaveLength(1);

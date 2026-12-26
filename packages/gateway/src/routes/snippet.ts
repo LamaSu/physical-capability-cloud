@@ -9,7 +9,8 @@
  * Routes:
  *   GET /snippet.md           → text/markdown body, CORS *
  *   GET /onboard/snippet      → same body, also no-auth (alias)
- *   GET /onboard/snippet.json → JSON wrapper for the dashboard `Copy` tile
+ *   GET /onboard/snippet.json → JSON wrapper for the dashboard `Copy` tile; its `use` field says
+ *                               how the snippet is used (pasted, or fetched from /snippet.md)
  *
  * All endpoints are PUBLIC — no auth, no API key, no rate limit beyond
  * the platform default. The snippet is intentionally short and stable so
@@ -17,6 +18,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
+import { publicOrigin } from "../services/public-origin.js";
 
 export const SNIPPET_BODY = `I want to onboard to Physical Capability Cloud (PCC) at https://capability.network.
 
@@ -32,6 +34,9 @@ I'll tell you about my role and we'll go from there.
 export const SNIPPET_VERSION = "1";
 
 export async function snippetRoutes(app: FastifyInstance): Promise<void> {
+  // The text names production; served, it names this installation's public origin.
+  const ownSnippet = (): string => SNIPPET_BODY.split("https://capability.network").join(publicOrigin().origin);
+
   // /snippet.md — raw markdown for `curl`
   app.get("/snippet.md", async (_req, reply) => {
     reply
@@ -39,7 +44,7 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
       .header("access-control-allow-origin", "*")
       .header("cache-control", "public, max-age=300, s-maxage=300")
       .header("x-pcc-snippet-version", SNIPPET_VERSION);
-    return SNIPPET_BODY;
+    return ownSnippet();
   });
 
   // /onboard/snippet — alias, same payload
@@ -49,7 +54,7 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
       .header("access-control-allow-origin", "*")
       .header("cache-control", "public, max-age=300, s-maxage=300")
       .header("x-pcc-snippet-version", SNIPPET_VERSION);
-    return SNIPPET_BODY;
+    return ownSnippet();
   });
 
   // /onboard/snippet.json — for dashboard / programmatic consumers
@@ -57,10 +62,10 @@ export async function snippetRoutes(app: FastifyInstance): Promise<void> {
     reply.header("access-control-allow-origin", "*");
     return {
       version: SNIPPET_VERSION,
-      gateway: "https://capability.network",
-      body: SNIPPET_BODY,
-      npx: "npx @pcc/onboard",
-      docs: "https://capability.network",
+      gateway: publicOrigin().origin,
+      body: ownSnippet(),
+      use: "Paste body into a tool-using AI chat, or fetch it with curl from /snippet.md. There is no package to install.",
+      docs: publicOrigin().origin,
     };
   });
 }

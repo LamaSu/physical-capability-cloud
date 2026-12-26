@@ -31,6 +31,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { CallerDemandEnvelopeSchema, stripServerOnlyDemandFields, type DemandEnvelope } from "@pcc/spec";
 import { getEventBus } from "../services/event-bus.js";
 import { checkCallerRate } from "../middleware/security-hardening.js";
+import { namedFaults, overlongList, overlongListMessage } from "../services/body-lists.js";
 
 // ── Config ────────────────────────────────────────────────────────────────
 
@@ -145,12 +146,14 @@ export async function intentIngestRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // ── 3. Validate envelope. ──────────────────────────────────────────
+    const tooLong = overlongList(req.body, { capabilityTypes: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_envelope", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     const parsed = CallerDemandEnvelopeSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_envelope",
         message: "Request body did not match DemandEnvelope schema",
-        details: parsed.error.flatten(),
+        details: namedFaults(parsed.error.issues),
       });
     }
     // fulfillmentPath, unmet and unmetTruncated are server-owned (R44). A

@@ -52,11 +52,12 @@
  * waits for WP-A's identity binding (N2); it is not served here.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { listRegisteredMachineAdapters } from "@pcc/kernel";
 import { getStore } from "../db.js";
 import { schema, eq, and, desc, sql } from "@pcc/store";
-import { getChannelsByOperator } from "./operator-channels.js";
+import { getChannelsByOperator, refuseChannelAccess } from "./operator-channels.js";
 import { getJobOffersStore } from "../services/job-offers-store.js";
 import type { KernelSignerColumns } from "../services/device-evidence-settlement.js";
 import {
@@ -74,8 +75,6 @@ import {
   type PublicLocation,
 } from "../facades/populators/public-location.js";
 import type { LocationVisibility } from "../facades/types.js";
-
-const GATEWAY_URL = process.env.PCC_GATEWAY_URL ?? "https://capability.network";
 
 interface OperatorStatusKernel {
   id: string;
@@ -317,6 +316,9 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
       }
 
       const channels = getChannelsByOperator(slug);
+      // Channel records (endpoints, addresses, credential refs) go only to the
+      // people who may manage them; everybody else sees the counts alone.
+      const showChannels = channels.length > 0 && refuseChannelAccess(req, slug) === null;
       const enabledChannels = channels.filter((c) => c.enabled);
 
       const humanLaneCount = caps.filter((c) => c.sla != null).length;
@@ -367,14 +369,14 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
       }
 
       const agentCardUrls = kernels.map(
-        (k) => `${GATEWAY_URL}/api/kernels/${k.id}/agent-card.json`,
+        (k) => `${publicOrigin().baseUrl}/api/kernels/${k.id}/agent-card.json`,
       );
 
       const body: OperatorStatusResponse = {
         operatorSlug: slug,
         kernels,
         capabilities: caps,
-        channels,
+        channels: showChannels ? channels : [],
         totals: {
           kernelCount: kernels.length,
           capabilityCount: caps.length,
@@ -391,7 +393,7 @@ export async function operatorStatusRoutes(app: FastifyInstance): Promise<void> 
 
       return reply
         .status(200)
-        .header("cache-control", "public, max-age=15")
+        .header("cache-control", "private, max-age=15")
         .send(body);
     },
   );

@@ -14,7 +14,7 @@ Register capabilities as Story Protocol IP Assets, track royalties, claim revenu
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 - CSD must already be registered (`/pcc-csd`) before registering it as IP
 
 ## Commands

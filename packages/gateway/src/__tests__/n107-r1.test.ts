@@ -8,6 +8,7 @@
  * The rule now: a fingerprint is a closed schema of derived values, never a header's text.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { TEST_PAYMENT_RECIPIENT } from "./helpers/payment-recipient.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import http from "node:http";
 import { Writable } from "node:stream";
@@ -33,6 +34,8 @@ let port = 0;
 beforeAll(async () => {
   process.env.PCC_ADMIN_KEY = ADMIN;
   process.env.PCC_PAYMENT_ENABLED = "true";
+  // The gate asks for payment only to a configured recipient: an invented one, derived from a TEST_ value.
+  process.env.PCC_TREASURY_ADDRESS = TEST_PAYMENT_RECIPIENT;
   process.env.PCC_X402_LEGACY = "true";
   const stream = new Writable({
     write(chunk, _encoding, done) {
@@ -57,6 +60,7 @@ afterAll(async () => {
   await app?.close();
   delete process.env.PCC_ADMIN_KEY;
   delete process.env.PCC_PAYMENT_ENABLED;
+  delete process.env.PCC_TREASURY_ADDRESS;
   delete process.env.PCC_X402_LEGACY;
 });
 
@@ -129,7 +133,7 @@ describe("CRITICAL 2 (r1 of #514): the monitor's logs carry no User-Agent text",
   });
 });
 
-describe("MEDIUM 3 (r1 of #514, legacy x402): a 402 and a payment move exactly the counters they should", () => {
+describe("a 402 of the older payment gate moves exactly the counters it should", () => {
   const signature = Buffer.from(JSON.stringify({
     x402Version: 2,
     accepted: { scheme: "exact", network: "eip155:84532", amount: "1000", payTo: "0x0000000000000000000000000000000000000001", asset: "0x0", maxTimeoutSeconds: 60 },
@@ -137,18 +141,18 @@ describe("MEDIUM 3 (r1 of #514, legacy x402): a 402 and a payment move exactly t
   })).toString("base64");
   const stats = async () => JSON.parse((await raw("GET", "/api/x402/stats", { "x-admin-key": ADMIN })).body);
 
-  it("an unpaid request is gated (402); a paid one is counted once and kept as its path only", async () => {
+  it("an unpaid request is gated (402); a signature that cannot be verified is gated too and is never counted or kept as a payment", async () => {
     const s0 = await stats();
     const unpaid = await raw("GET", `/api/capabilities/search?zq1=${mark("unpaid")}`);
     expect(unpaid.status).toBe(402);
     const s1 = await stats();
     // Each stats read is itself a request the gate counts.
     expect([s1.totalRequests - s0.totalRequests, s1.gatedRequests - s0.gatedRequests, s1.paidRequests - s0.paidRequests]).toEqual([2, 1, 0]);
-    const paid = await raw("GET", `/api/capabilities/search?code=${mark("paid")}`, { "payment-signature": signature });
-    expect(paid.status).toBe(200);
+    const unverified = await raw("GET", `/api/capabilities/search?code=${mark("paid")}`, { "payment-signature": signature });
+    expect(unverified.status).toBe(402);
     const s2 = await stats();
-    expect([s2.totalRequests - s1.totalRequests, s2.gatedRequests - s1.gatedRequests, s2.paidRequests - s1.paidRequests]).toEqual([2, 0, 1]);
-    expect(s2.recentPayments[0]).toMatchObject({ path: "/api/capabilities/search", payer: PAYER });
+    expect([s2.totalRequests - s1.totalRequests, s2.gatedRequests - s1.gatedRequests, s2.paidRequests - s1.paidRequests]).toEqual([2, 1, 0]);
+    expect((s2.recentPayments ?? []).filter((p: { payer?: string }) => p.payer === PAYER)).toEqual([]);
     expect(JSON.stringify(s2)).not.toContain(mark("paid"));
     expect(JSON.stringify(s2)).not.toContain(mark("unpaid"));
   });

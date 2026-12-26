@@ -13,14 +13,16 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * draw real registered capabilities from CapabilityFacade (production wiring)
  * without changing the persisted shape.
  *
- * Execute wiring: executeComposition submits real jobs via JobFacade and
- * registers a durable workflow run via @pcc/workflow. The production binding
- * is activated by PCC_COMPOSE_EXECUTE_REAL=true; dev/test falls back to the
- * NOOP runner so existing tests pass unchanged.
+ * Execute wiring: POST /api/compose/:id/execute runs only the NOOP runner: a
+ * simulated run (`execution: "simulated"`) that submits no job and moves nobody's
+ * reputation. With PCC_COMPOSE_EXECUTE_REAL=true the route refuses (409
+ * funded_order_required), because real jobs need a funded order per step.
  */
 
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { offerCaller, identityDigest } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import {
   ComposeRequestSchema,
   ExecuteCompositionRequestSchema,
@@ -114,7 +116,26 @@ function saveCandidate(c: CompositionCandidate): void {
 }
 
 /** Persist a proposed composition so GET /api/compose/:id can return it. */
-function saveComposition(r: ComposeResponse): void {
+/**
+ * Who created a composition: the digest of the caller's proven identity (offerCaller), kept in
+ * the row's requesterAgentId column and never in the served data. Null when the caller proved
+ * none; such a composition, like one stored before creators were recorded, runs only for the admin.
+ */
+export function creatorOf(req: FastifyRequest): string | null {
+  const caller = offerCaller(req as unknown as Parameters<typeof offerCaller>[0]);
+  return caller ? identityDigest(caller.identity) : null;
+}
+
+function getCompositionCreator(id: string): string | null {
+  const row = db()
+    .select({ requesterAgentId: schema.compositions.requesterAgentId })
+    .from(schema.compositions)
+    .where(eq(schema.compositions.id, id))
+    .get();
+  return row?.requesterAgentId ?? null;
+}
+
+function saveComposition(r: ComposeResponse, creator: string | null = null): void {
   db()
     .insert(schema.compositions)
     .values({
@@ -122,7 +143,7 @@ function saveComposition(r: ComposeResponse): void {
       status: r.status,
       totalPriceUsd: r.totalPriceUSD,
       stepCount: r.steps.length,
-      requesterAgentId: null,
+      requesterAgentId: creator,
       expiresAt: r.expiresAt,
       createdAt: r.proposedAt,
       data: r,
@@ -139,16 +160,24 @@ function getComposition(id: string): ComposeResponse | undefined {
   return row ? (row.data as ComposeResponse) : undefined;
 }
 
-function getExecution(id: string): ExecuteCompositionResponse | undefined {
+/** Every run of a composition so far is a simulation: no machine did anything (real runs are refused). */
+const SIMULATED_RUN = {
+  execution: "simulated" as const,
+  executionNote: "Simulated run: no machine did anything, no job was submitted, and nobody's reputation, finished jobs or ratings changed.",
+};
+type StoredExecution = ExecuteCompositionResponse & typeof SIMULATED_RUN;
+
+/** A stored result without `execution` is read as simulated too: no other kind of run ever existed. */
+function getExecution(id: string): StoredExecution | undefined {
   const row = db()
     .select()
     .from(schema.compositionExecutions)
     .where(eq(schema.compositionExecutions.compositionId, id))
     .get();
-  return row ? (row.data as ExecuteCompositionResponse) : undefined;
+  return row ? { ...(row.data as ExecuteCompositionResponse), ...SIMULATED_RUN } : undefined;
 }
 
-function saveExecution(r: ExecuteCompositionResponse): void {
+function saveExecution(r: StoredExecution): void {
   db()
     .insert(schema.compositionExecutions)
     .values({
@@ -319,7 +348,7 @@ const facadeProvider: CapabilityProvider = {
     const opEntries = await Promise.all(
       kernelIds.map(async (kid) => {
         const k = await kernelFacade.getById(kid);
-        return [kid, k.success ? k.data.operatorAddress : ""] as const;
+        return [kid, k.success ? (k.data.operatorAddress ?? "") : ""] as const;
       }),
     );
     const operatorByKernel = new Map<string, string>(opEntries);
@@ -585,10 +614,10 @@ async function planSteps(req: ComposeRequest): Promise<PlanResult> {
  * Returns a full {@link ComposeResponse}; inspect `.status` to distinguish
  * `proposed` (plan ready) from `over_budget` / `no_path_found` (rejections).
  */
-export async function planComposition(req: ComposeRequest): Promise<ComposeResponse> {
+export async function planComposition(req: ComposeRequest, creator: string | null = null): Promise<ComposeResponse> {
   const result = await planSteps(req);
   const response = summarize(req, result.steps, result.status, result.rejection);
-  saveComposition(response);
+  saveComposition(response, creator);
   return response;
 }
 
@@ -728,7 +757,9 @@ export function createProductionBinding(
  *
  * Exported so other routes (e.g. asset-outbound demand fulfilment) can execute
  * an in-process composition without an HTTP round-trip. Reputation deltas land
- * in the shared reputation store and are queryable via `/api/reputation/*`.
+ * in the shared reputation store and are queryable via `/api/reputation/*`;
+ * only a runner that does work records them: the NOOP runner (the only one the
+ * execute route uses) records no outcome and moves no reputation.
  */
 export async function executeComposition(
   composition: ComposeResponse,
@@ -751,6 +782,8 @@ export async function executeComposition(
 
   let failedStepIndex: number | null = null;
   let stepsExecuted = 0;
+  // The no-op runner does no work, so its steps record no outcome and move no reputation.
+  const doesWork = effectiveRunStep !== NOOP_RUNNER;
 
   for (const step of composition.steps) {
     const executorAgentId = resolveExecutor(step);
@@ -761,7 +794,7 @@ export async function executeComposition(
       status = "failed";
     }
 
-    recordStepOutcome({
+    if (doesWork) recordStepOutcome({
       compositionId,
       stepIndex: step.index,
       capabilityId: step.capabilityId,
@@ -780,7 +813,7 @@ export async function executeComposition(
 
   // Settle reputation: +10 per success, -15 on the failed step, +5 bonus to all
   // participants when every step succeeded. Idempotent if already finalized.
-  const deltasApplied = finalizeReputation(compositionId, "compose-engine");
+  const deltasApplied = doesWork ? finalizeReputation(compositionId, "compose-engine") : [];
 
   // Register a durable workflow run to get a real workflow ID.
   // In NOOP/test mode, falls back to a local UUID to avoid SQLite I/O.
@@ -830,7 +863,7 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const response = await planComposition(parsed.data);
+    const response = await planComposition(parsed.data, creatorOf(req));
     return reply.code(response.status === "proposed" ? 201 : 200).send(response);
   });
 
@@ -856,15 +889,13 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // POST /api/compose/:id/execute — commit composition → run + propagate reputation
+  // POST /api/compose/:id/execute — a simulated run of a proposed composition
   //
-  // Drives the composition through `executeComposition`: each step records a
-  // reputation step-outcome, and the composition's reputation is finalized when
-  // the run ends. Synchronous in the scaffold (the stub assumes each step
-  // succeeds; production wires per-step jobs + real evidence verification). The
-  // response keeps the ExecuteCompositionResponse shape — `status` now reflects
-  // the real outcome ("completed" | "failed"). Re-executing an already-run
-  // composition replays its stored result without re-applying any deltas.
+  // Real runs are refused (they need a funded order per step), so every run is a
+  // simulation: the no-op runner does nothing, records no step outcome and moves
+  // nobody's reputation, finished jobs or ratings. The answer, the stored result
+  // and every replay of it say `execution: "simulated"` with one sentence.
+  // Re-executing an already-run composition replays its stored result.
   app.post<{ Params: { id: string } }>(
     "/api/compose/:id/execute",
     async (req, reply) => {
@@ -882,7 +913,10 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const c = getComposition(req.params.id);
-      if (!c) {
+      // Only the composition's creator, or the admin, runs it; anyone else is told it does not exist.
+      const creator = c ? getCompositionCreator(req.params.id) : null;
+      const caller = creatorOf(req);
+      if (!c || !(isAdminCaller(req) || (creator !== null && caller === creator))) {
         return reply.code(404).send({
           error: "not_found",
           message: `No composition with id ${req.params.id}`,
@@ -890,7 +924,7 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
       }
 
       // Idempotency: a composition that already executed replays its stored
-      // result — reputation deltas were applied exactly once on the first run.
+      // result. A simulated run applies no reputation deltas, so a replay applies none either.
       const prior = getExecution(req.params.id);
       if (prior) {
         return reply.code(202).send(prior);
@@ -909,12 +943,20 @@ export async function composeRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      // Real jobs on other operators' kernels need a funded order, and compositions have none.
+      if (process.env.PCC_COMPOSE_EXECUTE_REAL === "true") {
+        return reply.code(409).send({
+          error: "funded_order_required",
+          message: "Running a composition's steps as real jobs needs a funded order for each step; compositions carry none, so this run is refused.",
+        });
+      }
       const result = await executeComposition(c);
-      const response: ExecuteCompositionResponse = {
+      const response: StoredExecution = {
         compositionId: result.compositionId,
         workflowId: result.workflowId,
         status: result.status,
         startedAt: result.startedAt,
+        ...SIMULATED_RUN,
       };
       saveExecution(response);
       return reply.code(202).send(response);

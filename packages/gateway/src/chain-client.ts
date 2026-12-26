@@ -191,12 +191,14 @@ export async function readTokenAllowance(
 export async function getEscrowEvents(
   escrowAddress: Address,
   fromBlock?: bigint,
+  toBlock?: bigint,
 ) {
   const client = getPublicClient();
   const logs = await client.getContractEvents({
     address: escrowAddress,
     abi: MilestoneEscrowABI,
     fromBlock: fromBlock ?? 0n,
+    ...(toBlock !== undefined ? { toBlock } : {}),
   });
   return logs.map((log) => ({
     eventName: log.eventName,

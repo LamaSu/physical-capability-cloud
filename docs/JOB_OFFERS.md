@@ -33,7 +33,7 @@ work in a specific capability_type. The shape is:
 | `evidenceRequirements` | no | Per-category evidence model: `{ events_required, photos_required, raw_data_required, chain_of_custody, tier_required, ... }`. From categorization doc Part C |
 | `sourceVerifyUrl` | no | URL the gateway re-fetches periodically; non-2xx or `placed:false` body auto-cancels the offer |
 | `requireHeartbeat` | no | If true, poster must `POST /:id/heartbeat` within 5min or the offer auto-expires |
-| `idempotencyKey` | no | Standard idempotency pattern. Second post with same key returns the original offer with `note:"already posted"` |
+| `idempotencyKey` | no | Standard idempotency pattern. A second post with the same key by the same poster returns the original offer with `note:"already posted"`. A key is looked up only among its poster's own keys: another poster using the same key gets an offer of its own. Keys starting with `bridge:` are the server's own and refused with 400 `offer_key_reserved` |
 | `posterKernelId` | no | Set when the poster is a kernel rebroadcasting demand (not the typical user-agent path) |
 | `id` | no | Caller-supplied id (used by the courier shim for `deliveryId` compat). Defaults to `offer-<random>-<timestamp>` |
 | `validUntil` | no | Explicit TTL override. Defaults: `requirements.pickupReadyAt + 30min`, else `requirements.deadline + 30min`, else `postedAt + 2h` |
@@ -147,9 +147,59 @@ Authorization: Bearer pcc_live_…
 ```
 
 A claim needs an API key or a wallet sign-in. That caller becomes the
-claimer, regardless of the `kernelId` label it supplies.
+claimer.
 
-Returns 200 with `{ ok: true, offer }`. If already claimed/in_progress/
+- An offer that names its machine (`requirements.matchedKernelId`, which every
+  offer produced from a published request carries) is claimed only under that
+  kernel id, and only by that kernel's operator (the same proof as its
+  heartbeat) or the gateway admin. Any other id is refused with 403
+  `offer_bound_to_kernel`; a caller who doesn't operate the kernel gets the
+  kernel refusal (403 `not_kernel_operator`, or 404 `kernel_not_found` when the
+  kernel is not registered). The offer stays open.
+- An offer that names no machine may be claimed under a registered kernel only
+  by its operator (otherwise 403 `not_kernel_operator`), or under a free name
+  that is no registered kernel. A free-name claim whose work has not begun
+  (still `claimed`) lapses 60 minutes after the latest of: the claim, the time
+  from which the work can begin, the claimer's last step, and the claim plus the
+  arrival time the claimer gave (`etaMin`, in minutes; only a finite number above
+  zero counts, anything else is as if none was given). The time the work
+  can begin is `requirements.pickupReadyAt` on any offer whose requirements
+  carry it (a courier offer, `courier.dispatch`, does); without it, it is the claim.
+  A step is any event of the claimer but a `note`. Whatever was sent, the claim
+  lapses at the latest 24 hours after the later of the claim and the time the
+  work can begin. Then the offer opens again (event `open`,
+  `reason: "claim_lapsed"`) and the first claimer holds no role any more; when
+  the offer's own time is over by then (`validUntil`: a courier job's ends 30
+  minutes after `pickupReadyAt` unless the poster gave it longer), it reads
+  `expired`, not `open`.
+- One claimer holds at most 20 free-name claims that are not finished
+  (`claimed` and not lapsed, or `in_progress`); the next claim answers 409
+  `open_claim_limit` with `limit`, and the offer stays open. A place is free
+  again when the claimer delivers one (`delivered`), when the poster cancels
+  one, or when a claim whose work has not begun lapses; the claimer cannot
+  cancel. Claims under a kernel the caller operates are not counted and do not
+  lapse.
+- The claimer reads when its claim lapses, `claimLapsesAt` (an ISO time, or
+  `null` where nothing lapses: a claim under a kernel the caller operates, or
+  work that has begun), in the answer to the claim, in the answer to each of
+  its events, and in `GET /api/job-offers/:id`. Nobody else gets the field.
+- Which deadline counts for a claimed offer: a claimed offer has three ends.
+  The offer's own end (`validUntil`) ends no claim; it only decides whether the
+  offer reads `open` or `expired` once a claim has lapsed. A free-name claim
+  lapses an hour after the latest of the claim, the time the work can begin,
+  the claimer's arrival time (`etaMin`) and its last step, or at the longest
+  hold (24 hours after the later of the claim and the time the work can
+  begin), whichever comes first: `claimLapsesAt` names that time and
+  `claimLapsesBecause` which end it is (`an_hour_without_a_step` for the hour,
+  `longest_hold`), beside it wherever `claimLapsesAt` is given, on
+  `/api/job-offers` and `/api/courier-jobs` alike. Work that has
+  begun (`in_progress`) is ended by none of them: both fields are `null`.
+- `/api/courier-jobs/:id/claim` follows the same rules with `driverAgent` as
+  the claimed name: a `driverAgent` that is a registered kernel is taken only
+  by its operator, any other name is a free name. It claims only courier jobs
+  (`courier.dispatch`); any other offer answers 404 `not_found`.
+
+Returns 200 with `{ ok: true, offer, claimLapsesAt, claimLapsesBecause }`. If already claimed/in_progress/
 delivered/cancelled/expired, returns 409 with `{ error: "not_open",
 currentStatus, claimedBy }`. The store serializes claims per-offer via a
 promise chain mutex — 10 concurrent claims yield exactly 1 × 200 + 9 ×
@@ -382,6 +432,13 @@ while (true) {
         body: JSON.stringify({ kernelId: MY_KERNEL_ID, etaMin: estimate(offer) }),
       });
       if (r.status === 200) {
+        // Say the work has begun before you begin it: a claim under a free name whose work has not begun
+        // lapses an hour after the latest of the claim, the time the work can begin, your last step and claim + etaMin.
+        await fetch(`${PCC_BASE}/api/job-offers/${offer.id}/events`, {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${PCC_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ event: "in_progress" }),
+        });
         await fulfill(offer);  // category-specific
         await fetch(`${PCC_BASE}/api/job-offers/${offer.id}/events`, {
           method: "POST",
@@ -411,8 +468,21 @@ Two tables, defined in `packages/db/src/migrate.ts`:
   `JobOfferEvent`.
 
 Storage is write-through: every successful state transition writes both
-the in-memory Map and the SQLite row. On boot, the store hydrates from
-SQLite — restarts are transparent to in-flight offers.
+the in-memory Map and the SQLite row. On boot, the store loads only held offers
+(`open`, `claimed`, `in_progress`) and their events — restarts are
+transparent to in-flight offers. Any other offer (`delivered`, `settled`,
+`cancelled`, `expired`, …) is read from its row when somebody names it by id
+or repeats its idempotency key; a key stored as it was given, before keys were
+kept per poster, is still found for that poster.
+A machine's finished work is complete too, but read whole: the first time a
+machine's claimed offers are listed after a start of the server (the operator's
+work view), every finished offer it ever claimed is read from its rows into
+memory at once, and stays there until the next start. A machine with a long
+history makes that first listing slower and the server's memory larger.
+
+The `idempotency_key` column holds the server's own keys (`bridge:…`) as
+they are and a poster's key as `<poster digest>:<key>`, so the same key of two
+posters never meets in the column's UNIQUE index.
 
 When `getStore().db` is unavailable (e.g., minimal test apps), the store
 gracefully falls back to pure in-memory mode and the routes still work.
@@ -420,6 +490,39 @@ gracefully falls back to pure in-memory mode and the routes still work.
 The old `courier_jobs` / `courier_job_events` tables also still exist
 (legacy data). They are not used by the shim — both surfaces write to
 `job_offers`. The legacy tables will be dropped after the cutover window.
+
+## Limits
+
+| What | Limit | Answer when over |
+|---|---|---|
+| Body of `POST /api/job-offers`, `PATCH /api/job-offers/:id`, `POST /api/job-offers/:id/events`, `POST /api/job-offers/:id/claim`, and the courier shim's create, PATCH, events and claim | 16 KiB | 413 |
+| `requirements`, as JSON, at create and after a PATCH merge | 16 KiB | 413 `requirements_too_large` with `limitBytes` |
+| Offers one poster holds at a time: `open`, `claimed` or `in_progress` (the server's own offers are not counted) | 200 | 409 `open_offer_limit` with `limit` |
+| `pricing.amount` | a finite number of at least 0 | 400 `invalid_pricing` |
+| A free-name claim whose work has not begun (`claimed`), after the latest of the claim, the time the work can begin (`requirements.pickupReadyAt`, where the requirements carry it), the claimer's last step (any event but a `note`) and the claim plus the claimer's `etaMin` (a finite number of minutes above zero) | 60 minutes | the offer opens again (`expired` when its `validUntil` has passed) |
+| A free-name claim whose work has not begun, after the later of the claim and the time the work can begin, whatever was sent (steps and `etaMin` alike) | 24 hours | the offer opens again (`expired` when its `validUntil` has passed) |
+| Free-name claims that one claimer holds and that are not finished (`claimed` and not lapsed, or `in_progress`; claims under a kernel the caller operates are not counted) | 20 | 409 `open_claim_limit` with `limit` |
+| `kernelId` of a claim, `driverAgent` of a courier claim | 256 characters | 400 `invalid_field` |
+| A request's `deadline` (`POST`/`PUT /api/requests`) | an ISO date at most two years ahead | 400 `invalid_deadline` |
+| A request's `quantity` | a finite number above 0, whose amount at the listing's price is finite | 400 `invalid_quantity` |
+| `GET /api/requests` page, newest first and then by id | `?limit=` 1..500 (default 100), `?offset=`; the answer carries `nextOffset` (null on the last page) | 400 `invalid_page` |
+| Body of `POST /api/bounty/demand` | 4 KiB; each text field 1000 characters; `estimatedJobValue` finite and at least 0 | 413 / 400 |
+| Demand signals the server keeps in memory | the newest 10,000 | the oldest signal is dropped; a new one is always taken |
+
+A `patched` event records only the change: `before` and `after` hold the
+fields the PATCH named, and for `requirements` only the keys it named
+(`null` in `before` for a key that was not there).
+
+A node of a request (`POST /api/requests/:id/nodes/:nodeId/assign`, admin
+only) is assigned only while the request is `published` or `in_progress`
+(otherwise 409 `request_not_published`) and the node is `pending` or
+`bidding` (otherwise 409 `node_not_open`). The write is made only if the
+request is unchanged since it was read; otherwise 409 `request_changed`.
+`POST /api/requests/:id/decompose` writes its result under the same rule.
+
+Registered listings that match a request equally (same queue depth and price)
+are ordered by a digest of the listing id under a salt drawn at each start of
+the server, not by the id itself.
 
 ## Background sweeper
 
@@ -431,6 +534,7 @@ The old `courier_jobs` / `courier_job_events` tables also still exist
    heartbeat has landed in 5min.
 3. Re-verifies `sourceVerifyUrl` (every 60s during the first 10min
    post-create, every 5min after). Failing re-verify auto-cancels.
+4. Opens again an offer whose free-name claim, still `claimed`, has lapsed (see the claim rules above).
 
 The sweeper is wired in `server.ts` boot sequence and uses the
 `setInterval(...).unref()` pattern so tests don't hang. Sweeps cover ALL

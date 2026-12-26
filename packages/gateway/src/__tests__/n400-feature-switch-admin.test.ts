@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { sql } from "@pcc/store";
 import { privateKeyToAccount } from "viem/accounts";
@@ -236,7 +237,7 @@ describe("N400 admin features", () => {
   it("R10: with key minting off, a wallet can still sign in and use its session", async () => {
     const account = privateKeyToAccount(`0x${"14".repeat(32)}`);
     const nonce = (await app.inject({ url: "/api/auth/nonce" })).json().nonce;
-    const message = createSiweMessage({ address: account.address, domain: "localhost", uri: "http://localhost", version: "1", chainId: 84532, nonce, issuedAt: new Date(), statement: "Synthetic N400 sign-in" });
+    const message = createSiweMessage({ address: account.address, domain: publicOrigin().host, uri: publicOrigin().origin, version: "1", chainId: 84532, nonce, issuedAt: new Date(), statement: "Synthetic sign-in" });
     const payload = { message, signature: await account.signMessage({ message }) };
     const signedIn = await app.inject({ method: "POST", url: "/api/auth/verify", headers: { host: "localhost" }, payload });
     expect(signedIn.statusCode).toBe(200);

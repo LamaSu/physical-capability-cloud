@@ -141,7 +141,9 @@ describe("admin posture through createGateway and inject", () => {
     expect(res.json().env.find((row: { name: string }) => row.name === "SYN_N237_URL")).toMatchObject({ class: "url", provider: "other", credentialShaped: true });
     const output = res.body + JSON.stringify([...readRows(), ...refusalRows()]);
     for (const marker of [process.env.SYN_N237_TOKEN!, process.env.SYN_N237_URL!, "syn-private-n237.test", "abcdefghijklmnop", "syn-query=private", secret]) expect(output).not.toContain(marker);
-    expect(lines.join("\n")).toContain(`${path}${query}`);
+    // The request log names the route pattern only, never the query.
+    expect(lines.join("\n")).toContain(path);
+    expect(lines.join("\n")).not.toContain("syn_probe");
     expectNoLogMarkers([process.env.SYN_N237_TOKEN!, process.env.SYN_N237_URL!, "syn-private-n237.test", "abcdefghijklmnop", "syn-query=private"]);
   });
   it("A11: flagging result and audit metadata contain exactly verdict flags errors", async () => {

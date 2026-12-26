@@ -112,13 +112,13 @@ async function createSession(app: FastifyInstance, userAgentId: string): Promise
 }
 
 async function select(app: FastifyInstance, id: string, selections: Record<string, unknown>) {
-  return app.inject({ method: "PATCH", url: `/api/negotiate/session/${id}/select`, payload: { selections } });
+  return app.inject({ method: "PATCH", url: `/api/negotiate/session/${id}/select`, headers: asAdmin, payload: { selections } });
 }
 async function quote(app: FastifyInstance, id: string) {
-  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` });
+  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: asAdmin });
 }
 async function review(app: FastifyInstance, id: string) {
-  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` });
+  return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: asAdmin });
 }
 async function commit(app: FastifyInstance, id: string) {
   return app.inject({ method: "POST", url: `/api/negotiate/session/${id}/commit`, headers: asAdmin });
@@ -154,7 +154,7 @@ describe("negotiation + settlement correctness", () => {
       expect((await review(app, id)).statusCode).toBe(200);
 
       // Cancel the session, then try to commit it.
-      const del = await app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` });
+      const del = await app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` , headers: asAdmin });
       expect(del.statusCode).toBe(200);
 
       const res = await commit(app, id);

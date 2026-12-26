@@ -86,13 +86,14 @@ curl -s -X POST "$BASE/api/setup/register-device" -H @.pcc/auth.header -H 'Conte
 
 ## 5. A channel for job notifications
 The operator status wants a notification channel. The operating loop polls for jobs itself (phase 7), so the channel is `manual`: it gives the gateway no address to send to or write at. The operator's slug is the account's id, the email you provisioned with.
+A channel needs the sign-up key the kernel was registered with, or a session or key of the operator's signed-in wallet. A key that only names the operator gets 403 `operator_proof_required`: then leave this step out and say so in your report.
 ```bash
 SLUG=$(python3 -c "import urllib.parse,json; print(urllib.parse.quote(json.load(open('.pcc/kernel.json'))['kernel']['operatorAddress'], safe=''))")
 curl -s -X POST "$BASE/api/operators/$SLUG/channels" -H @.pcc/auth.header -H 'Content-Type: application/json' \
   -d '{"label": "operating loop", "transport": "manual", "direction": "out", "endpoint": {}, "describe": "the local operating loop polls GET /api/operator/jobs; nothing is sent", "enabled": true}'
 curl -s "$BASE/api/operators/$SLUG/status" -H @.pcc/auth.header
 ```
-**Check:** the channel is created (201). The status lists what is still missing. The `verified run` line stays listed until a completed job's evidence verifies against the kernel's registered signing key; it fills by itself, and the agent cannot fill it by hand. On the current gateway, verified run stays open and availability can't be set; report both and do not try to fill them. That is not your error.
+**Check:** the channel is created (201), or, with a key that only names the operator, the answer is 403 `operator_proof_required` and your report says that this step was left out for that reason. The status lists what is still missing. The `verified run` line stays listed until a completed job's evidence verifies against the kernel's registered signing key; it fills by itself, and the agent cannot fill it by hand. On the current gateway, verified run stays open and availability can't be set; report both and do not try to fill them. That is not your error.
 
 **Done when:** the kernel has a signing key, the capability is findable, and the device is registered.
 ```bash

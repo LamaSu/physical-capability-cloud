@@ -5,10 +5,18 @@
  * Connects to /api/traces/stream via SSE for live updates.
  */
 
-import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { GlassPanel, GlowBadge } from "@pcc/ui";
 import { useUIStore } from "../stores/ui-store.js";
+import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { openRetryingStream } from "../lib/sse-retry.js";
+import { outcomeSentence, readOutcome } from "../lib/refusal-text.js";
+
+/** Why the page shows no live traces, when it cannot show them. */
+type TraceStreamProblem = "sign_in" | "unreachable" | { refused: string } | null;
+
+
 
 // ---------------------------------------------------------------------------
 // Types (mirror gateway trace-collector.ts)
@@ -57,95 +65,6 @@ const DEFAULT_COLOR = { bg: "bg-slate-500/20", border: "border-slate-500/40", te
 
 function serviceColor(service: string) {
   return SERVICE_COLORS[service] ?? DEFAULT_COLOR;
-}
-
-// ---------------------------------------------------------------------------
-// Mock data for when gateway is offline
-// ---------------------------------------------------------------------------
-
-function makeMockTraces(): Trace[] {
-  const now = Date.now();
-
-  const makeTrace = (
-    traceId: string,
-    rootOp: string,
-    service: string,
-    status: Trace["status"],
-    spans: { op: string; svc: string; start: number; dur?: number; parent?: string; status: TraceSpan["status"] }[],
-  ): Trace => {
-    const rootId = "root-" + traceId;
-    const rootSpan: TraceSpan = {
-      traceId,
-      spanId: rootId,
-      operation: rootOp,
-      service,
-      status: status === "in_progress" ? "in_progress" : status,
-      startTime: now - spans[0].start,
-      endTime: status !== "in_progress" ? now - spans[0].start + (spans[0].dur ?? 4200) : undefined,
-      duration_ms: status !== "in_progress" ? (spans[0].dur ?? 4200) : undefined,
-      attributes: { "job.id": traceId },
-      children: [],
-    };
-
-    const allSpans: TraceSpan[] = [rootSpan];
-    const idMap: Record<string, string> = { root: rootId };
-
-    for (const s of spans.slice(1)) {
-      const spanId = `span-${traceId}-${s.op}`;
-      idMap[s.op] = spanId;
-      allSpans.push({
-        traceId,
-        spanId,
-        parentSpanId: s.parent ? (idMap[s.parent] ?? rootId) : rootId,
-        operation: s.op,
-        service: s.svc,
-        status: s.status,
-        startTime: now - s.start,
-        endTime: s.dur !== undefined ? now - s.start + s.dur : undefined,
-        duration_ms: s.dur,
-        attributes: {},
-        children: [],
-      });
-    }
-
-    return {
-      traceId,
-      rootSpan,
-      spans: allSpans,
-      startTime: rootSpan.startTime,
-      endTime: rootSpan.endTime,
-      duration_ms: rootSpan.duration_ms,
-      status,
-    };
-  };
-
-  return [
-    makeTrace("trace-abc123", "job.lifecycle", "kernel", "ok", [
-      { op: "job.lifecycle", svc: "kernel", start: 5000, dur: 4200, status: "ok" },
-      { op: "job.load_gcode", svc: "kernel", start: 4900, dur: 320, status: "ok" },
-      { op: "job.start_sensors", svc: "kernel", start: 4580, dur: 180, status: "ok" },
-      { op: "job.start_execution", svc: "kernel", start: 4400, dur: 1200, status: "ok" },
-      { op: "job.wait_for_completion", svc: "kernel", start: 3200, dur: 2100, status: "ok" },
-      { op: "evidence.finalize_bundle", svc: "kernel", start: 1100, dur: 850, status: "ok" },
-      { op: "settlement.ipfs_archive", svc: "storage", start: 950, dur: 620, parent: "evidence.finalize_bundle", status: "ok" },
-      { op: "settlement.pipeline", svc: "settlement", start: 500, dur: 1100, status: "ok" },
-      { op: "settlement.db_persist", svc: "db", start: 450, dur: 120, parent: "settlement.pipeline", status: "ok" },
-      { op: "settlement.onchain_submit", svc: "blockchain", start: 330, dur: 350, parent: "settlement.pipeline", status: "ok" },
-      { op: "settlement.onchain_release", svc: "blockchain", start: 100, dur: 150, parent: "settlement.pipeline", status: "ok" },
-    ]),
-    makeTrace("trace-def456", "job.lifecycle", "kernel", "in_progress", [
-      { op: "job.lifecycle", svc: "kernel", start: 2100, status: "in_progress" },
-      { op: "job.load_gcode", svc: "kernel", start: 2000, dur: 200, status: "ok" },
-      { op: "job.start_sensors", svc: "kernel", start: 1800, dur: 150, status: "ok" },
-      { op: "job.start_execution", svc: "kernel", start: 1650, status: "in_progress" },
-    ]),
-    makeTrace("trace-ghi789", "settlement.pipeline", "settlement", "error", [
-      { op: "settlement.pipeline", svc: "settlement", start: 1500, dur: 800, status: "error" },
-      { op: "settlement.ipfs_archive", svc: "storage", start: 1400, dur: 350, status: "ok" },
-      { op: "settlement.db_persist", svc: "db", start: 1050, dur: 100, status: "ok" },
-      { op: "settlement.onchain_submit", svc: "blockchain", start: 950, dur: 400, status: "error" },
-    ]),
-  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +342,14 @@ function SummaryCards({ traces }: { traces: Trace[] }) {
   );
 }
 
+const UNOPENED_TEXT = "The trace stream doesn't open right now; it is tried again each minute.";
+
+function problemText(problem: Exclude<TraceStreamProblem, null>): string {
+  if (problem === "sign_in") return "Sign in to see your traces.";
+  if (problem === "unreachable") return "The server can't be reached. The trace stream is tried again each minute.";
+  return problem.refused;
+}
+
 // ---------------------------------------------------------------------------
 // Main page
 // ---------------------------------------------------------------------------
@@ -432,9 +359,11 @@ export function TracesPage() {
   const [traces, setTraces] = useState<Trace[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const [usingMock, setUsingMock] = useState(false);
-  const esRef = useRef<EventSource | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [problem, setProblem] = useState<TraceStreamProblem>(null);
+  // After a reopened stream: when the stored record was read again, or the gap it couldn't fill.
+  const [readAgainAt, setReadAgainAt] = useState<number | null>(null);
+  // `answered`: the record was read but doesn't reach back to the break (a restart, or more than it keeps).
+  const [gap, setGap] = useState<{ from: number; to: number; answered?: boolean } | null>(null);
 
   useEffect(() => {
     setPageMeta("Traces", "Real-time span waterfall viewer");
@@ -454,6 +383,16 @@ export function TracesPage() {
     });
   }, []);
 
+  // The stored record after a break: each trace once (by its id), newest first. A trace the stream
+  // brought after the reading began (`keep`) is newer than the record's copy and stays.
+  const mergeRecord = useCallback((record: Trace[], keep: ReadonlySet<string>) => {
+    setTraces((prev) => {
+      const byId = new Map(prev.map((t) => [t.traceId, t]));
+      for (const t of record) if (!keep.has(t.traceId)) byId.set(t.traceId, t);
+      return [...byId.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 50);
+    });
+  }, []);
+
   // Auto-select first trace when list becomes non-empty
   useEffect(() => {
     if (traces.length > 0 && selectedTraceId === null) {
@@ -461,51 +400,79 @@ export function TracesPage() {
     }
   }, [traces, selectedTraceId]);
 
-  // SSE connection
+  // SSE connection. A stream that doesn't open is tried again each minute (lib/sse-retry.ts); one
+  // read of /api/traces then says why when it can. A refusal that needs the person (sign in, a
+  // missing right) stops the tries; any other reason is shown while the tries go on.
   useEffect(() => {
     let cancelled = false;
-
-    function connect() {
+    let wasOpen = false;
+    let brokeAt: number | null = null;
+    // The reading under way, and the traces the stream brought since it began.
+    let reading = 0;
+    let streamedSince = new Set<string>();
+    const readRecordAgain = async () => {
+      const from = brokeAt ?? Date.now();
+      brokeAt = null;
+      const mine = ++reading;
+      const keep = (streamedSince = new Set<string>());
+      const res = await authorizedFetch("/api/traces?limit=50").catch(() => null);
+      if (cancelled || mine !== reading) return; // a later reading overtook this one
+      const outcome = await readOutcome(res);
+      if (cancelled || mine !== reading) return;
+      const record = outcome.kind === "answered" ? (outcome.body as { traces?: unknown } | null)?.traces : undefined;
+      if (Array.isArray(record)) {
+        mergeRecord(record as Trace[], keep);
+        // The server keeps its newest traces in memory only: the break is covered only when the
+        // record still holds a trace that began at or before it.
+        const covered = (record as Trace[]).some((t) => typeof t?.startTime === "number" && t.startTime <= from);
+        if (covered) { setGap(null); setReadAgainAt(Date.now()); }
+        else { setReadAgainAt(null); setGap({ from, to: Date.now(), answered: true }); }
+      } else {
+        setGap({ from, to: Date.now() });
+      }
+    };
+    const explainRefusal = async () => {
+      const res = await authorizedFetch("/api/traces?limit=1").catch(() => null);
       if (cancelled) return;
-      const es = new EventSource("/api/traces/stream");
-      esRef.current = es;
-
-      es.addEventListener("connected", () => {
-        if (!cancelled) setConnected(true);
-      });
-
-      es.addEventListener("trace_update", (e: MessageEvent) => {
-        if (cancelled) return;
-        try {
-          const trace = JSON.parse(e.data) as Trace;
-          mergeTrace(trace);
-          setUsingMock(false);
-        } catch {
-          // malformed JSON — ignore
+      if (res?.status === 401) { stream.close(); setProblem("sign_in"); return; }
+      const outcome = await readOutcome(res);
+      if (cancelled) return;
+      if (outcome.kind === "answered") { setProblem({ refused: UNOPENED_TEXT }); return; }
+      if (outcome.kind === "unreachable") { setProblem("unreachable"); return; }
+      if (outcome.kind === "refused" && outcome.status === 403) { stream.close(); setProblem({ refused: outcome.text }); return; }
+      setProblem({ refused: `${outcomeSentence(outcome, "traces")} The trace stream is tried again each minute.` });
+    };
+    const stream = openRetryingStream({
+      url: "/api/traces/stream",
+      events: {
+        connected: () => { setConnected(true); setProblem(null); },
+        trace_update: (e: MessageEvent) => {
+          try {
+            const trace = JSON.parse(e.data) as Trace;
+            streamedSince.add(trace.traceId);
+            mergeTrace(trace);
+          } catch {
+            // malformed JSON — ignore
+          }
+        },
+      },
+      onState: (state) => {
+        if (state === "open") {
+          setProblem(null);
+          if (wasOpen) void readRecordAgain();
+          wasOpen = true;
+        } else if (wasOpen && brokeAt === null) {
+          brokeAt = Date.now();
         }
-      });
-
-      es.onerror = () => {
-        es.close();
-        if (!cancelled) {
-          setConnected(false);
-          // Fallback to mock data
-          setTraces(makeMockTraces());
-          setUsingMock(true);
-          // Retry after 5 seconds
-          reconnectTimer.current = setTimeout(connect, 5000);
-        }
-      };
-    }
-
-    connect();
-
+        if (state !== "open") setConnected(false);
+        if (state === "unopened") void explainRefusal();
+      },
+    });
     return () => {
       cancelled = true;
-      esRef.current?.close();
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+      stream.close();
     };
-  }, [mergeTrace]);
+  }, [mergeTrace, mergeRecord]);
 
   const selectedTrace = traces.find((t) => t.traceId === selectedTraceId);
 
@@ -518,9 +485,9 @@ export function TracesPage() {
           <p className="text-xs text-white/40 mt-0.5">Sentry-style distributed trace waterfall</p>
         </div>
         <div className="flex items-center gap-2">
-          {usingMock && (
-            <span className="text-[11px] font-mono text-amber-400/70 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded">
-              mock data (gateway offline)
+          {problem !== null && (
+            <span role="status" className="text-[11px] font-mono text-amber-400/70 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded">
+              {problemText(problem)}
             </span>
           )}
           <span className={`flex items-center gap-1.5 text-xs ${connected ? "text-emerald-400" : "text-white/30"}`}>
@@ -530,8 +497,20 @@ export function TracesPage() {
         </div>
       </div>
 
+      {readAgainAt !== null && (
+        <p className="text-[11px] text-white/40">After the connection came back, the stored traces were read again at {new Date(readAgainAt).toLocaleTimeString()}.</p>
+      )}
+      {gap !== null && (
+        <p role="note" className="text-[11px] text-amber-400/70">
+          The connection was away from {new Date(gap.from).toLocaleTimeString()} to {new Date(gap.to).toLocaleTimeString()}; {gap.answered
+            ? "the server's stored traces don't reach back that far (it keeps its newest 50, and none from before a restart), so traces from then may be missing here."
+            : "traces from then are missing here."}
+        </p>
+      )}
+
       {/* Summary cards */}
-      <SummaryCards traces={traces} />
+      {/* No count stands for a stream that didn't answer. */}
+      {(problem === null || traces.length > 0) && <SummaryCards traces={traces} />}
 
       {/* Trace list + waterfall split */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_1fr]">
@@ -540,7 +519,7 @@ export function TracesPage() {
           <div className="p-4 space-y-1">
             <div className="flex items-center justify-between mb-3">
               <span className="text-sm font-medium text-white/70">Recent Traces</span>
-              <span className="text-xs font-mono text-white/30">{traces.length} traces</span>
+              {(problem === null || traces.length > 0) && <span className="text-xs font-mono text-white/30">{traces.length} traces</span>}
             </div>
 
             {/* Column headers */}
@@ -556,7 +535,11 @@ export function TracesPage() {
             <AnimatePresence initial={false}>
               {traces.length === 0 ? (
                 <div className="text-center py-12 text-white/20 text-sm">
-                  No traces yet. Submit a job to see traces.
+                  {problem !== null
+                    ? problemText(problem)
+                    : connected
+                      ? "No traces yet. Traces that belong to no job are shown to the administrator only."
+                      : "Connecting…"}
                 </div>
               ) : (
                 traces.map((trace) => (

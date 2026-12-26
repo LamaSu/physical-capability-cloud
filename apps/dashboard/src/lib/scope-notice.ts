@@ -1,4 +1,7 @@
-const FUNDS_NOTICE = "Moving funds needs a key issued by PCC; your wallet sign-in can do everything else.";
+// Moving money needs the right to settle: the server gives it to its administrator and to the keys of
+// the wallets it names (PCC_SETTLEMENT_OPERATORS, which may name none). A key with "*", a cookie session
+// and any other key are refused here, whatever `reason` the refusal gives; the sentence holds either way.
+export const FUNDS_NOTICE = "Moving money needs the right to settle, which this server gives to its administrator and to the wallets that it names.";
 const CONTRIBUTOR_NOTICE = "Publishing a rate schedule needs your contributor key with schedule:publish permission.";
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 

@@ -12,6 +12,7 @@ import { provisionRoutes } from "../routes/provision.js";
 import { walletsRoutes } from "../routes/wallets.js";
 import { CONSENT_SHA256 } from "../services/wallet-links/consent.js";
 import * as posthog from "../services/posthog-service.js";
+import { provisionApiKey } from "../auth/api-key-auth.js";
 
 const PATH = "/api/wallets/link-requests";
 const KERNEL_A = "kernel-w1b-writes-a";
@@ -92,13 +93,14 @@ function seedJob(kernelId: string) {
   return id;
 }
 
+/**
+ * A key whose operatorId names `walletAddress` without proof. Sign-up no longer makes these (a named
+ * wallet stays a remark), so this writes one as sign-up wrote it before: a key made before that change.
+ */
 async function provision(walletAddress: string) {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision", remoteAddress,
-    payload: { walletAddress } });
-  expect(response.statusCode).toBe(201);
-  const credential = response.json<{ api_key: string; operator_id: string }>();
-  expect(credential.operator_id).toBe(walletAddress);
-  return credential.api_key;
+  const { rawKey, record } = provisionApiKey({ operatorId: walletAddress, metadata: { source: "landing-page" } });
+  expect(record!.operatorId).toBe(walletAddress);
+  return rawKey;
 }
 
 async function selfLink(key: string, account = walletB) {

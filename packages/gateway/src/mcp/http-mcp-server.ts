@@ -40,6 +40,11 @@ import {
   type OpPrincipal,
 } from "./operation-policy.js";
 import { resolveMcpApiBase, mcpApiBaseUnavailableMessage } from "./mcp-api-base.js";
+import { endAfterLifetime } from "../sse/stream-slots.js";
+import { publicOrigin } from "../services/public-origin.js";
+import { addressKeyOf } from "../services/paid-call-budget.js";
+import { leastRecentlyUsedOf, placeForNewcomer } from "../services/fair-place.js";
+import { markKeyProven } from "../middleware/proven-keys.js";
 
 // Branding only (server-card icon) — NOT the proxy data plane. The upstream API
 // origin the proxy forwards to is resolved per-request via resolveMcpApiBase()
@@ -47,6 +52,8 @@ import { resolveMcpApiBase, mcpApiBaseUnavailableMessage } from "./mcp-api-base.
 const PCC_PUBLIC_ORIGIN = "https://capability.network";
 const MCP_SESSION_TTL_MS = 10 * 60 * 1000;
 const MCP_MAX_SESSIONS = 100;
+// Open sessions per client address, the same per-address ceiling as the SSE streams.
+const MCP_MAX_SESSIONS_PER_IP = 20;
 const MCP_INSTRUCTIONS =
   "Discover PCC capabilities before committing work. Use read-only catalog tools first, " +
   "confirm configuration and pricing with the user before write operations, and verify " +
@@ -77,6 +84,9 @@ interface McpSession {
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   lastAccessAt: number;
+  ip: string;
+  /** Calls of this session in flight; a busy session ends for a newcomer only when its network has no other. */
+  inFlight?: number;
 }
 
 type McpIncomingMessage = IncomingMessage & { auth?: AuthInfo };
@@ -221,6 +231,10 @@ function buildProxyRequest(
       return { error: `Missing required path parameter: ${name}` };
     }
     const encoded = encodeURIComponent(String(value));
+    // encodeURIComponent keeps "." and "..": as a whole segment they would change the path itself.
+    if (encoded === "." || encoded === "..") {
+      return { error: `Path parameter ${name} must not be "." or ".."` };
+    }
     endpointPath = endpointPath
       .replaceAll(`{${name}}`, encoded)
       .replace(new RegExp(`:${name}(?=/|$)`, "gu"), encoded);
@@ -366,6 +380,7 @@ export const PCC_MCP_ICON_URL = `${PCC_PUBLIC_ORIGIN}/pcc-icon.svg`;
 function deriveOpPrincipal(token: string | undefined): OpPrincipal | null {
   const record = resolveApiKeyFromToken(token);
   if (!record || !record.operatorId) return null;
+  markKeyProven(record);
   return { operatorId: record.operatorId, apiKeyId: record.id };
 }
 
@@ -602,7 +617,7 @@ function createMcpServer(pack: AgentPackage, surface: McpSurface, packSha256: st
       // pack, so a matching name proves nothing about what a call would do.
       version: `${pack.version}+sha256.${packSha256}`,
       description: pack.description,
-      icons: [{ src: PCC_MCP_ICON_URL, mimeType: "image/svg+xml" }],
+      icons: [{ src: PCC_MCP_ICON_URL.replace(PCC_PUBLIC_ORIGIN, publicOrigin().origin), mimeType: "image/svg+xml" }],
     },
     {
       capabilities: { tools: {}, resources: {} },
@@ -779,14 +794,63 @@ async function registerStreamableMcpSurface(
     await closeSessions(expired);
   };
 
-  const reserveSessionSlot = async (): Promise<void> => {
-    if (sessions.size < MCP_MAX_SESSIONS) return;
-    const oldest = [...sessions.entries()].sort(
-      ([, left], [, right]) => left.lastAccessAt - right.lastAccessAt,
-    )[0];
-    if (!oldest) return;
-    sessions.delete(oldest[0]);
-    await closeSessions([oldest[1]]);
+  // Initialize requests in flight hold a place until their session exists or
+  // fails, so concurrent initializes cannot pass the ceilings together.
+  const pending = new Map<string, number>();
+  const openFor = (ip: string): number => {
+    let n = pending.get(ip) ?? 0;
+    for (const session of sessions.values()) if (session.ip === ip) n++;
+    return n;
+  };
+  const pendingTotal = (): number => {
+    let n = 0;
+    for (const count of pending.values()) n += count;
+    return n;
+  };
+  /** Ends one open session for a newcomer: it leaves the map now, so the count drops before any await. */
+  const endForNewcomer = (sessionId: string): void => {
+    const ended = sessions.get(sessionId);
+    if (!ended) return;
+    sessions.delete(sessionId);
+    void closeSessions([ended]);
+  };
+  const holders = () => [...sessions].map(([key, s]) => ({ key, network: s.ip, lastUsed: s.lastAccessAt, busy: (s.inFlight ?? 0) > 0 }));
+  /**
+   * Makes room for a new session from `ip`, or says why there is none. Neither ceiling refuses a newcomer while an
+   * open session can end for it (services/fair-place.ts): at its network's ceiling, the network's own least recently
+   * used session ends (the programs of many people reach the server from one address of their provider); on a full
+   * surface, the least recently used session of the network that holds the most, or its own when it holds as many as
+   * any other. A session with a call in flight ends only when its network has no other. An ended session answers 404
+   * on its next call, and the client starts a new one. Places held for initializations in flight can't end: only
+   * when nothing else is left, the refusal stays.
+   */
+  const sessionRefusal = (ip: string): { status: number; message: string } | null => {
+    if (openFor(ip) >= MCP_MAX_SESSIONS_PER_IP) {
+      const own = leastRecentlyUsedOf(holders(), ip);
+      if (!own) {
+        return { status: 429, message: `This address already holds ${MCP_MAX_SESSIONS_PER_IP} MCP sessions that are still starting; try again in a few seconds.` };
+      }
+      endForNewcomer(own.key);
+    }
+    if (sessions.size + pendingTotal() >= MCP_MAX_SESSIONS) {
+      const place = placeForNewcomer(holders(), ip, pending);
+      if (!place) {
+        return { status: 503, message: "All MCP session places are held by sessions that are still starting; try again in a few seconds." };
+      }
+      endForNewcomer(place.key);
+    }
+    return null;
+  };
+  const holdPlace = (ip: string): (() => void) => {
+    pending.set(ip, (pending.get(ip) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (pending.get(ip) ?? 1) - 1;
+      if (left <= 0) pending.delete(ip);
+      else pending.set(ip, left);
+    };
   };
 
   app.options(surface.mountPath, async (_request, reply) => {
@@ -803,8 +867,20 @@ async function registerStreamableMcpSurface(
     let session = sessionId ? sessions.get(sessionId) : undefined;
     if (session) session.lastAccessAt = Date.now();
 
+    let releasePlace: (() => void) | null = null;
     if (!session && !sessionId && isInitializeRequest(request.body)) {
-      await reserveSessionSlot();
+      // One network is one address here: an IPv4 address, or an IPv6 address by its /64.
+      const ip = addressKeyOf(request.ip);
+      const refusal = sessionRefusal(ip);
+      if (refusal) {
+        reply.header("Retry-After", "5");
+        return reply.status(refusal.status).send({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: refusal.message },
+          id: null,
+        });
+      }
+      releasePlace = holdPlace(ip);
       const { pack, sha256 } = loadAgentPackageWithDigest();
       const server = createMcpServer(pack, surface, sha256);
       const transport = new StreamableHTTPServerTransport({
@@ -815,6 +891,7 @@ async function registerStreamableMcpSurface(
             server,
             transport,
             lastAccessAt: Date.now(),
+            ip,
           });
         },
       });
@@ -823,7 +900,7 @@ async function registerStreamableMcpSurface(
         if (initializedSessionId) sessions.delete(initializedSessionId);
       };
       await server.connect(transport);
-      session = { server, transport, lastAccessAt: Date.now() };
+      session = { server, transport, lastAccessAt: Date.now(), ip };
     }
 
     if (!session) {
@@ -840,6 +917,8 @@ async function registerStreamableMcpSurface(
     }
 
     reply.hijack();
+    const live = sessionId ? session : undefined;
+    if (live) live.inFlight = (live.inFlight ?? 0) + 1;
     try {
       await session.transport.handleRequest(
         request.raw as McpIncomingMessage,
@@ -849,6 +928,9 @@ async function registerStreamableMcpSurface(
     } catch (error) {
       request.log.error({ err: error }, "Streamable HTTP MCP request failed");
       sendJsonRpcError(reply.raw, 500, "Internal MCP server error");
+    } finally {
+      if (live) live.inFlight = Math.max(0, (live.inFlight ?? 1) - 1);
+      releasePlace?.();
     }
   });
 
@@ -868,6 +950,14 @@ async function registerStreamableMcpSurface(
     session.lastAccessAt = Date.now();
 
     reply.hijack();
+    // The event stream ends after the stream lifetime; the client asks again.
+    const lifetime = endAfterLifetime(reply.raw);
+    // An open stream is work in flight, like a POST: its session is ended only when no other can be.
+    session.inFlight = (session.inFlight ?? 0) + 1;
+    reply.raw.once("close", () => {
+      clearTimeout(lifetime);
+      session.inFlight = Math.max(0, (session.inFlight ?? 1) - 1);
+    });
     try {
       await session.transport.handleRequest(
         request.raw as McpIncomingMessage,

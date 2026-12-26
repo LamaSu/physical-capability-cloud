@@ -1,6 +1,6 @@
 ## MANDATORY: DGX Spark Offload
 
-**ALWAYS check Spark availability (`spark-check`) at session start and offload ALL builds, tests, and heavy work to the DGX Spark (192.168.108.72, 119GB RAM).** The local machine has only 16GB RAM and WILL OOM on builds, parallel tests, and multi-agent workloads. Use `spark-run` for everything. No exceptions.
+**ALWAYS check Spark availability (`spark-check`) at session start and offload ALL builds, tests, and heavy work to the DGX Spark (e.g. 192.0.2.10, 119GB RAM).** The local machine has only 16GB RAM and WILL OOM on builds, parallel tests, and multi-agent workloads. Use `spark-run` for everything. No exceptions.
 
 - `spark-run "cd ~/projects/physical-capability-cloud && pnpm build --concurrency=1"` — build
 - `spark-run "cd ~/projects/physical-capability-cloud && pnpm --workspace-concurrency=1 -r test"` — test
@@ -313,7 +313,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 |--------|----------|-------------|
 | GET | `/api/escrow` | List escrows. Optional `?status=`. Returns `{escrows: EscrowSummaryDTO[]}`. |
 | GET | `/api/escrow/:escrowId` | Get escrow by ID or on-chain address. |
-| GET | `/api/escrow/chain/:address/events` | On-chain event log. Optional `?fromBlock=`. |
+| GET | `/api/escrow/chain/:address/events` | One piece of the on-chain event log (at most 10,000 blocks). Optional `?fromBlock=` and `?toBlock=`; the answer names `fromBlock`/`toBlock`, `complete` and `nextToBlock`. |
 | GET | `/api/escrow/chain/token/:tokenAddress/balance/:account` | ERC-20 balance check. |
 | POST | `/api/escrow/fund` | Fund an escrow with USDC. |
 | POST | `/api/escrow/:id/release` | Release a milestone. |
@@ -398,7 +398,7 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET/POST | `/api/swf/*` | Sovereign Wealth Fund governance, proposals, participant dashboard. |
 | GET/POST | `/api/csd/*` | Capability StructureDefinition CRUD (FHIR-inspired schemas). |
 | GET/POST | `/api/bounty/*` | Demand signals, bounties, leaderboard. |
-| GET/POST | `/api/pool/*` | Investment pools, staking, earnings. |
+| GET/POST | `/api/pool/*` | Investment pools: not available on this server (501 `not_available`); no stake moves any funds. |
 
 ### Agent Network
 

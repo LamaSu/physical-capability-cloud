@@ -5,7 +5,8 @@
 import type { FastifyInstance } from "fastify";
 import type { StreamTopic } from "@pcc/spec";
 import { streamHub } from "./stream-hub.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { isDevelopmentOrigin } from "../middleware/security-hardening.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, streamPersonOf, takeStreamSlot } from "./stream-slots.js";
 import { resolveSSEAuth } from "./sse-auth.js";
 import { asSent, gateJobRead, gateKernelRead, refuseJobRead, streamEventFilterOf, type KernelReadGate } from "../readmodels/job-read-gate.js";
 import { getStore } from "../db.js";
@@ -13,28 +14,28 @@ import { schema, eq } from "@pcc/store";
 import { batchTracker } from "../services.js";
 
 // Strict origin allowlist — prevents subdomain spoofing attacks
-const ALLOWED_SSE_ORIGINS = new Set([
-  "https://capability.network",
-  "http://localhost:5173",
-  "http://localhost:3200",
-  "http://127.0.0.1:5173",
-  "http://127.0.0.1:3200",
-]);
+// Streams answer the site's origin; the local development origins only in
+// development or test mode.
+const ALLOWED_SSE_ORIGINS = { has: (origin: string) => origin === "https://capability.network" || isDevelopmentOrigin(origin) };
 
 export async function topicSSE(app: FastifyInstance) {
   // Connection limit gate for all SSE topic streams (auth is checked per-route)
   app.addHook("onRequest", async (req, reply) => {
     if (!req.url.startsWith("/sse/stream/")) return;
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections" });
-    }
-    trackSSEOpen(req.ip);
+    // Who is signed in decides the person the place counts for. It is read on a view of the
+    // request, so the route's own authentication starts from the request as it came.
+    const view = Object.create(req) as typeof req;
+    await resolveSSEAuth(view, { forCounting: true });
+    // The place is given back once, when the request or response closes: a refusal, a
+    // stream the client left, a stream that ended or failed.
+    const refusal = takeStreamSlot(req, reply, streamPersonOf(view));
+    if (refusal) return sendStreamRefusal(reply, refusal);
   });
 
   /** Helper to set up an SSE connection for given topics */
   function setupSSE(
     req: { raw: { on: (event: string, cb: () => void) => void }; ip?: string },
-    reply: { raw: { writeHead: (status: number, headers: Record<string, string>) => void; write: (data: string) => void } },
+    reply: { raw: { writeHead: (status: number, headers: Record<string, string>) => void; write: (data: string) => void; end: () => void } },
     topics: StreamTopic[],
     lastEventId: string | undefined,
     origin: string | undefined,
@@ -52,7 +53,9 @@ export async function topicSSE(app: FastifyInstance) {
       "Access-Control-Allow-Credentials": "true",
     });
 
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
     reply.raw.write(`data: ${JSON.stringify({ type: "connected", topics })}\n\n`);
+    const lifetime = endAfterLifetime(reply.raw);
 
     const unsubscribe = streamHub.subscribe(
       topics,
@@ -82,8 +85,8 @@ export async function topicSSE(app: FastifyInstance) {
 
     req.raw.on("close", () => {
       clearInterval(heartbeat);
+      clearTimeout(lifetime);
       unsubscribe();
-      if (req.ip) trackSSEClose(req.ip);
     });
   }
 
@@ -91,31 +94,29 @@ export async function topicSSE(app: FastifyInstance) {
   // the stream opens (F3 round 2; it replaces #058's SSE_JOB_OWNERSHIP_CHECK, which was off by
   // default and let a caller through when it could not decide). Only an admin, the job's
   // kernel operator or its recorded buyer subscribes: no credential is 401, an unproven one
-  // 403, and anyone else gets the 404 a job that does not exist gets. A refused request gives
-  // back the connection slot the onRequest hook took.
+  // 403, and anyone else gets the 404 a job that does not exist gets. The onRequest hook's
+  // place is given back when the response closes.
   app.get("/sse/stream/job/:jobId", async (req, reply) => {
     const auth = await resolveSSEAuth(req);
     if (!auth.authenticated) {
-      trackSSEClose(req.ip);
       return reply.status(401).send({ error: "SSE_AUTH_REQUIRED", message: auth.reason });
     }
     const { jobId } = req.params as { jobId: string };
     const gate = gateJobRead(req, jobId);
     if (!gate.ok) {
-      trackSSEClose(req.ip);
       return refuseJobRead(reply, gate, { error: "not_found", message: `job '${jobId}' not found` });
     }
     // Which events the caller may see is fixed when the stream opens (as on the log stream).
     const events = streamEventFilterOf(req);
     if (!events.ok) {
-      trackSSEClose(req.ip);
       return refuseJobRead(reply, events);
     }
 
     const lastEventId = req.headers["last-event-id"] as string | undefined;
     const origin = req.headers.origin as string | undefined;
+    reply.hijack();
     setupSSE(req, reply, [{ type: "job", id: jobId }], lastEventId, origin, events.keep);
-    await new Promise(() => {});
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   // Per-kernel, per-device and per-batch streaming (F3 round 3, cross-family review r2 of #403,
@@ -123,7 +124,7 @@ export async function topicSSE(app: FastifyInstance) {
   // kernel's and device's topics, and its batch's, as well as its job's. So each takes the
   // kernel's read rule: an admin or the kernel's operator (a proven wallet) subscribes; no
   // credential is 401, an unproven one 403, and anyone else gets the 404 an unknown kernel,
-  // device or batch gets, before any subscription. A refused request gives back its slot.
+  // device or batch gets, before any subscription.
   const kernelStream = async (
     req: import("fastify").FastifyRequest,
     reply: import("fastify").FastifyReply,
@@ -135,12 +136,10 @@ export async function topicSSE(app: FastifyInstance) {
   ) => {
     const auth = await resolveSSEAuth(req);
     if (!auth.authenticated) {
-      trackSSEClose(req.ip);
       return reply.status(401).send({ error: "SSE_AUTH_REQUIRED", message: auth.reason });
     }
     const gate: KernelReadGate = gateKernelRead(req, kernelIdOf, opts);
     if (!gate.ok) {
-      trackSSEClose(req.ip);
       return refuseJobRead(reply, gate, { error: "not_found", message: `${what} '${id}' not found` });
     }
     // The kernel's stream carries job-bound readings: each one is also the record of the jobs that
@@ -150,13 +149,13 @@ export async function topicSSE(app: FastifyInstance) {
     // stream, an event naming none of its slots is the batch's.
     const events = streamEventFilterOf(req, { batchId: opts.batchId });
     if (!events.ok) {
-      trackSSEClose(req.ip);
       return refuseJobRead(reply, events);
     }
     const lastEventId = req.headers["last-event-id"] as string | undefined;
     const origin = req.headers.origin as string | undefined;
+    reply.hijack();
     setupSSE(req, reply, [topic], lastEventId, origin, events.keep);
-    await new Promise(() => {});
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   };
 
   app.get("/sse/stream/kernel/:kernelId", async (req, reply) => {

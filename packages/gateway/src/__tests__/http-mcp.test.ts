@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dispatchToolCall, httpMcpRoutes, type AgentPackageTool } from "../mcp/http-mcp-server.js";
 import { RENDER_DASHBOARD_TOOL_NAME } from "../mcp/mcp-app-view.js";
 
@@ -9,11 +9,14 @@ describe("Streamable HTTP MCP server", () => {
   let protocolVersion: string;
 
   beforeAll(async () => {
+    // The handshake names the installation's configured public address; here it is the public network's.
+    process.env.PCC_PUBLIC_URL = "https://capability.network";
     await app.register(httpMcpRoutes);
     await app.ready();
   });
 
   afterAll(async () => {
+    delete process.env.PCC_PUBLIC_URL;
     await app.close();
   });
 
@@ -359,6 +362,22 @@ describe("dispatchToolCall — restored unknown-tool + arg contract (directive 8
     );
     expect(res.isError).toBe(true);
     expect(res.content?.[0]?.text).toContain("Invalid DashboardManifest");
+  });
+
+  it("refuses a path parameter of \".\" or \"..\" and sends nothing", async () => {
+    const tool = { name: "TEST_kernel_jobs", description: "TEST", endpoint: { method: "GET", path: "/api/kernels/{kernelId}/jobs" } } as unknown as AgentPackageTool;
+    const tools = new Map([[tool.name, tool]]);
+    const STAND_IN_FETCH = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+    try {
+      for (const kernelId of [".", ".."]) {
+        const res = asResult(await dispatchToolCall(tools, tool.name, { kernelId }, undefined, signal));
+        expect(res.isError, kernelId).toBe(true);
+        expect(res.content?.[0]?.text).toContain("kernelId");
+      }
+      expect(STAND_IN_FETCH).not.toHaveBeenCalled();
+    } finally {
+      STAND_IN_FETCH.mockRestore();
+    }
   });
 
   it("coerced empty args ({}) route to the render handler and validate (isError, no throw)", async () => {

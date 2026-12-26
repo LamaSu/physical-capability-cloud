@@ -29,8 +29,28 @@ import { reputationRoutes, _clearReputationForTests } from "../routes/reputation
 import { getCapabilityFacade, getKernelFacade } from "../facades/index.js";
 import type { CompositionCandidate, RegisterGraphNodeInput } from "@pcc/spec";
 
+// A composition runs only for its creator (the caller's proven identity) or the admin. These
+// tests propose and execute as one signed-in wallet (local chain 31337, account 0), unless a
+// request names another in x-test-wallet.
+const CREATOR = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+function STAND_IN_apiGate(app: FastifyInstance): void {
+  for (const field of ["provenWallet", "provenWalletVia", "provenWalletCarrier", "userId", "operatorId", "apiKeyId"]) {
+    app.decorateRequest(field, null);
+  }
+  app.addHook("onRequest", async (req) => {
+    const named = req.headers["x-test-wallet"];
+    if (named === "none") return;
+    const wallet = typeof named === "string" ? named : CREATOR;
+    Object.assign(req, { provenWallet: wallet, provenWalletVia: "siwe-session", provenWalletCarrier: "bearer-session", userId: wallet });
+  });
+}
+
+/** A step runner standing in for real work (the default no-op runner earns nothing). */
+const STAND_IN_workingRunner = (): void => {};
+
 function makeApp() {
   const app = Fastify({ logger: false });
+  STAND_IN_apiGate(app);
   void app.register(composeRoutes);
   return app;
 }
@@ -40,6 +60,7 @@ function makeApp() {
  *  reputation stores). */
 function makeAppWithReputation(): FastifyInstance {
   const app = Fastify({ logger: false });
+  STAND_IN_apiGate(app);
   void app.register(composeRoutes);
   void app.register(reputationRoutes);
   return app;
@@ -645,6 +666,7 @@ describe("POST /api/compose/:id/execute — reputation wiring", () => {
   beforeEach(() => {
     _clearComposeForTests();
     _clearReputationForTests();
+    _setStepRunnerForTests(STAND_IN_workingRunner);
   });
 
   function registerSteps(
@@ -1019,7 +1041,8 @@ describe("POST /api/compose — CapabilityFacade-backed provider (production wir
     expect(body.steps).toHaveLength(1);
     expect(body.steps[0].capabilityId).toBe("cap-facade-print");
     // operatorAddress resolved via KernelFacade, not present on CapabilityDTO.
-    expect(body.steps[0].operatorAddress).toBe("op-facade-1@example.com");
+    // The kernel records an e-mail address as its operator; a plan never shows it.
+    expect(body.steps[0].operatorAddress).toBe("");
     expect(body.steps[0].estimatedPriceUSD).toBe(18);
     expect(body.totalPriceUSD).toBe(18);
   });
@@ -1068,8 +1091,9 @@ describe("POST /api/compose — CapabilityFacade-backed provider (production wir
     expect(body.steps[0].dependsOn).toEqual([]);
     expect(body.steps[1].dependsOn).toEqual([0]);
     // Operators resolved per step via KernelFacade.
-    expect(body.steps[0].operatorAddress).toBe("op-pizzeria@example.com");
-    expect(body.steps[1].operatorAddress).toBe("op-courier@example.com");
+    // The kernel records an e-mail address as its operator; a plan never shows it.
+    expect(body.steps[0].operatorAddress).toBe("");
+    expect(body.steps[1].operatorAddress).toBe("");
     expect(body.totalPriceUSD).toBe(19);
   });
 
@@ -1090,5 +1114,64 @@ describe("POST /api/compose — CapabilityFacade-backed provider (production wir
     // graph-search has no node → no_path_found (the dev pool was ignored).
     expect(res.statusCode).toBe(200);
     expect(res.json().status).toBe("no_path_found");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Every compose route with a stranger's wallet and with nobody signed in
+// ---------------------------------------------------------------------------
+
+describe("a composition is run by its creator, and a run that did nothing earns nothing", () => {
+  const STRANGER = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"; // local chain 31337, account 1
+  beforeEach(() => {
+    _clearComposeForTests();
+    _clearReputationForTests();
+  });
+
+  async function propose(app: FastifyInstance): Promise<string> {
+    _registerCandidateForTests(makeCandidate({ capabilityId: "c-TEST", operatorAddress: "op-TEST" }));
+    const prop = await app.inject({ method: "POST", url: "/api/compose", payload: { outcomeType: "3d-printing", budgetUSD: 100, minAssuranceTier: 1 } });
+    expect(prop.json().status).toBe("proposed");
+    return prop.json().compositionId;
+  }
+
+  for (const [who, wallet] of [["a stranger's wallet", STRANGER], ["nobody signed in", "none"]] as const) {
+    it(`answers ${who} as for a missing composition, runs nothing, and the creator can still run it`, async () => {
+      _setStepRunnerForTests(STAND_IN_workingRunner);
+      const app = makeAppWithReputation();
+      const id = await propose(app);
+      const res = await app.inject({ method: "POST", url: `/api/compose/${id}/execute`, headers: { "x-test-wallet": wallet }, payload: {} });
+      const missing = await app.inject({ method: "POST", url: "/api/compose/cmp_TEST_missing/execute", headers: { "x-test-wallet": wallet }, payload: {} });
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error).toBe(missing.json().error);
+      expect((await app.inject({ method: "GET", url: "/api/reputation/op-TEST" })).json().reputation.score).toBe(500);
+      const read = await app.inject({ method: "GET", url: `/api/compose/${id}`, headers: { "x-test-wallet": wallet } });
+      expect(read.body).not.toContain(CREATOR);
+      const own = await app.inject({ method: "POST", url: `/api/compose/${id}/execute`, payload: {} });
+      expect(own.statusCode).toBe(202);
+    });
+  }
+
+  it("records no outcome and moves no reputation when the no-op runner ran the steps", async () => {
+    const app = makeAppWithReputation();
+    const id = await propose(app);
+    const exec = await app.inject({ method: "POST", url: `/api/compose/${id}/execute`, payload: {} });
+    expect(exec.statusCode).toBe(202);
+    const outcomes = await app.inject({ method: "GET", url: `/api/compositions/${id}/step-outcomes` });
+    expect(outcomes.json().count).toBe(0);
+    expect((await app.inject({ method: "GET", url: "/api/reputation/op-TEST" })).json().reputation.score).toBe(500);
+  });
+
+  it("refuses to run steps as real jobs without a funded order", async () => {
+    const app = makeApp();
+    const id = await propose(app);
+    vi.stubEnv("PCC_COMPOSE_EXECUTE_REAL", "true");
+    try {
+      const exec = await app.inject({ method: "POST", url: `/api/compose/${id}/execute`, payload: {} });
+      expect(exec.statusCode).toBe(409);
+      expect(exec.json().error).toBe("funded_order_required");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

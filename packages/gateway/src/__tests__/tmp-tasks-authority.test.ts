@@ -33,6 +33,9 @@ async function appWith(opts: TmpTaskRouteOptions) {
   app.addHook("onRequest", async (req) => {
     const principal = req.headers["x-test-principal"];
     if (typeof principal === "string") (req as unknown as { operatorId: string }).operatorId = principal;
+    // Stands in for apiGate's proven wallet: a TMP task is claimed by the worker's own wallet.
+    const wallet = req.headers["x-test-wallet"];
+    if (typeof wallet === "string") Object.assign(req, { provenWallet: wallet, provenWalletVia: "siwe-session" });
   });
   await app.register(tmpTaskRoutes, { store: new MemoryTmpTaskStore(), ...opts });
   return app;
@@ -247,7 +250,7 @@ describe("E11f HIGH 1: a task is durable and write-once, across restarts and app
   it("lifecycle status is this process's view; the stored terms are what a restart keeps", async () => {
     const before = await appWith({ isAdmin: adminHeader, store: new FsTmpTaskStore(dir) });
     expect((await asAdmin(before, "m-c", { mode: "claim", modeConfig: { mode: "claim" }, assuranceTier: 1 })).statusCode).toBe(201);
-    await before.inject({ method: "POST", url: "/api/milestones/m-c/tmp-claim", payload: { worker: "0x0000000000000000000000000000000000000002" } });
+    await before.inject({ method: "POST", url: "/api/milestones/m-c/tmp-claim", headers: { "x-test-wallet": "0x0000000000000000000000000000000000000002" }, payload: { worker: "0x0000000000000000000000000000000000000002" } });
     expect((await before.inject({ method: "GET", url: "/api/milestones/m-c/tmp-task" })).json().task.status).toBe("active");
     await before.close();
     const after = await appWith({ isAdmin: adminHeader, store: new FsTmpTaskStore(dir) });
@@ -275,6 +278,56 @@ describe("E11f MEDIUM: a benchmark task can't be created on a pipeline that can'
     for (const proofType of ["sensor_evidence", "bittensor_verification", "oracle_verification"]) {
       expect((await asAdmin(app, `m-${proofType}`, benchmark(1, proofType))).statusCode, proofType).toBe(201);
     }
+    await app.close();
+  });
+});
+
+describe("a TMP task's status moves only for its worker", () => {
+  const WORKER = "0x0000000000000000000000000000000000000002";
+  const STRANGER = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"; // local chain 31337, account 1
+  for (const [who, headers] of [["a stranger's wallet", { "x-test-wallet": STRANGER }], ["nobody signed in", {}]] as const) {
+    it(`refuses ${who} claiming as the worker and leaves the task open`, async () => {
+      const app = await appWith({ isAdmin: adminHeader });
+      expect((await asAdmin(app, "m-w", { mode: "claim", modeConfig: { mode: "claim" }, assuranceTier: 1 })).statusCode).toBe(201);
+      const res = await app.inject({ method: "POST", url: "/api/milestones/m-w/tmp-claim", headers, payload: { worker: WORKER } });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().reason).toBe("worker_not_proven");
+      expect((await app.inject({ method: "GET", url: "/api/milestones/m-w/tmp-task" })).json().task.status).not.toBe("active");
+      const own = await app.inject({ method: "POST", url: "/api/milestones/m-w/tmp-claim", headers: { "x-test-wallet": WORKER }, payload: { worker: WORKER } });
+      expect(own.statusCode).toBe(200);
+      await app.close();
+    });
+  }
+
+  it("refuses a second wallet claiming a task that one worker holds, and a worker that is not a text", async () => {
+    const app = await appWith({ isAdmin: adminHeader });
+    expect((await asAdmin(app, "m-h", { mode: "claim", modeConfig: { mode: "claim" }, assuranceTier: 1 })).statusCode).toBe(201);
+    const own = await app.inject({ method: "POST", url: "/api/milestones/m-h/tmp-claim", headers: { "x-test-wallet": WORKER }, payload: { worker: WORKER } });
+    expect(own.statusCode).toBe(200);
+    const again = await app.inject({ method: "POST", url: "/api/milestones/m-h/tmp-claim", headers: { "x-test-wallet": WORKER }, payload: { worker: WORKER } });
+    expect(again.statusCode).toBe(200);
+    const second = await app.inject({ method: "POST", url: "/api/milestones/m-h/tmp-claim", headers: { "x-test-wallet": STRANGER }, payload: { worker: STRANGER } });
+    expect(second.statusCode).toBe(409);
+    expect(second.json().error).toBe("task_already_claimed");
+    expect(second.body).not.toContain(WORKER);
+    const read = await app.inject({ method: "GET", url: "/api/milestones/m-h/tmp-task" });
+    expect(read.body).not.toContain(WORKER);
+    const odd = await app.inject({ method: "POST", url: "/api/milestones/m-h/tmp-claim", headers: { "x-test-wallet": STRANGER }, payload: { worker: 123 } });
+    expect(odd.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("shows who owns a task only to its owner and the admin", async () => {
+    const app = await appWith({ isAdmin: adminHeader });
+    expect((await asAdmin(app, "m-o", { mode: "claim", modeConfig: { mode: "claim" }, assuranceTier: 1 })).statusCode).toBe(201);
+    for (const headers of [{ "x-test-wallet": STRANGER }, {}, { "x-test-principal": "op-stranger" }]) {
+      const read = await app.inject({ method: "GET", url: "/api/milestones/m-o/tmp-task", headers });
+      expect(read.statusCode).toBe(200);
+      expect(read.json().task).not.toHaveProperty("owner");
+      expect(read.body).not.toContain(ADMIN);
+    }
+    const own = await app.inject({ method: "GET", url: "/api/milestones/m-o/tmp-task", headers: { "x-test-principal": ADMIN, "x-test-admin": "yes" } });
+    expect(own.json().task.owner).toBe(ADMIN);
     await app.close();
   });
 });

@@ -92,13 +92,46 @@ function statusFromEventType(eventType: string, current: LobLetterStatus): LobLe
   }
 }
 
+/** How long Lob answers a repeated Idempotency-Key with the same letter (services/lob-client.ts). */
+export const LOB_IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export interface SentLetter {
+  kernelId: string;
+  ownerId: string;
+  requestDigest: string;
+  sentAtMs: number;
+}
+
 export class LobLetterStore {
   private byJobId = new Map<string, LobLetterRecord>();
   private byLetterId = new Map<string, string>(); // lobLetterId -> jobId
+  private sent = new Map<string, SentLetter>(); // jobId -> a send whose answer was not recorded
   private now: () => Date;
 
   constructor(opts: LobLetterStoreOptions = {}) {
     this.now = opts.now ?? (() => new Date());
+  }
+
+  /**
+   * A send that went to Lob and has no record yet. Lob answers a repeat of the same jobId within its
+   * idempotency window with the same letter, so an identical retry is a lookup, not a new purchase.
+   */
+  markSent(jobId: string, entry: Omit<SentLetter, "sentAtMs">): void {
+    this.sent.set(jobId, { ...entry, sentAtMs: this.now().getTime() });
+  }
+
+  /** The unrecorded send for this job while Lob still answers it by its idempotency key. */
+  sentOf(jobId: string): SentLetter | undefined {
+    const entry = this.sent.get(jobId);
+    if (entry && this.now().getTime() - entry.sentAtMs >= LOB_IDEMPOTENCY_WINDOW_MS) {
+      this.sent.delete(jobId);
+      return undefined;
+    }
+    return entry;
+  }
+
+  clearSent(jobId: string): void {
+    this.sent.delete(jobId);
   }
 
   create(input: {

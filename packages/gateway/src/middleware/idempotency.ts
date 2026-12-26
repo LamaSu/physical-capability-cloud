@@ -209,6 +209,9 @@ async function idempotencyGateImpl(app: FastifyInstance): Promise<void> {
 
 export const idempotencyGate = idempotencyGateImpl;
 
+/** The same per-client namespace and lifetime serve other routes that remember a caller's key. */
+export { TTL_MS as IDEMPOTENCY_TTL_MS, getClientId as idempotencyClientId };
+
 // ---------------------------------------------------------------------------
 // Exports for testing
 // ---------------------------------------------------------------------------

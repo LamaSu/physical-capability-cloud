@@ -1,3 +1,4 @@
+import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -114,7 +115,7 @@ async function walletCeremonyRoutes(app: FastifyInstance) {
       identity = input.publicKey.toLowerCase();
     }
     const now = Date.now();
-    limits.create(req.ip, now);
+    limits.create(addressKeyOf(req.ip), now);
     const row = createLinkRequest({ ...input, identity, role: input.role }, requesterIpClass(req.ip), config, now, req.apiKeyId ?? null);
     return reply.code(201).send({ requestId: row.id, userCode: displayUserCode(row.user_code),
       verificationUri: config.uri, message: row.message, expiresAt: row.expires_at, interval: 5 });

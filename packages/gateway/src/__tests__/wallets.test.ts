@@ -10,8 +10,9 @@ import { apiGate } from "../middleware/api-gate.js";
 import { scopeChecker, __resetScopeCacheForTests } from "../middleware/scope-checker.js";
 import { tenantContext } from "../middleware/tenant-context.js";
 import { rateLimiter, __resetRateLimitState } from "../middleware/rate-limiter.js";
-import { hashApiKey } from "../auth/api-key-auth.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { __resetProvenKeys } from "../middleware/proven-keys.js";
+import { hashApiKey, provisionApiKey } from "../auth/api-key-auth.js";
+import { findSessionByToken, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { provisionRoutes } from "../routes/provision.js";
 import { walletsRoutes } from "../routes/wallets.js";
 import { decideLinkRequest, getLinkRequest, resolveActiveWalletLink } from "../services/wallet-links/repository.js";
@@ -27,7 +28,6 @@ let app: FastifyInstance;
 let logLines: string[];
 let clockNow: number;
 let bodyStreamIterations: number;
-let provisioningIp = 1;
 
 async function buildApp() {
   const instance = Fastify({ logger: { level: "info", stream: { write: (s: string) => { logLines.push(s); } } }, disableRequestLogging: true });
@@ -65,6 +65,7 @@ beforeEach(async () => {
   logLines = [];
   bodyStreamIterations = 0;
   __resetRateLimitState();
+  __resetProvenKeys();
   __resetScopeCacheForTests();
   const store = initStore({ seed: false });
   for (const [id, token, operatorId, scopes] of [
@@ -133,12 +134,14 @@ async function mintSessionKey(headers: Record<string, string>, context?: string)
   return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
 }
 
+/**
+ * A key whose operatorId only names `address`: sign-up no longer makes these (it records a named
+ * wallet as a remark), so this is a key made before that, written as sign-up wrote it then.
+ */
 async function provisionClaimedKey(address: string) {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision", remoteAddress: `198.51.100.${provisioningIp++}`,
-    payload: { walletAddress: address, metadata: { source: "siwe-session", sessionId: "forged" } } });
-  expect(response.statusCode).toBe(201);
-  expect(JSON.parse(getRepos().apiKeys.findById(response.json().key_id)!.metadata!)).toMatchObject({ source: "landing-page" });
-  return { headers: { authorization: `Bearer ${response.json().api_key}` }, id: response.json().key_id as string };
+  const { rawKey, record } = provisionApiKey({ operatorId: address, metadata: { source: "landing-page" } });
+  expect(JSON.parse(getRepos().apiKeys.findById(record!.id)!.metadata!)).toMatchObject({ source: "landing-page" });
+  return { headers: { authorization: `Bearer ${rawKey}` }, id: record!.id as string };
 }
 
 async function revoke(linkId: string, headers: Record<string, string>, payload: Record<string, unknown> = {}) {
@@ -794,7 +797,7 @@ describe("W1 wallet ceremony", () => {
     const approval = await approve(request, approving.headers);
     expect(approval.statusCode).toBe(200);
     const claimant = await provisionClaimedKey(session.account.address);
-    const sessionRow = getRepos().sessions.findByToken(session.token)!;
+    const sessionRow = findSessionByToken(session.token)!;
     const metadata = mismatch === "malformed" ? "{malformed" : JSON.stringify({ source: "siwe-session",
       sessionId: mismatch === "missing-session" ? "not-a-session" : sessionRow.id });
     getStore().db.run(sql`UPDATE api_keys SET metadata = ${metadata} WHERE id = ${claimant.id}`);
@@ -924,13 +927,36 @@ describe("W1 wallet ceremony", () => {
     }
   });
 
-  it("global onRequest rate limit precedes I1 without authenticating an exhausted IP", async () => {
+  it("global onRequest rate limit precedes the key-material refusal: a key not proven yet is refused by an exhausted IP without being looked up or counted", async () => {
     const { request } = await create();
     for (let i = 0; i < 201; i++) await app.inject(`${path}/${request.requestId}`);
     const before = getRepos().apiKeys.findById("owner")?.usageCount;
     const response = await app.inject({ method: "POST", url: `${path}/${request.requestId}/approve`, headers: owner, payload: { secret: "refused-sentinel" } });
     expect(response.statusCode).toBe(429); expect(response.json()).toEqual({ error: "rate_limited" });
+    expect(response.headers["ratelimit-limit"]).toBe("200");
     expect(getRepos().apiKeys.findById("owner")?.usageCount).toBe(before);
+  });
+
+  it("global onRequest rate limit precedes the key-material refusal: a proven key goes on from an exhausted IP on its own allowance and is refused when that is used up", async () => {
+    const { request } = await create();
+    const approve = () => app.inject({ method: "POST", url: `${path}/${request.requestId}/approve`, headers: owner, payload: { secret: "refused-sentinel" } });
+    const proof = await approve();
+    expect(proof.statusCode).toBe(400); expect(proof.json()).toEqual({ error: "key_material_refused" });
+    for (let i = 0; i < 201; i++) await app.inject(`${path}/${request.requestId}`);
+    expect((await app.inject(`${path}/${request.requestId}`)).statusCode).toBe(429);
+    const usage = () => Number(getRepos().apiKeys.findById("owner")?.usageCount);
+    const before = usage();
+    const onward = await approve();
+    expect(onward.statusCode).toBe(400); expect(onward.json()).toEqual({ error: "key_material_refused" });
+    expect(onward.headers["ratelimit-limit"]).toBe("600");
+    expect(usage()).toBe(before + 1);
+    for (let i = 1; i < 600; i++) expect((await approve()).statusCode).toBe(400);
+    const counted = usage();
+    const spent = await approve();
+    expect(spent.statusCode).toBe(429); expect(spent.json()).toEqual({ error: "rate_limited" });
+    expect(spent.headers["ratelimit-limit"]).toBe("600"); expect(spent.headers["retry-after"]).toMatch(/^\d+$/);
+    expect(spent.body).not.toContain("refused-sentinel");
+    expect(usage()).toBe(counted);
   });
 
   it.each(["GET", "HEAD"] as const)("%s with a body is invalid_request without reading the stream", async method => {

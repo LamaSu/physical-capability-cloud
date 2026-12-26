@@ -12,6 +12,8 @@ const RETRY = "Retry";
 
 export const CAPABILITY_PAGES_NOTICE = (pages: number) =>
   `Read in ${pages} pages; the gateway gives no snapshot across pages.`;
+/** What GET /api/escrow answers with: the caller's own escrows, not every account's. */
+export const ESCROWS_SCOPE = "The escrows your sign-in pays, or whose jobs it may read, as the gateway records them.";
 export const SKIPPED_ESCROWS_NOTICE = (skipped: number) =>
   skipped === 1 ? "1 listed escrow couldn't be read and isn't shown." : `${skipped} listed escrows couldn't be read and aren't shown.`;
 
@@ -26,6 +28,8 @@ export interface UnavailableStateProps {
   /** What could not be loaded, in plain words: "jobs", "your account". */
   what: string;
   error?: unknown;
+  /** The server's own sentence for a refused read, shown whole in place of the error's short form. */
+  refusal?: string;
   onRetry?: () => void;
   className?: string;
 }
@@ -34,7 +38,7 @@ export interface UnavailableStateProps {
  * Shown instead of data when a live read failed and there is nothing earlier
  * to show. Never shown for a successful empty result; that is an EmptyState.
  */
-export function UnavailableState({ what, error, onRetry, className = "" }: UnavailableStateProps) {
+export function UnavailableState({ what, error, refusal, onRetry, className = "" }: UnavailableStateProps) {
   return (
     <div
       role="status"
@@ -47,7 +51,8 @@ export function UnavailableState({ what, error, onRetry, className = "" }: Unava
       <h3 className="text-sm font-medium text-white/60 mb-1">{COULD_NOT_LOAD(what)}</h3>
       <p className="text-xs text-white/35 max-w-sm leading-relaxed">
         {READ_UNAVAILABLE}
-        {error !== undefined && <span className="block mt-1 font-mono text-white/25">{describeReadError(error)}</span>}
+        {refusal ? <span className="block mt-1 text-white/50">{refusal}</span>
+          : error !== undefined && <span className="block mt-1 font-mono text-white/25">{describeReadError(error)}</span>}
       </p>
       {onRetry && (
         <button

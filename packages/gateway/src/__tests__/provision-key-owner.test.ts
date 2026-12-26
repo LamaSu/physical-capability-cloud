@@ -139,7 +139,9 @@ describe("API key management requires a proven owner for other keys", () => {
     const app = await buildApp();
     const victim = insertKey();
     const stranger = await provision(app);
-    expect(stranger.operator_id).toBe(victim.row.operatorId);
+    // Naming the victim's wallet records it only as a remark: the key gets a sign-up handle of its own.
+    expect(stranger.operator_id).not.toBe(victim.row.operatorId);
+    expect(stranger.operator_id).toMatch(/^signup_[0-9a-f]{32}$/);
 
     const response = await expectKeys(app, bearer(stranger.api_key), [stranger.key_id]);
     expect(response.json().keys).toEqual([expect.objectContaining({

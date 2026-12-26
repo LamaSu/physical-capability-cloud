@@ -239,7 +239,7 @@ describe("the beta signup", () => {
     expect(response.json()).toEqual({ count: expect.any(Number), beta: expect.any(Number) });
   });
 
-  it("a beta request writes no request-log line, while another route's line keeps its address", async () => {
+  it("a beta request writes no request-log line, and another route's line names its route without the caller's address", async () => {
     await app.close();
     const logged: string[] = [];
     const stream = { write: (line: string) => { logged.push(line); } };
@@ -261,9 +261,8 @@ describe("the beta signup", () => {
     const output = logged.join("");
     expect(output).not.toContain(D.email);
     expect(output).not.toContain("beta-ua-marker");
-    const addressed = logged.filter(line => line.includes("198.51.100.77"));
-    expect(addressed.length).toBeGreaterThan(0);
-    for (const line of addressed) expect(JSON.parse(line).req.url).toBe("/api/waitlist/count");
+    expect(output).not.toContain("198.51.100.77");
+    expect(logged.map(line => JSON.parse(line).req).filter(Boolean)).toEqual([{ method: "GET", url: "/api/waitlist/count" }]);
     for (const line of logged) {
       const entry = JSON.parse(line);
       if (entry.req) expect(entry.req.url).toBe("/api/waitlist/count");

@@ -11,6 +11,7 @@
  * Every value below is sent under an arbitrary name, not only a credential-like one.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { TEST_PAYMENT_RECIPIENT } from "./helpers/payment-recipient.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -34,6 +35,8 @@ let port = 0;
 beforeAll(async () => {
   process.env.PCC_ADMIN_KEY = ADMIN;
   process.env.PCC_PAYMENT_ENABLED = "true";
+  // The gate asks for payment only to a configured recipient: an invented one, derived from a TEST_ value.
+  process.env.PCC_TREASURY_ADDRESS = TEST_PAYMENT_RECIPIENT;
   process.env.PCC_X402_LEGACY = "true";
   app = Fastify({ logger: false });
   const { securityMonitorPlugin } = await import("../middleware/security-monitor.js");
@@ -48,6 +51,7 @@ afterAll(async () => {
   await app?.close();
   delete process.env.PCC_ADMIN_KEY;
   delete process.env.PCC_PAYMENT_ENABLED;
+  delete process.env.PCC_TREASURY_ADDRESS;
   delete process.env.PCC_X402_LEGACY;
 });
 
@@ -117,7 +121,8 @@ describe("CRITICAL 3 (N107): payment stats keep no paid request's URL, and only 
     payload: { signature: "0x" + "ab".repeat(65), authorization: { from: PAYER, to: "0x0000000000000000000000000000000000000001", value: "1000", validAfter: "0", validBefore: "9999999999", nonce: "0x" + "00".repeat(32) } },
   })).toString("base64");
 
-  it("a verified paid request's query and fragment values are not kept, and another caller sees only the counts", async () => {
+  it("a payment signature that cannot be verified is not a payment: the free route is served, nothing is counted as paid, its query and fragment values are not kept, and another caller sees only the counts", async () => {
+    const before = JSON.parse((await raw("GET", "/api/x402/stats")).body);
     const secrets = [mark("paid-q"), mark("paid-f")];
     const paid = await raw("GET", `/api/x402/routes?code=${secrets[0]}#zq1=${secrets[1]}`, { "payment-signature": signature });
     expect(paid.status).toBe(200);
@@ -125,16 +130,17 @@ describe("CRITICAL 3 (N107): payment stats keep no paid request's URL, and only 
     expect(other.status).toBe(200);
     for (const secret of secrets) expect(other.body).not.toContain(secret);
     const stats = JSON.parse(other.body);
-    expect(stats.paidRequests).toBeGreaterThanOrEqual(1);
+    expect(stats.paidRequests).toBe(before.paidRequests);
     expect(stats.recentPayments).toBeUndefined();
     expect(other.body).not.toContain(PAYER);
   });
 
-  it("an admin sees each payment's path, with no query or fragment value", async () => {
+  it("an admin sees no payment for a signature that cannot be verified, and no query or fragment value", async () => {
     const res = await raw("GET", "/api/x402/stats", { "x-admin-key": ADMIN });
     expect(res.status).toBe(200);
     const stats = JSON.parse(res.body);
-    expect(stats.recentPayments[0]).toMatchObject({ path: "/api/x402/routes", payer: PAYER, amount: "1000" });
+    expect((stats.recentPayments ?? []).filter((p: { payer?: string }) => p.payer === PAYER)).toEqual([]);
+    expect(res.body).not.toContain(PAYER);
     expect(res.body).not.toContain(mark("paid-q"));
     expect(res.body).not.toContain(mark("paid-f"));
   });

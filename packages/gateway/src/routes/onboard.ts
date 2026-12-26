@@ -1,5 +1,7 @@
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { randomUUID } from "node:crypto";
 import type { Address, MachineRegistration, OperatorProfile } from "@pcc/spec";
 import { UnifiedKeychain } from "@pcc/agent-runtime";
 import { auditService } from "../services/audit-service.js";
@@ -14,7 +16,9 @@ import {
   analyzeOnboardingText,
   coalesceAnalysisText,
   coalesceSourceDocumentId,
+  ONBOARD_TEXT_MAX_CHARS,
 } from "./onboard-analysis.js";
+import { PaidCallRefused, paidCallCallerOf, sendPaidCallRefusal } from "../services/paid-call-budget.js";
 // Wave 4.1 — TENANT_ENFORCE feature flag. Default OFF; when on, the listing
 // route filters registrations by req.tenantId (from T1.9 tenantContext
 // middleware). The /register handler always backfills tenant_id at insert
@@ -115,15 +119,21 @@ export async function onboardRoutes(app: FastifyInstance) {
       });
     }
 
+    if (text.length > ONBOARD_TEXT_MAX_CHARS) {
+      return reply.status(400).send({
+        error: "text_too_long",
+        message: `Keep the description under ${ONBOARD_TEXT_MAX_CHARS} characters.`,
+        max_chars: ONBOARD_TEXT_MAX_CHARS,
+      });
+    }
+
     try {
       const sourceDocumentId = coalesceSourceDocumentId(req.body);
-      const { analysis, mode, warning } = await analyzeOnboardingText(text, { sourceDocumentId });
-      trackServerEvent("document_analyzed", {
-        mode,
-        type: analysis.suggestedCapabilities[0]?.type ?? "unknown",
-      });
+      const { analysis, mode, warning } = await analyzeOnboardingText(text, { sourceDocumentId, caller: paidCallCallerOf(req) });
+      trackServerEvent("document_analyzed", { mode });
       return { status: "ok", analysis, mode, ...(warning ? { warning } : {}) };
     } catch (e) {
+      if (e instanceof PaidCallRefused) return sendPaidCallRefusal(reply, e.decision);
       req.log.error(e, "[onboard] analyze failed");
       return reply.status(500).send({
         error: "analysis_failed",
@@ -137,7 +147,8 @@ export async function onboardRoutes(app: FastifyInstance) {
     if (!isFeatureEnabled("signups")) return reply.code(409).send(featurePaused("signups"));
     const body = req.body as Partial<MachineRegistration>;
     const registration: MachineRegistration = {
-      id: `reg-${Date.now()}`,
+      // Unique per request: two registrations in the same millisecond get two ids.
+      id: `reg-${Date.now()}-${randomUUID().slice(0, 8)}`,
       name: body.name ?? "Unknown",
       category: body.category ?? "custom",
       manufacturer: body.manufacturer ?? "",
@@ -193,9 +204,12 @@ export async function onboardRoutes(app: FastifyInstance) {
         createdAt: registration.createdAt,
         submittedAt: registration.submittedAt,
       });
-    } catch (e) { console.warn("[onboard] DB insert failed, continuing:", (e as Error).message); }
+    } catch (e) {
+      // A registration that was not stored is not "ok".
+      req.log.warn({ err: e }, "[onboard] registration insert failed");
+      return reply.code(503).send({ error: "registration_not_stored", message: "The registration could not be stored. Nothing was registered; try again shortly." });
+    }
     pipelineTelemetry.emit(registration.id, "operator_register", "completed", { metadata: { name: registration.name, category: registration.category } });
-    trackServerEvent("operator_registered", { name: registration.name, category: registration.category });
     auditService.log({
       eventType: "operator.registered",
       actor: (req as any).operatorId ?? (req as any).apiKeyId ?? registration.operator?.walletAddress,
@@ -670,7 +684,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         message: string;
       };
 
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      const baseUrl = publicOrigin().origin;
 
       // Generate unified keychain — one mnemonic derives all chain keys
       const kc = new UnifiedKeychain();
@@ -752,9 +766,15 @@ export async function onboardRoutes(app: FastifyInstance) {
   });
 
   /** GET /api/onboard/check/:code — Validate invite code before redeeming */
+  const INVITE_CODE = /^[A-Za-z0-9_-]{1,128}$/;
   app.get<{ Params: { code: string } }>("/api/onboard/check/:code", async (req, reply) => {
+    // Only a code of letters, digits, "-" and "_" goes into the invite service's address, and it
+    // stays one path segment; anything else is not a valid code.
+    const code = req.params.code;
+    if (typeof code !== "string" || !INVITE_CODE.test(code)) return reply.status(404).send({ valid: false });
     try {
-      const res = await fetch(`${GATECRAFT_URL}/v1/hackathon/invite/${req.params.code}`);
+      // The caller's code is one path segment of the configured service, never a path of its own.
+      const res = await fetch(`${GATECRAFT_URL}/v1/hackathon/invite/${encodeURIComponent(code)}`);
       if (!res.ok) return reply.status(404).send({ valid: false });
       const data = await res.json();
       return reply.send({
@@ -790,7 +810,7 @@ export async function onboardRoutes(app: FastifyInstance) {
         user: meRes.ok ? await meRes.json() : null,
         wallet: walletRes.ok ? await walletRes.json() : null,
         credentials: credsRes.ok ? await credsRes.json() : null,
-        pcc_tools: `${req.protocol}://${req.hostname}/agent-package.json`,
+        pcc_tools: `${publicOrigin().origin}/agent-package.json`,
         ready: meRes.ok,
       });
     } catch {

@@ -40,6 +40,8 @@ import {
 } from "@pcc/verifier/dist/capture/lingbot-adapter.js";
 import { requireAuth } from "../auth/require-auth.js";
 import { pipelineTelemetry } from "../telemetry.js";
+import { refuseJobMachineAction } from "../auth/job-machine-gate.js";
+import { listedModelPath, runAlone, runnerErrorBody, runnerTimeoutMs } from "../services/capture-runner-guard.js";
 
 const MAX_VIDEO_BYTES = 32 * 1024 * 1024; // 32 MB
 
@@ -98,6 +100,17 @@ export async function capture3dRoutes(app: FastifyInstance): Promise<void> {
         expectedVideoHash,
       } = parsed.data;
 
+      // A capture names a job only when the caller operates that job's machine, or is the admin.
+      if (jobId) {
+        const refusal = refuseJobMachineAction(req, jobId);
+        if (refusal) return reply.status(refusal.status).send(refusal.body);
+      }
+      // The model is a name on the server's list; its path comes from that list.
+      const model = listedModelPath(modelPath);
+      if (!model.ok) return reply.status(model.refusal.status).send(model.refusal.body);
+      const timeout = runnerTimeoutMs();
+      if (!timeout.ok) return reply.status(timeout.refusal.status).send(timeout.refusal.body);
+
       let videoBytes: Buffer;
       try {
         videoBytes = Buffer.from(videoBytesBase64, "base64");
@@ -137,22 +150,29 @@ export async function capture3dRoutes(app: FastifyInstance): Promise<void> {
       try {
         fs.writeFileSync(tempPath, videoBytes);
       } catch (err) {
+        req.log.error({ err }, "capture_3d_stream temp file write failed");
         return reply.status(500).send({
           error: "tempfile_write_failed",
-          message: (err as Error).message,
+          message: "The upload could not be prepared for the capture program.",
         });
       }
 
       try {
-        const result = await runLingBotInference({
-          videoPath: tempPath,
-          mode,
-          fps,
-          maxFrames,
-          downsamplePoints,
-          modelPath,
-          deviceId,
-        });
+        // One run at a time, within the time limit.
+        const run = await runAlone("capture-3d", timeout.ms, (signal) =>
+          runLingBotInference({
+            videoPath: tempPath,
+            mode,
+            fps,
+            maxFrames,
+            downsamplePoints,
+            modelPath: model.path,
+            deviceId,
+            signal,
+          }),
+        );
+        if (!run.ok) return reply.status(run.refusal.status).send(run.refusal.body);
+        const result = run.value;
 
         // Defense-in-depth: re-validate the returned trace against the spec
         // schema. The adapter already does this, but the gateway never trusts
@@ -203,23 +223,16 @@ export async function capture3dRoutes(app: FastifyInstance): Promise<void> {
               subphase: "capture_3d_stream",
               jobId: jobId ?? null,
               error: err.code,
-              message: err.message,
             },
             level: "error",
           });
           // Map adapter errors to user-actionable HTTP shapes.
+          // The answer carries the code only; the message and detail stay in the server log.
           const status = err.code === "missing_video_path" ? 400 : 502;
-          return reply.status(status).send({
-            error: err.code,
-            message: err.message,
-            detail: err.detail,
-          });
+          return reply.status(status).send(runnerErrorBody(err.code));
         }
         req.log.error({ err }, "capture_3d_stream threw");
-        return reply.status(500).send({
-          error: "internal_error",
-          message: (err as Error).message,
-        });
+        return reply.status(500).send(runnerErrorBody("internal_error"));
       } finally {
         try {
           fs.unlinkSync(tempPath);

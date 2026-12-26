@@ -13,7 +13,7 @@ Manage Capability StructureDefinitions — the FHIR-inspired schema layer that d
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 
 ## What is a CSD?
 
@@ -150,4 +150,4 @@ When building a contract for a capability type you haven't used before:
 - `profile` CSDs must reference a valid `base` CSD in their `base` field. The gateway validates this on registration.
 - If you are creating a genuinely novel capability type (not a profile of anything existing), register a `base` CSD first, then optionally create profiles of it.
 - CSDs registered as IP Assets (`/pcc-ip`) earn royalties each time a contract is built referencing them. High-value novel protocols are worth registering as IP.
-- The canonical URI format is typically `https://pcc-gateway-production.up.railway.app/csd/<slug>-v<version>` — the gateway assigns this, but you can suggest a slug during registration.
+- The canonical URI format is typically `https://capability.network/csd/<slug>-v<version>` — the gateway assigns this, but you can suggest a slug during registration.

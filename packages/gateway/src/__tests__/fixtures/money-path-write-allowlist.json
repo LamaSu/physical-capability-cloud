@@ -423,6 +423,7 @@
       "signer": "gateway server key",
       "why": "Creates an escrow through the pinned PCCProtocol ABI and literal createEscrow selector."
     },
+    {"file": "packages/gateway/src/contracts/protocol-client.ts", "enclosing": "resolveEscrowDispute", "method": "writeContract", "args": "{ chain: resolveChainConfig().chain, account: getAccount(), address: escrow, abi: MilestoneEscrowV2ABI, functionName: \"resolveDispute\", args: [BigInt(milestoneIndex), challengerWon], }", "count": 1, "functionName": "resolveDispute", "nonLiteralFunctionName": false, "abi": "MilestoneEscrowV2ABI", "signer": "gateway server key", "why": "The administrator resolves a dispute filed from outside the order on the job's own escrow, as its arbiter, through the pinned resolveDispute ABI."},
     {
       "file": "packages/gateway/src/routes/capture.ts",
       "enclosing": "client.anchorCapture",
@@ -443,7 +444,7 @@
       "count": 1,
       "signer": "testnet faucet key (DEPLOYER_PRIVATE_KEY or gateway server key)",
       "payload": "mintData is encodeFunctionData of the literal mint ABI and selector, with the requested recipient and capped amount, to fixed Sepolia MockUSDC.",
-      "why": "The public faucet permits recipient and amount data but sends only a fixed testnet mint operation.",
+      "why": "The administrator's faucet permits recipient and amount data but sends only a fixed testnet mint operation.",
       "bindings": {
         "mintData": "encodeFunctionData({ abi: [{ name: \"mint\", type: \"function\", inputs: [{ name: \"to\", type: \"address\" }, { name: \"amount\", type: \"uint256\" }], outputs: [] }], functionName: \"mint\", args: [body.walletAddress as `0x${string}`, amountRaw], })"
       }

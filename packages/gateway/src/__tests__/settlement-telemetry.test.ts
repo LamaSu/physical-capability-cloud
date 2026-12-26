@@ -110,6 +110,7 @@ vi.mock("../contracts/escrow-client.js", () => ({
     transactionHash: "0xtest_release_tx_settle",
     status: "submitted",
   }),
+  waitForReceipt: vi.fn().mockResolvedValue({ status: "success" }),
   isWriteEnabled: vi.fn().mockReturnValue(false),
   getSignerAddress: vi.fn().mockReturnValue(undefined),
   isBatchEnabled: vi.fn().mockReturnValue(false),
@@ -284,28 +285,23 @@ describe("Settlement Pipeline Telemetry", () => {
       );
     });
 
-    it("uses ESCROW_CONTRACT_ADDRESS env var when releaseMilestone has no explicit address", async () => {
+    it("ignores ESCROW_CONTRACT_ADDRESS: a release with no explicit escrow sends nothing", async () => {
       const escrowMod = await import("../contracts/escrow-client.js");
       vi.mocked(escrowMod.isWriteEnabled).mockReturnValue(true);
-      process.env.ESCROW_CONTRACT_ADDRESS = "0xEnvAddress0000000000000000000000000001";
+      process.env.ESCROW_CONTRACT_ADDRESS = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 
       const service = new SettlementService();
 
-      const attestation = mkAttestation("0xEnvAddress0000000000000000000000000001");
+      const attestation = mkAttestation("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
       const result = await service.releaseMilestone(
         "job-settle-telemetry-001",
         0,
         attestation,
       );
 
-      // Should use the env var address; on-chain client receives the
-      // attestation struct as the 2nd arg, address as the 3rd.
-      expect(escrowMod.releaseMilestone).toHaveBeenCalledWith(
-        0,
-        attestation,
-        "0xEnvAddress0000000000000000000000000001",
-      );
-      expect(result.status).toBe("released");
+      // The job's own escrow is named by the caller; an address from the environment is never used.
+      expect(escrowMod.releaseMilestone).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ status: "failed", error: "no_contract_address" });
     });
 
     it("releaseMilestone fails with no_contract_address when env var not set", async () => {

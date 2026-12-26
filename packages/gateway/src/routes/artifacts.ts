@@ -32,6 +32,7 @@
  * as runtime CSDs.
  */
 
+import { addressKeyOf } from "../middleware/address-key.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -46,6 +47,7 @@ import {
 import { schema, eq } from "@pcc/store";
 import { getStore, initStore } from "../db.js";
 import { resolveApiKey } from "../auth/api-key-auth.js";
+import { namedFaults, overlongList, overlongListMessage } from "../services/body-lists.js";
 
 // ---------------------------------------------------------------------------
 // Legacy share-slug rotation + expiring aliases (R4 PR4 / D13)
@@ -255,6 +257,13 @@ function resolveCaller(req: FastifyRequest): string | null {
     if (token) return "anon_" + createHash("sha256").update(token).digest("hex").slice(0, 24);
   }
   return null;
+}
+
+/** What a reader sees of a dashboard: its owner is shown only to the owner. */
+function viewFor(a: UiArtifact, caller: string | null): UiArtifact | Omit<UiArtifact, "owner"> {
+  if (caller !== null && a.owner === caller) return a;
+  const { owner: _owner, ...rest } = a;
+  return rest;
 }
 
 /** Whether `caller` may read `a` given its visibility. */
@@ -588,6 +597,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     const caller = resolveCaller(req);
     if (!caller) return unauthorized(reply);
 
+    const tooLong = overlongList(req.body, { capabilityTypes: 64, composeRefs: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     const parsed = CreateUiArtifactSchema.safeParse(req.body);
     if (!parsed.success) {
       // A key baked into the manifest fails the schema's no-key refine here.
@@ -595,7 +606,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
         error: "invalid_body",
         message:
           "Invalid artifact body — the manifest must conform to the dashboard schema and must not contain an API key.",
-        details: parsed.error.flatten(),
+        details: namedFaults(parsed.error.issues),
       });
     }
     const keyReject = rejectIfBodyHasKey(reply, parsed.data);
@@ -668,7 +679,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     const offset = q.offset ?? 0;
     const limit = q.limit ?? DEFAULT_LIMIT;
     const total = list.length;
-    const entries = list.slice(offset, offset + limit);
+    // The public list never shows who owns a dashboard.
+    const entries = list.slice(offset, offset + limit).map((a) => viewFor(a, null));
     return { entries, total, offset, limit };
   });
 
@@ -683,7 +695,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
       // owner-gated 403/404 contract. The limiter is consulted AFTER the lookup:
       // a readable artifact is served regardless of throttle state, so a valid
       // recall is never suppressed by accumulated misses (R4 PR4 / D13).
-      const rateKey = hashLookupKey("ip", req.ip || "unknown");
+      const rateKey = hashLookupKey("ip", addressKeyOf(req.ip));
       const a = getByIdOrSlug(req.params.idOrSlug);
       const caller = resolveCaller(req);
 
@@ -698,7 +710,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
           a.updatedAt = new Date().toISOString();
           saveArtifact(a);
         }
-        return a;
+        return viewFor(a, caller);
       }
 
       // Miss (missing / retired / private-to-non-owner) — now subject to the
@@ -710,8 +722,8 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
           message: "Too many lookups. Please slow down and try again shortly.",
         });
       }
-      if (!a || a.status === "retired") return notFound(reply, req.params.idOrSlug);
-      return forbidden(reply, "This artifact is private.");
+      // A private dashboard is answered to a non-owner as one that does not exist.
+      return notFound(reply, req.params.idOrSlug);
     },
   );
 
@@ -727,13 +739,15 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
     if (!a || a.status === "retired") return notFound(reply, req.params.id);
     if (a.owner !== caller) return forbidden(reply, "Only the owner may modify this artifact.");
 
+    const tooLong = overlongList(req.body, { capabilityTypes: 64, composeRefs: 64 });
+    if (tooLong) return reply.status(400).send({ error: "invalid_body", field: tooLong.path, max: tooLong.max, message: overlongListMessage(tooLong) });
     const parsed = UpdateUiArtifactSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({
         error: "invalid_body",
         message:
           "Invalid update body — the manifest must conform to the dashboard schema and must not contain an API key.",
-        details: parsed.error.flatten(),
+        details: namedFaults(parsed.error.issues),
       });
     }
     const keyReject = rejectIfBodyHasKey(reply, parsed.data);
@@ -839,7 +853,7 @@ export async function artifactsRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { slug: string } }>("/a/:slug", async (req, reply) => {
     // Public SHARE surface (R4 PR4 / D13): SLUG-ONLY (no id fallback — a share
     // link is not an id oracle), resolving an exact slug OR a live legacy alias.
-    const rateKey = hashLookupKey("ip", req.ip || "unknown");
+    const rateKey = hashLookupKey("ip", addressKeyOf(req.ip));
     const a = resolveBySlugOrLiveAlias(req.params.slug);
     const caller = resolveCaller(req);
 

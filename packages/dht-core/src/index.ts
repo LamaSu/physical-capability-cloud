@@ -28,6 +28,7 @@ export {
 // Transport
 export {
   CoreTransport,
+  DEFAULT_MAX_FRAME_BYTES,
   type CoreMessage,
   type CoreMessageHandler,
   type CorePeerHandler,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import { Writable } from "node:stream";
 import { schema, sql } from "@pcc/store";
 import { getLicensingEngine, resetStoryIPService, StoryIPService } from "@pcc/contracts";
 import { provisionApiKey } from "../auth/api-key-auth.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { __resetNonceLimitsForTests, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { closeStore, getRepos, getStore, initStore } from "../db.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { __resetScopeCacheForTests, scopeChecker } from "../middleware/scope-checker.js";
@@ -57,6 +58,7 @@ let apps: FastifyInstance[];
 let logs: { level: number; msg: string; err?: { message?: string } }[];
 
 beforeEach(() => {
+  __resetNonceLimitsForTests(); // each test signs in many times from one address
   vi.stubEnv("PCC_DB_PATH", ":memory:");
   vi.stubEnv("PCC_PUBLIC_URL", "https://capability.network");
   vi.stubEnv("PCC_ADMIN_KEY", ADMIN_SECRET);
@@ -106,12 +108,12 @@ async function buildApp(noGate = false) {
 }
 // Copy n176's real EIP-4361 nonce/signature flow; do not import another test file.
 async function signIn(app: FastifyInstance, account = EVM_A) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address.toLowerCase(),
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({ method: "POST", url: "/api/auth/verify", headers: { host },
@@ -550,9 +552,13 @@ describe("A10 E24 claimed kernel owner needs wallet proof", () => {
 });
 
 describe("A11 E24b capability creator and admin act for the recorded operator", () => {
-  it("STRANGER creates C2 on the owner's kernel; OWNER_KEY and ADMIN act for EVM_A", async () => {
+  it("ADMIN creates C2 on the owner's kernel (a stranger cannot); OWNER_KEY and ADMIN act for EVM_A", async () => {
     const f = await owned();
-    const c2 = await capability(f.app, f.headers.STRANGER, f.k, "n10a-c2");
+    const refused = await f.app.inject({ method: "POST", url: "/api/capabilities", headers: f.headers.STRANGER, payload: { id: "n10a-c2", kernelId: f.k, type: "fdm" } });
+    // A stranger gets the answer for a kernel that is not registered.
+    expect(refused.statusCode, refused.body).toBe(404);
+    expect(refused.json().error).toBe("kernel_not_found");
+    const c2 = await capability(f.app, f.headers.ADMIN, f.k, "n10a-c2");
     for (const designer of [OTHER, OWNER]) await refuse(f, "STRANGER", "register-capability", "not_kernel_operator", 403, { url: "/api/ip/register-capability", payload: capBody(c2, designer) });
     const ip = await register(f.app, f.headers.OWNER_KEY, c2);
     const spy = vi.spyOn(StoryIPService.prototype, "registerCapabilityAsIP");

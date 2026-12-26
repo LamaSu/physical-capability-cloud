@@ -16,6 +16,7 @@
  */
 
 import { describe, it, expect, beforeEach, beforeAll, afterAll } from "vitest";
+import { actAsAdmin } from "./helpers/act-as-admin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import nacl from "tweetnacl";
 import { operatorStatusRoutes } from "../routes/operator-status.js";
@@ -187,6 +188,7 @@ describe("GET /api/operators/:slug/status", () => {
     process.env.PCC_DB_PATH = ":memory:";
     initStore({ seed: true });
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorStatusRoutes);
     await app.ready();
   });
@@ -636,8 +638,8 @@ describe("GET /api/operators/:slug/status", () => {
     expect(body.readiness.runEvidence).toBe("unregistered-signer");
   });
 
-  it("response is cacheable (15s)", async () => {
+  it("response is cacheable for 15s by the caller's own client only, never by a shared cache", async () => {
     const res = await status();
-    expect(res.headers["cache-control"]).toBe("public, max-age=15");
+    expect(res.headers["cache-control"]).toBe("private, max-age=15");
   });
 });

@@ -12,6 +12,7 @@ import { onboardRoutes } from "../routes/onboard.js";
 import { operatorsPublicRoutes } from "../routes/operators-public.js";
 import { apiGate } from "../middleware/api-gate.js";
 import { initStore, closeStore, getRepos } from "../db.js";
+import { seedBoughtJob, seedRegistration } from "./helpers/caller-walk.js";
 import { recordMatchQuery, _clearMatchLogForTests } from "../services/match-log.js";
 
 // ── Mocks ────────────────────────────────────────────────────────────────
@@ -270,6 +271,10 @@ describe("T2.4 — Discoverability Diagnostics", () => {
 
 // ── T2.7 — Operator Ratings ─────────────────────────────────────────────
 
+/** The seeded kernel-nyc's operator, and a public local-chain test account as the buyer. */
+const SEED_NYC_OPERATOR = "0x1111111111111111111111111111111111111111";
+const TEST_BUYER = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc";
+
 describe("T2.7 — Operator Ratings", () => {
   let app: FastifyInstance;
 
@@ -292,6 +297,8 @@ describe("T2.7 — Operator Ratings", () => {
     const a = Fastify({ logger: false });
     a.addHook("preHandler", async (req) => {
       (req as any).operatorId = buyerId;
+      // A wallet buyer is a proven one here, as api-gate sets it for a wallet session.
+      if (/^0x[0-9a-fA-F]{40}$/.test(buyerId)) (req as any).provenWallet = buyerId.toLowerCase();
     });
     await a.register(onboardRoutes);
     await a.register(operatorsPublicRoutes);
@@ -299,10 +306,13 @@ describe("T2.7 — Operator Ratings", () => {
     return a;
   }
 
-  it("POST /rate happy path: 201 + persists row", async () => {
-    const opId = await registerMachine(app, { name: "Acme Co" });
+  it("POST /rate happy path: the buyer of a completed job on the operator's kernel gets 201 + a persisted row", async () => {
     await app.close();
-    const a = await buildAuthedApp("buyer-alpha");
+    const a = await buildAuthedApp(TEST_BUYER);
+    // The registration's operator is a proven wallet: register records only that.
+    const opId = "reg-TEST-acme";
+    seedRegistration(opId, SEED_NYC_OPERATOR);
+    seedBoughtJob("job-123", "kernel-nyc", TEST_BUYER);
 
     const res = await a.inject({
       method: "POST",
@@ -313,7 +323,7 @@ describe("T2.7 — Operator Ratings", () => {
     const body = res.json();
     expect(body.rating.rating).toBe(5);
     expect(body.rating.operatorId).toBe(opId);
-    expect(body.rating.buyerId).toBe("buyer-alpha");
+    expect(body.rating.buyerId).toBe(`wallet:${TEST_BUYER}`);
     expect(body.rating.jobId).toBe("job-123");
     await a.close();
   });
@@ -350,10 +360,13 @@ describe("T2.7 — Operator Ratings", () => {
     await a.close();
   });
 
-  it("POST /rate is idempotent per (buyer, job) — 409 on second attempt", async () => {
-    const opId = await registerMachine(app, { name: "Acme Co" });
+  it("POST /rate takes one rating per job — 409 on the buyer's second attempt", async () => {
     await app.close();
-    const a = await buildAuthedApp("buyer-alpha");
+    const a = await buildAuthedApp(TEST_BUYER);
+    // The registration's operator is a proven wallet: register records only that.
+    const opId = "reg-TEST-acme";
+    seedRegistration(opId, SEED_NYC_OPERATOR);
+    seedBoughtJob("job-dup", "kernel-nyc", TEST_BUYER);
 
     const first = await a.inject({
       method: "POST",

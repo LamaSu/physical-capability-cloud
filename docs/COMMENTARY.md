@@ -40,6 +40,12 @@ and all the other gateway streams.
 
 5. The left column shows the raw event feed, color-coded by category. The
    right column shows the LLM narration, one line per ~1.5-second window.
+   Each narrated window is one model call, and one caller gets 15 calls an
+   hour (all callers together 60), so with events in every window the
+   narration covers only about 20 to 25 seconds. Then the feed says
+   "Narration is paused" with the seconds until the hour is over; the raw
+   events go on showing in the left column. The work and its evidence never
+   depend on the narration.
 
 6. Optional: toggle **voice** to have the narration spoken via the browser's
    built-in `SpeechSynthesisUtterance`.
@@ -79,14 +85,15 @@ Returns an SSE stream. Each event is a JSON-encoded `CommentaryChunk`:
 | `narration` | A streaming token delta of the narration text. Tied to its window via `window_id`.   |
 | `heartbeat` | Periodic ping (~15s) to keep the connection alive when the event stream is quiet.    |
 | `error`     | A non-fatal narration failure (e.g. one window's call to Claude timed out).          |
+| `budget`    | The caller's or the server's hourly narration budget is used; `retry_after_seconds` says when narration resumes. Windows continue. |
 
 **Body** (POST) or **query string** (GET):
 
 | field            | type     | default          | notes                                                  |
 |------------------|----------|------------------|--------------------------------------------------------|
 | `topic`          | string   | `all`            | One of `jobs`, `escrows`, `attestations`, `all`.       |
-| `windowMs`       | number   | `1500`           | Event-batching window. Clamped to 250-15000 ms.        |
-| `model`          | string   | `claude-sonnet-4-5` | Any Claude model id supported by the Anthropic SDK. |
+| `windowMs`       | number   | `1500`           | Event-batching window. Clamped to 1500-15000 ms.       |
+| `model`          | string   | (ignored)        | Not read: the server narrates with its own model.       |
 | `historyWindows` | number   | `6`              | How many prior narration lines to feed back as context. |
 | `since`          | string   | (none)           | ISO timestamp — drop events older than this.           |
 
@@ -96,8 +103,9 @@ Returns an SSE stream. Each event is a JSON-encoded `CommentaryChunk`:
 
 1. The route subscribes to the `streamHub` global topic — the same hub that
    every existing SSE endpoint publishes to. No round-trip through the network.
-2. Incoming events are filtered by topic (`classifyEvent` keys off the event
-   type string) and pushed into a per-session buffer.
+2. Incoming events pass the caller's job read rule (the record rule of the telemetry and sensor streams; no credential is 401, an unproven one 403), then are filtered by topic (`classifyEvent` keys off the event
+   type string) and pushed into a per-session buffer. One caller holds at most 2 open streams and
+   the server 20; past either, the route answers 429 `too_many_streams`.
 3. Every `windowMs` the buffer flushes. The narrator emits a `window` chunk
    carrying the raw events, then sends them to Claude with the broadcaster
    system prompt plus the last `historyWindows` narration lines as context

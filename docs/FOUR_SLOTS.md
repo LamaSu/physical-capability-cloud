@@ -67,6 +67,10 @@ inheritable via `baseDefinition`, versioned. Built-in CSDs ship today
 (FDM, SLA, CNC 3-axis, laser cut and 2D print among them); no wider catalog is seeded.
 Anyone can register a new CSD via `POST /api/csd`; the registry talks back
 during onboarding via the `pcc-suggest-templates` A2A skill.
+A CSD registered at run time is kept until the server restarts (the answer says
+`kept`); after a restart, post the same document again: the same content gives
+the same `digest`. Who posted it is kept in memory too: after a restart,
+whoever first posts a document at that URL holds it, so post it again soon.
 
 **Inheritance is real**: a fork of `pcc://capabilities/fdm/v2` can override
 just the materials list and inherit everything else.

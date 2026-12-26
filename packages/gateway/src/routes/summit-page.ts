@@ -104,6 +104,7 @@ a{color:var(--grn);text-decoration:none}
 <section data-screen="done" hidden>
   <h1 id="doneTitle">You're in.</h1>
   <p class="sub" id="doneSub">We'll be in touch.</p>
+  <button type="button" class="go" id="retrySave" hidden>Try again</button>
   <p class="share">Pull a builder in &mdash; <a href="/summit">capability.network</a></p>
 </section>
 
@@ -121,20 +122,54 @@ a{color:var(--grn);text-decoration:none}
     var idx=(s==="done")?3:parseInt(s,10);
     Array.prototype.forEach.call(document.querySelectorAll(".dot"),function(d){var di=parseInt(d.getAttribute("data-d"),10);d.classList.toggle("on",!isNaN(idx)&&di<=idx);});
   }
-  // Fire-and-forget progressive save — always sends the full accumulated record.
+  // Progressive save: each one sends the whole record, one at a time. A save made while another is under
+  // way waits for its answer and then sends the newest state, so the server's last row is what the
+  // screen shows. A save counts when the server answered 2xx; otherwise it tries again by itself, three
+  // times, after the server's Retry-After or 2, 5 and 15 seconds. Leaving the page sends a waiting state.
+  // The last screen says "You're in." only after the newest state is confirmed.
+  var WAITS=[2,5,15];
+  var seq=0,sent=0,state="idle",finished=false,busy=false;
+  function paint(){
+    if(!finished)return;
+    $("doneTitle").textContent=(state==="saved")?"You're in.":((state==="failed")?"This isn't saved yet.":"Saving...");
+    $("retrySave").hidden=(state!=="failed");
+  }
+  function post(body){return fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:body,keepalive:true});}
+  function attempt(tries){
+    busy=true;
+    var mine=seq;sent=mine;
+    var body=JSON.stringify(data);
+    function next(){busy=false;if(seq!==mine){attempt(0);return true;}return false;}
+    function retry(after){
+      if(seq!==mine){attempt(0);return;}
+      if(tries>=WAITS.length){if(!next()){state="failed";paint();}return;}
+      var wait=(after>0&&after<=3600)?after:WAITS[tries];
+      setTimeout(function(){attempt(seq!==mine?0:tries+1);},wait*1000);
+    }
+    try{
+      post(body).then(function(r){
+        if(r&&r.ok){if(!next()){state="saved";paint();}return;}
+        var h=(r&&r.headers&&r.headers.get)?parseInt(r.headers.get("Retry-After"),10):NaN;
+        retry(isNaN(h)?0:h);
+      },function(){retry(0);});
+    }catch(e){retry(0);}
+  }
   function save(){
     if(!data.email)return;
-    try{fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data),keepalive:true}).catch(function(){});}catch(e){}
+    seq++;state="saving";paint();
+    if(!busy)attempt(0);
   }
+  window.addEventListener("pagehide",function(){if(busy&&sent!==seq){sent=seq;try{post(JSON.stringify(data));}catch(e){}}});
+  $("retrySave").addEventListener("click",save);
 
   $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;data.notifyConsent=$("notifyConsent").checked;data.contactConsent=$("contactConsent").checked;save();show("1");});
-  $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim();if(v)data.name=v;save();show("2");});
-  $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim();if(v)data.company=v;save();show("3");});
+  $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim().slice(0,200);data.name=v;save();show("2");});
+  $("fCompany").addEventListener("submit",function(e){e.preventDefault();var v=$("company").value.trim().slice(0,200);data.company=v;save();show("3");});
   Array.prototype.forEach.call(document.querySelectorAll(".side"),function(btn){btn.addEventListener("click",function(){role=btn.getAttribute("data-side");data.role=role;Array.prototype.forEach.call(document.querySelectorAll(".side"),function(x){x.classList.remove("sel");});btn.classList.add("sel");save();});});
-  $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim();if(p)data.useCase=p;var inv=$("invite").value.trim();if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
+  $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim().slice(0,1000);if(p)data.useCase=p;var inv=$("invite").value.trim().slice(0,200);if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
   Array.prototype.forEach.call(document.querySelectorAll(".back"),function(btn){btn.addEventListener("click",function(){var cur=parseInt(btn.getAttribute("data-back"),10);if(!isNaN(cur)&&cur>0)show(String(cur-1));});});
 
-  function done(){show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}
+  function done(){finished=true;paint();show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}
   show("0");
 })();
 </script>

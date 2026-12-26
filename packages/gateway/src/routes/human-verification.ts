@@ -17,6 +17,9 @@ import {
   type DisputeRecord,
   type VerifierNodeInfo,
 } from "@pcc/verifier";
+import { BoundedStore, OWNER_SHARE_OF, OwnerShareFullError, StoreFullError } from "../services/bounded-store.js";
+import { offerCaller } from "../services/job-offer-event-rules.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // ---------------------------------------------------------------------------
 // In-memory stores (same pattern as other gateway routes)
@@ -24,6 +27,8 @@ import {
 
 interface StoredVerificationRequest {
   request: HumanVerificationRequest;
+  /** The submitter's proven identity (offerCaller); never sent back. */
+  submitter: string;
   assignedVerifiers: VerifierNodeInfo[];
   createdAt: string;
 }
@@ -36,9 +41,65 @@ interface StoredResponse {
   respondedAt: string;
 }
 
-const verificationRequests = new Map<string, StoredVerificationRequest>();
-const verificationResponses = new Map<string, StoredResponse[]>(); // requestId → responses
-const verificationDisputes = new Map<string, DisputeRecord[]>(); // requestId → disputes
+// Entries, bytes and age are bounded; a full store refuses a new request with a
+// named 503 and keeps every live one. Each submitter (by proven identity) holds at
+// most its own share of the requests (OWNER_SHARE_OF), and is refused with a named
+// 429 past it. Responses and disputes per request are bounded by the assigned
+// verifiers, each of whom answers and disputes once.
+const STORE_BOUNDS = { maxEntries: 10_000, maxBytes: 16 * 1024 * 1024, ttlMs: 24 * 60 * 60 * 1000 };
+const verificationRequests = new BoundedStore<string, StoredVerificationRequest>("The verification request store", { ...STORE_BOUNDS, ownerShare: OWNER_SHARE_OF(STORE_BOUNDS) });
+const verificationResponses = new BoundedStore<string, StoredResponse[]>("The verification response store", STORE_BOUNDS); // requestId → responses
+const verificationDisputes = new BoundedStore<string, DisputeRecord[]>("The verification dispute store", STORE_BOUNDS); // requestId → disputes
+
+// Text limits per field: a ref or CID names stored evidence, it never carries it.
+const LIMITS: Record<string, number> = {
+  bundleHash: 128, photoRef: 2048, referenceRef: 2048, verifierId: 128, disputerId: 128,
+  signature: 1024, notes: 2000, reason: 2000, evidenceCid: 256,
+};
+const POOL_SIZE = 10;
+
+/** The first field that is present but not text within its limit, or null. */
+function oversizedField(body: Record<string, unknown>, fields: string[]): string | null {
+  for (const field of fields) {
+    const v = body[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string" || v.length > LIMITS[field]) return field;
+  }
+  return null;
+}
+
+function fieldRefusal(field: string) {
+  return { error: "invalid_field", field, message: `\`${field}\` must be text of at most ${LIMITS[field]} characters.` };
+}
+
+function storeFull(err: StoreFullError) {
+  return { error: "verification_store_full", message: err.message };
+}
+
+/**
+ * Who may read a request: its submitter (by proven identity) or the
+ * administrator. The verifiers of the pool have no identity a caller can prove,
+ * so answering and disputing for them, and listing their assignments, are the
+ * administrator's. Anybody else gets the answer of a request that does not exist.
+ */
+function mayRead(req: Parameters<typeof isAdminCaller>[0], stored: StoredVerificationRequest): boolean {
+  return isAdminCaller(req) || offerCaller(req as never)?.identity === stored.submitter;
+}
+
+/** Test-only: empty the stores. */
+export function __resetHumanVerificationStores(): void {
+  verificationRequests.clear();
+  verificationResponses.clear();
+  verificationDisputes.clear();
+}
+
+/** Test-only: what the stores hold. */
+export function __humanVerificationStoreSizes(): { entries: number; bytes: number } {
+  return {
+    entries: verificationRequests.size + verificationResponses.size + verificationDisputes.size,
+    bytes: verificationRequests.heldBytes + verificationResponses.heldBytes + verificationDisputes.heldBytes,
+  };
+}
 
 // Default pool of verifier nodes available for selection
 // (In production these would be fetched from a registry; here we seed a mock pool)
@@ -95,7 +156,16 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
         message: "bundleHash, photoRef, and referenceRef are required",
       });
     }
+    const badField = oversizedField(body as Record<string, unknown>, ["bundleHash", "photoRef", "referenceRef"]);
+    if (badField) return reply.status(400).send(fieldRefusal(badField));
+    if (body.verifierCount !== undefined && !(Number.isInteger(body.verifierCount) && body.verifierCount >= 1 && body.verifierCount <= POOL_SIZE)) {
+      return reply.status(400).send({ error: "invalid_field", field: "verifierCount", message: `\`verifierCount\` must be a whole number from 1 to ${POOL_SIZE}.` });
+    }
 
+    const caller = offerCaller(req as never);
+    if (!caller) {
+      return reply.status(403).send({ error: "proven_identity_required", message: "Submitting a verification needs an API key or a signed-in wallet." });
+    }
     const verifierCount = body.verifierCount ?? 5;
     const requestId = `hvreq_${randomBytes(12).toString("hex")}`;
     const now = new Date().toISOString();
@@ -122,13 +192,24 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
       body.bundleHash,
     );
 
-    verificationRequests.set(requestId, {
-      request,
-      assignedVerifiers,
-      createdAt: now,
-    });
-    verificationResponses.set(requestId, []);
-    verificationDisputes.set(requestId, []);
+    try {
+      verificationResponses.set(requestId, []);
+      verificationDisputes.set(requestId, []);
+      verificationRequests.set(requestId, {
+        request,
+        submitter: caller.identity,
+        assignedVerifiers,
+        createdAt: now,
+      }, { owner: caller.identity });
+    } catch (err) {
+      if (!(err instanceof StoreFullError)) throw err;
+      verificationResponses.delete(requestId);
+      verificationDisputes.delete(requestId);
+      if (err instanceof OwnerShareFullError) {
+        return reply.status(429).send({ error: "verification_share_full", store: "verification requests", message: err.message });
+      }
+      return reply.status(503).send(storeFull(err));
+    }
 
     return {
       requestId,
@@ -151,6 +232,9 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
    * Returns pending verification assignments for a given verifier.
    */
   app.get("/api/verification/assignments", async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      return reply.status(403).send({ error: "admin_required", message: "Verifier assignments are the administrator's." });
+    }
     const query = req.query as Record<string, string>;
     const verifierId = query.verifierId;
 
@@ -206,7 +290,7 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
       const stored = verificationRequests.get(requestId);
 
-      if (!stored) {
+      if (!stored || !mayRead(req, stored)) {
         return reply.status(404).send({ error: "not_found", requestId });
       }
 
@@ -286,6 +370,8 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
         message: "verifierId, verdict, and signature are required",
       });
     }
+    const badRespondField = oversizedField(body as Record<string, unknown>, ["verifierId", "signature", "notes"]);
+    if (badRespondField) return reply.status(400).send(fieldRefusal(badRespondField));
 
     const validVerdicts = ["match", "no_match", "inconclusive"];
     if (!validVerdicts.includes(body.verdict)) {
@@ -295,6 +381,10 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
       });
     }
 
+    // The administrator's call: anybody else is told so for every request id.
+    if (!isAdminCaller(req)) {
+      return reply.status(403).send({ error: "admin_required", message: "Verifier answers are the administrator's." });
+    }
     const stored = verificationRequests.get(requestId);
     if (!stored) {
       return reply.status(404).send({ error: "not_found", requestId });
@@ -328,8 +418,13 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
       respondedAt: new Date().toISOString(),
     };
 
+    try {
+      verificationResponses.set(requestId, [...responses, newResponse]);
+    } catch (err) {
+      if (!(err instanceof StoreFullError)) throw err;
+      return reply.status(503).send(storeFull(err));
+    }
     responses.push(newResponse);
-    verificationResponses.set(requestId, responses);
 
     // Check if consensus is reached
     const required = stored.request.verifierCount;
@@ -387,7 +482,13 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
         message: "disputerId, reason, and evidenceCid are required",
       });
     }
+    const badDisputeField = oversizedField(body as Record<string, unknown>, ["disputerId", "reason", "evidenceCid"]);
+    if (badDisputeField) return reply.status(400).send(fieldRefusal(badDisputeField));
 
+    // The administrator's call: anybody else is told so for every request id.
+    if (!isAdminCaller(req)) {
+      return reply.status(403).send({ error: "admin_required", message: "Disputes are the administrator's." });
+    }
     const stored = verificationRequests.get(requestId);
     if (!stored) {
       return reply.status(404).send({ error: "not_found", requestId });
@@ -427,8 +528,12 @@ export async function humanVerificationRoutes(app: FastifyInstance) {
       createdAt: now,
     };
 
-    disputes.push(dispute);
-    verificationDisputes.set(requestId, disputes);
+    try {
+      verificationDisputes.set(requestId, [...disputes, dispute]);
+    } catch (err) {
+      if (!(err instanceof StoreFullError)) throw err;
+      return reply.status(503).send(storeFull(err));
+    }
 
     return {
       disputeId,

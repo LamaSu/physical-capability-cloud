@@ -295,14 +295,16 @@ describe("N4b-gw behind the real apiGate: a camera stream never outlives its aut
     const chunks: string[] = [];
     let ended = false;
     let status = 0;
+    let headers: http.IncomingHttpHeaders = {};
     const req = http.get(`${base}/api/relay/kernel-a/camera/stream`, { headers: { ...bearer(token), ...extra } }, (res) => {
       status = res.statusCode ?? 0;
+      headers = res.headers;
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => chunks.push(chunk));
       res.on("end", () => { ended = true; });
     });
     req.on("error", () => { ended = true; });
-    return { text: () => chunks.join(""), ended: () => ended, status: () => status, close: () => req.destroy() };
+    return { text: () => chunks.join(""), ended: () => ended, status: () => status, headers: () => headers, close: () => req.destroy() };
   }
 
   async function until(done: () => boolean, ms = 3_000) {
@@ -362,6 +364,29 @@ describe("N4b-gw behind the real apiGate: a camera stream never outlives its aut
     } finally {
       holder.close();
       operator.close();
+    }
+  });
+
+  it("in production the stream answers the site's origin and not a local development one", async () => {
+    const mode = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const local = openStream(operatorKey, { "x-admin-key": ADMIN, origin: "http://localhost:5173" });
+    const site = openStream(operatorKey, { "x-admin-key": ADMIN, origin: "https://capability.network" });
+    try {
+      await until(() => local.text().includes("event: connected") && site.text().includes("event: connected"));
+      expect(local.headers()["access-control-allow-origin"]).toBe("https://capability.network");
+      expect(site.headers()["access-control-allow-origin"]).toBe("https://capability.network");
+    } finally {
+      process.env.NODE_ENV = mode;
+      local.close();
+      site.close();
+    }
+    const dev = openStream(operatorKey, { "x-admin-key": ADMIN, origin: "http://localhost:5173" });
+    try {
+      await until(() => dev.text().includes("event: connected"));
+      expect(dev.headers()["access-control-allow-origin"]).toBe("http://localhost:5173");
+    } finally {
+      dev.close();
     }
   });
 

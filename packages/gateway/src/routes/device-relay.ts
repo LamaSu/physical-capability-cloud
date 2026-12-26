@@ -80,6 +80,7 @@ import { schema, eq, and, sql } from "@pcc/store";
 import { getManifest, warmManifestCache } from "../services/tool-manifest-service.js";
 import { mockFundsWrites } from "../services/settlement-mode.js";
 import { scopeExpiryMs } from "../services/scope-expiry.js";
+import { isAllowedOrigin } from "../middleware/security-hardening.js";
 import { getSafetyGateway, initSafetyGateway } from "@pcc/kernel";
 
 const {
@@ -1843,7 +1844,7 @@ export async function deviceRelayRoutes(app: FastifyInstance) {
       "http://127.0.0.1:3200",
     ]);
     const origin = req.headers.origin as string | undefined;
-    const allowOrigin = origin && SSE_ALLOWED.has(origin) ? origin : "https://capability.network";
+    const allowOrigin = origin && SSE_ALLOWED.has(origin) && isAllowedOrigin(origin) ? origin : "https://capability.network";
 
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",

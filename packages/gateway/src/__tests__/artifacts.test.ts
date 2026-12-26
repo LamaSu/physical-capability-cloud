@@ -262,7 +262,7 @@ describe("GET /api/artifacts/:idOrSlug", () => {
 // ───────────────────────────────────────────────────────────────────────────
 
 describe("visibility", () => {
-  it("private: 403 for a non-owner, 200 for the owner", async () => {
+  it("private: the not-found answer for a non-owner, 200 for the owner", async () => {
     const created = (await save({ visibility: "private" }, ALICE)).json();
 
     const asBob = await app.inject({
@@ -270,8 +270,8 @@ describe("visibility", () => {
       url: `/api/artifacts/${created.id}`,
       headers: BOB,
     });
-    expect(asBob.statusCode).toBe(403);
-    expect(asBob.json().error).toBe("forbidden");
+    expect(asBob.statusCode).toBe(404);
+    expect(asBob.json().error).toBe("not_found");
 
     const asAlice = await app.inject({
       method: "GET",

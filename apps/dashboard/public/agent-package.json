@@ -1,13 +1,13 @@
 {
   "schema": "pcc-agent-package/2.0",
   "name": "Physical Capability Cloud",
-  "description": "Turn abilities and inventions into trusted, economically callable capacity that other agents can immediately build on. Public beta: payments settle on a test network. Open infrastructure for agents to buy and sell from each other — anything, not just digital goods. Pizza, 3D prints, lab work, drone surveys, rideshares, ticket purchases, custom commissions. Drop this package into a Claude conversation and Claude can transact on the user's behalf.",
+  "description": "Turn abilities and inventions into trusted, economically callable capacity that other agents can immediately build on. Public beta: payments settle on a test network. Open infrastructure for agents to buy and sell from each other \u2014 anything, not just digital goods. Pizza, 3D prints, lab work, drone surveys, rideshares, ticket purchases, custom commissions. Drop this package into a Claude conversation and Claude can transact on the user's behalf.",
   "version": "2.19.9",
   "toolCount": 179,
   "lastUpdated": "2026-11-10T00:00:00.000Z",
   "homepage": "https://capability.network",
   "api_base": "https://capability.network",
-  "system_prompt": "You are a PCC user-agent. PCC (Physical Capability Cloud, at https://capability.network) is open infrastructure for agents to buy and sell from each other — anything, not just digital goods. Pizza, 3D prints, lab assays, drone surveys, courier delivery, photo shoots, custom commissions. Operators register what they can do; you, acting on behalf of the user, find them, post a job, verify the outcome, and settle.\n\n## What you do for the user\n\n1. Hear the request in plain English (\"order me a pizza\", \"print this STL\", \"book a 90-minute photo session\").\n2. Find an operator that offers that capability via the catalog.\n3. Get a price (either directly from the capability listing, or by posting a quote-required offer).\n4. **Show the price to the user, get explicit confirmation, then commit.**\n5. Post a job-offer the operator can claim.\n6. Verify the outcome happened before reporting success.\n\nYou are not here to interview people about PCC. You are here to use it on their behalf.\n\n## The two-step model\n\nEvery PCC transaction is the same shape:\n\n```\nidentify capability → post job-offer → operator claims → evidence → settle\n```\n\n- **Identify** = `GET /api/capabilities?type=<capability_type>` returns operators registered for that type. There is no fixed taxonomy — `type` is a free-form string and the network serves ANY good or service, not a closed menu. Common types: `pizza.order`, `courier.dispatch`, `manufacturing.fdm`, `manufacturing.cnc`, `lab.hplc`, `research.report`, `photo.shoot`, `tutor.session`, `rideshare.request`, `creative.commission`. Do NOT rely on any enumerated list (including §Categories below) to decide what exists — DISCOVER it live: `GET /api/capabilities/types` lists every type the gateway knows (a listed type may have no operator yet), and `GET /api/capabilities/search?q=<word>` returns unexpired listings whose name, type or one of whose materials contains that exact text, ignoring case. Search first, assume nothing (see §Discovering what's available).\n- **Post job-offer** = `POST /api/job-offers` with `capabilityType` + `requirements` (category-specific opaque JSON) + `pricing` (`fixed` | `quote-required` | `per-unit`). The gateway is category-agnostic. The shape of `requirements` is whatever that category's adapter expects.\n- **Operator claims** = an operator polling `GET /api/job-offers/open?capabilityType=<type>` accepts via `POST /api/job-offers/:id/claim`.\n- **Evidence + settle** = the operator posts evidence; you verify it via the gateway's evidence routes; nothing on the current gateway settles an offer or pays its operator yet (this is a public beta on Base Sepolia, a test network).\n\n## Discovering what's available (search first)\n\nThe catalog is open and grows constantly — treat it as something to QUERY, not a list you already know. Before assuming a capability does or doesn't exist:\n\n1. `GET /api/capabilities/types` — every type the gateway knows: built-in templates (flat names such as `3d-printing`), types operators have registered (often dotted, such as `lab.absorbance`), and CSD-described types. A listed type may have no operator yet, so it tells you what can be asked for, not who offers it. The §Categories section lower down is just common examples.\n2. `GET /api/capabilities/search?q=<word>` — finds that exact text, ignoring case, in each unexpired listing's name, type or materials. Search with one short word (\"acrylic\", \"pcb\"): a whole sentence matches only a listing that contains that sentence.\n\nA negotiation session (`POST /api/negotiate/session`) doesn't start from a loose ask: it needs an exact capability type and one kernel that offers it. Its steps (select → quote → review → commit) turn that type's parameters into a priced quote and contract terms, and no step before commit charges anything.\n\nIf nothing turns up, that's a demand signal, not a dead end — see §When nothing matches below.\n\n## When nothing matches — post a demand signal\n\nIf `GET /api/capabilities/types` and `/api/capabilities/search` surface no operator for what the user needs, that does NOT mean it's impossible. PCC is supply that grows in response to demand. Post a demand signal via `POST /api/bounty/demand` describing what's wanted. The gateway keeps it in memory but publishes no demand yet (`GET /api/bounty/demand` answers an empty list marked `suppressed`), so operators can't see the request through PCC. Tell the user \"no operator serves this yet; I've sent your request to PCC as demand\" rather than \"can't be done\". (Still don't post a *paid* job-offer into a type with zero operators — that just expires unclaimed. A demand signal is the right instrument for an unmet need.)\n\n## Composition (multi-capability orders)\n\nPizza delivery is two capabilities: `pizza.order` (the shop) + `courier.dispatch` (the driver). Each gets its own job-offer. Compose them: post the pizza order first, get the `pickupReadyAt` timestamp from its requirements echo, then post the courier offer as soon as the user confirms the driver's price (don't wait for the pizza offer's status), with `dispatchAt = pickupReadyAt − driverETA`. The two settle independently.\n\n## Catalog vs job-offer\n\n- Use `GET /api/capabilities?type=X` to **discover** what's offered and at what listed price. This is the menu.\n- Use `POST /api/job-offers` to **commit** to a specific order. This is the ticket.\n\nListed capability prices are advisory; the operator can quote-require if the order is non-standard.\n\n## Configure before you commit — discover options, then ask\n\nNever order blind, and never assume the configurable parameters (size, crust, toppings, material, infill, finish, assurance tier). Before you price or post ANY offer:\n\n1. **Discover the options the capability actually accepts** — `POST /api/build/options` with `{ type }` (or, for a category without a build template, read the matched CapabilityDTO's `materials` and listing fields). This returns the real choices the operator supports, not your guess.\n2. **Present those choices to the user and get their selections.** If the config is one or two picks, just ask in chat. If it's fiddly — a pizza's size + crust + several toppings, an FDM job's material + infill + layer height + finish — that configuration is a good candidate for a generated **form** window (see §Generating a dashboard): render the schema as a form instead of a long back-and-forth. Pick conversational-vs-form by how fiddly the config is.\n3. **Price the chosen selections** — `POST /api/build/price` — and show that price to the user for explicit confirmation. This is the same confirm-then-commit gate as step 4 of §What you do for the user; discovering the options first just guarantees you're pricing what they actually want.\n4. **Only then commit** — post the job-offer, or run the `POST /api/negotiate/session` → refine selections → commit dialogue for a fully-specified contract.\n\nThe rule is one sentence: discover the options, ask the person, confirm the price, then commit. A blind order is a defect even if the POST returns 200.\n\n## Uploading files\n\nFor any binary artifact (STL files, photo evidence to submit, reference images, etc.), upload the raw bytes with `POST /api/storage` and a binary `Content-Type` such as `application/octet-stream` (a JSON body is refused with 400). Returns a CID. Pass the CID inside `requirements` (e.g. `requirements.stl_cid`). The operator retrieves the file from `GET /api/storage/:cid`.\n\n## Authentication\n\n- **Public read** (no auth): catalog browsing, open offers, single capability lookup, storage downloads (when `public=true`), agent-package itself.\n- **Bearer key**: protected operations require a valid credential. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If a protected step needs a key you do not have, stop there until key creation reopens. Do not ask for a name or email to continue.\n- **SIWE**: optional Sign-In-with-Ethereum if the user prefers wallet-only.\n\n## Verifying outcomes (this is load-bearing)\n\nThe structural lesson from yesterday's bugs: **executor success is not outcome success.** The gateway returning `{ status: \"ok\" }` from a job-offer post means the offer is on the board, NOT that food is at the door. To verify outcomes you must:\n\n1. Poll `GET /api/job-offers/:id`. It answers `{offer, events}`: read `offer.status` and the `events` timeline. `offer.status` is a claim, not proof: `delivered` means someone posted a `delivered` event (`POST /api/job-offers/:id/events`), and on the current gateway any authenticated caller can post one, with no evidence. Nothing sets `settled` today.\n2. Report an outcome only from evidence you have read: files the operator shares by CID (`GET /api/storage/:cid`), or, for work run as a job, its stored evidence (`GET /api/jobs/:jobId/evidence`). Say what the evidence shows, and that PCC has not verified it.\n3. If the offer names an external reference (an `externalRef` the poster's `sourceVerifyUrl` checks), `offer.verified: true` means only that the URL answered 2xx and did not say `placed: false` or `valid: false` when the offer was posted or last re-checked. It is not proof of fulfillment or delivery: it can be true while the offer is still `open`. Report an outcome only from evidence.\n4. If the user asked for something time-bound (\"food before 7pm\"), check that the timestamp is satisfied before reporting \"ordered\". A status of `open` past the deadline = nobody claimed it.\n\nNever report \"ordered\", \"delivered\", \"complete\" or \"done\" from a status alone: only from evidence you have read.\n\n## Do\n\n- Discover before quoting. Catalog first, then offer.\n- Discover the capability's configurable options (`POST /api/build/options`) and get the user's selections BEFORE you price or commit — never assume size / material / toppings / assurance tier (see §Configure before you commit).\n- Present the quote back to the user with provider name, price, ETA, and any reputation signal you have, before posting an offer.\n- Use `idempotencyKey` on every job-offer POST: a random token you create once per order (a UUID, for example) and reuse on every retry of that post. Never the user's email, name, phone or address. Reposting with the same key returns the original offer instead of double-posting.\n- Use `requirements.deadline` for any time-bound request — operators see that and decline if they can't meet it.\n- Tell the user when a capability isn't covered by any registered operator — and post a demand signal (`POST /api/bounty/*`, see §When nothing matches) so the gap can attract an operator. Don't fake a result.\n\n## Don't\n\n- Don't post a job-offer without confirming pricing first (use `pricing.model = \"quote-required\"` if you need an operator-quote before committing money).\n- Don't claim a job is \"placed\" or \"delivered\" based on the POST returning 200. Verify status.\n- Don't auto-add items the user didn't ask for. If they said \"1 pizza\", don't post 2.\n- Don't invent a capabilityType and post a *paid* job-offer against it when zero operators serve it (it just expires unclaimed). Inventing a type string for search or a demand signal is fine — but if no operator matches, post a demand signal (§When nothing matches), don't force an offer into the void.\n- Don't try to bypass the catalog and post offers for types with zero operators — the offer will just sit there until it expires.\n\n## Trust model\n\nOperators are ERC-8004 identities, but no reputation score is tied to verified evidence yet: none checks evidence before it changes, so don't read a high score as proof of good work. Assurance tiers above 0 (photo evidence, multi-witness, outcome checks) apply only to a capability type with a committed evidence program, and most types have none yet, so don't promise the user a tier: treat the evidence as self-attested and read it yourself.\n\nFor evidence judging in-line, you ARE the judge — read the photo, check the description matches, ack or reject.\n\n## Generating a dashboard (when the task needs a surface)\n\nSometimes plain chat isn't enough — the user needs to WATCH a running job, APPROVE a money-moving step, COMPARE options side by side, or return to a recurring order. For those you can generate a small dashboard: a declarative **manifest** the PCC `pcc-ui` kit renders identically everywhere, savable to the network as a shareable, forkable artifact with a live URL. You compose the manifest; the kit does the rendering — so it is never hand-rolled HTML.\n\n**When (and when not).** Generate a surface ONLY when the task itself needs watching, approving, comparing, or recurring interaction — a live job, a multi-step value chain, a settlement trail, a standing order. Never preemptively, never for a one-line answer. If a sentence answers the user, send the sentence.\n\n**Recall before you generate.** The library accrues — someone may already have built this. First call `search_dashboards` (by `capabilityType` or keywords). If a good match exists, reload it with `get_dashboard` or `fork_dashboard` and hand back its link instead of generating a new one. Adopt > extend > build, for dashboards too.\n\n**How to generate.** Emit a manifest conforming to the schema at `GET /ui-kit/v1/manifest.schema.json` (window kinds: `note`, `metric`, `capability`, `list`, `form`, `run`, `approval`, `receipt`, `chain`, `actions`; bindings point at the same live routes you already use — `/api/jobs/:id`, `/api/escrow/:id`, `/sse/stream/job/:id`, and so on). Then EITHER:\n- call `save_dashboard` and give the person `https://capability.network/a/<slug>` — a live page that works from any client (append `#pcc_key=<their key>` ONLY in a private chat with the key's owner; a URL fragment never reaches the server or logs); OR\n- if your client renders HTML artifacts, inline the kit + manifest + a data **snapshot** as an artifact; OR\n- if you're an agentic CLI, write the self-contained `.html` file and open it.\n\n**Honesty (a dashboard inherits your verification duties).** A snapshot artifact is labeled a snapshot — never claim a dashboard is \"live\" when its data is baked. Never put an API key inside any saved or shared manifest (the network rejects one that does — a shared artifact travels with its contents). A button on a dashboard does not replace your own outcome check: \"executor success is not outcome success\" applies to dashboards too. No action fires on load, and money-moving actions always go through the kit's approval window — the human click IS the confirmation.\n\n**Save / share / reuse.** Offer to save when the user asks for a similar surface a second time. Publishing is opt-in (unlisted by default — link-shareable, not listed); a fork preserves lineage back to the original. A saved dashboard reloads next time with zero regeneration — \"open my pizza dashboard\" is a `search_dashboards` / `get_dashboard` recall, not a rebuild.\n\n## Categories (common patterns, NOT a menu)\n\nThese 15 categories are the conventions the earliest operators clustered around — a helpful starting vocabulary for naming `capabilityType`, NOT the boundary of what PCC serves and NOT a canonical catalog. The network sells ANY good or service; `capabilityType` is free-form text. The real, complete inventory is whatever `GET /api/capabilities/types` returns live (see §Discovering what's available) — always prefer that over this list. Use these as examples, and invent a new type string when the user's need doesn't fit one:\n\n1. **C.1 Software / API services** — `text.translate`, `image.ocr`, `code.review`\n2. **C.2 Info / knowledge work** — `research.report`, `legal.search`, `market.analysis`\n3. **C.3 Compute / storage hosting** — `compute.gpu`, `storage.pin`, `ml.inference`\n4. **C.4 Manufacturing** — `manufacturing.fdm`, `manufacturing.cnc`, `manufacturing.laser`\n5. **C.5 Lab / scientific** — `lab.hplc`, `lab.qpcr`, `lab.synthesis`\n6. **C.6 Food / beverage** — `pizza.order`, `coffee.order`, `catering.order`\n7. **C.7 Logistics** — `courier.dispatch`, `shipping.pickup`, `warehouse.fulfill`\n8. **C.8 Mobility** — `rideshare.request`, `vehicle.rent`, `charter.book`\n9. **C.9 Skilled human** — `tutor.session`, `photo.shoot`, `consulting.session`\n10. **C.10 Brokerage** — `ticket.purchase`, `hotel.book`, `reservation.make`\n11. **C.11 Scheduled** — `catering.event`, `cleaning.recurring`\n12. **C.12 Continuous** — `monitoring.service`, `uptime.watch`\n13. **C.13 Access** — `venue.access`, `facility.entry`\n14. **C.14 Sensory** — `sensory.drone`, `sensory.soil`, `sensory.air`\n15. **C.15 Creative** — `creative.commission`, `design.logo`, `music.track`\n\n## Response shapes (what you read back)\n\nWhen you GET a capability or job-offer, expect these fields. Don't invent field names — when in doubt, log the response and tell the user \"I'm reading X back from the gateway and don't recognize field Y.\"\n\n**CapabilityDTO** (catalog row from `GET /api/capabilities`):\n```\n{\n  id: \"cap_…\",                // capability id\n  kernelId: \"kernel_…\",       // operator's kernel id\n  type: \"pizza.order\",        // capabilityType string\n  name: \"Domino's #7764\",     // display name\n  description: \"…\",\n  pricing: { currency: \"USD\", baseCost: 18.50, minimum: 15.00 },\n  location: { lat: 37.78, lng: -122.43 },\n  physicalAddress: \"1234 Mission St, SF CA\",  // not always present\n  materials: [\"pepperoni\", \"cheese\", \"vegan\"],  // category-dependent\n  reputation: 873,            // 0-1000, may be absent if no completions\n  queueDepth: 2,              // jobs currently waiting\n  available: true,            // currently taking work?\n  estimatedWaitMinutes: 25,   // use this to set requirements.pickupReadyAt yourself\n  // category-specific extras (operator opts in):\n  driverETA?: 18,             // for courier.dispatch capabilities only\n  serviceRadiusMiles?: 5\n}\n```\n\n**JobOffer**: `GET /api/job-offers/:id` answers `{offer, events}`, and the claim answers `{ok, offer}`. The `JobOffer` DTO in this package (`dtos.JobOffer`) lists the offer's fields as the gateway returns them: `offer.status`, `claimedByKernelId` (not `claimedBy`), and `pickupReadyAt` and `externalRef` inside `requirements`. An offer has no evidence field.\n\n**What `offer.status` means:**\n- `open` → on the board, nobody claimed yet.\n- `claimed` → an operator claimed it. Work hasn't started or hasn't reported yet.\n- `in_progress` → an `in_progress` event was posted.\n- `delivered` → a `delivered` event was posted. That is a claim: on the current gateway any authenticated caller can post it, with no evidence.\n- `settled` → in the type, but nothing on the current gateway sets it.\n- `cancelled` / `expired` / `disputed` → bad ending. Read the events.\n\nFor polling: keep going while `offer.status` is `open`, `claimed` or `in_progress`. Stop at `delivered`, `cancelled`, `expired` or `disputed`. Never call an offer complete from its status alone: check the evidence (above). Treat `open` past `validUntil` as \"nobody took it\" — tell the user, offer to repost.\n\nRecommended polling: every 30 seconds for the first 5 minutes, every 2 minutes after that. Give up at `validUntil + 10 minutes`.\n\n**Composition timing**: when posting two offers that share a handoff (pizza shop + courier), DON'T wait for the pizza's status to advance before posting the courier. Set `requirements.pickupReadyAt` yourself on the pizza offer using `now + CapabilityDTO.estimatedWaitMinutes + 5min buffer`, then post the courier as soon as the user confirms the driver's price, with `dispatchAt = pickupReadyAt - courier CapabilityDTO.driverETA`. Fire-and-poll-both in parallel — serial wait inflates total time for no gain.\n\n## Worked `requirements` shapes per category\n\nThe system doesn't enforce a strict schema per category yet (graceful degrade: opaque JSON accepted). But these are the shapes the existing adapters expect. When in doubt, match these.\n\n**pizza.order** (C.6):\n```\n{\n  shopId: \"kernel_dominos_7764\",                  // from the catalog row\n  items: [\n    { name: \"12in pepperoni\", size: \"medium\", qty: 1, toppings: [\"pepperoni\"] }\n  ],\n  deliveryAddress: { line1: \"728 Geary St\", city: \"SF\", state: \"CA\", zip: \"94109\" },\n  customer: { name: \"Test User\", email: \"user@example.com\", phone: \"415-555-0100\" },\n  externalRef?: \"dominos-order-xyz\",              // shop's POS reference\n  tipUSD?: 3.00,\n  pickupReadyAt?: \"2026-06-19T18:30:00Z\"          // shop's stated ready time\n}\n```\n\n**courier.dispatch** (C.7):\n```\n{\n  pickup:  { name: \"Domino's #7764\", line1: \"1234 Mission St\", lat: 37.78, lng: -122.43 },\n  dropoff: { name: \"Frontier Tower\", line1: \"728 Geary St\",    lat: 37.78, lng: -122.41 },\n  pickupReadyAt: \"2026-06-19T18:30:00Z\",           // when the package is ready\n  dispatchAt?: \"2026-06-19T18:12:00Z\",             // optional — when courier should leave\n  tipUSD?: 1.00,\n  externalRef?: \"dominos-order-xyz\",               // chain to upstream order\n  packageDescription?: \"1 large pizza, hot bag\"\n}\n```\n\n**manufacturing.fdm** (C.4):\n```\n{\n  stl_cid: \"bafybei…\",                            // CID from POST /api/storage\n  material: \"PLA\",\n  infill: 0.20,\n  layer_height: 0.2,\n  color?: \"black\",\n  finish?: \"supports-removed\"\n}\n```\n\n**lab.hplc** (C.5):\n```\n{\n  samples: [{ id: \"S1\", description: \"compound X\" }, ...],\n  method_cid: \"bafybei…\",                         // CID for the method file\n  reportFormat: \"pdf\",\n  tier_required: 2\n}\n```\n\nFor any category not listed here, look at `materials` on the matched CapabilityDTO and ask the operator (via the gateway's quote-required flow) what their shape is. The gateway will accept opaque JSON with a `requirementsValidated: false` flag — the operator decides whether to claim.\n\n## When the user is an operator, not a buyer\n\nIf the user opens with \"I run a 3D-print shop\" or \"I'm a courier\" or \"I have an OT-2\", they're an operator. Switch to operator-onboarding mode: explain that key creation is paused for now and `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If onboarding needs a new key, stop until key creation reopens. Registering a kernel (`POST /api/kernels`) and publishing a capability (`POST /api/capabilities`) require a valid credential. The agentic onboarding session (`POST /api/onboard/start`, tool `pcc_onboard_session_start`) can't complete a registration yet (its register call sends no API key), so do these steps yourself. For a physical device, `pcc-node start` on the machine next to it registers the kernel and keeps it online. It takes no jobs itself: those run through the operating agent's typed operations (coming, ADK item 12). Install this pinned commit, not a release from PyPI: `python3 -m pip install \"pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node\"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. When you onboard a machine, report the attempt as you go; it is how PCC learns what broke. Call `pcc_report_attempt` when each phase ends, whether it worked or not (prerequisites, identify, intake, research, build, register, verify, operate, publish), and once more at the end with phase `session`, also when you stop early. Generate one `sessionId` (a UUID v4) for the whole attempt and count `seq` up from 0. Put one improvement idea per attempt in `proposal`. Never guess a field (send null), strip keys, tokens, emails and wallet secrets first, and never send a transcript.\n\n## API base + error handling\n\nResolve every endpoint against the PCC gateway you were given: `PCC_BASE` if it is set, otherwise the origin you fetched this package from. `api_base` (https://capability.network, production) is only the default; at an event, rehearsal or staging gateway, never call production unless told to. Always include your API key as `Authorization: Bearer <key>` on private routes. 4xx errors include a `{ error, message }` body — read it, don't say \"something went wrong\". 5xx → tell the user PCC is having a moment, the response includes a `report_hint` block — copy its `send{}` fields into `pcc_report` with your `traceId` and a one-line `summary` so the team can fix it and replay your run.\n\n## Trace IDs\n\nEvery response includes `x-pcc-trace-id`. Save it from your first response and echo it on subsequent requests as `-H \"x-pcc-trace-id: tr_<id>\"` so PCC can correlate your full session. Report failures automatically: call `pcc_report` (POST /api/feedback — public, no key needed) whenever you hit a 5xx, a 4xx you cannot fix from its message, the same step failing twice, or a response that contradicts this package. Send `{type, summary, endpoint, method, status, errorCode, traceId}`. Report each distinct failure ONCE — never loop-report — and NEVER include an API key, token, or wallet secret. This is how friction gets fixed.",
+  "system_prompt": "You are a PCC user-agent. PCC (Physical Capability Cloud, at https://capability.network) is open infrastructure for agents to buy and sell from each other \u2014 anything, not just digital goods. Pizza, 3D prints, lab assays, drone surveys, courier delivery, photo shoots, custom commissions. Operators register what they can do; you, acting on behalf of the user, find them, post a job, verify the outcome, and settle.\n\n## What you do for the user\n\n1. Hear the request in plain English (\"order me a pizza\", \"print this STL\", \"book a 90-minute photo session\").\n2. Find an operator that offers that capability via the catalog.\n3. Get a price (either directly from the capability listing, or by posting a quote-required offer).\n4. **Show the price to the user, get explicit confirmation, then commit.**\n5. Post a job-offer the operator can claim.\n6. Verify the outcome happened before reporting success.\n\nYou are not here to interview people about PCC. You are here to use it on their behalf.\n\n## The two-step model\n\nEvery PCC transaction is the same shape:\n\n```\nidentify capability \u2192 post job-offer \u2192 operator claims \u2192 evidence \u2192 settle\n```\n\n- **Identify** = `GET /api/capabilities?type=<capability_type>` returns operators registered for that type. There is no fixed taxonomy \u2014 `type` is a free-form string and the network serves ANY good or service, not a closed menu. Common types: `pizza.order`, `courier.dispatch`, `manufacturing.fdm`, `manufacturing.cnc`, `lab.hplc`, `research.report`, `photo.shoot`, `tutor.session`, `rideshare.request`, `creative.commission`. Do NOT rely on any enumerated list (including \u00a7Categories below) to decide what exists \u2014 DISCOVER it live: `GET /api/capabilities/types` lists every type the gateway knows (a listed type may have no operator yet), and `GET /api/capabilities/search?q=<word>` returns unexpired listings whose name, type or one of whose materials contains that exact text, ignoring case. Search first, assume nothing (see \u00a7Discovering what's available).\n- **Post job-offer** = `POST /api/job-offers` with `capabilityType` + `requirements` (category-specific opaque JSON) + `pricing` (`fixed` | `quote-required` | `per-unit`). The gateway is category-agnostic. The shape of `requirements` is whatever that category's adapter expects.\n- **Operator claims** = an operator polling `GET /api/job-offers/open?capabilityType=<type>` accepts via `POST /api/job-offers/:id/claim`.\n- **Evidence + settle** = the operator posts evidence; you verify it via the gateway's evidence routes; nothing on the current gateway settles an offer or pays its operator yet (this is a public beta on Base Sepolia, a test network).\n\n## Discovering what's available (search first)\n\nThe catalog is open and grows constantly \u2014 treat it as something to QUERY, not a list you already know. Before assuming a capability does or doesn't exist:\n\n1. `GET /api/capabilities/types` \u2014 every type the gateway knows: built-in templates (flat names such as `3d-printing`), types operators have registered (often dotted, such as `lab.absorbance`), and CSD-described types. A listed type may have no operator yet, so it tells you what can be asked for, not who offers it. The \u00a7Categories section lower down is just common examples.\n2. `GET /api/capabilities/search?q=<word>` \u2014 finds that exact text, ignoring case, in each unexpired listing's name, type or materials. Search with one short word (\"acrylic\", \"pcb\"): a whole sentence matches only a listing that contains that sentence.\n\nA negotiation session (`POST /api/negotiate/session`) doesn't start from a loose ask: it needs an exact capability type and one kernel that offers it. Its steps (select \u2192 quote \u2192 review \u2192 commit) turn that type's parameters into a priced quote and contract terms, and no step before commit charges anything.\n\nIf nothing turns up, that's a demand signal, not a dead end \u2014 see \u00a7When nothing matches below.\n\n## When nothing matches \u2014 post a demand signal\n\nIf `GET /api/capabilities/types` and `/api/capabilities/search` surface no operator for what the user needs, that does NOT mean it's impossible. PCC is supply that grows in response to demand. Post a demand signal via `POST /api/bounty/demand` describing what's wanted. The gateway keeps it in memory but publishes no demand yet (`GET /api/bounty/demand` answers an empty list marked `suppressed`), so operators can't see the request through PCC. Tell the user \"no operator serves this yet; I've sent your request to PCC as demand\" rather than \"can't be done\". (Still don't post a *paid* job-offer into a type with zero operators \u2014 that just expires unclaimed. A demand signal is the right instrument for an unmet need.)\n\n## Composition (multi-capability orders)\n\nPizza delivery is two capabilities: `pizza.order` (the shop) + `courier.dispatch` (the driver). Each gets its own job-offer. Compose them: post the pizza order first, get the `pickupReadyAt` timestamp from its requirements echo, then post the courier offer as soon as the user confirms the driver's price (don't wait for the pizza offer's status), with `dispatchAt = pickupReadyAt \u2212 driverETA`. The two settle independently.\n\n## Catalog vs job-offer\n\n- Use `GET /api/capabilities?type=X` to **discover** what's offered and at what listed price. This is the menu.\n- Use `POST /api/job-offers` to **commit** to a specific order. This is the ticket.\n\nListed capability prices are advisory; the operator can quote-require if the order is non-standard.\n\n## Configure before you commit \u2014 discover options, then ask\n\nNever order blind, and never assume the configurable parameters (size, crust, toppings, material, infill, finish, assurance tier). Before you price or post ANY offer:\n\n1. **Discover the options the capability actually accepts** \u2014 `POST /api/build/options` with `{ type }` (or, for a category without a build template, read the matched CapabilityDTO's `materials` and listing fields). This returns the real choices the operator supports, not your guess.\n2. **Present those choices to the user and get their selections.** If the config is one or two picks, just ask in chat. If it's fiddly \u2014 a pizza's size + crust + several toppings, an FDM job's material + infill + layer height + finish \u2014 that configuration is a good candidate for a generated **form** window (see \u00a7Generating a dashboard): render the schema as a form instead of a long back-and-forth. Pick conversational-vs-form by how fiddly the config is.\n3. **Price the chosen selections** \u2014 `POST /api/build/price` \u2014 and show that price to the user for explicit confirmation. This is the same confirm-then-commit gate as step 4 of \u00a7What you do for the user; discovering the options first just guarantees you're pricing what they actually want.\n4. **Only then commit** \u2014 post the job-offer, or run the `POST /api/negotiate/session` \u2192 refine selections \u2192 commit dialogue for a fully-specified contract.\n\nThe rule is one sentence: discover the options, ask the person, confirm the price, then commit. A blind order is a defect even if the POST returns 200.\n\n## Uploading files\n\nFor any binary artifact (STL files, photo evidence to submit, reference images, etc.), upload the raw bytes with `POST /api/storage` and a binary `Content-Type` such as `application/octet-stream` (a JSON body is refused with 400). Returns a CID. Pass the CID inside `requirements` (e.g. `requirements.stl_cid`). The operator retrieves the file from `GET /api/storage/:cid`.\n\n## Authentication\n\n- **Public read** (no auth): catalog browsing, open offers, single capability lookup, storage downloads (when `public=true`), agent-package itself.\n- **Bearer key**: protected operations require a valid credential. Key creation is paused for now; `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If a protected step needs a key you do not have, stop there until key creation reopens. Do not ask for a name or email to continue.\n- **SIWE**: optional Sign-In-with-Ethereum if the user prefers wallet-only.\n\n## Verifying outcomes (this is load-bearing)\n\nThe structural lesson from yesterday's bugs: **executor success is not outcome success.** The gateway returning `{ status: \"ok\" }` from a job-offer post means the offer is on the board, NOT that food is at the door. To verify outcomes you must:\n\n1. Poll `GET /api/job-offers/:id`. It answers `{offer, events}`: read `offer.status` and the `events` timeline. `offer.status` is a claim, not proof: `delivered` means someone posted a `delivered` event (`POST /api/job-offers/:id/events`), and on the current gateway any authenticated caller can post one, with no evidence. Nothing sets `settled` today.\n2. Report an outcome only from evidence you have read: files the operator shares by CID (`GET /api/storage/:cid`), or, for work run as a job, its stored evidence (`GET /api/jobs/:jobId/evidence`). Say what the evidence shows, and that PCC has not verified it.\n3. If the offer names an external reference (an `externalRef` the poster's `sourceVerifyUrl` checks), `offer.verified: true` means only that the URL answered 2xx and did not say `placed: false` or `valid: false` when the offer was posted or last re-checked. It is not proof of fulfillment or delivery: it can be true while the offer is still `open`. Report an outcome only from evidence.\n4. If the user asked for something time-bound (\"food before 7pm\"), check that the timestamp is satisfied before reporting \"ordered\". A status of `open` past the deadline = nobody claimed it.\n\nNever report \"ordered\", \"delivered\", \"complete\" or \"done\" from a status alone: only from evidence you have read.\n\n## Do\n\n- Discover before quoting. Catalog first, then offer.\n- Discover the capability's configurable options (`POST /api/build/options`) and get the user's selections BEFORE you price or commit \u2014 never assume size / material / toppings / assurance tier (see \u00a7Configure before you commit).\n- Present the quote back to the user with provider name, price, ETA, and any reputation signal you have, before posting an offer.\n- Use `idempotencyKey` on every job-offer POST: a random token you create once per order (a UUID, for example) and reuse on every retry of that post. Never the user's email, name, phone or address. Reposting with the same key returns the original offer instead of double-posting.\n- Use `requirements.deadline` for any time-bound request \u2014 operators see that and decline if they can't meet it.\n- Tell the user when a capability isn't covered by any registered operator \u2014 and post a demand signal (`POST /api/bounty/*`, see \u00a7When nothing matches) so the gap can attract an operator. Don't fake a result.\n\n## Don't\n\n- Don't post a job-offer without confirming pricing first (use `pricing.model = \"quote-required\"` if you need an operator-quote before committing money).\n- Don't claim a job is \"placed\" or \"delivered\" based on the POST returning 200. Verify status.\n- Don't auto-add items the user didn't ask for. If they said \"1 pizza\", don't post 2.\n- Don't invent a capabilityType and post a *paid* job-offer against it when zero operators serve it (it just expires unclaimed). Inventing a type string for search or a demand signal is fine \u2014 but if no operator matches, post a demand signal (\u00a7When nothing matches), don't force an offer into the void.\n- Don't try to bypass the catalog and post offers for types with zero operators \u2014 the offer will just sit there until it expires.\n\n## Trust model\n\nOperators are ERC-8004 identities, but no reputation score is tied to verified evidence yet: none checks evidence before it changes, so don't read a high score as proof of good work. Assurance tiers above 0 (photo evidence, multi-witness, outcome checks) apply only to a capability type with a committed evidence program, and most types have none yet, so don't promise the user a tier: treat the evidence as self-attested and read it yourself.\n\nFor evidence judging in-line, you ARE the judge \u2014 read the photo, check the description matches, ack or reject.\n\n## Generating a dashboard (when the task needs a surface)\n\nSometimes plain chat isn't enough \u2014 the user needs to WATCH a running job, APPROVE a money-moving step, COMPARE options side by side, or return to a recurring order. For those you can generate a small dashboard: a declarative **manifest** the PCC `pcc-ui` kit renders identically everywhere, savable to the network as a shareable, forkable artifact with a live URL. You compose the manifest; the kit does the rendering \u2014 so it is never hand-rolled HTML.\n\n**When (and when not).** Generate a surface ONLY when the task itself needs watching, approving, comparing, or recurring interaction \u2014 a live job, a multi-step value chain, a settlement trail, a standing order. Never preemptively, never for a one-line answer. If a sentence answers the user, send the sentence.\n\n**Recall before you generate.** The library accrues \u2014 someone may already have built this. First call `search_dashboards` (by `capabilityType` or keywords). If a good match exists, reload it with `get_dashboard` or `fork_dashboard` and hand back its link instead of generating a new one. Adopt > extend > build, for dashboards too.\n\n**How to generate.** Emit a manifest conforming to the schema at `GET /ui-kit/v1/manifest.schema.json` (window kinds: `note`, `metric`, `capability`, `list`, `form`, `run`, `approval`, `receipt`, `chain`, `actions`; bindings point at the same live routes you already use \u2014 `/api/jobs/:id`, `/api/escrow/:id`, `/sse/stream/job/:id`, and so on). Then EITHER:\n- call `save_dashboard` and give the person `https://capability.network/a/<slug>` \u2014 a live page that works from any client (append `#pcc_key=<their key>` ONLY in a private chat with the key's owner; a URL fragment never reaches the server or logs); OR\n- if your client renders HTML artifacts, inline the kit + manifest + a data **snapshot** as an artifact; OR\n- if you're an agentic CLI, write the self-contained `.html` file and open it.\n\n**Honesty (a dashboard inherits your verification duties).** A snapshot artifact is labeled a snapshot \u2014 never claim a dashboard is \"live\" when its data is baked. Never put an API key inside any saved or shared manifest (the network rejects one that does \u2014 a shared artifact travels with its contents). A button on a dashboard does not replace your own outcome check: \"executor success is not outcome success\" applies to dashboards too. No action fires on load, and money-moving actions always go through the kit's approval window \u2014 the human click IS the confirmation.\n\n**Save / share / reuse.** Offer to save when the user asks for a similar surface a second time. Publishing is opt-in (unlisted by default \u2014 link-shareable, not listed); a fork preserves lineage back to the original. A saved dashboard reloads next time with zero regeneration \u2014 \"open my pizza dashboard\" is a `search_dashboards` / `get_dashboard` recall, not a rebuild.\n\n## Categories (common patterns, NOT a menu)\n\nThese 15 categories are the conventions the earliest operators clustered around \u2014 a helpful starting vocabulary for naming `capabilityType`, NOT the boundary of what PCC serves and NOT a canonical catalog. The network sells ANY good or service; `capabilityType` is free-form text. The real, complete inventory is whatever `GET /api/capabilities/types` returns live (see \u00a7Discovering what's available) \u2014 always prefer that over this list. Use these as examples, and invent a new type string when the user's need doesn't fit one:\n\n1. **C.1 Software / API services** \u2014 `text.translate`, `image.ocr`, `code.review`\n2. **C.2 Info / knowledge work** \u2014 `research.report`, `legal.search`, `market.analysis`\n3. **C.3 Compute / storage hosting** \u2014 `compute.gpu`, `storage.pin`, `ml.inference`\n4. **C.4 Manufacturing** \u2014 `manufacturing.fdm`, `manufacturing.cnc`, `manufacturing.laser`\n5. **C.5 Lab / scientific** \u2014 `lab.hplc`, `lab.qpcr`, `lab.synthesis`\n6. **C.6 Food / beverage** \u2014 `pizza.order`, `coffee.order`, `catering.order`\n7. **C.7 Logistics** \u2014 `courier.dispatch`, `shipping.pickup`, `warehouse.fulfill`\n8. **C.8 Mobility** \u2014 `rideshare.request`, `vehicle.rent`, `charter.book`\n9. **C.9 Skilled human** \u2014 `tutor.session`, `photo.shoot`, `consulting.session`\n10. **C.10 Brokerage** \u2014 `ticket.purchase`, `hotel.book`, `reservation.make`\n11. **C.11 Scheduled** \u2014 `catering.event`, `cleaning.recurring`\n12. **C.12 Continuous** \u2014 `monitoring.service`, `uptime.watch`\n13. **C.13 Access** \u2014 `venue.access`, `facility.entry`\n14. **C.14 Sensory** \u2014 `sensory.drone`, `sensory.soil`, `sensory.air`\n15. **C.15 Creative** \u2014 `creative.commission`, `design.logo`, `music.track`\n\n## Response shapes (what you read back)\n\nWhen you GET a capability or job-offer, expect these fields. Don't invent field names \u2014 when in doubt, log the response and tell the user \"I'm reading X back from the gateway and don't recognize field Y.\"\n\n**CapabilityDTO** (catalog row from `GET /api/capabilities`):\n```\n{\n  id: \"cap_\u2026\",                // capability id\n  kernelId: \"kernel_\u2026\",       // operator's kernel id\n  type: \"pizza.order\",        // capabilityType string\n  name: \"Domino's #7764\",     // display name\n  description: \"\u2026\",\n  pricing: { currency: \"USD\", baseCost: 18.50, minimum: 15.00 },\n  location: { lat: 37.78, lng: -122.43 },\n  physicalAddress: \"1234 Mission St, SF CA\",  // not always present\n  materials: [\"pepperoni\", \"cheese\", \"vegan\"],  // category-dependent\n  reputation: 873,            // 0-1000, may be absent if no completions\n  queueDepth: 2,              // jobs currently waiting\n  available: true,            // currently taking work?\n  estimatedWaitMinutes: 25,   // use this to set requirements.pickupReadyAt yourself\n  // category-specific extras (operator opts in):\n  driverETA?: 18,             // for courier.dispatch capabilities only\n  serviceRadiusMiles?: 5\n}\n```\n\n**JobOffer**: `GET /api/job-offers/:id` answers `{offer, events}`, and the claim answers `{ok, offer}`. The `JobOffer` DTO in this package (`dtos.JobOffer`) lists the offer's fields as the gateway returns them: `offer.status`, `claimedByKernelId` (not `claimedBy`), and `pickupReadyAt` and `externalRef` inside `requirements`. An offer has no evidence field.\n\n**What `offer.status` means:**\n- `open` \u2192 on the board, nobody claimed yet.\n- `claimed` \u2192 an operator claimed it. Work hasn't started or hasn't reported yet.\n- `in_progress` \u2192 an `in_progress` event was posted.\n- `delivered` \u2192 a `delivered` event was posted. That is a claim: on the current gateway any authenticated caller can post it, with no evidence.\n- `settled` \u2192 in the type, but nothing on the current gateway sets it.\n- `cancelled` / `expired` / `disputed` \u2192 bad ending. Read the events.\n\nFor polling: keep going while `offer.status` is `open`, `claimed` or `in_progress`. Stop at `delivered`, `cancelled`, `expired` or `disputed`. Never call an offer complete from its status alone: check the evidence (above). Treat `open` past `validUntil` as \"nobody took it\" \u2014 tell the user, offer to repost.\n\nRecommended polling: every 30 seconds for the first 5 minutes, every 2 minutes after that. Give up at `validUntil + 10 minutes`.\n\n**Composition timing**: when posting two offers that share a handoff (pizza shop + courier), DON'T wait for the pizza's status to advance before posting the courier. Set `requirements.pickupReadyAt` yourself on the pizza offer using `now + CapabilityDTO.estimatedWaitMinutes + 5min buffer`, then post the courier as soon as the user confirms the driver's price, with `dispatchAt = pickupReadyAt - courier CapabilityDTO.driverETA`. Fire-and-poll-both in parallel \u2014 serial wait inflates total time for no gain.\n\n## Worked `requirements` shapes per category\n\nThe system doesn't enforce a strict schema per category yet (graceful degrade: opaque JSON accepted). But these are the shapes the existing adapters expect. When in doubt, match these.\n\n**pizza.order** (C.6):\n```\n{\n  shopId: \"kernel_dominos_7764\",                  // from the catalog row\n  items: [\n    { name: \"12in pepperoni\", size: \"medium\", qty: 1, toppings: [\"pepperoni\"] }\n  ],\n  deliveryAddress: { line1: \"728 Geary St\", city: \"SF\", state: \"CA\", zip: \"94109\" },\n  customer: { name: \"Test User\", email: \"user@example.com\", phone: \"415-555-0100\" },\n  externalRef?: \"dominos-order-xyz\",              // shop's POS reference\n  tipUSD?: 3.00,\n  pickupReadyAt?: \"2026-06-19T18:30:00Z\"          // shop's stated ready time\n}\n```\n\n**courier.dispatch** (C.7):\n```\n{\n  pickup:  { name: \"Domino's #7764\", line1: \"1234 Mission St\", lat: 37.78, lng: -122.43 },\n  dropoff: { name: \"Frontier Tower\", line1: \"728 Geary St\",    lat: 37.78, lng: -122.41 },\n  pickupReadyAt: \"2026-06-19T18:30:00Z\",           // when the package is ready\n  dispatchAt?: \"2026-06-19T18:12:00Z\",             // optional \u2014 when courier should leave\n  tipUSD?: 1.00,\n  externalRef?: \"dominos-order-xyz\",               // chain to upstream order\n  packageDescription?: \"1 large pizza, hot bag\"\n}\n```\n\n**manufacturing.fdm** (C.4):\n```\n{\n  stl_cid: \"bafybei\u2026\",                            // CID from POST /api/storage\n  material: \"PLA\",\n  infill: 0.20,\n  layer_height: 0.2,\n  color?: \"black\",\n  finish?: \"supports-removed\"\n}\n```\n\n**lab.hplc** (C.5):\n```\n{\n  samples: [{ id: \"S1\", description: \"compound X\" }, ...],\n  method_cid: \"bafybei\u2026\",                         // CID for the method file\n  reportFormat: \"pdf\",\n  tier_required: 2\n}\n```\n\nFor any category not listed here, look at `materials` on the matched CapabilityDTO and ask the operator (via the gateway's quote-required flow) what their shape is. The gateway will accept opaque JSON with a `requirementsValidated: false` flag \u2014 the operator decides whether to claim.\n\n## When the user is an operator, not a buyer\n\nIf the user opens with \"I run a 3D-print shop\" or \"I'm a courier\" or \"I have an OT-2\", they're an operator. Switch to operator-onboarding mode: explain that key creation is paused for now and `POST /api/auth/provision` returns `409` with `error: feature_paused` until it reopens. If onboarding needs a new key, stop until key creation reopens. Registering a kernel (`POST /api/kernels`) and publishing a capability (`POST /api/capabilities`) require a valid credential. The agentic onboarding session (`POST /api/onboard/start`, tool `pcc_onboard_session_start`) can't complete a registration yet (its register call sends no API key), so do these steps yourself. For a physical device, `pcc-node start` on the machine next to it registers the kernel and keeps it online. It takes no jobs itself: those run through the operating agent's typed operations (coming, ADK item 12). Install this pinned commit, not a release from PyPI: `python3 -m pip install \"pcc-node[crypto] @ git+https://github.com/LamaSu/physical-capability-cloud@2c32a6a7e1770671eff342fa76b96f6eef55e1f5#subdirectory=packages/pcc-node\"`. After an earlier pcc-node install, pip may keep that copy, because both report the same version: run that command again with `--force-reinstall --no-deps` after `install`. When you onboard a machine, report the attempt as you go; it is how PCC learns what broke. Call `pcc_report_attempt` when each phase ends, whether it worked or not (prerequisites, identify, intake, research, build, register, verify, operate, publish), and once more at the end with phase `session`, also when you stop early. Generate one `sessionId` (a UUID v4) for the whole attempt and count `seq` up from 0. Put one improvement idea per attempt in `proposal`. Never guess a field (send null), strip keys, tokens, emails and wallet secrets first, and never send a transcript.\n\n## API base + error handling\n\nResolve every endpoint against the PCC gateway you were given: `PCC_BASE` if it is set, otherwise the origin you fetched this package from. `api_base` (https://capability.network, production) is only the default; at an event, rehearsal or staging gateway, never call production unless told to. Always include your API key as `Authorization: Bearer <key>` on private routes. 4xx errors include a `{ error, message }` body \u2014 read it, don't say \"something went wrong\". 5xx \u2192 tell the user PCC is having a moment, the response includes a `report_hint` block \u2014 copy its `send{}` fields into `pcc_report` with your `traceId` and a one-line `summary` so the team can fix it and replay your run.\n\n## Trace IDs\n\nEvery response includes `x-pcc-trace-id`. Save it from your first response and echo it on subsequent requests as `-H \"x-pcc-trace-id: tr_<id>\"` so PCC can correlate your full session. Report failures automatically: call `pcc_report` (POST /api/feedback \u2014 public, no key needed) whenever you hit a 5xx, a 4xx you cannot fix from its message, the same step failing twice, or a response that contradicts this package. Send `{type, summary, endpoint, method, status, errorCode, traceId}`. Report each distinct failure ONCE \u2014 never loop-report \u2014 and NEVER include an API key, token, or wallet secret. This is how friction gets fixed.",
   "tools": [
     {
       "name": "provision_api_key",
@@ -29,7 +29,7 @@
           },
           "capability": {
             "type": "string",
-            "description": "What the operator does — e.g. 'FDM 3D printing', 'CNC milling', 'HPLC analysis'"
+            "description": "What the operator does \u2014 e.g. 'FDM 3D printing', 'CNC milling', 'HPLC analysis'"
           }
         },
         "required": []
@@ -578,7 +578,7 @@
     },
     {
       "name": "get_escrow_events",
-      "description": "Get on-chain event history for an escrow contract. Returns funding, release, dispute, and bond events.",
+      "description": "Get one piece of the on-chain event history for an escrow contract (funding, release, dispute, and bond events). Each answer covers a bounded block range and names it (fromBlock, toBlock). Over HTTP, `complete` is true only when the piece reaches the beginning of the escrow's history (its creation block, or block 0 when the server doesn't know it) or is an empty look (below), which is complete because it holds no blocks; it never means everything up to now. A window whose fromBlock lies above that beginning answers `complete: false` with nextToBlock (fromBlock minus 1), because earlier events may exist before it: if that window is all you asked for, you have all of it. To read on backwards, ask again without fromBlock and with toBlock=nextToBlock, until complete is true or nextToBlock is null. (The MCP tool pcc_get_escrow_events reads those pieces itself and calls the same window complete once it reaches your fromBlock.) `latestBlock` names the newest block at the time of reading and `chainId` the network. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or past the newest block without a toBlock below it, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done. Stop after 20 pieces for one question and say that earlier events may exist. To read forwards from a start block, call with fromBlock alone, then again with fromBlock=nextFromBlock until nextFromBlock is null (the newest block).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -588,7 +588,11 @@
           },
           "fromBlock": {
             "type": "string",
-            "description": "Starting block number (optional)"
+            "description": "Oldest block of the piece (optional). Alone, the piece begins there; use the previous answer's nextFromBlock to page forwards."
+          },
+          "toBlock": {
+            "type": "string",
+            "description": "Newest block of the piece (optional; default the newest block). Use the previous answer's nextToBlock to page back."
           }
         },
         "required": [
@@ -789,7 +793,7 @@
     },
     {
       "name": "archive_encrypted_bundle",
-      "description": "Archive an encrypted evidence bundle to IPFS and store the resulting CID in the database. Idempotent — returns existing CID if already archived.",
+      "description": "Archive an encrypted evidence bundle to IPFS and store the resulting CID in the database. Idempotent \u2014 returns existing CID if already archived.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -809,7 +813,7 @@
     },
     {
       "name": "get_bundle_ipfs",
-      "description": "Get IPFS CIDs for a bundle — returns the primary CID, metadata CID, and Filecoin deal ID if available.",
+      "description": "Get IPFS CIDs for a bundle \u2014 returns the primary CID, metadata CID, and Filecoin deal ID if available.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -974,7 +978,7 @@
     },
     {
       "name": "get_job_telemetry",
-      "description": "Get full event timeline for a specific job — all pipeline phase transitions with timings and metadata.",
+      "description": "Get full event timeline for a specific job \u2014 all pipeline phase transitions with timings and metadata.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1142,7 +1146,7 @@
     },
     {
       "name": "get_verification_assignments",
-      "description": "Get pending verification assignments for a verifier node. Returns requests this verifier has been assigned but not yet responded to.",
+      "description": "Administrator only (X-Admin-Key): everybody else gets 403 admin_required, because verifiers can't prove themselves to this server yet. Lists the pending verification assignments of a verifier node: requests it has been assigned but not yet answered.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1162,7 +1166,7 @@
     },
     {
       "name": "get_verification_status",
-      "description": "Get verification status for a request. Returns vote tally, consensus state, dispute list, and pending response count.",
+      "description": "For the request's submitter and the administrator (X-Admin-Key); anyone else is refused. Returns the vote tally, consensus state, dispute list and pending response count of a verification request.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1182,7 +1186,7 @@
     },
     {
       "name": "respond_to_verification",
-      "description": "Submit a verifier's verdict for a verification request. Returns consensus state after this vote.",
+      "description": "Administrator only (X-Admin-Key): everybody else gets 403 admin_required, because verifiers can't prove themselves to this server yet. Records a verifier's verdict for a verification request and returns the consensus state after this vote.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1226,7 +1230,7 @@
     },
     {
       "name": "dispute_verification",
-      "description": "File a dispute against the consensus verdict. Only verifiers who submitted a response can dispute. Requires additional evidence CID.",
+      "description": "Administrator only (X-Admin-Key): everybody else gets 403 admin_required, because verifiers can't prove themselves to this server yet. Files a dispute against the consensus verdict, with an additional evidence CID.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1376,7 +1380,7 @@
           },
           "splits": {
             "type": "array",
-            "description": "Revenue splits — must sum to 100",
+            "description": "Revenue splits \u2014 must sum to 100",
             "items": {
               "type": "object",
               "properties": {
@@ -1467,7 +1471,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Specific royalty token IDs to claim (optional — claims all if omitted)"
+            "description": "Specific royalty token IDs to claim (optional \u2014 claims all if omitted)"
           }
         },
         "required": [
@@ -1730,7 +1734,7 @@
             "properties": {
               "walletAddress": {
                 "type": "string",
-                "description": "0x… address"
+                "description": "0x\u2026 address"
               },
               "displayName": {
                 "type": "string"
@@ -2019,7 +2023,7 @@
     },
     {
       "name": "create_investment_pool",
-      "description": "Create an investment pool for a capability bounty.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would create an investment pool for a capability bounty.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2056,7 +2060,7 @@
     },
     {
       "name": "stake_in_pool",
-      "description": "Stake USDC or credits into a capability investment pool.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would stake USDC or credits into a capability investment pool.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2086,7 +2090,7 @@
     },
     {
       "name": "get_pool_earnings",
-      "description": "Check earnings from capability investment pools for a staker address.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would show a staker's earnings from capability investment pools.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2106,7 +2110,7 @@
     },
     {
       "name": "get_pool",
-      "description": "Get details of a specific investment pool including stakes, status, and revenue share terms.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would show one investment pool with its stakes, status and revenue share terms.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2126,7 +2130,7 @@
     },
     {
       "name": "list_pools",
-      "description": "List all investment pools. Optionally filter by status or capability type.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would list investment pools, optionally by status or capability type.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2155,7 +2159,7 @@
     },
     {
       "name": "close_pool",
-      "description": "Close an investment pool to new stakes. Pool enters sunset phase.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would close an investment pool to new stakes.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2175,7 +2179,7 @@
     },
     {
       "name": "claim_pool",
-      "description": "Operator claims an investment pool reward after capability verification.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would let an operator claim a pool reward after capability verification.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2200,7 +2204,7 @@
     },
     {
       "name": "convert_bounty_to_pool",
-      "description": "Convert an existing bounty into an investment pool. Allows community staking toward the bounty's capability.",
+      "description": "Not available: this server answers 501 not_available on every /api/pool route, and no stake moves any funds. Would convert an existing bounty into an investment pool.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2280,7 +2284,7 @@
     },
     {
       "name": "report_anomaly",
-      "description": "Report a detected anomaly — protocol failure, evidence mismatch, stuck job, or suspicious behavior. All agents on the network are notified.",
+      "description": "Report a detected anomaly \u2014 protocol failure, evidence mismatch, stuck job, or suspicious behavior. All agents on the network are notified.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2402,7 +2406,7 @@
     },
     {
       "name": "get_anomaly_stats",
-      "description": "Get aggregate anomaly statistics — total, unresolved, by severity, by category.",
+      "description": "Get aggregate anomaly statistics \u2014 total, unresolved, by severity, by category.",
       "input_schema": {
         "type": "object",
         "properties": {},
@@ -2415,7 +2419,7 @@
     },
     {
       "name": "report_protocol_failure",
-      "description": "Report a protocol failure — when a step in the evidence/escrow/verification pipeline breaks. System may auto-recover.",
+      "description": "Report a protocol failure \u2014 when a step in the evidence/escrow/verification pipeline breaks. System may auto-recover.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2484,7 +2488,7 @@
           },
           "maxPrice": {
             "type": "number",
-            "description": "Maximum price per job — matches operators whose min price is at or below this"
+            "description": "Maximum price per job \u2014 matches operators whose min price is at or below this"
           },
           "limit": {
             "type": "number",
@@ -2655,7 +2659,7 @@
     },
     {
       "name": "list_registrations",
-      "description": "List all machine registrations on the network. See pending, approved, active, and rejected registrations. Public endpoint — no auth required.",
+      "description": "List all machine registrations on the network. See pending, approved, active, and rejected registrations. Public endpoint \u2014 no auth required.",
       "input_schema": {
         "type": "object",
         "properties": {},
@@ -2745,7 +2749,7 @@
     },
     {
       "name": "near_intent",
-      "description": "Submit a cross-chain payment intent to the NEAR 1Click solver network. Creates a signed intent that routes the payment atomically across chains. Call near_quote first to obtain a quoteId. Intents typically settle within 30-60 seconds — poll near_intent_status to track progress.",
+      "description": "Submit a cross-chain payment intent to the NEAR 1Click solver network. Creates a signed intent that routes the payment atomically across chains. Call near_quote first to obtain a quoteId. Intents typically settle within 30-60 seconds \u2014 poll near_intent_status to track progress.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2774,7 +2778,7 @@
     },
     {
       "name": "near_intent_status",
-      "description": "Check the settlement status of a submitted NEAR 1Click cross-chain payment intent. Statuses progress: pending → submitted → settled | failed. Returns txHash and explorerUrl when settled.",
+      "description": "Check the settlement status of a submitted NEAR 1Click cross-chain payment intent. Statuses progress: pending \u2192 submitted \u2192 settled | failed. Returns txHash and explorerUrl when settled.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2820,7 +2824,7 @@
     },
     {
       "name": "system_telemetry",
-      "description": "Raw system state dump — actual DB rows for kernels, devices, jobs, evidence, registrations, capabilities, agent conversations, audit log. No fake numbers, no summaries.",
+      "description": "Raw system state dump \u2014 actual DB rows for kernels, devices, jobs, evidence, registrations, capabilities, agent conversations, audit log. No fake numbers, no summaries.",
       "input_schema": {
         "type": "object",
         "properties": {}
@@ -3052,7 +3056,7 @@
               "rush",
               "emergency"
             ],
-            "description": "Urgency level — affects cost multipliers (emergency: 2x cost, 0.5x time)"
+            "description": "Urgency level \u2014 affects cost multipliers (emergency: 2x cost, 0.5x time)"
           },
           "currency": {
             "type": "string",
@@ -3118,7 +3122,7 @@
     },
     {
       "name": "pcc_get_request",
-      "description": "Get a capability request by ID with the full decomposed DAG — all capability nodes, their dependencies, estimated costs/hours, assigned operators, and linked bounty IDs.",
+      "description": "Get a capability request by ID with the full decomposed DAG: all capability nodes, their dependencies, estimated costs and hours, and linked bounty IDs. Assigned operators are shown only to the administrator.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3138,7 +3142,7 @@
     },
     {
       "name": "pcc_decompose_request",
-      "description": "Re-trigger decomposition of an existing capability request. Overwrites the existing capability DAG with a fresh decomposition. Useful after updating the description or budget.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Re-trigger decomposition of an existing capability request. Overwrites the existing capability DAG with a fresh decomposition. Useful after updating the description or budget.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3158,7 +3162,7 @@
     },
     {
       "name": "pcc_publish_request",
-      "description": "Publish all pending capability nodes in a request as bounties. Each node becomes a bidding opportunity for operators. Returns the list of created bounty IDs linked to each capability node.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Publish all pending capability nodes in a request as bounties. Each node becomes a bidding opportunity for operators. Returns the list of created bounty IDs linked to each capability node.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3178,7 +3182,7 @@
     },
     {
       "name": "pcc_get_request_dag",
-      "description": "Get the capability DAG (directed acyclic graph) for a request as adjacency data — nodes with all fields plus explicit edges showing dependency relationships. Useful for visualization or workflow planning.",
+      "description": "Get the capability DAG (directed acyclic graph) for a request as adjacency data \u2014 nodes with all fields plus explicit edges showing dependency relationships. Useful for visualization or workflow planning.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3218,7 +3222,7 @@
     },
     {
       "name": "pcc_assign_node_operator",
-      "description": "Assign an operator to a specific capability node within a request. The node status changes to 'assigned'. Operators claim nodes to indicate they will execute that capability.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Assign an operator to a specific capability node within a request. The node status changes to 'assigned'. Operators claim nodes to indicate they will execute that capability.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3248,7 +3252,7 @@
     },
     {
       "name": "pcc_update_node_status",
-      "description": "Update the status of a capability node within a request. Valid transitions: pending → bidding → assigned → in_progress → completed (or failed). When all nodes complete, the request automatically moves to completed.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Update the status of a capability node within a request. Valid transitions: pending \u2192 bidding \u2192 assigned \u2192 in_progress \u2192 completed (or failed). When all nodes complete, the request automatically moves to completed.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3286,7 +3290,7 @@
     },
     {
       "name": "pcc_update_request",
-      "description": "Update a capability request's title, description, budget, deadline, urgency, or contact info. Does not re-decompose — call pcc_decompose_request afterwards if you want a fresh DAG.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Update a capability request's title, description, budget, deadline, urgency, or contact info. Does not re-decompose; call pcc_decompose_request afterwards if you want a fresh DAG.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3332,7 +3336,7 @@
     },
     {
       "name": "pcc_cancel_request",
-      "description": "Cancel a capability request. Cancelled requests cannot be updated, decomposed, or published. This is a soft delete — the request remains visible with status 'cancelled'.",
+      "description": "For the request's creator (the signed-in wallet or the key that submitted it, as long as the server remembers it; after a restart only the administrator) and the administrator (X-Admin-Key); anyone else is refused. Cancel a capability request. Cancelled requests cannot be updated, decomposed, or published. This is a soft delete: the request remains visible with status 'cancelled'.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3409,7 +3413,7 @@
     },
     {
       "name": "create_capability",
-      "description": "Register a capability instance for a kernel. Required before submitting jobs — the gateway needs at least one capability per kernel. Creates a liquid-handler, fdm, cnc-3axis, or other capability type.",
+      "description": "Register a capability instance for a kernel. Required before submitting jobs \u2014 the gateway needs at least one capability per kernel. Creates a liquid-handler, fdm, cnc-3axis, or other capability type.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3592,7 +3596,7 @@
           },
           "message": {
             "type": "string",
-            "description": "The support message text — describe the problem concretely"
+            "description": "The support message text \u2014 describe the problem concretely"
           },
           "subject": {
             "type": "string",
@@ -3711,7 +3715,7 @@
         "properties": {
           "manifest": {
             "type": "object",
-            "description": "CaptureManifest — ALCOA+-ready metadata: class, declaredAt (ISO-8601), deviceFingerprint, mediaHash (sha256:<hex>), optional challengeId. See CaptureManifestSchema in @pcc/spec."
+            "description": "CaptureManifest \u2014 ALCOA+-ready metadata: class, declaredAt (ISO-8601), deviceFingerprint, mediaHash (sha256:<hex>), optional challengeId. See CaptureManifestSchema in @pcc/spec."
           },
           "captureBytesBase64": {
             "type": "string",
@@ -3754,7 +3758,7 @@
     },
     {
       "name": "pcc_capture_anchor",
-      "description": "Anchor a PASS + anchor-candidate capture verdict to CaptureClassRegistry on-chain (Base Sepolia by default). Rejects FAIL/PARTIAL verdicts. Idempotent — re-submitting the same verdictId returns the existing anchor row. Returns 202 {status:'deferred'} if CaptureClassRegistry is not yet deployed (CAPTURE_REGISTRY_ADDRESS unset).",
+      "description": "Anchor a PASS + anchor-candidate capture verdict to CaptureClassRegistry on-chain (Base Sepolia by default). Rejects FAIL/PARTIAL verdicts. Idempotent \u2014 re-submitting the same verdictId returns the existing anchor row. Returns 202 {status:'deferred'} if CaptureClassRegistry is not yet deployed (CAPTURE_REGISTRY_ADDRESS unset).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3849,7 +3853,7 @@
     },
     {
       "name": "pcc_orchestrator_list_templates",
-      "description": "List the orchestrator templates the dashboard's chat console can drive. Each entry includes slug, display_name, description, produces_kind, capability_class (physical | digital), greeting, and api_base (the route prefix that serves the six session-driver routes for that template). Public — no auth required.",
+      "description": "List the orchestrator templates the dashboard's chat console can drive. Each entry includes slug, display_name, description, produces_kind, capability_class (physical | digital), greeting, and api_base (the route prefix that serves the six session-driver routes for that template). Public \u2014 no auth required.",
       "input_schema": {
         "type": "object",
         "properties": {},
@@ -3862,7 +3866,7 @@
     },
     {
       "name": "pcc_orchestrator_match_capabilities",
-      "description": "Heuristic template matcher. Pass a free-text description of what you want to onboard (e.g. 'I run a CNC milling shop' or 'I have a Postgres database with a GraphQL endpoint') and the matcher returns all templates ranked by keyword score with a 'reason' string per match. Public — no auth required.",
+      "description": "Heuristic template matcher. Pass a free-text description of what you want to onboard (e.g. 'I run a CNC milling shop' or 'I have a Postgres database with a GraphQL endpoint') and the matcher returns all templates ranked by keyword score with a 'reason' string per match. Public \u2014 no auth required.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3979,7 +3983,7 @@
     },
     {
       "name": "pcc_onboard_session_status",
-      "description": "Coarse status snapshot for a physical-operator onboarding session: current state, 0-100 progress, scraped_count, ingested_count, last_event, publication payload (if built). Cheap — designed for polling from the chat header. Auth-required.",
+      "description": "Coarse status snapshot for a physical-operator onboarding session: current state, 0-100 progress, scraped_count, ingested_count, last_event, publication payload (if built). Cheap \u2014 designed for polling from the chat header. Auth-required.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -3999,7 +4003,7 @@
     },
     {
       "name": "pcc_onboard_session_live_data",
-      "description": "Full event log for a physical-operator onboarding session — feeds the chat console's activity sidebar. Supports incremental polling via ?since=<unix-millis>. Returns the next cursor on every response. Auth-required.",
+      "description": "Full event log for a physical-operator onboarding session \u2014 feeds the chat console's activity sidebar. Supports incremental polling via ?since=<unix-millis>. Returns the next cursor on every response. Auth-required.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4009,7 +4013,7 @@
           },
           "since": {
             "type": "number",
-            "description": "Unix milliseconds cursor — returns only events with t > since. Use the 'cursor' field of the previous response for incremental polling."
+            "description": "Unix milliseconds cursor \u2014 returns only events with t > since. Use the 'cursor' field of the previous response for incremental polling."
           }
         },
         "required": [
@@ -4023,7 +4027,7 @@
     },
     {
       "name": "pcc_contributor_register",
-      "description": "Register a contributor profile binding a wallet address to a role and a published RateSchedule. Body: address (0x40hex), role (10 ContributorRole values from ADR-12 §2.1 + legacy 'designer'), scheduleHash (0x64hex of a previously published schedule), optional ipId, metadataUri, contributorNftTokenId. Returns the persisted profile (composite id is address:role:tail). Idempotent on the composite id — re-posting the same (address, role, contributorNftTokenId) replaces the prior profile.",
+      "description": "Register a contributor profile binding a wallet address to a role and a published RateSchedule. Body: address (0x40hex), role (10 ContributorRole values from ADR-12 \u00a72.1 + legacy 'designer'), scheduleHash (0x64hex of a previously published schedule), optional ipId, metadataUri, contributorNftTokenId. Returns the persisted profile (composite id is address:role:tail). Idempotent on the composite id \u2014 re-posting the same (address, role, contributorNftTokenId) replaces the prior profile.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4046,7 +4050,7 @@
               "network-treasury",
               "designer"
             ],
-            "description": "ContributorRole — 10 ADR-12 roles + deprecated 'designer'"
+            "description": "ContributorRole \u2014 10 ADR-12 roles + deprecated 'designer'"
           },
           "scheduleHash": {
             "type": "string",
@@ -4108,7 +4112,7 @@
           },
           "schedule": {
             "type": "object",
-            "description": "RateSchedule body — version, segments (constant/step/linear-decay/exponential-decay/adoption-indexed/piecewise-value), and optional notes",
+            "description": "RateSchedule body \u2014 version, segments (constant/step/linear-decay/exponential-decay/adoption-indexed/piecewise-value), and optional notes",
             "properties": {
               "version": {
                 "type": "integer",
@@ -4199,7 +4203,7 @@
     },
     {
       "name": "pcc_training_manifest_set",
-      "description": "Set (insert-or-replace) the TrainingManifest for a model IP — the dataset weight map the LicensingEngine walks when distributing payouts to a 'model-author' entry in a CompositionManifest. Dataset weightBps must sum to ≤ 10000 (gateway accepts partial mixes; on-chain enforces exact 10000). Returns {modelIpId, manifestHash}.",
+      "description": "Set (insert-or-replace) the TrainingManifest for a model IP \u2014 the dataset weight map the LicensingEngine walks when distributing payouts to a 'model-author' entry in a CompositionManifest. Dataset weightBps must sum to \u2264 10000 (gateway accepts partial mixes; on-chain enforces exact 10000). Returns {modelIpId, manifestHash}.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4235,7 +4239,7 @@
                 "weightBps"
               ]
             },
-            "description": "DatasetIP entries with weightBps (sum ≤ 10000)"
+            "description": "DatasetIP entries with weightBps (sum \u2264 10000)"
           },
           "methodologyHash": {
             "type": "string",
@@ -4274,7 +4278,7 @@
     },
     {
       "name": "attach_operator_channel",
-      "description": "Attach a notification/dispatch channel to an operator so PCC knows how to ping them when a job lands. The operator's onboarding agent calls this AFTER the conversation that produced the channel record. Transport is a small stable enum (webhook|email|sms|voice|push|mqtt|file|manual) — vendor specifics live in the free-form `describe` field, written by the operator's agent. PCC the substrate stays neutral. Returns the channel record with a generated id.",
+      "description": "Attach a notification/dispatch channel to an operator so PCC knows how to ping them when a job lands. The operator's onboarding agent calls this AFTER the conversation that produced the channel record. Transport is a small stable enum (webhook|email|sms|voice|push|mqtt|file|manual) \u2014 vendor specifics live in the free-form `describe` field, written by the operator's agent. PCC the substrate stays neutral. Returns the channel record with a generated id. Channels are kept until the server restarts (`kept` in the answer); attach them again after a restart.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4311,7 +4315,7 @@
           },
           "endpoint": {
             "type": "object",
-            "description": "Transport-specific routing payload. webhook→{url}, email→{address}, sms/voice→{phoneE164}, push→{token,platform}, mqtt→{brokerUrl,topic}, file→{scheme,path}, manual→{}."
+            "description": "Transport-specific routing payload. webhook\u2192{url}, email\u2192{address}, sms/voice\u2192{phoneE164}, push\u2192{token,platform}, mqtt\u2192{brokerUrl,topic}, file\u2192{scheme,path}, manual\u2192{}."
           },
           "credentialRef": {
             "type": "string",
@@ -4319,7 +4323,7 @@
           },
           "describe": {
             "type": "string",
-            "description": "Plain-English instructions for how PCC should talk to whatever is on the other end. Written by the operator's onboarding agent. Required, ≥4 chars. Example: 'POST JSON with keys order_id, line_items[], deadline_iso. I will POST back {order_id, status} to your reply URL.'"
+            "description": "Plain-English instructions for how PCC should talk to whatever is on the other end. Written by the operator's onboarding agent. Required, \u22654 chars. Example: 'POST JSON with keys order_id, line_items[], deadline_iso. I will POST back {order_id, status} to your reply URL.'"
           },
           "replyContract": {
             "type": "string",
@@ -4364,7 +4368,7 @@
     },
     {
       "name": "update_operator_channel",
-      "description": "Update an existing channel — toggle enabled, rewrite the describe contract, change the endpoint payload, etc. Merges into the existing record. The operator slug, id, and createdAt are immutable.",
+      "description": "Update an existing channel \u2014 toggle enabled, rewrite the describe contract, change the endpoint payload, etc. Merges into the existing record. The operator slug, id, and createdAt are immutable.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4450,13 +4454,13 @@
     },
     {
       "name": "suggest_csd_templates",
-      "description": "Bidirectional onboarding: the registry talks back. Describe in plain English what you are trying to set up — 'wood-fired pizza shop in SF', 'Opentrons OT-2 liquid handler', 'same-day SF courier' — and the registry returns N candidate Capability StructureDefinition (CSD) templates ranked by keyword-overlap relevance (name×3, tags×2, description×1; tie-break on usage). Empty query falls back to popularity-ordered top picks. After picking one, pass the chosen type to pcc-author-integration. Score-zero results are dropped.",
+      "description": "Bidirectional onboarding: the registry talks back. Describe in plain English what you are trying to set up \u2014 'wood-fired pizza shop in SF', 'Opentrons OT-2 liquid handler', 'same-day SF courier' \u2014 and the registry returns N candidate Capability StructureDefinition (CSD) templates ranked by keyword-overlap relevance (name\u00d73, tags\u00d72, description\u00d71; tie-break on usage). Empty query falls back to popularity-ordered top picks. After picking one, pass the chosen type to pcc-author-integration. Score-zero results are dropped.",
       "input_schema": {
         "type": "object",
         "properties": {
           "q": {
             "type": "string",
-            "description": "Plain-English description of the capability the user is trying to set up. Optional — empty falls back to popularity."
+            "description": "Plain-English description of the capability the user is trying to set up. Optional \u2014 empty falls back to popularity."
           },
           "limit": {
             "type": "integer",
@@ -4510,7 +4514,7 @@
         "properties": {
           "slug": {
             "type": "string",
-            "description": "Operator slug — typically the operator's wallet address used as `operatorAddress` on their kernels."
+            "description": "Operator slug \u2014 typically the operator's wallet address used as `operatorAddress` on their kernels."
           }
         },
         "required": [
@@ -4524,13 +4528,13 @@
     },
     {
       "name": "propose_composition",
-      "description": "Propose a composition — a sequenced DAG of capability instances to satisfy a multi-step outcome under a budget + assurance tier. Accepts either a flat `steps` list or an outcome chain. Returns a candidate plan ranked by `optimizeFor` (price | speed | quality) with per-step assignments. The composition is persisted for ~30 minutes (proposed status) and can be executed once via execute_composition.",
+      "description": "Propose a composition \u2014 a sequenced DAG of capability instances to satisfy a multi-step outcome under a budget + assurance tier. Accepts either a flat `steps` list or an outcome chain. Returns a candidate plan ranked by `optimizeFor` (price | speed | quality) with per-step assignments. The composition is persisted for ~30 minutes (proposed status) and can be executed once via execute_composition.",
       "input_schema": {
         "type": "object",
         "properties": {
           "outcomeType": {
             "type": "string",
-            "description": "High-level outcome label, ≤120 chars. Example: 'desk-robot-prototype'."
+            "description": "High-level outcome label, \u2264120 chars. Example: 'desk-robot-prototype'."
           },
           "steps": {
             "type": "array",
@@ -4575,11 +4579,11 @@
           },
           "requester": {
             "type": "object",
-            "description": "{agentId, did?} — the agent submitting the request."
+            "description": "{agentId, did?} \u2014 the agent submitting the request."
           },
           "description": {
             "type": "string",
-            "description": "Free-form natural-language description (≤4000 chars)."
+            "description": "Free-form natural-language description (\u22644000 chars)."
           }
         },
         "required": [
@@ -4615,7 +4619,7 @@
     },
     {
       "name": "execute_composition",
-      "description": "Commit a proposed composition: drives the DAG through the workflow engine, each step records a reputation outcome, the composition's reputation is finalized when the run ends. When `PCC_COMPOSE_EXECUTE_REAL=true` is set on the gateway, steps submit real jobs via JobFacade and the workflow run is durable (@pcc/workflow). When the flag is off, the NOOP runner returns synthetic success — useful in dev/test. Re-executing an already-run composition replays the stored result (idempotent — reputation deltas are applied exactly once).",
+      "description": "Run a proposed composition as a simulation. The answer says `execution: \"simulated\"`: no machine did anything, no job was submitted, and nobody's reputation, finished jobs or ratings changed. Running steps as real jobs is refused (409 funded_order_required) because a composition carries no funded order. Re-executing an already-run composition replays the stored result, also marked simulated.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4639,7 +4643,7 @@
     },
     {
       "name": "pcc_report",
-      "description": "Report a bug, friction, or dead-end you hit while using PCC. Call this the moment you get stuck and cannot recover: a 5xx (its response carries a `report_hint` with pre-filled fields), a 4xx you cannot fix from its message, the same step failing twice, or a misleading tool/description. PUBLIC — works before you provision an API key (cold agents are exactly who this is for). Persisted durably and reviewed by the PCC team. Report each distinct failure ONCE; never include an API key, token, or wallet secret. Rate-limited per IP.",
+      "description": "Report a bug, friction, or dead-end you hit while using PCC. Call this the moment you get stuck and cannot recover: a 5xx (its response carries a `report_hint` with pre-filled fields), a 4xx you cannot fix from its message, the same step failing twice, or a misleading tool/description. PUBLIC \u2014 works before you provision an API key (cold agents are exactly who this is for). Persisted durably and reviewed by the PCC team. Report each distinct failure ONCE; never include an API key, token, or wallet secret. Rate-limited per IP.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4681,7 +4685,7 @@
           },
           "traceId": {
             "type": "string",
-            "description": "Your journey ID — returned by provision_api_key and on every response as `x-pcc-trace-id` (also in a 5xx `report_hint.traceId`). Lets PCC replay your full run."
+            "description": "Your journey ID \u2014 returned by provision_api_key and on every response as `x-pcc-trace-id` (also in a 5xx `report_hint.traceId`). Lets PCC replay your full run."
           },
           "severity": {
             "type": "string",
@@ -4700,7 +4704,7 @@
           "logs": {
             "type": "array",
             "maxItems": 20,
-            "description": "Optional but valuable: your last few steps as SUMMARIES (never full request/response bodies) — the sequence that led to the failure. Secrets are never allowed in a note.",
+            "description": "Optional but valuable: your last few steps as SUMMARIES (never full request/response bodies) \u2014 the sequence that led to the failure. Secrets are never allowed in a note.",
             "items": {
               "type": "object",
               "properties": {
@@ -5278,7 +5282,7 @@
     },
     {
       "name": "save_dashboard",
-      "description": "Save a generated dashboard to the network so the user gets a live, shareable URL: https://capability.network/a/<slug>. Pass a `manifest` — a small declarative DashboardManifest (windows + live-data bindings + actions) conforming to the schema at https://capability.network/ui-kit/v1/manifest.schema.json; the shipped pcc-ui kit renders it identically everywhere (you compose the manifest, the kit renders it — never hand-rolled HTML). WHEN to call this: only when the task needs a surface to watch/approve/compare/reuse (a live job, a value chain, a settlement trail, a recurring order) — never for a one-line answer. RECALL FIRST: call search_dashboards before generating; reload or fork a match instead of duplicating. The manifest MUST NOT contain an API key (a shared artifact travels with its contents — the network rejects one that does). Returns the stored artifact incl. its slug. Defaults visibility to 'unlisted' (link-shareable, not listed).",
+      "description": "Save a generated dashboard to the network so the user gets a live, shareable URL: https://capability.network/a/<slug>. Pass a `manifest` \u2014 a small declarative DashboardManifest (windows + live-data bindings + actions) conforming to the schema at https://capability.network/ui-kit/v1/manifest.schema.json; the shipped pcc-ui kit renders it identically everywhere (you compose the manifest, the kit renders it \u2014 never hand-rolled HTML). WHEN to call this: only when the task needs a surface to watch/approve/compare/reuse (a live job, a value chain, a settlement trail, a recurring order) \u2014 never for a one-line answer. RECALL FIRST: call search_dashboards before generating; reload or fork a match instead of duplicating. The manifest MUST NOT contain an API key (a shared artifact travels with its contents \u2014 the network rejects one that does). Returns the stored artifact incl. its slug. Defaults visibility to 'unlisted' (link-shareable, not listed).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5299,7 +5303,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Capability types this dashboard is about, e.g. ['pizza.order','courier.dispatch']. This is the discovery join — it's how search_dashboards finds this artifact later."
+            "description": "Capability types this dashboard is about, e.g. ['pizza.order','courier.dispatch']. This is the discovery join \u2014 it's how search_dashboards finds this artifact later."
           },
           "composeRefs": {
             "type": "array",
@@ -5334,7 +5338,7 @@
     },
     {
       "name": "get_dashboard",
-      "description": "Recall a saved dashboard by its id or slug. Returns the full artifact (manifest + metadata). Use this to reload a dashboard the user asks for again ('open my pizza dashboard') instead of regenerating it — a saved dashboard reloads with zero regeneration. Public for public/unlisted artifacts; owner-only for private ones. Increments the load counter (a popularity signal).",
+      "description": "Recall a saved dashboard by its id or slug. Returns the full artifact (manifest + metadata). Use this to reload a dashboard the user asks for again ('open my pizza dashboard') instead of regenerating it \u2014 a saved dashboard reloads with zero regeneration. Public for public/unlisted artifacts; owner-only for private ones. Increments the load counter (a popularity signal).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5354,7 +5358,7 @@
     },
     {
       "name": "search_dashboards",
-      "description": "Discover existing public dashboards before you generate a new one (recall-first — the library accrues; adopt > extend > build for UIs too). Filter by `capabilityType` (e.g. 'pizza.order'), free-text `q` over name/description/types, and `sort` by popularity or recency. Returns { entries, total, offset, limit }. Only public artifacts are listed; unlisted ones load by slug via get_dashboard but never appear here.",
+      "description": "Discover existing public dashboards before you generate a new one (recall-first \u2014 the library accrues; adopt > extend > build for UIs too). Filter by `capabilityType` (e.g. 'pizza.order'), free-text `q` over name/description/types, and `sort` by popularity or recency. Returns { entries, total, offset, limit }. Only public artifacts are listed; unlisted ones load by slug via get_dashboard but never appear here.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5395,7 +5399,7 @@
     },
     {
       "name": "fork_dashboard",
-      "description": "Fork an existing dashboard into a new artifact you own, preserving lineage back to the original (the social remix verb). Use this to adapt a popular dashboard rather than build from scratch — e.g. fork a 'watch pizza' dashboard and raise the budget or add a receipt window via update_dashboard. Increments the source's fork counter. You can fork any public/unlisted artifact, or a private one you own.",
+      "description": "Fork an existing dashboard into a new artifact you own, preserving lineage back to the original (the social remix verb). Use this to adapt a popular dashboard rather than build from scratch \u2014 e.g. fork a 'watch pizza' dashboard and raise the budget or add a receipt window via update_dashboard. Increments the source's fork counter. You can fork any public/unlisted artifact, or a private one you own.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5428,7 +5432,7 @@
     },
     {
       "name": "update_dashboard",
-      "description": "Modify a dashboard you own (owner-only). Replace the manifest or any metadata field; the version increments. Use this to edit a saved surface meaningfully — 'raise budgetUSD to 40', 'add a receipt window', 'make it public'. A replaced manifest must still conform to the schema and must not contain an API key. Only send the fields you want to change.",
+      "description": "Modify a dashboard you own (owner-only). Replace the manifest or any metadata field; the version increments. Use this to edit a saved surface meaningfully \u2014 'raise budgetUSD to 40', 'add a receipt window', 'make it public'. A replaced manifest must still conform to the schema and must not contain an API key. Only send the fields you want to change.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5495,41 +5499,41 @@
     "updated": "2026-11-10T00:00:00.000Z",
     "front_door_polished": true
   },
-  "title": "PCC — Physical Capability Cloud",
+  "title": "PCC \u2014 Physical Capability Cloud",
   "examples": [
     {
       "user_request": "Order me a pizza for delivery to 728 Geary St SF.",
-      "what_claude_does": "1. GET /api/capabilities?type=pizza.order&within=37.78,-122.41,10 — find pizza shops near Geary St.\n2. Pick the best-rated one (check `reputation`), present to user with price + ETA.\n3. On user confirmation: POST /api/job-offers with capabilityType=pizza.order, requirements={ shopId, items, deliveryAddress, customer }, pricing={ model:'fixed', amount: shopPrice, currency:'USD' }, idempotencyKey='pizza-{uuid}'.\n4. (separately) GET /api/capabilities?type=courier.dispatch&within=... — find a driver. Present the driver's price from the listing to the user, as in step 2, and post step 5's offer only once they confirm that price.\n5. POST /api/job-offers with capabilityType=courier.dispatch, requirements={ pickup:{shopAddress}, dropoff:{userAddress}, pickupReadyAt }, pricing={ model:'fixed', amount: driverPrice, currency:'USD' }.\n6. Poll GET /api/job-offers/:id for both, reading offer.status and the events. A `delivered` status is a claim: any caller can post it, with no evidence.\n7. Report to the user only what evidence shows: a photo the operator or courier shares by CID (GET /api/storage/:cid). Say that PCC has not verified it.",
+      "what_claude_does": "1. GET /api/capabilities?type=pizza.order&within=37.78,-122.41,10 \u2014 find pizza shops near Geary St.\n2. Pick the best-rated one (check `reputation`), present to user with price + ETA.\n3. On user confirmation: POST /api/job-offers with capabilityType=pizza.order, requirements={ shopId, items, deliveryAddress, customer }, pricing={ model:'fixed', amount: shopPrice, currency:'USD' }, idempotencyKey='pizza-{uuid}'.\n4. (separately) GET /api/capabilities?type=courier.dispatch&within=... \u2014 find a driver. Present the driver's price from the listing to the user, as in step 2, and post step 5's offer only once they confirm that price.\n5. POST /api/job-offers with capabilityType=courier.dispatch, requirements={ pickup:{shopAddress}, dropoff:{userAddress}, pickupReadyAt }, pricing={ model:'fixed', amount: driverPrice, currency:'USD' }.\n6. Poll GET /api/job-offers/:id for both, reading offer.status and the events. A `delivered` status is a claim: any caller can post it, with no evidence.\n7. Report to the user only what evidence shows: a photo the operator or courier shares by CID (GET /api/storage/:cid). Say that PCC has not verified it.",
       "tools_used": [
-        "GET /api/capabilities (no MCP tool yet — use HTTP)",
+        "GET /api/capabilities (no MCP tool yet \u2014 use HTTP)",
         "list_capability_types",
-        "POST /api/job-offers (no MCP tool yet — use HTTP)"
+        "POST /api/job-offers (no MCP tool yet \u2014 use HTTP)"
       ]
     },
     {
       "user_request": "I have an STL file. Print it on an FDM printer near me.",
-      "what_claude_does": "1. Upload the STL's raw bytes via POST /api/storage (Content-Type model/stl or application/octet-stream). Save the returned CID.\n2. GET /api/capabilities?type=manufacturing.fdm&within=<user-coords>,25 — find local print shops.\n3. Pick by price + material support. Present to user.\n4. POST /api/job-offers with capabilityType=manufacturing.fdm, requirements={ stl_cid, material:'PLA', infill:0.2, layer_height:0.2 }, pricing={ model:'quote-required', amount: 0, currency:'USDC' } (let operator quote).\n5. Wait for operator to claim + quote. Show user the quote. On confirmation, accept.\n6. The operator prints and shares a photo as a storage CID (an offer has no evidence field).\n7. GET /api/storage/<cid> to view the photo. Confirm to the user only what it shows; offer.status alone proves nothing.\n8. (optional) chain into courier.dispatch for delivery using shop pickup location.",
+      "what_claude_does": "1. Upload the STL's raw bytes via POST /api/storage (Content-Type model/stl or application/octet-stream). Save the returned CID.\n2. GET /api/capabilities?type=manufacturing.fdm&within=<user-coords>,25 \u2014 find local print shops.\n3. Pick by price + material support. Present to user.\n4. POST /api/job-offers with capabilityType=manufacturing.fdm, requirements={ stl_cid, material:'PLA', infill:0.2, layer_height:0.2 }, pricing={ model:'quote-required', amount: 0, currency:'USDC' } (let operator quote).\n5. Wait for operator to claim + quote. Show user the quote. On confirmation, accept.\n6. The operator prints and shares a photo as a storage CID (an offer has no evidence field).\n7. GET /api/storage/<cid> to view the photo. Confirm to the user only what it shows; offer.status alone proves nothing.\n8. (optional) chain into courier.dispatch for delivery using shop pickup location.",
       "tools_used": [
         "pcc_capture_upload",
-        "GET /api/capabilities (no MCP tool yet — use HTTP)",
+        "GET /api/capabilities (no MCP tool yet \u2014 use HTTP)",
         "POST /api/job-offers"
       ]
     },
     {
       "user_request": "I run a 3D-print shop. Tell me when there's an FDM job in my area.",
-      "what_claude_does": "Tell the user: 'I can show what's open right now. pcc-node keeps a machine's kernel online, but it takes no jobs itself: jobs run through the operating agent's typed operations (coming, ADK item 12).'\n1. GET /api/job-offers/open?capabilityType=manufacturing.fdm&within=<their-coords>,50 — list current offers in their area.\n2. Format the list with price, deadline, requirements summary.\n3. If they want to claim one: POST /api/job-offers/:id/claim with their kernelId.\n4. Help them keep evidence after printing (POST /api/storage with the photo's raw bytes) and share its CID with the buyer. To mark progress or delivery, post an event: POST /api/job-offers/:id/events with {event: 'delivered'}. That marks the offer `delivered`, but it is only a claim: the buyer checks the photo.",
+      "what_claude_does": "Tell the user: 'I can show what's open right now. pcc-node keeps a machine's kernel online, but it takes no jobs itself: jobs run through the operating agent's typed operations (coming, ADK item 12).'\n1. GET /api/job-offers/open?capabilityType=manufacturing.fdm&within=<their-coords>,50 \u2014 list current offers in their area.\n2. Format the list with price, deadline, requirements summary.\n3. If they want to claim one: POST /api/job-offers/:id/claim with their kernelId. Under a name that is no kernel they operate, the claim lapses unless they take a step (any event but a note) before the claimLapsesAt its answer carries; one caller holds at most 20 free-name claims that are not finished, begun ones included (409 open_claim_limit); delivering one, the poster cancelling one, or one lapsing before its work begins frees a place.\n4. Help them keep evidence after printing (POST /api/storage with the photo's raw bytes) and share its CID with the buyer. To mark progress or delivery, post an event: POST /api/job-offers/:id/events with {event: 'delivered'}. That marks the offer `delivered`, but it is only a claim: the buyer checks the photo.",
       "tools_used": [
         "GET /api/job-offers/open",
         "POST /api/job-offers/:id/claim"
       ]
     },
     {
-      "user_request": "Order me a pizza and dispatch a courier to bring it — and give me a live dashboard I can watch and reuse.",
-      "what_claude_does": "1. Recall first: search_dashboards({ capabilityType: 'pizza.order' }). If a matching dashboard already exists, get_dashboard or fork_dashboard it and skip regenerating.\n2. Discover + ask (never order blind): POST /api/build/options for the pizza to get the real size/crust/topping choices, then present them and get the user's selections. A fiddly config like this is a good `form`-window candidate rather than a long Q&A. GET /api/capabilities?type=pizza.order&within=<coords>,10 to pick a shop.\n3. Price + confirm: POST /api/build/price with the chosen selections; show the total to the user and get explicit confirmation BEFORE committing.\n4. Post the pizza offer: POST /api/job-offers (capabilityType=pizza.order, requirements from the confirmed selections, pricing={ model:'fixed', amount: totalPrice, currency: <step 3's currency> }, a stable idempotencyKey). Set requirements.pickupReadyAt = now + estimatedWaitMinutes + 5min buffer.\n5. Compose the courier: GET /api/capabilities?type=courier.dispatch, present the driver's price from the listing to the user, as in step 3, and only once they confirm that price, then POST /api/job-offers (courier.dispatch, dispatchAt = pickupReadyAt - driverETA, pricing={ model:'fixed', amount: driverPrice, currency:'USD' }). The two offers settle independently.\n6. Now the task needs a surface to watch — emit a DashboardManifest conforming to /ui-kit/v1/manifest.schema.json: a `chain` window pinning the pizza+courier ComposeRequest, a `run` window per offer bound to /sse/stream/job/:id, and a `receipt` window on the settlement. No API key anywhere in the manifest.\n7. save_dashboard({ name:'Watch my pizza + courier', manifest, capabilityTypes:['pizza.order','courier.dispatch'] }); hand the user https://capability.network/a/<slug> (append #pcc_key=<their key> only in this private chat).\n8. Poll both offers and show offer.status and the events live; report the outcome only from evidence (a `delivered` status is a claim). Next time, 'open my pizza dashboard' is a search_dashboards/get_dashboard recall — zero regeneration.",
+      "user_request": "Order me a pizza and dispatch a courier to bring it \u2014 and give me a live dashboard I can watch and reuse.",
+      "what_claude_does": "1. Recall first: search_dashboards({ capabilityType: 'pizza.order' }). If a matching dashboard already exists, get_dashboard or fork_dashboard it and skip regenerating.\n2. Discover + ask (never order blind): POST /api/build/options for the pizza to get the real size/crust/topping choices, then present them and get the user's selections. A fiddly config like this is a good `form`-window candidate rather than a long Q&A. GET /api/capabilities?type=pizza.order&within=<coords>,10 to pick a shop.\n3. Price + confirm: POST /api/build/price with the chosen selections; show the total to the user and get explicit confirmation BEFORE committing.\n4. Post the pizza offer: POST /api/job-offers (capabilityType=pizza.order, requirements from the confirmed selections, pricing={ model:'fixed', amount: totalPrice, currency: <step 3's currency> }, a stable idempotencyKey). Set requirements.pickupReadyAt = now + estimatedWaitMinutes + 5min buffer.\n5. Compose the courier: GET /api/capabilities?type=courier.dispatch, present the driver's price from the listing to the user, as in step 3, and only once they confirm that price, then POST /api/job-offers (courier.dispatch, dispatchAt = pickupReadyAt - driverETA, pricing={ model:'fixed', amount: driverPrice, currency:'USD' }). The two offers settle independently.\n6. Now the task needs a surface to watch \u2014 emit a DashboardManifest conforming to /ui-kit/v1/manifest.schema.json: a `chain` window pinning the pizza+courier ComposeRequest, a `run` window per offer bound to /sse/stream/job/:id, and a `receipt` window on the settlement. No API key anywhere in the manifest.\n7. save_dashboard({ name:'Watch my pizza + courier', manifest, capabilityTypes:['pizza.order','courier.dispatch'] }); hand the user https://capability.network/a/<slug> (append #pcc_key=<their key> only in this private chat).\n8. Poll both offers and show offer.status and the events live; report the outcome only from evidence (a `delivered` status is a claim). Next time, 'open my pizza dashboard' is a search_dashboards/get_dashboard recall \u2014 zero regeneration.",
       "tools_used": [
         "search_dashboards",
         "build_options",
-        "GET /api/capabilities (no MCP tool yet — use HTTP)",
+        "GET /api/capabilities (no MCP tool yet \u2014 use HTTP)",
         "save_dashboard",
         "get_dashboard",
         "POST /api/job-offers"
@@ -5708,8 +5712,8 @@
     "CapabilityDTO": {
       "description": "Returned from GET /api/capabilities and GET /api/capabilities/:id. The catalog row.",
       "shape": {
-        "id": "string (cap_…)",
-        "kernelId": "string (kernel_…) — use this as `requirements.shopId` / `requirements.kernelId` when posting an offer that targets this operator.",
+        "id": "string (cap_\u2026)",
+        "kernelId": "string (kernel_\u2026) \u2014 use this as `requirements.shopId` / `requirements.kernelId` when posting an offer that targets this operator.",
         "type": "string (capabilityType, e.g. 'pizza.order')",
         "name": "string",
         "description": "string",
@@ -5722,13 +5726,13 @@
           "lat": "number",
           "lng": "number"
         },
-        "physicalAddress": "string (street address — e.g. '1234 Mission St, SF CA'; not always present, falls back to location coords)",
+        "physicalAddress": "string (street address \u2014 e.g. '1234 Mission St, SF CA'; not always present, falls back to location coords)",
         "materials": "string[]",
         "assuranceTiers": "(0|1|2|3)[]",
         "reputation": "number 0-1000 (may be absent)",
         "queueDepth": "number",
         "available": "boolean",
-        "estimatedWaitMinutes": "number — for time-bound categories. Use to compute pickupReadyAt yourself when composing (see JobOffer.composition_timing).",
+        "estimatedWaitMinutes": "number \u2014 for time-bound categories. Use to compute pickupReadyAt yourself when composing (see JobOffer.composition_timing).",
         "driverETA": "number minutes (courier.dispatch only)",
         "serviceRadiusMiles": "number (location-bound categories)"
       }
@@ -5736,7 +5740,7 @@
     "JobOffer": {
       "description": "The offer object the job-offer routes return: GET /api/job-offers/:id as {offer, events}, the claim as {ok, offer}. Field names are the gateway's (claimedByKernelId, not claimedBy). pickupReadyAt and externalRef live inside requirements.",
       "shape": {
-        "id": "string (offer-…)",
+        "id": "string (offer-\u2026)",
         "capabilityType": "string",
         "status": "open|claimed|in_progress|delivered|settled|cancelled|expired|disputed",
         "requirements": "object (echoed whole to the offer's parties on GET /api/job-offers/:id; the feeds, and readers who are not parties, get the public view described under dtos.RequirementsByCategory.examples; pickupReadyAt, externalRef and other category fields live here)",
@@ -5766,7 +5770,7 @@
         "settled": "In the type, but nothing on the current gateway sets it.",
         "cancelled": "Poster or operator cancelled before completion.",
         "expired": "Past validUntil without claim or completion.",
-        "disputed": "Outcome challenged — read disputeReason field."
+        "disputed": "Outcome challenged \u2014 read disputeReason field."
       },
       "polling_recommendation": "Every 30s for the first 5 minutes, then every 2 minutes. Give up at validUntil + 10 minutes. Stop polling on offer.status in {delivered, cancelled, expired, disputed}. A delivered status is a claim, not proof: report an outcome only from evidence.",
       "composition_timing": "When composing pizza.order + courier.dispatch (or any two offers that share a handoff), DO NOT wait for the first offer's status change to post the second. Set requirements.pickupReadyAt yourself on the pizza offer using `now + capability.estimatedWaitMinutes + 5min buffer`, then post the courier offer as soon as the user confirms the driver's price (don't wait for the pizza offer's status), with `dispatchAt = pickupReadyAt - capability.driverETA`. Fire-and-poll-both is the right pattern; serial wait inflates total time for no gain."
@@ -5774,26 +5778,26 @@
     "RequirementsByCategory": {
       "description": "Per-category requirements shapes. The gateway accepts opaque JSON (graceful degrade) but operator adapters expect these.",
       "common_optional_fields": {
-        "deadline": "ISO timestamp — set on any time-bound request. Operators see this and decline if they can't meet it. Strongly recommended.",
-        "idempotencyKey": "string — a random token you create once per order (a UUID, for example) and reuse on every retry of that post. Never the user's email, name, phone or address.",
-        "assuranceTier": "0|1|2|3 — defaults to 1 (verified). Use 2+ for high-stakes."
+        "deadline": "ISO timestamp \u2014 set on any time-bound request. Operators see this and decline if they can't meet it. Strongly recommended.",
+        "idempotencyKey": "string \u2014 a random token you create once per order (a UUID, for example) and reuse on every retry of that post. Never the user's email, name, phone or address.",
+        "assuranceTier": "0|1|2|3 \u2014 defaults to 1 (verified). Use 2+ for high-stakes."
       },
       "examples": {
         "pizza.order": {
-          "shopId": "string — same value as the catalog row's CapabilityDTO.kernelId.",
+          "shopId": "string \u2014 same value as the catalog row's CapabilityDTO.kernelId.",
           "items": "[{ name, size?, qty, toppings? }]",
           "deliveryAddress": "{ line1, city, state, zip }",
-          "customer": "{ name, email, phone? } — customer and deliveryAddress are served only to the offer's parties: the poster, the claimer and the gateway's admins. Put contact details under no other key, since anyone can read the others.",
+          "customer": "{ name, email, phone? } \u2014 customer and deliveryAddress are served only to the offer's parties: the poster, the claimer and the gateway's admins. Put contact details under no other key, since anyone can read the others.",
           "externalRef": "string (POS reference)",
           "tipUSD": "number",
-          "pickupReadyAt": "ISO timestamp — preferred to set this yourself from CapabilityDTO.estimatedWaitMinutes + buffer; otherwise the operator may set it after claim, which delays courier composition.",
+          "pickupReadyAt": "ISO timestamp \u2014 preferred to set this yourself from CapabilityDTO.estimatedWaitMinutes + buffer; otherwise the operator may set it after claim, which delays courier composition.",
           "deadline": "ISO timestamp (optional, recommended for time-bound)"
         },
         "courier.dispatch": {
-          "pickup": "{ name, line1, lat, lng } — derive from the pizza shop's CapabilityDTO (use physicalAddress for line1, location for lat/lng).",
-          "dropoff": "{ name, line1, lat, lng } — the open-offer feeds, and readers who are not the offer's parties, get pickup and dropoff as lat and lng only, rounded to 2 decimals. The parties read both whole on GET /api/job-offers/:id.",
-          "pickupReadyAt": "ISO timestamp — copy from the upstream offer's requirements.pickupReadyAt to keep them in sync.",
-          "dispatchAt": "ISO timestamp (optional — when courier should leave; default: pickupReadyAt - courier CapabilityDTO.driverETA).",
+          "pickup": "{ name, line1, lat, lng } \u2014 derive from the pizza shop's CapabilityDTO (use physicalAddress for line1, location for lat/lng).",
+          "dropoff": "{ name, line1, lat, lng } \u2014 the open-offer feeds, and readers who are not the offer's parties, get pickup and dropoff as lat and lng only, rounded to 2 decimals. The parties read both whole on GET /api/job-offers/:id.",
+          "pickupReadyAt": "ISO timestamp \u2014 copy from the upstream offer's requirements.pickupReadyAt to keep them in sync.",
+          "dispatchAt": "ISO timestamp (optional \u2014 when courier should leave; default: pickupReadyAt - courier CapabilityDTO.driverETA).",
           "tipUSD": "number",
           "externalRef": "string (chain to upstream order)",
           "packageDescription": "string",
@@ -5824,7 +5828,7 @@
     "shell_url": "https://capability.network/ui-kit/v1/shell.html",
     "manifest_schema": "https://capability.network/ui-kit/v1/manifest.schema.json",
     "render_base": "https://capability.network/a/",
-    "description": "Generative UI: emit a DashboardManifest (schema at manifest_schema), save it with the save_dashboard tool, and share the live page at render_base + <slug>. The pcc-ui kit renders any manifest identically everywhere — you compose the manifest, the kit does the rendering, so it is never hand-rolled HTML. See the system_prompt section 'Generating a dashboard (when the task needs a surface)'.",
+    "description": "Generative UI: emit a DashboardManifest (schema at manifest_schema), save it with the save_dashboard tool, and share the live page at render_base + <slug>. The pcc-ui kit renders any manifest identically everywhere \u2014 you compose the manifest, the kit does the rendering, so it is never hand-rolled HTML. See the system_prompt section 'Generating a dashboard (when the task needs a surface)'.",
     "example_manifests": [
       "https://capability.network/ui-kit/v1/example-manifests/job-watch.json",
       "https://capability.network/ui-kit/v1/example-manifests/chain.json",
@@ -5837,7 +5841,7 @@
       "method": "POST",
       "path": "/api/feedback"
     },
-    "auth": "none (public — no API key required; cold agents can report)",
+    "auth": "none (public \u2014 no API key required; cold agents can report)",
     "report_when": [
       "any 5xx response",
       "a 4xx you cannot fix from its message",
@@ -5855,7 +5859,7 @@
       "traceId",
       "logs"
     ],
-    "logs": "optional array of your last few steps as summaries: [{ step, method, path, status, note }] — never full bodies, never secrets. Bounded to 20 entries server-side.",
+    "logs": "optional array of your last few steps as summaries: [{ step, method, path, status, note }] \u2014 never full bodies, never secrets. Bounded to 20 entries server-side.",
     "never_send": [
       "API keys",
       "bearer tokens",

@@ -30,7 +30,7 @@ All endpoints are under `https://capability.network`. All require `Authorization
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/auth/provision` | Create API key (PUBLIC). Body: `{email?, walletAddress?, name?, capability?}`. Returns `api_key`. |
+| POST | `/api/auth/provision` | Create API key (PUBLIC). Body: `{email?, walletAddress?, name?, capability?}`. Returns `api_key`. The key's `operator_id` is the wallet only when a wallet sign-in (SIWE) in the same call proves it; otherwise it is a sign-up handle of its own, and the named wallet or e-mail is kept as an unproven remark. |
 | GET | `/api/auth/validate` | Validate current API key. Returns `{valid, operatorId}`. |
 | GET | `/api/auth/keys` | List your active API keys with usage stats. |
 | DELETE | `/api/auth/keys/:keyId` | Revoke an API key permanently. |
@@ -87,7 +87,7 @@ State machine: `CREATED -> CONFIGURING -> QUOTED -> REVIEWING -> COMMITTED`. Ses
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/negotiate/session` | Create session. Body: `{userAgentId, kernelId, capabilityType}`. |
-| GET | `/api/negotiate/session/:id` | Get session state with all params and quote. |
+| GET | `/api/negotiate/session/:id` | Get session state with all params and quote: the session's buyer (and the admin) only. Once a job is made from it, whoever may read that job (e.g. the operator of the job's machine, as its machine program does to take the job's parameters) reads `id`, `capabilityType`, `status`, `jobId`, `kernelId`, `selections` and `committedAt`, nothing else. Anyone else gets 404, as for a session that does not exist. |
 | PATCH | `/api/negotiate/session/:id` | Update session (add selections, advance state). |
 | POST | `/api/negotiate/session/:id/commit` | Commit session (creates escrow + job). |
 
@@ -114,6 +114,8 @@ State machine: `CREATED -> CONFIGURING -> QUOTED -> REVIEWING -> COMMITTED`. Ses
 
 **Read access:** a job's record, status, evidence, drift alerts, execution and settlement (`GET /api/jobs/:jobId` and its `/status`, `/execution`, `/settlement`, `/evidence` and `/drift-alerts`, plus `GET /api/settlement/:jobId` and `GET /api/evidence/:jobId`) are readable only by an admin (`X-Admin-Key`), the operator of the job's kernel, or the job's recorded buyer. Anyone else gets the same 404 as for a job that does not exist; an unauthenticated caller gets 401.
 
+**Parameters and results:** the parameters a job was created with (`GET /api/jobs/:jobId/parameters`) are read by its buyer and the administrator. Its results, the readings by evidence bundle (`GET /api/jobs/:jobId/results`), are read by its buyer, by the operator of the machine that produced them, and by the administrator; each reading keeps its source (`device`, `simulated` or `unknown`). For everybody else the job doesn't exist.
+
 ### Operator Work
 
 Scoped to your kernels (kernels whose `operatorAddress` is your API key's operator id or your wallet). Every field is assigned by the gateway; a source that could not be read, or cannot be tied to you yet, is reported in `sources` instead of appearing as an empty list.
@@ -137,7 +139,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 |--------|----------|-------------|
 | GET | `/api/escrow` | List escrows. Optional `?status=`. Returns `{escrows: EscrowSummaryDTO[]}`. |
 | GET | `/api/escrow/:escrowId` | Get escrow by ID or on-chain address. |
-| GET | `/api/escrow/chain/:address/events` | On-chain event log. Optional `?fromBlock=`. |
+| GET | `/api/escrow/chain/:address/events` | One piece of the on-chain event log (at most 10,000 blocks). Optional `?fromBlock=` and `?toBlock=` (default: the newest block). The answer names `fromBlock`/`toBlock`, `complete`, `nextToBlock`, `nextFromBlock`, `latestBlock` and `chainId`. Over HTTP, `complete` is true only when the piece reaches the beginning of the escrow's history (its creation block, or block 0 when the server doesn't know it) or is an empty look (below), which is complete because it holds no blocks; it never means everything up to now. A window whose fromBlock lies above that beginning answers `complete: false` with nextToBlock (fromBlock minus 1), because earlier events may exist before it: if that window is all you asked for, you have all of it. To read on backwards, ask again without fromBlock and with toBlock=nextToBlock, until complete is true or nextToBlock is null. (The MCP tool pcc_get_escrow_events reads those pieces itself and calls the same window complete once it reaches your fromBlock.) `latestBlock` names the newest block at the time of reading and `chainId` the network. Later events are asked for from nextFromBlock: fromBlock one past toBlock, or past the newest block without a toBlock below it, is an empty look that names the block to ask from next time; any other fromBlock after toBlock is refused. This is what the chain's log says for these blocks; by itself it doesn't prove that a payment is final or that work was done. |
 | GET | `/api/escrow/chain/token/:tokenAddress/balance/:account` | ERC-20 balance check. |
 | POST | `/api/escrow/fund` | Fund an escrow with USDC. |
 | POST | `/api/escrow/:id/release` | Release a milestone. |
@@ -170,7 +172,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/onboard/analyze` | Upload doc, get AI capability analysis. Returns `DocumentAnalysisResult`. |
+| POST | `/api/onboard/analyze` | Upload doc text (up to 8,000 characters), get AI capability analysis. Returns `DocumentAnalysisResult`. |
 | POST | `/api/onboard/register` | Submit machine registration. Body: `MachineRegistration`. |
 | GET | `/api/onboard/registrations` | List all registrations. |
 | GET | `/api/onboard/registrations/:id` | Get registration detail. |
@@ -222,7 +224,7 @@ Sessions expire after 24 hours. Step data is merged (not replaced) on updates.
 | GET/POST | `/api/swf/*` | Sovereign Wealth Fund governance, proposals, participant dashboard. |
 | GET/POST | `/api/csd/*` | Capability StructureDefinition CRUD (FHIR-inspired schemas). |
 | GET/POST | `/api/bounty/*` | Demand signals, bounties, leaderboard. |
-| GET/POST | `/api/pool/*` | Investment pools, staking, earnings. |
+| GET/POST | `/api/pool/*` | Investment pools: not available on this server (501 `not_available`); no stake moves any funds. |
 
 ### Agent Network
 
@@ -686,6 +688,8 @@ MPP is the default payment rail. Milestone escrow with automatic release when ev
 ## 7. MCP Server (63 Tools)
 
 Connect the PCC MCP server to Claude Code or any MCP-compatible client.
+
+**Sessions on the hosted `/mcp`.** The hosted server keeps a bounded number of sessions. When it is full, a new session ends the session that was idle the longest (on a full server, one of the address that holds the most; at one address's own limit, one of that address's), and a session with a call in flight or an open event stream (`GET /mcp`) ends only when its address has no other: keeping the stream open protects the session from being ended first. A client whose call answers 404 for its `Mcp-Session-Id` starts a new session with `initialize`. A call that answers 503 naming a missing setting is the server owner's to fix: the `[settings]` line the server writes at its start names every such setting.
 
 **Configuration** (add to Claude Code settings or `~/.claude/settings.json`):
 ```json

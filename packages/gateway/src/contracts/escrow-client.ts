@@ -359,6 +359,7 @@ export async function getDispute(
 export async function getEvents(
   contractAddress?: Address,
   fromBlock?: bigint,
+  toBlock?: bigint,
 ): Promise<EscrowEvent[]> {
   const address = resolveAddress(contractAddress);
   const client = getPublicClient();
@@ -367,6 +368,7 @@ export async function getEvents(
     address,
     abi: MilestoneEscrowABI,
     fromBlock: fromBlock ?? 0n,
+    ...(toBlock !== undefined ? { toBlock } : {}),
   });
 
   return logs.map((log) => ({
@@ -894,6 +896,7 @@ export async function getDisputeV2(
 export async function getEventsV2(
   contractAddress?: Address,
   fromBlock?: bigint,
+  toBlock?: bigint,
 ): Promise<EscrowEvent[]> {
   const address = resolveAddress(contractAddress);
   const client = getPublicClient();
@@ -902,6 +905,7 @@ export async function getEventsV2(
     address,
     abi: MilestoneEscrowV2ABI,
     fromBlock: fromBlock ?? 0n,
+    ...(toBlock !== undefined ? { toBlock } : {}),
   });
 
   return logs.map((log) => ({

@@ -1,19 +1,27 @@
+import { addressKeyOf, setCounted } from "../middleware/address-key.js";
 import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js";
 import type { FastifyInstance } from "fastify";
 import Anthropic from "@anthropic-ai/sdk";
+import {
+  PAID_CALL_LIMITS,
+  PAID_CALL_WINDOW_MS,
+  __resetPaidCallBudgetForTest,
+  paidCallCallerOf,
+  reservePaidCall,
+  sendPaidCallRefusal,
+} from "../services/paid-call-budget.js";
 
 const MODEL_TEXT = "claude-haiku-4-5-20251001";
 const MODEL_VISION = "claude-sonnet-4-6";
 const MAX_PHOTO_BYTES = 6 * 1024 * 1024;
 const RATE_PER_HOUR = 30;
 
-export const IDENTIFY_DEVICE_GLOBAL_LIMIT = 120;
-export const IDENTIFY_DEVICE_GLOBAL_WINDOW_MS = 3_600_000;
-
-let identifyDeviceBudget: { count: number; windowStart: number } | undefined;
+/** The process-wide hourly limit of model calls, kept in the shared paid-call budget. */
+export const IDENTIFY_DEVICE_GLOBAL_LIMIT = PAID_CALL_LIMITS.identify_device;
+export const IDENTIFY_DEVICE_GLOBAL_WINDOW_MS = PAID_CALL_WINDOW_MS;
 
 export function __resetIdentifyDeviceBudgetForTest(): void {
-  identifyDeviceBudget = undefined;
+  __resetPaidCallBudgetForTest("identify_device");
 }
 
 const KNOWN_ADAPTERS = ["hamilton", "opentrons", "octoprint", "sila", "modbus", "opcua", "mock"] as const;
@@ -75,12 +83,13 @@ export async function identifyDeviceRoutes(app: FastifyInstance) {
   app.post("/api/onboard/identify-device", async (request, reply) => {
     if (!isFeatureEnabled("device_identify")) return reply.code(409).send(featurePaused("device_identify"));
     const now = Date.now();
-    const entry = rateMap.get(request.ip);
+    const address = addressKeyOf(request.ip);
+    const entry = rateMap.get(address);
     if (entry && now - entry.windowStart < 3600_000 && entry.count >= RATE_PER_HOUR) {
       return reply.status(429).send({ error: "Too many identification requests, try again in an hour" });
     }
     if (!entry || now - entry.windowStart > 3600_000) {
-      rateMap.set(request.ip, { count: 1, windowStart: now });
+      setCounted(rateMap, address, { count: 1, windowStart: now });
     } else {
       entry.count++;
     }
@@ -108,17 +117,15 @@ export async function identifyDeviceRoutes(app: FastifyInstance) {
       return reply.status(503).send({ error: "Device identification temporarily unavailable" });
     }
 
-    // Reserve a model call synchronously across every app in this process.
-    const budgetNow = Date.now();
-    if (!identifyDeviceBudget || budgetNow - identifyDeviceBudget.windowStart > IDENTIFY_DEVICE_GLOBAL_WINDOW_MS) {
-      identifyDeviceBudget = { count: 1, windowStart: budgetNow };
-    } else if (identifyDeviceBudget.count >= IDENTIFY_DEVICE_GLOBAL_LIMIT) {
-      return reply.status(429).send({
-        error: "Device identification is busy right now. Try again later.",
-        retry_after_seconds: IDENTIFY_DEVICE_GLOBAL_WINDOW_MS / 1000,
+    // One model call, counted for the caller and for the process before it is made.
+    const budget = reservePaidCall("identify_device", paidCallCallerOf(request));
+    if (!budget.ok) {
+      return sendPaidCallRefusal(reply, budget, {
+        error: budget.full === "server"
+          ? "Device identification is busy right now. Try again later."
+          : `Too many identification requests, try again in ${budget.retryAfterSeconds} seconds`,
+        retry_after_seconds: budget.retryAfterSeconds,
       });
-    } else {
-      identifyDeviceBudget.count++;
     }
 
     const client = new Anthropic({ apiKey, maxRetries: 1 });

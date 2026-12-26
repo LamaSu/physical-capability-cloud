@@ -29,6 +29,7 @@
  * garbage attestations if the SDK ever regresses.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { randomBytes } from "node:crypto";
 import { verifyRegistrationResponse } from "@simplewebauthn/server";
@@ -37,7 +38,8 @@ import { verifyRegistrationResponse } from "@simplewebauthn/server";
 // the shape at runtime.
 type RegistrationResponseJSON = Parameters<typeof verifyRegistrationResponse>[0]["response"];
 import { getRepos } from "../db.js";
-import { resolveApiKey } from "../auth/api-key-auth.js";
+import { addressKeyOf, MAX_COUNTED_ADDRESSES, setCounted } from "../middleware/address-key.js";
+import { keysHoldingIdentity, ownIdentityOfKey, resolveApiKey } from "../auth/api-key-auth.js";
 
 /**
  * Allowlist of PCC-known rpId + origin values. Client-supplied values must
@@ -81,39 +83,44 @@ function resolveRpId(fromBody: string | undefined, hostname: string): string {
     // server-side allowlist blocks the "fake rpId in stored session" angle.
     if (rpIdAllowlist().includes(explicit)) return explicit;
   }
-  return hostname.replace(/:\d+$/, "");
+  return hostname;
 }
 
-function resolveExpectedOrigin(fromBody: string | undefined, req: {
-  protocol: string;
-  hostname: string;
-}): string {
+function resolveExpectedOrigin(fromBody: string | undefined): string {
   const explicit = fromBody ?? process.env.PCC_PASSKEY_EXPECTED_ORIGIN;
   if (explicit && /^https?:\/\//.test(explicit)) {
     if (expectedOriginAllowlist().includes(explicit)) return explicit;
   }
-  return `${req.protocol}://${req.hostname}`;
+  return publicOrigin().origin;
 }
 
 // -- Per-IP rate limit (in-memory sliding window; mirrors canProvision) ----
 
 const ipHits = new Map<string, number[]>();
+let maxCountedAddresses = MAX_COUNTED_ADDRESSES;
 
 function canRequest(ip: string): boolean {
   const now = Date.now();
-  const hits = (ipHits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  const key = addressKeyOf(ip);
+  const hits = (ipHits.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
   if (hits.length >= RATE_MAX_PER_IP_PER_HOUR) {
-    ipHits.set(ip, hits);
+    setCounted(ipHits, key, hits, maxCountedAddresses);
     return false;
   }
   hits.push(now);
-  ipHits.set(ip, hits);
+  setCounted(ipHits, key, hits, maxCountedAddresses);
   return true;
 }
 
 /** Test hook -- flush all rate-limit state between tests. */
-export function _resetPasskeyRateForTests(): void {
+export function _resetPasskeyRateForTests(limits?: { maxAddresses?: number }): void {
   ipHits.clear();
+  maxCountedAddresses = limits?.maxAddresses ?? MAX_COUNTED_ADDRESSES;
+}
+
+/** Test hook: how many networks the passkey limit counts right now. */
+export function _passkeyRateKeyCountForTests(): number {
+  return ipHits.size;
 }
 
 // -- Types ------------------------------------------------------------
@@ -153,8 +160,8 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
       const now = Date.now();
       const sessionId = randomBytes(16).toString("hex");
       const challenge = randomBytes(32).toString("base64url");
-      const rpId = resolveRpId(body.rpId, req.hostname);
-      const expectedOrigin = resolveExpectedOrigin(body.expectedOrigin, req);
+      const rpId = resolveRpId(body.rpId, publicOrigin().hostname);
+      const expectedOrigin = resolveExpectedOrigin(body.expectedOrigin);
 
       // ── Auth check on operatorId binding (vet finding High-1) ───────
       // A body-supplied operatorId is ONLY honored when the request also
@@ -175,11 +182,13 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
               "Omit operatorId for an anonymous challenge (verify will succeed but not persist).",
           });
         }
-        if (keyRecord.operatorId !== body.operatorId) {
+        // The key must hold that identity by proof (routes/provision.ts); one that only names it binds nothing.
+        // Identities that differ only in capital letters are one operator.
+        if (ownIdentityOfKey(keyRecord)?.toLowerCase() !== body.operatorId.trim().toLowerCase()) {
           return reply.status(403).send({
             error: "operator_mismatch",
             message:
-              "The Bearer API key does not belong to the requested operatorId.",
+              "The Bearer API key does not hold the requested operatorId by proof. Use a key minted from a wallet sign-in, or the key's own operator id.",
           });
         }
         resolvedOperatorId = keyRecord.operatorId;
@@ -308,8 +317,13 @@ export async function passkeyRoutes(app: FastifyInstance): Promise<void> {
       let persisted = false;
       if (stored.operatorId) {
         try {
-          const keys = repos.apiKeys.findByOperator(stored.operatorId);
-          const key = keys[0];
+          // Only a key that holds the challenge's identity by proof receives the credential: the key
+          // presented now if it does, else the first such key (the dashboard sends verify without a
+          // key). A key that only names the same operator id never does.
+          const holds = (k: ReturnType<typeof resolveApiKey>) =>
+            k != null && ownIdentityOfKey(k)?.toLowerCase() === stored.operatorId!.toLowerCase();
+          const bearer = resolveApiKey(req);
+          const key = holds(bearer) ? bearer! : keysHoldingIdentity(stored.operatorId)[0];
           if (key) {
             repos.apiKeys.setPasskeyCredential(key.id, {
               credentialId: credentialIdB64u,

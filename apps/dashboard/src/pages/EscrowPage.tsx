@@ -3,7 +3,7 @@ import { classifySettlementRead, statusPillText } from "@pcc/spec";
 import { DataCell, EmptyState, GlassPanel, GlowBadge, LoadingShell } from "@pcc/ui";
 import { useEscrows } from "../api/hooks/use-pcc-data.js";
 import { EscrowAmount } from "../components/EscrowAmount.js";
-import { SKIPPED_ESCROWS_NOTICE, StaleNotice, UnavailableState } from "../components/ReadState.js";
+import { ESCROWS_SCOPE, SKIPPED_ESCROWS_NOTICE, StaleNotice, UnavailableState } from "../components/ReadState.js";
 import { DisputeModal } from "../components/escrow/DisputeModal.js";
 import { formatCount } from "../lib/live-list.js";
 import { moneyToneColor } from "../lib/money-badge.js";
@@ -23,7 +23,7 @@ export function EscrowPage() {
 
   return (
     <div className="space-y-6">
-      <p className="text-xs text-white/30">Every account's escrows, as the gateway records them.</p>
+      <p className="text-xs text-white/30">{ESCROWS_SCOPE}</p>
       {query.isLoading ? <LoadingShell rows={4} /> : !escrows ? (
         <GlassPanel padding="lg"><UnavailableState what="escrows" error={query.error} onRetry={() => void query.refetch()} /></GlassPanel>
       ) : (

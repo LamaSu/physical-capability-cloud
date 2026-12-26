@@ -7,17 +7,23 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * DELETE /api/auth/keys/:id — revoke a key (requires auth)
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { eq, or, schema, sql } from "@pcc/store";
-import { classifyProvisionError, provisionApiKey, resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
+import {
+  classifyProvisionError, newSignupHandle, PROVEN_AT_MINT, provisionApiKey, resolveApiKey, siweSessionKeyAddress,
+} from "../auth/api-key-auth.js";
 import { authorityOf } from "../auth/kernel-authority.js";
 import { resolveSession } from "../auth/siwe-auth.js";
-import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
+import { SELF_SERVICE_KEY_SCOPES, SETTLEMENT_SCOPE, settlementGrantFor, type SettlementGrant } from "../middleware/scope-checker.js";
 import { getRepos, getStore } from "../db.js";
 import { auditService } from "../services/audit-service.js";
 import { trackServerEvent } from "../services/posthog-service.js";
 import { canProvision } from "../middleware/security-hardening.js";
+import { takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 import { classifyChainError } from "../services/chain-error-code.js";
+import { forgetProvenKeyId } from "../middleware/proven-keys.js";
 import {
   registerAgentOnChain,
   isIdentityWriteEnabled,
@@ -37,6 +43,21 @@ export function provenOwnerAddress(req: FastifyRequest): string | null {
 
   const key = req.apiKeyId ? getRepos().apiKeys.findById(req.apiKeyId) : undefined;
   return siweSessionKeyAddress(key ?? null);
+}
+
+/** The identity already written on the chain for another key of this operator id, if any. */
+function writtenIdentityOf(operatorId: string, exceptKeyId: string):
+  | { agentId: string; txHash: string; registryAddress: string; chainId: number }
+  | undefined {
+  try {
+    const row = getStore().db.select().from(schema.apiKeys)
+      .where(sql`lower(${schema.apiKeys.operatorId}) = ${operatorId.toLowerCase()} AND ${schema.apiKeys.onchainStatus} = 'written' AND ${schema.apiKeys.id} <> ${exceptKeyId}`)
+      .get();
+    if (!row?.onchainAgentId || !row.onchainTxHash || !row.onchainRegistryAddress || row.onchainChainId == null) return undefined;
+    return { agentId: row.onchainAgentId, txHash: row.onchainTxHash, registryAddress: row.onchainRegistryAddress, chainId: Number(row.onchainChainId) };
+  } catch {
+    return undefined;
+  }
 }
 
 export async function provisionRoutes(app: FastifyInstance) {
@@ -68,7 +89,7 @@ export async function provisionRoutes(app: FastifyInstance) {
       publicKey?: string;
     };
 
-    let operatorId: string;
+    let named: { walletAddress?: string; email?: string };
 
     // Type guards — prevent object/array/number injection (red team #14, #15)
     if (body.walletAddress !== undefined && typeof body.walletAddress !== "string") {
@@ -95,7 +116,7 @@ export async function provisionRoutes(app: FastifyInstance) {
           message: "walletAddress must be a valid EVM address (0x + 40 hex chars)",
         });
       }
-      operatorId = body.walletAddress;
+      named = { walletAddress: body.walletAddress };
     } else if (body.email) {
       // Email path — RFC 5321 max total length is 254
       if (body.email.length > 254) {
@@ -110,13 +131,26 @@ export async function provisionRoutes(app: FastifyInstance) {
           message: "Please provide a valid email address",
         });
       }
-      operatorId = body.email;
+      named = { email: body.email };
     } else {
       return reply.status(400).send({
         error: "identifier_required",
         message: "Either email or walletAddress is required to provision an API key",
       });
     }
+
+    // Only a wallet this call proves becomes the key's identity: a SIWE session (cookie or bearer)
+    // or a live session key for the same address. Anything else the caller only named, so the key
+    // gets a sign-up handle of its own and the name stays an unproven remark in its metadata.
+    const proven = provenOwnerAddress(req);
+    const identityProven = named.walletAddress !== undefined && proven !== null
+      && named.walletAddress.toLowerCase() === proven;
+    const operatorId = identityProven ? proven! : newSignupHandle();
+    // The right to settle goes only with a wallet this call proved and that stands on
+    // PCC_SETTLEMENT_OPERATORS; a named wallet or an e-mail address never receives it.
+    const settlement: SettlementGrant = identityProven
+      ? settlementGrantFor(proven)
+      : { granted: false, reason: "wallet_not_proven" };
 
     try {
       const { rawKey, record } = provisionApiKey({
@@ -125,11 +159,12 @@ export async function provisionRoutes(app: FastifyInstance) {
         description: body.capability
           ? `Operator capability: ${body.capability}`
           : undefined,
-        scopes: [...SELF_SERVICE_KEY_SCOPES],
+        scopes: settlement.granted ? [...SELF_SERVICE_KEY_SCOPES, SETTLEMENT_SCOPE] : [...SELF_SERVICE_KEY_SCOPES],
         metadata: {
           capability: body.capability,
           provisionedAt: new Date().toISOString(),
           source: "landing-page",
+          ...(identityProven ? { identityProof: PROVEN_AT_MINT } : { namedIdentity: named }),
         },
         publicKey: body.publicKey,
       });
@@ -145,6 +180,7 @@ export async function provisionRoutes(app: FastifyInstance) {
           name: body.name,
           capability: body.capability,
           ed25519_keypair_source: record.publicKey ? "byok" : "none",
+          settlement_granted: settlement.granted,
         },
         ip: req.ip,
         userAgent: req.headers["user-agent"],
@@ -172,14 +208,37 @@ export async function provisionRoutes(app: FastifyInstance) {
       // on-chain identity is eventually-consistent. If this write fails
       // (network, gas, RPC), the row stays onchain_status='pending' and
       // the retry sweeper will pick it up. Never fail the HTTP request.
+      //
+      // It runs after every limit (the sign-up limit above, then the server-spend limits per caller
+      // and for all callers). The caller is what the request proves: a signed-in wallet, else the
+      // address it comes from; never the identifier the body names. A caller who proved the
+      // wallet it signs up gets the identity already written for that wallet, and nothing is sent again.
       let onchainAttempted = false;
       let onchainResult:
         | { agentId: string; txHash: string; registryAddress: string; chainId: number }
         | undefined;
-      if (isIdentityWriteEnabled()) {
+      const provenWallet = provenOwnerAddress(req);
+      const spendCaller = serverSpendCallerOf(req, provenWallet);
+      const earlier = isIdentityWriteEnabled() && provenWallet === operatorId.toLowerCase()
+        ? writtenIdentityOf(operatorId, record.id)
+        : undefined;
+      if (earlier) {
         onchainAttempted = true;
-        const gatewayUrl =
-          process.env.PCC_GATEWAY_URL ?? `${req.protocol}://${req.hostname}`;
+        try {
+          getRepos().apiKeys.recordOnchainSuccess(record.id, earlier);
+        } catch {
+          // Non-fatal: the earlier key keeps the record of the identity.
+        }
+        onchainResult = earlier;
+      }
+      const spendRefusal = isIdentityWriteEnabled() && !earlier ? takeServerSpend("identity_registration", spendCaller) : null;
+      if (spendRefusal) {
+        // Not sent now: the key stays pending, and the identity sweeper takes it in its own batches.
+        onchainAttempted = true;
+      }
+      if (isIdentityWriteEnabled() && !earlier && !spendRefusal) {
+        onchainAttempted = true;
+        const gatewayUrl = publicOrigin().baseUrl;
         const agentDid =
           operatorId.startsWith("0x") && /^0x[0-9a-fA-F]{40}$/.test(operatorId)
             ? `did:pcc:${operatorId.toLowerCase()}`
@@ -239,7 +298,14 @@ export async function provisionRoutes(app: FastifyInstance) {
         api_key: rawKey,
         key_id: record.id,
         operator_id: operatorId,
+        identity: identityProven
+          ? { proven: true }
+          : {
+            proven: false,
+            message: "The wallet or e-mail address you named is kept as a remark and not proven, so this key acts only for what it registers itself. Sign in with your wallet (SIWE) and provision again to make the key act for that wallet.",
+          },
         scopes: JSON.parse(record.scopes),
+        settlement,
         rate_limit: record.rateLimit,
         expires_at: record.expiresAt,
         created_at: record.createdAt,
@@ -251,7 +317,7 @@ export async function provisionRoutes(app: FastifyInstance) {
         usage: {
           header: `Authorization: Bearer ${rawKey}`,
           trace_header: `x-pcc-trace-id: ${trace_id ?? "<trace_id>"}`,
-          example: `curl -H "Authorization: Bearer ${rawKey}" -H "x-pcc-trace-id: ${trace_id ?? "<trace_id>"}" ${req.protocol}://${req.hostname}/api/capabilities/types`,
+          example: `curl -H "Authorization: Bearer ${rawKey}" -H "x-pcc-trace-id: ${trace_id ?? "<trace_id>"}" ${publicOrigin().origin}/api/capabilities/types`,
           trace_hint:
             "Echo `x-pcc-trace-id` on every subsequent request so PCC can correlate your onboarding journey. Quote it when filing `pcc_report` feedback.",
         },
@@ -430,6 +496,7 @@ export async function provisionRoutes(app: FastifyInstance) {
     }
 
     repo.revoke(keyId);
+    forgetProvenKeyId(keyId);
     return reply.send({ ok: true, key_id: keyId, revoked_at: new Date().toISOString() });
   });
 }

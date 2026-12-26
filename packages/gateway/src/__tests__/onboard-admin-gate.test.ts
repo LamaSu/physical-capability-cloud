@@ -20,8 +20,10 @@ vi.mock("../telemetry.js", () => ({
 
 const secret = "synthetic-admin-secret-n344";
 const ownerId = "MARK-n344-owner-wallet";
-const TA = "TA";
-const TB = "TB";
+// Tenant keys hold their tenant by proof: each is its own sign-up handle (a key that only names an
+// identity is a tenant of its own).
+const TA = `signup_${"a".repeat(32)}`;
+const TB = `signup_${"b".repeat(32)}`;
 const actions = ["approve", "reject", "activate"] as const;
 const listedKeys = ["createdAt", "id", "name", "status"];
 const evidence = { evidence: { deviceHealth: { status: "idle", model: "TestBot 9000", firmware: "1.0" } } };

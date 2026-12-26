@@ -9,6 +9,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { type Result, ok, err, Errors } from "@pcc/spec";
 import { BaseFacade } from "./base.facade.js";
+import { deviceRowWithoutSettings, populateDeviceStatusDTO, withoutDeviceSettings } from "./populators/kernel.populator.js";
 import type {
   JobDTO,
   JobDetailDTO,
@@ -285,7 +286,18 @@ export class JobFacade extends BaseFacade {
         return this.badRequest("missing_kernel_id", "kernelId is required");
       }
 
-      const jobId = body.jobId ?? `job-${uuidv4()}`;
+      // A caller-chosen jobId reaches this point only from the admin (the route drops it for
+      // everyone else), and is kept only while no job has it. Everyone else gets a server id, so
+      // a submission never shows whether some job id exists.
+      let jobId: string;
+      if (localRunAuthority === "decide" && body.jobId !== undefined) {
+        if (typeof body.jobId === "string" && body.jobId.length > 0 && this.repos.jobs.findById(body.jobId)) {
+          throw new ConflictError("This jobId can't be used; leave it out and the gateway assigns one.", "job_id_unavailable");
+        }
+        jobId = body.jobId;
+      } else {
+        jobId = `job-${uuidv4()}`;
+      }
 
       // Resolve capability ID (fuzzy match if not provided)
       let resolvedCapabilityId = body.capabilityId;
@@ -464,7 +476,8 @@ export class JobFacade extends BaseFacade {
         healthStatus: "healthy",
       });
 
-      return { device };
+      // The settings are stored for the machine's runner; the answer says only that they are.
+      return { device: device ? deviceRowWithoutSettings(device) : device };
     });
   }
 
@@ -474,7 +487,8 @@ export class JobFacade extends BaseFacade {
    */
   async getDevicesForKernel(kernelId: string): Promise<Result<unknown[]>> {
     return this.execute("getDevicesForKernel", async () => {
-      return this.repos.kernels.findDevicesByKernel(kernelId);
+      // The fields of GET /api/kernels/:kernelId/devices: never the device's settings.
+      return this.repos.kernels.findDevicesByKernel(kernelId).map(populateDeviceStatusDTO);
     });
   }
 
@@ -533,7 +547,8 @@ export class JobFacade extends BaseFacade {
         /* funnel tracking must never break a health-check response */
       }
 
-      return { healthy: result.healthy, details: result.details ?? null };
+      // The adapter's error text can repeat its address or a key; the answer carries neither.
+      return { healthy: result.healthy, details: withoutDeviceSettings(result.details, (before as { adapterConfig?: unknown } | undefined)?.adapterConfig) };
     });
   }
 

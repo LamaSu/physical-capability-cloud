@@ -5,9 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <title>PCC · Sell Pizza on the Network</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/fonts/bricolage-grotesque/500.css">
+<link rel="stylesheet" href="/fonts/bricolage-grotesque/700.css">
+<link rel="stylesheet" href="/fonts/bricolage-grotesque/800.css">
+<link rel="stylesheet" href="/fonts/jetbrains-mono/400.css">
+<link rel="stylesheet" href="/fonts/jetbrains-mono/500.css">
+<link rel="stylesheet" href="/fonts/jetbrains-mono/700.css">
+<link rel="stylesheet" href="/fonts/instrument-sans/400.css">
+<link rel="stylesheet" href="/fonts/instrument-sans/500.css">
+<link rel="stylesheet" href="/fonts/instrument-sans/600.css">
 <style>
 :root{
   --bg:#0a0c10; --bg2:#0c0f15; --surface:#11151d; --surface2:#161b25;
@@ -191,13 +197,14 @@ select{appearance:none;cursor:pointer;background-image:linear-gradient(45deg,tra
 </header>
 
 <main>
-  <div class="hero">
+  <div class="hero" id="demoUnavailable"><p role="status">This demo isn't available right now. <a href="/">Go to the home page</a>.</p></div>
+  <div class="hero" hidden>
     <div class="eyebrow">Pizza shop onboarding</div>
     <h1>Sell pizza to <span class="em">any agent</span> on the network.</h1>
     <p>Five quick steps. In under five minutes you get a working agent, your menu published as live capabilities, and a dashboard to run from your phone during the demo.</p>
   </div>
 
-  <div class="panel">
+  <div class="panel" hidden>
     <div class="stepper" id="stepper"></div>
     <div class="panel-pad">
       <div id="stepBody"></div>
@@ -213,7 +220,6 @@ select{appearance:none;cursor:pointer;background-image:linear-gradient(45deg,tra
 
 <div class="toast" id="toast"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="/demo-gate.js" data-base-param="api"></script>
 <script>
 /* ───────────────────────── config ───────────────────────── */

@@ -16,6 +16,8 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { getRepos } from "../db.js";
+import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 
 // ComplianceTemplateInsert / ComplianceProfileInsert are inferred from the
 // Drizzle schema. We use inline object literals that satisfy the insert shape
@@ -135,6 +137,11 @@ export async function complianceTemplateRoutes(app: FastifyInstance) {
     `${prefix}/templates`,
     async (req, reply) => {
       const body = req.body ?? {};
+      const authority = authorityOf(req);
+      if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+      // A template names a regulation that nobody has checked it against, so it starts as a
+      // draft. Only the admin sets another status, here or through /templates/:id/activate.
+      const admin = authority.admin || isAdminCaller(req);
 
       if (!body.regulationId || !body.name || !body.version) {
         return badRequest(reply, "regulationId, name, and version are required");
@@ -155,8 +162,8 @@ export async function complianceTemplateRoutes(app: FastifyInstance) {
         rules: body.rules ?? [],
         minimumAssuranceTier: body.minimumAssuranceTier ?? 0,
         retentionPeriodDays: body.retentionPeriodDays ?? 365,
-        authorId: (req as unknown as { operatorId?: string }).operatorId ?? null,
-        status: (body.status as "draft" | "active" | "superseded" | "archived") ?? "draft",
+        authorId: authority.provenWallet?.toLowerCase() ?? (req as unknown as { operatorId?: string }).operatorId ?? null,
+        status: admin ? ((body.status as "draft" | "active" | "superseded" | "archived") ?? "draft") : "draft",
         supersededBy: null,
         effectiveDate: body.effectiveDate ?? now,
         sunsetDate: null,
@@ -172,6 +179,23 @@ export async function complianceTemplateRoutes(app: FastifyInstance) {
       }
 
       return reply.code(201).send({ template: created });
+    },
+  );
+
+  // ── POST /api/compliance/templates/:id/activate — the admin makes a template active ─
+  app.post<{ Params: { id: string } }>(
+    `${prefix}/templates/:id/activate`,
+    async (req, reply) => {
+      const authority = authorityOf(req);
+      if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+      if (!authority.admin && !isAdminCaller(req)) {
+        return reply.code(403).send({ error: "admin_required", message: "Only the gateway admin makes a compliance template active." });
+      }
+      const repos = getRepos();
+      const template = repos.analytics.findComplianceTemplateById(req.params.id);
+      if (!template) return notFound(reply, "Compliance template not found");
+      const updated = repos.analytics.updateComplianceTemplate(req.params.id, { status: "active", updatedAt: new Date().toISOString() });
+      return { template: updated ?? { ...template, status: "active" } };
     },
   );
 
@@ -204,9 +228,17 @@ export async function complianceTemplateRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const body = req.body ?? {};
 
-      if (!body.kernelId) {
+      if (!body.kernelId || typeof body.kernelId !== "string") {
         return badRequest(reply, "kernelId is required");
       }
+      // A kernel's compliance profile is its operator's: the admin, or a wallet proven to be the
+      // kernel's operator, carried by a key or bearer session ("decide").
+      const authority = authorityOf(req);
+      if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+      const refused = refuseKernelAction(req, authority, body.kernelId, "decide");
+      // A kernel the caller may not act on answers like a kernel that is not registered.
+      if (refused?.status === 403 && refused.body.error === "forbidden") return reply.code(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+      if (refused) return reply.code(refused.status).send(refused.body);
 
       const repos = getRepos();
       const now = new Date().toISOString();

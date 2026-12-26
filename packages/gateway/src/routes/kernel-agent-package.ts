@@ -15,13 +15,15 @@
  *   Returns SDK snippet for this kernel in the requested language.
  */
 
+import { publicOrigin } from "../services/public-origin.js";
 import type { FastifyInstance } from "fastify";
 import { getStore } from "../db.js";
 import { schema, eq } from "@pcc/store";
 import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
 import { emergencyStopState } from "./device-relay.js";
+import { writeKernelPolicy } from "../services/kernel-policy-write.js";
 import type { OperatorPolicy } from "@pcc/spec";
-import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
+import { DEFAULT_OPERATOR_POLICY, isValidKernelId } from "@pcc/spec";
 import { locationVisibilityOf, publicLocation, type PublicLocation } from "../facades/populators/public-location.js";
 import {
   suggestTools,
@@ -93,7 +95,7 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
         const tools = applyOperatorToolConfig(suggestions, toolConfig);
 
         // Build system prompt tailored to this kernel
-        const baseUrl = `${req.protocol}://${req.hostname}`;
+        const baseUrl = publicOrigin().origin;
         const systemPrompt = buildSystemPrompt(kernel, devices, caps, policy, baseUrl, stop === null);
 
         // N68: the package shows the kernel's location as every other read does.
@@ -238,24 +240,24 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
 
       try {
         const { db } = getStore();
-
-        // Load current policy
-        const row = db.select().from(operatorPolicies)
-          .where(eq(operatorPolicies.kernelId, kernelId))
-          .get();
-        const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as any;
-
-        // Save tool config into policy
-        policy.toolConfig = config;
         const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({ kernelId, policy, updatedAt: now, updatedBy: "tool-config" })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy, updatedAt: now, updatedBy: "tool-config" },
-          })
-          .run();
+        // Read and write in one transaction that holds the write lock from the start: a stop
+        // written by another connection lands before the read or after the write, never between.
+        writeKernelPolicy(kernelId, () => {
+          const row = db.select().from(operatorPolicies)
+            .where(eq(operatorPolicies.kernelId, kernelId))
+            .get();
+          const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as any;
+          policy.toolConfig = config;
+          db.insert(operatorPolicies)
+            .values({ kernelId, policy, updatedAt: now, updatedBy: "tool-config" })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy, updatedAt: now, updatedBy: "tool-config" },
+            })
+            .run();
+        });
 
         return { configured: true, toolConfig: config, updatedAt: now };
       } catch {
@@ -273,7 +275,12 @@ export async function kernelAgentPackageRoutes(app: FastifyInstance) {
     "/api/kernels/:kernelId/sdk/:language",
     async (req, reply) => {
       const { kernelId, language } = req.params;
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      // The id is written into code: only an id of the kernel-id form with no quote, backslash,
+      // backtick, dollar or brace, so it can never end the string literal it sits in.
+      if (!isValidKernelId(kernelId) || /["'`\\${}]/.test(kernelId)) {
+        return reply.status(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
+      }
+      const baseUrl = publicOrigin().origin;
 
       const snippets: Record<string, string> = {
         python: `"""PCC SDK — ${kernelId}"""
@@ -396,7 +403,7 @@ curl -s -X POST $BASE/negotiate/session/$SID/commit | jq '.jobId'
     "/api/onboard/wizard-prompt",
     async (req) => {
       const { deviceType, adapterType } = req.query as { deviceType?: string; adapterType?: string };
-      const baseUrl = `${req.protocol}://${req.hostname}`;
+      const baseUrl = publicOrigin().origin;
 
       const prompt = generateWizardPrompt({
         baseUrl,
@@ -439,7 +446,15 @@ function buildSystemPrompt(
   const capList = caps.map((c) => `- ${c.type}: ${c.name}`).join("\n");
   const materials = [...new Set(caps.flatMap((c) => {
     const m = c.materials;
-    return Array.isArray(m) ? m : typeof m === "string" ? JSON.parse(m) : [];
+    if (Array.isArray(m)) return m;
+    if (typeof m !== "string") return [];
+    // A stored string that is not a JSON list names no materials; it never fails the package.
+    try {
+      const parsed: unknown = JSON.parse(m);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }))].join(", ");
 
   return `You are an AI agent operating on the Physical Capability Cloud (PCC) network.

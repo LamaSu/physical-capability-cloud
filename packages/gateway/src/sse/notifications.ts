@@ -1,19 +1,18 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { streamHub, type StreamEvent } from "./stream-hub.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { isDevelopmentOrigin } from "../middleware/security-hardening.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { resolveSSEAuth } from "./sse-auth.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, streamPersonOf, takeStreamSlot } from "./stream-slots.js";
 
+// A broadcast carries no job, so it has no per-record read rule: it reaches only
+// the administrator's connections. Every other connection gets the connected
+// event and heartbeats.
 const clients = new Set<FastifyReply>();
 
-// Strict origin allowlist — prevents subdomain spoofing attacks
-// (e.g., evil-capability.network would pass an .includes() check)
-const ALLOWED_SSE_ORIGINS = new Set([
-  "https://capability.network",
-  "http://localhost:5173",
-  "http://localhost:3200",
-  "http://127.0.0.1:5173",
-  "http://127.0.0.1:3200",
-]);
+// Streams answer the site's origin; the local development origins only in
+// development or test mode.
+const ALLOWED_SSE_ORIGINS = { has: (origin: string) => origin === "https://capability.network" || isDevelopmentOrigin(origin) };
 
 export function broadcastNotification(event: string, data: unknown) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -45,17 +44,21 @@ export async function notificationSSE(app: FastifyInstance) {
       return reply.status(401).send({ error: "SSE_AUTH_REQUIRED", message: auth.reason });
     }
 
-    // SSE connection limit per IP (prevents DoS via connection flooding)
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections" });
-    }
-    trackSSEOpen(req.ip);
+    // Stream places: per address, per signed-in person and for all callers together. The person
+    // is read on a view of the request, so a key minted by a wallet sign-in counts for its
+    // wallet, as on the topic streams, and the key's use is counted only once.
+    const view = Object.create(req) as typeof req;
+    await resolveSSEAuth(view, { forCounting: true });
+    const refusal = takeStreamSlot(req, reply, streamPersonOf(view));
+    if (refusal) return sendStreamRefusal(reply, refusal);
+    const admin = isAdminCaller(req);
 
     // Strict origin validation (prevents subdomain spoofing)
     const origin = req.headers.origin as string | undefined;
     const allowOrigin = origin && ALLOWED_SSE_ORIGINS.has(origin)
       ? origin : "https://capability.network";
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -64,12 +67,14 @@ export async function notificationSSE(app: FastifyInstance) {
       "Access-Control-Allow-Credentials": "true",
     });
 
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
     reply.raw.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
-    clients.add(reply);
+    if (admin) clients.add(reply);
+    const lifetime = endAfterLifetime(reply.raw);
 
     req.raw.on("close", () => {
       clients.delete(reply);
-      trackSSEClose(req.ip);
+      clearTimeout(lifetime);
     });
 
     // Keep connection alive with heartbeat
@@ -84,7 +89,7 @@ export async function notificationSSE(app: FastifyInstance) {
 
     req.raw.on("close", () => clearInterval(heartbeat));
 
-    // Don't close the connection
-    await new Promise(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 }

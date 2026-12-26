@@ -20,10 +20,11 @@
  *     the endpoint stays useful offline and, critically, never returns a
  *     wrong-domain hardcoded result.
  *
- * @pcc/spec is imported type-only, so this module pulls in NO runtime
- * workspace dependency (its unit tests run without any built dist).
+ * @pcc/spec is imported type-only. The one runtime import is the shared
+ * paid-call budget, which counts the model call before it is made.
  */
 
+import { PAID_TEXT_MAX_CHARS, reservePaidCallOrThrow } from "../services/paid-call-budget.js";
 import type {
   DocumentAnalysisResult,
   AISuggestedCapability,
@@ -174,6 +175,12 @@ async function makeAnalysisClient(apiKey: string): Promise<AnalysisAnthropicClie
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/**
+ * The longest description sent to the model: the onboarding chat's limit for one message, the
+ * limit that existed for an operator's free text before the model (PAID_TEXT_MAX_CHARS).
+ */
+export const ONBOARD_TEXT_MAX_CHARS = PAID_TEXT_MAX_CHARS;
+
 export interface AnalyzeOptions {
   /** Defaults to process.env.ANTHROPIC_API_KEY. */
   apiKey?: string;
@@ -187,6 +194,8 @@ export interface AnalyzeOptions {
    * agentic path deterministically.
    */
   client?: AnalysisAnthropicClient | null;
+  /** Who the model call is counted for in the paid-call budget (paidCallCallerOf). */
+  caller?: string;
 }
 
 export interface AnalyzeOutcome {
@@ -229,6 +238,12 @@ export async function analyzeOnboardingText(
   if (!client) {
     return { analysis: heuristicAnalyze(clean, sourceDocumentId), mode: "heuristic" };
   }
+
+  if (clean.length > ONBOARD_TEXT_MAX_CHARS) {
+    throw new RangeError(`description longer than ${ONBOARD_TEXT_MAX_CHARS} characters`);
+  }
+  // Counted before the call; a refusal is thrown to the route, never turned into a fallback.
+  reservePaidCallOrThrow("onboard_analysis", opts.caller ?? "unattributed");
 
   try {
     const res = await client.messages.create({

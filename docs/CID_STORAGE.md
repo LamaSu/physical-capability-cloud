@@ -71,7 +71,7 @@ double-store happens.
 
 ### GET `/api/storage/:cid`
 
-Auth-gated by default. Returns the raw bytes with the original `Content-Type`.
+Auth-gated by default. Returns the raw bytes under `Content-Security-Policy: sandbox; default-src 'none'` and `nosniff`; a PNG, JPEG, GIF, WebP, PDF, plain-text or JSON file whose bytes agree with its recorded type keeps that type, and every other file is served as an `application/octet-stream` download (`Content-Disposition: attachment`).
 
 ```bash
 # Fetch a blob
@@ -113,11 +113,25 @@ Metadata only. Same auth gating as the byte retrieval.
 
 ### DELETE `/api/storage/:cid`
 
-Owner-only. Soft-deletes by setting `deleted_at`. The blob bytes are NOT removed
-from the backend — hard delete is a separate ops job (see "Operations" below).
+Owner-only. Soft-deletes by setting `deleted_at`. The file is hidden at once; its
+bytes stay on the disk until a person removes them by hand (see "Removing deleted
+files by hand" below). This server has no job that removes them.
 
 Subsequent GET returns 410 Gone. A re-upload of the same content will revive
 the row (delete the tombstone, write a fresh row).
+
+Deleting a file does **not** give its space back. Its bytes stay stored, so they
+keep counting toward the uploader's allowance (`PCC_STORAGE_QUOTA_PER_CALLER_MB`)
+and the server's total (`PCC_STORAGE_QUOTA_TOTAL_MB`). The answer says so:
+
+```json
+{ "status": "soft_deleted", "cid": "…", "deleted_at": "…",
+  "bytes_still_stored": 9, "allowance_returned": false,
+  "message": "The file is no longer served. Its bytes stay stored, so they still count toward your storage allowance and the server's total." }
+```
+
+The space comes back only when the bytes are removed from the backend and the
+row is removed (see "Removing deleted files by hand" below); the server does not do that itself.
 
 ## CID Format
 
@@ -153,7 +167,7 @@ on disk or in the configured backend.
 | POST | Bearer required | none |
 | GET bytes | Bearer required | `public_read: true` + `related_offer_id` + `?public=true` query — unauth read OK |
 | GET meta | Bearer required | same as bytes |
-| DELETE | Bearer + owner match | none — non-owner always 403 |
+| DELETE | the uploader's proven wallet, the uploading API key, or the admin | none — anyone else gets the 404 an absent file gets |
 
 The public-read carve-out exists so the `@pcc/evidence-judge` VLM can fetch
 evidence linked to publicly-discoverable offers without holding a session
@@ -161,7 +175,7 @@ token. The uploader chooses at upload time by passing `?public=true&related_offe
 
 ## Max upload size
 
-`STORAGE_MAX_UPLOAD_MB` env var, default **100 MB** per request. For larger
+`STORAGE_MAX_UPLOAD_MB` env var, default **100 MB** per request; `PCC_STORAGE_QUOTA_PER_CALLER_MB` and `PCC_STORAGE_QUOTA_TOTAL_MB` bound each uploader's stored bytes and all stored bytes (soft-deleted files count; without both settings uploads answer 503 `storage_space_not_configured`). For larger
 files use chunked upload (TODO follow-up) or split client-side and upload as
 multiple CIDs.
 
@@ -288,7 +302,7 @@ Table `storage_blobs` (declared in `packages/db/src/migrate.ts`):
 | `size_bytes` | INTEGER NOT NULL | Original byte length |
 | `media_type` | TEXT NOT NULL | Final media type (detected or declared) |
 | `backend` | TEXT NOT NULL | `local` \| `helia` \| `storacha` |
-| `uploaded_by` | TEXT NOT NULL | Operator identifier (email / wallet) |
+| `uploaded_by` | TEXT NOT NULL | The uploader's proven identity: a proven or signed-in wallet, else `key:` and the API key's record id (older rows: the identity the key named) |
 | `uploaded_by_agent_id` | TEXT | Optional agent identifier |
 | `related_offer_id` | TEXT | Optional offer/job link for public-read gating |
 | `label` | TEXT | Caller-supplied label |
@@ -303,31 +317,74 @@ Indices: `uploaded_by`, `related_offer_id`, `category`, `created_at`.
 
 ### Monitoring storage growth
 
-```bash
-# Total bytes stored (active blobs only)
-sqlite3 data/pcc.sqlite \
-  "SELECT SUM(size_bytes) FROM storage_blobs WHERE deleted_at IS NULL"
+`GET /api/storage/space` answers the administrator (an API key with the `admin`
+scope, or the `X-Admin-Key` header beside a key or a signed-in session; anybody
+else gets 403 `admin_required`). For the whole (`total`) and for each owner
+(`owners`, most counted first) it gives:
 
-# Top 10 uploaders
-sqlite3 data/pcc.sqlite \
-  "SELECT uploaded_by, COUNT(*), SUM(size_bytes) FROM storage_blobs
-   WHERE deleted_at IS NULL GROUP BY uploaded_by
-   ORDER BY 3 DESC LIMIT 10"
+| Field | Meaning |
+|-------|---------|
+| `visible_bytes` | Files that are served |
+| `deleted_kept_bytes` | Files deleted but still stored |
+| `counted_bytes` | What counts against the limit: both of the above, the very sum an upload is checked with |
+| `limit_bytes` | `PCC_STORAGE_QUOTA_PER_CALLER_MB` for an owner, `PCC_STORAGE_QUOTA_TOTAL_MB` for the whole; `null` while unset, and `limits_missing` names the setting |
+
+Stored files carry no tenant, so with `TENANT_ENFORCE=true` an administrator's
+key that belongs to a tenant gets `total` only; `owners_withheld` says why in
+place of `owners`. The `X-Admin-Key` header and a key without a tenant get both.
+
+An upload is refused (507) when `counted_bytes` plus the upload passes
+`limit_bytes`, so watch `counted_bytes`, not `visible_bytes`. The same numbers
+straight from the database:
+
+```bash
+sqlite3 data/pcc.sqlite "SELECT uploaded_by,
+  SUM(CASE WHEN deleted_at IS NULL THEN size_bytes ELSE 0 END) AS visible,
+  SUM(CASE WHEN deleted_at IS NULL THEN 0 ELSE size_bytes END) AS deleted_kept,
+  SUM(size_bytes) AS counted
+  FROM storage_blobs GROUP BY uploaded_by ORDER BY counted DESC"
 ```
 
-### Hard delete (ops job)
+### Removing deleted files by hand
 
-Soft-deletes accumulate. A periodic job should hard-delete blobs whose
-`deleted_at` is older than the retention window (e.g. 30 days):
+This server removes no deleted file by itself, at no age. A deleted file is
+hidden at once (410) and its bytes stay on the disk, counted against the limit,
+until a person removes them. For one server with the `local` backend:
 
-```bash
-# Pseudocode — implement as a scheduled job
-SELECT cid FROM storage_blobs
-  WHERE deleted_at IS NOT NULL
-    AND deleted_at < datetime('now', '-30 days');
+1. Stop the server, so that no upload of the same bytes brings the file back
+   while you work, and copy `data/pcc.sqlite` and `<PCC_BLOB_DIR>` aside.
+2. List the deleted rows you mean to remove, for example those deleted more
+   than 30 days ago:
+   ```bash
+   sqlite3 data/pcc.sqlite "SELECT cid FROM storage_blobs
+     WHERE deleted_at IS NOT NULL AND deleted_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')"
+   ```
+3. For each cid, make sure no other record names it. **Evidence that an order
+   or a job points to, a shipping label and anything else that names the cid
+   is never removed this way**; keep such a file. This must print nothing:
+   ```bash
+   sqlite3 data/pcc.sqlite .dump | grep -F "$CID" | grep -v "INSERT INTO storage_blobs"
+   ```
+   Nor may a file the server keeps beside the database (the milestone tasks
+   under `PCC_TMP_TASK_DIR`, default `data/tmp-tasks`, and the feedback log);
+   name `PCC_TMP_TASK_DIR` too when it lies outside `data/`. This must print
+   nothing either:
+   ```bash
+   grep -rlF "$CID" data/ --exclude='pcc.sqlite*' --exclude-dir=blobs
+   ```
+4. Remove the file first, then the row:
+   ```bash
+   rm "<PCC_BLOB_DIR>/${CID:0:2}/$CID"
+   sqlite3 data/pcc.sqlite "DELETE FROM storage_blobs WHERE cid = '$CID' AND deleted_at IS NOT NULL"
+   ```
+   Interrupted between the two, the row stays deleted and answers 410 as
+   before; a new upload of the same bytes writes the file again.
+5. Start the server and check: `GET /api/storage/:cid` answers 404
+   `not_found`, the file is gone from `<PCC_BLOB_DIR>`, and `counted_bytes` in
+   `GET /api/storage/space` dropped by the file's size.
 
-# For each CID: remove from backend, then DELETE FROM storage_blobs
-```
+Copies made before (step 1, the hosting's snapshots, your backups) still hold
+the bytes until they end.
 
 ### Backup strategy
 
@@ -336,8 +393,8 @@ SELECT cid FROM storage_blobs
   matches.
 - **Helia backend**: pin to a remote Helia node OR use a periodic
   `helia-export` of the blockstore.
-- **Storacha backend**: bytes are durable by construction — w3up replicates
-  to Filecoin via the Storacha network.
+- **Helia and Storacha backends**: in this version both keep the bytes in the
+  server's memory only; a restart loses them.
 
 ### Restoring after disk loss
 

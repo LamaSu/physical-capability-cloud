@@ -10,6 +10,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { authorityOf } from "../../auth/kernel-authority.js";
 import {
   McpSourceAdapter,
   OpenApiSourceAdapter,
@@ -31,22 +32,25 @@ function isAggregatorAdmin(operatorId: string | undefined | null): boolean {
   return set.has(operatorId.toLowerCase());
 }
 
-function requireAggregatorAdmin(
+/** The PCC_AGGREGATOR_ADMINS gate of every aggregator admin route (ingest here, the AGNTCY bridge). */
+export function requireAggregatorAdmin(
   req: FastifyRequest,
   reply: FastifyReply,
+  surface = "Aggregator ingest endpoints",
 ): string | null {
-  const callerId =
-    (req as unknown as { operatorId?: string }).operatorId ??
-    (req as unknown as { userId?: string }).userId;
-  if (!callerId) {
+  const r = req as unknown as { operatorId?: string; userId?: string };
+  if (!r.operatorId && !r.userId) {
     void reply.status(401).send({ error: "authentication_required" });
     return null;
   }
-  if (!isAggregatorAdmin(callerId)) {
+  // The allowlist names wallets, so only a wallet the caller proved (a SIWE session, or a key
+  // minted from one) is compared with it; an API key's operator id only names a wallet.
+  const callerId = authorityOf(req).provenWallet;
+  if (!callerId || !isAggregatorAdmin(callerId)) {
     void reply.status(403).send({
       error: "forbidden",
       message:
-        "Aggregator ingest endpoints require operator on PCC_AGGREGATOR_ADMINS allowlist.",
+        `${surface} require operator on PCC_AGGREGATOR_ADMINS allowlist, proven by wallet sign-in.`,
     });
     return null;
   }

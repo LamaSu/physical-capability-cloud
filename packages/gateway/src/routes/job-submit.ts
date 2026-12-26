@@ -197,7 +197,7 @@ export async function jobSubmitRoutes(app: FastifyInstance) {
       },
     },
     async (req, reply) => {
-      const actorId = (req as any).operatorId ?? (req as any).apiKeyId;
+      const actorId = (req as any).provenWallet ?? (req as any).apiKeyId ?? (req as any).operatorId;
 
       // ── Capture Verification Protocol gate (Wave 4) ──
       // Before dispatching to the facade, consult the target kernel's
@@ -240,7 +240,7 @@ export async function jobSubmitRoutes(app: FastifyInstance) {
         && refuseKernelAction(req, authorityOf(req), kernelId, "decide") === null
         ? "decide" : "none";
       const result = await facade.submit(
-        req.body,
+        authorityOf(req).admin ? req.body : { ...req.body, jobId: undefined },
         localRunAuthority,
         actorId,
         req.ip,

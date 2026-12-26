@@ -36,7 +36,11 @@ import type {
 // -----------------------------------------------------------------------------
 
 const ASSET = "asset-001";
-const OWNER = "did:pcc:owner-001";
+// The owner is the first public test account of the local chain (31337), as a did:pkh.
+const OWNER_WALLET = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+const OWNER = `did:pkh:eip155:31337:${OWNER_WALLET}`;
+/** The wallet the stand-in API gate reports as proven for each request; null for nobody. */
+let STAND_IN_provenWallet: string | null = OWNER_WALLET;
 const TTL_MS = 30 * 60 * 1000;
 
 function makeBudget(overrides: Partial<AssetAgentBudget> = {}): AssetAgentBudget {
@@ -122,6 +126,10 @@ let app: FastifyInstance;
 
 beforeAll(async () => {
   app = Fastify({ logger: false });
+  // Stands in for the API gate, which sets the proven wallet of a SIWE session.
+  app.addHook("onRequest", async (req) => {
+    (req as unknown as { provenWallet: string | null }).provenWallet = STAND_IN_provenWallet;
+  });
   await app.register(assetOutboundRoutes);
   await app.ready();
 });
@@ -131,6 +139,7 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  STAND_IN_provenWallet = OWNER_WALLET;
   _clearAssetOutboundForTests();
   _clearComposeForTests();
 });
@@ -424,6 +433,9 @@ describe("POST /api/assets/:id/outbound-demand/:demandId/approve", () => {
 // ═════════════════════════════════════════════════════════════════════════════
 
 describe("GET /api/assets/:id/outbound-demand (list + detail)", () => {
+  // Demands are read by their asset's recorded owner, so each case has the owner's budget.
+  beforeEach(() => _seedBudgetForTests(makeBudget()));
+
   it("lists demands sorted by createdAt descending", async () => {
     _seedDemandForTests(
       makeDemandSeed({ demandId: "dmd_a", createdAt: "2026-06-01T00:00:00.000Z" }),

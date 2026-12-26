@@ -5,11 +5,13 @@ import { getRepos, getStore } from "../db.js";
 import { gateJobRead, jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { tenantOpts } from "../config/tenant-enforce.js";
 import { JOB_STATUSES, normalizeJobStatus } from "../config/job-status.js";
+import { authorityOf, refuseKernelAction } from "../auth/kernel-authority.js";
 import {
   buildJobExecutionDTO,
   loadJobExecutionSources,
   type JobExecutionRepos,
 } from "../readmodels/job-execution.js";
+import { buildJobParametersDTO, buildJobResultsDTO, gateJobBuyerRead } from "../readmodels/job-buyer-reads.js";
 
 // ── Result→HTTP helper ────────────────────────────────────────────────────────
 
@@ -133,9 +135,48 @@ export async function jobRoutes(app: FastifyInstance) {
   });
 
   /**
+   * The parameters a job was created with are read by its buyer and the administrator; for
+   * everybody else (the machine's operator too) the job doesn't exist.
+   */
+  app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/parameters", async (req, reply) => {
+    const asOf = new Date().toISOString();
+    const { jobId } = req.params;
+    const gate = gateJobBuyerRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "not_found", message: `job '${jobId}' not found` });
+    try {
+      const dto = buildJobParametersDTO(gate.job, gate.as, getStore(), asOf);
+      reply.header("cache-control", "no-store");
+      return dto;
+    } catch (error) {
+      req.log.error({ jobId, err: error }, "job parameters read model: source read failed");
+      return refuseJobRead(reply, { ok: false, kind: "unavailable" });
+    }
+  });
+
+  /**
+   * A job's results (readings by evidence bundle) are read by its buyer, by the operator of the
+   * machine that produced them, and by the administrator; for everybody else the job doesn't
+   * exist. Each reading keeps its source: device, simulated or unknown.
+   */
+  app.get<{ Params: { jobId: string } }>("/api/jobs/:jobId/results", async (req, reply) => {
+    const asOf = new Date().toISOString();
+    const { jobId } = req.params;
+    const gate = gateJobRead(req, jobId);
+    if (!gate.ok) return refuseJobRead(reply, gate, { error: "not_found", message: `job '${jobId}' not found` });
+    try {
+      const dto = buildJobResultsDTO(gate.job, gate.as, getStore(), asOf);
+      reply.header("cache-control", "no-store");
+      return dto;
+    } catch (error) {
+      req.log.error({ jobId, err: error }, "job results read model: source read failed");
+      return refuseJobRead(reply, { ok: false, kind: "unavailable" });
+    }
+  });
+
+  /**
    * Update job status (and optional progress).
-   * Security: validates status against allowlist AND verifies caller ownership
-   * (must be the kernel operator assigned to the job OR the job submitter).
+   * Security: validates status against allowlist AND verifies the caller: the operator of the
+   * job's machine with its proof, or the administrator. The submitter does not move the status.
    */
   app.patch<{ Params: { jobId: string }; Body: { status: string; progress?: number } }>(
     "/api/jobs/:jobId/status",
@@ -152,21 +193,17 @@ export async function jobRoutes(app: FastifyInstance) {
         });
       }
 
-      // Verify the caller is the kernel operator or the job submitter
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
-      if (operatorId) {
-        const repos = getRepos();
-        const job = repos.jobs.findById(req.params.jobId);
+      // The job's kernel operator (its own principal, proven wallet) or the admin moves its status
+      // (refuseKernelAction "operate", the rule of the kernel's other running routes). Anyone
+      // else is answered as for a job that does not exist.
+      const authority = authorityOf(req);
+      if (!authority.admin) {
+        const job = getRepos().jobs.findById(req.params.jobId);
         if (!job) return reply.code(404).send({ error: "not_found" });
-
-        let isAuthorized = false;
-        if ((job as any).submittedBy === operatorId) isAuthorized = true;
-        if (!isAuthorized && (job as any).kernelId) {
-          const kernel = repos.kernels.findById((job as any).kernelId);
-          if (kernel && (kernel as any).operatorId === operatorId) isAuthorized = true;
-        }
-        if (!isAuthorized) {
-          return reply.code(403).send({ error: "forbidden", message: "You can only update status for your own jobs" });
+        const refusal = refuseKernelAction(req, authority, job.kernelId, "operate");
+        if (refusal) {
+          if (refusal.status === 503) return reply.code(503).send(refusal.body);
+          return reply.code(404).send({ error: "not_found" });
         }
       }
 

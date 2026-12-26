@@ -30,12 +30,14 @@ import {
   ToolCatalogStore,
   ToolCatalogStoreError,
 } from "../services/tool-catalog-store.js";
+import { provenIdentityOf } from "../auth/api-key-auth.js";
 
-/** Match kits.ts principalOf: use the authenticated operator, otherwise the user. */
+/**
+ * The entry owner is the caller's proven identity: a proven wallet, or its key's own sign-up handle.
+ * An API key's operator id that only names a wallet or an e-mail address owns nothing here.
+ */
 function principalOf(req: FastifyRequest): string | null {
-  const r = req as unknown as { operatorId?: unknown; userId?: unknown };
-  const id = r.operatorId ?? r.userId;
-  return typeof id === "string" && id.trim() !== "" ? id : null;
+  return provenIdentityOf(req);
 }
 
 function filterEntries(
@@ -82,7 +84,7 @@ export async function toolCatalogRoutes(
     if (principal === null) {
       return reply.code(401).send({
         error: "missing_identity",
-        message: "registering a tool needs an authenticated principal",
+        message: "registering a tool needs a proven identity: a wallet sign-in (SIWE), or a key whose own operator id it registers. An operator id that only names a wallet or an e-mail address is not proof.",
       });
     }
     const parsed = CatalogRegistrationSchema.safeParse(req.body);

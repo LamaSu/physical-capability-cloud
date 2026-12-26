@@ -36,7 +36,7 @@ STATE_FILE = os.path.expanduser("~/.pcc-node-state.json")
 
 
 class FirstHeartbeatError(Exception):
-    """Neither heartbeat route confirmed the first heartbeat."""
+    """The gateway did not confirm the first heartbeat."""
 
 
 def _write_pid():
@@ -166,7 +166,7 @@ def run_daemon(config: NodeConfig, *, on_running=None):
         and any state file are removed first, so no caller can mistake it for a daemon that
         ran and stopped.
     FirstHeartbeatError
-        When neither heartbeat route answered the first heartbeat with a 200 or 201,
+        When the gateway did not answer the first heartbeat with a 200 or 201,
         after the same PID and state file cleanup.
     Exception
         When the first heartbeat raises, the PID and state files are also removed
@@ -327,13 +327,13 @@ def run_daemon(config: NodeConfig, *, on_running=None):
         raise
 
     if not heartbeat_confirmed:
-        log.error("Initial heartbeat not confirmed on either heartbeat route; daemon not started.")
+        log.error("Initial heartbeat not confirmed by the gateway; daemon not started.")
         _remove_pid()
         try:
             os.remove(STATE_FILE)
         except OSError:
             pass
-        raise FirstHeartbeatError("the first heartbeat was not confirmed on either heartbeat route")
+        raise FirstHeartbeatError("the first heartbeat was not confirmed by the gateway")
 
     log.info(
         f"Daemon running. Kernel={config.kernel_id}, "

@@ -13,7 +13,7 @@
  * now() injector so sweeper runs deterministically.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { jobOffersRoutes } from "../routes/job-offers.js";
 import {
@@ -21,6 +21,14 @@ import {
   _resetJobOffersStoreForTests,
   type VerifyFn,
 } from "../services/job-offers-store.js";
+
+import { initStore } from "../db.js";
+
+// A claim reads the kernel registry to tell a registered kernel from a free name.
+beforeAll(() => {
+  process.env.PCC_DB_PATH = ":memory:";
+  initStore({ seed: false });
+});
 
 // ── Time controller ────────────────────────────────────────────────────────
 
@@ -300,19 +308,19 @@ describe("POST /api/job-offers — generic surface", () => {
   });
 
   it("returns 400 source_verify_failed when sourceVerifyUrl returns 404", async () => {
-    verifyResponses.set("https://upstream/missing", "fail-404");
+    verifyResponses.set("https://TEST_upstream.example/missing", "fail-404");
     const app = await buildApp();
     try {
       const res = await app.inject({
         method: "POST",
         url: "/api/job-offers",
-        payload: { ...courierOffer(), sourceVerifyUrl: "https://upstream/missing" },
+        payload: { ...courierOffer(), sourceVerifyUrl: "https://TEST_upstream.example/missing" },
       });
       expect(res.statusCode).toBe(400);
       const body = res.json();
       expect(body.error).toBe("source_verify_failed");
       expect(body.reason).toBe("http_non_2xx");
-      expect(body.sourceStatus).toBe(404);
+      expect(body).not.toHaveProperty("sourceStatus");
     } finally {
       await app.close();
     }

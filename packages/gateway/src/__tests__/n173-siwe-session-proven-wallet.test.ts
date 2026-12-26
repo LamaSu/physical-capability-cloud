@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -100,12 +101,12 @@ async function buildApp(opts: {
 }
 
 async function signIn(app: FastifyInstance, account = OWNER) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ method: "GET", url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode, nonce.body).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address,
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({
@@ -192,15 +193,20 @@ describe("N173 SIWE session proof at apiGate", () => {
     expect(emergencyStopState(KERNEL)).toBe(path === "cookie" ? "stopped" : "clear");
   });
 
-  it.each([undefined, "provisioned", "SIWE-SESSION", "siwe-session-other"])("a key merely claiming the owner with source %s may ENGAGE but cannot RESUME", async source => {
+  it.each([undefined, "provisioned", "SIWE-SESSION", "siwe-session-other"])("a key merely claiming the owner with source %s may ENGAGE (it may run the kernel) but not RESUME", async source => {
     const app = await buildApp();
-    await registerOwner(app);
+    const owner = await registerOwner(app);
     const claimed = provisionApiKey({ operatorId: OWNER.address, metadata: source === undefined ? undefined : { source } });
     const headers = bearer(claimed.rawKey);
     const proof = await app.inject({ url: PROOF_URL, headers });
     expect(proof.statusCode, proof.body).toBe(200);
     expect(proof.json()).toMatchObject({ provenWallet: null, provenWalletVia: null });
-    await engage(app, headers);
+    const stop = await app.inject({
+      method: "POST", url: "/api/operator/emergency-stop", headers,
+      payload: { kernelId: KERNEL, reason: "a stop from a key that only names the owner" },
+    });
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
     const response = await resume(app, headers);
     expect(response.statusCode, response.body).toBe(403);
     expect(response.json()).toMatchObject({ reason: "operator_proof_required" });

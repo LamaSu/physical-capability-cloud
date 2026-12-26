@@ -26,17 +26,20 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * 2. Tools that arrive in `tool_use` blocks are executed by self-injecting
  *    HTTP requests against the same Fastify instance via `app.inject`.
  *    No outbound network call, no API key bootstrapping inside the
- *    conversation. The buyer/operator chat thus operates as if it WAS the
- *    user — anything the local gateway's apiGate normally lets through for
- *    unauthenticated calls is fair game; everything else returns the same
- *    401/403 the LLM can react to in plain English.
+ *    conversation, and no credentials: a tool reaches only what the gateway
+ *    serves without a credential; everything else returns the same 401/403
+ *    the model can react to in plain English. The model is offered only the
+ *    onboarding's own tools (isOnboardingTool).
  * 3. Conversations are persisted in a small `onboard_chat_conversations`
  *    table (created idempotently on first request, no schema migration
- *    needed). Each row carries the full message history as JSON; we cap
- *    at 80 turns to avoid runaway costs.
+ *    needed). Each row carries the full message history as JSON; a
+ *    conversation ends at 80 turns or at ONBOARD_CHAT_CONVERSATION_TOKENS.
  * 4. If ANTHROPIC_API_KEY is unset, the endpoint still returns 200 with a
  *    `needs_api_key` flag and a friendly placeholder so the dashboard UI
  *    can render an explanation. Mirrors the commentary-narrator pattern.
+ * 5. Every model call is counted before it is made in the shared paid-call
+ *    budget (services/paid-call-budget.ts), each call of the tool loop by
+ *    itself. A provider's error text goes to the log, never to the caller.
  *
  * The frontend (apps/dashboard /onboard/chat) consumes this endpoint with
  * a thin React component — no chat-runtime dependency, just fetch + render.
@@ -45,7 +48,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  * the layperson default. See PR body for the A-vs-B decision.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -53,7 +56,9 @@ import { resolve } from "node:path";
 import { getStore } from "../db.js";
 import { sql } from "@pcc/store";
 import { isOnboardAdmin } from "./onboard.js";
-import { canOnboardChat, canOnboardChatGlobally, ONBOARD_CHAT_GLOBAL_WINDOW_MS } from "../middleware/security-hardening.js";
+import { canOnboardChat } from "../middleware/security-hardening.js";
+import { paidCallCallerOf, reservePaidCall, sendPaidCallRefusal } from "../services/paid-call-budget.js";
+import { ONBOARD_TEXT_MAX_CHARS } from "./onboard-analysis.js";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -120,6 +125,51 @@ const MAX_TURNS_PER_MESSAGE = 8;
 
 /** Hard cap on total tool calls per chat call. */
 const MAX_TOOL_CALLS_PER_TURN = 12;
+
+/**
+ * Tokens one conversation may spend over all its model calls: the input ceiling the agent
+ * runtime's LLMAgent keeps (packages/agent-runtime/src/llm-agent.ts, DEFAULT_MAX_INPUT_TOKENS).
+ */
+export const ONBOARD_CHAT_CONVERSATION_TOKENS = 200_000;
+
+/**
+ * A token count of what is sent: four ASCII characters per token, and one token for each UTF-8
+ * byte of any other character (a token holds at least one byte), so text outside ASCII is not
+ * undercounted.
+ */
+function tokensOf(value: unknown): number {
+  const text = JSON.stringify(value ?? "") ?? "";
+  const ascii = text.replace(/[^\x00-\x7f]/g, "").length;
+  return Math.ceil(ascii / 4) + (Buffer.byteLength(text, "utf8") - ascii);
+}
+
+/**
+ * What a stored conversation has spent: each assistant message is one model call, whose input
+ * was the system prompt, the tools and every message before it, and whose output is itself.
+ * Recomputed from the stored history, so it needs no column of its own.
+ */
+export function conversationTokensSpent(messages: AnthropicMessage[], baseTokens: number): number {
+  let before = 0;
+  let spent = 0;
+  for (const message of messages) {
+    const own = tokensOf(message);
+    if (message.role === "assistant") spent += baseTokens + before + own;
+    before += own;
+  }
+  return spent;
+}
+
+/**
+ * The tools the onboarding needs: its own routes, the device setup routes and the reporting route
+ * its prompt names. The description analysis and device identification are left out (paid calls
+ * of their own, counted for their own caller), and so is the chat itself.
+ */
+export function isOnboardingTool(path: string | undefined): boolean {
+  if (!path) return false;
+  if (path === "/api/onboard/analyze" || path === "/api/onboard/identify-device") return false;
+  if (path === "/api/onboard/chat" || path.startsWith("/api/onboard/chat/")) return false;
+  return path.startsWith("/api/onboard/") || path.startsWith("/api/setup/") || path === "/api/feedback";
+}
 
 /** Anthropic model — keep in lockstep with smoke-onboarding-prompt.ts. */
 const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL ?? "claude-sonnet-4-6";
@@ -379,7 +429,10 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
       conversationId?: string;
       message?: string;
     };
-  }>("/api/onboard/chat", async (req, reply) => {
+  }>("/api/onboard/chat", (req, reply) => chatTurn(req, reply));
+
+  // One message at a time per conversation.
+  const chatTurn = oneMessageAtATime(async (req: FastifyRequest<{ Body: { conversationId?: string; message?: string } }>, reply) => {
     if (!isFeatureEnabled("onboard_chat")) return reply.code(409).send(featurePaused("onboard_chat"));
     if (!canOnboardChat(req.ip)) {
       return reply.status(429).send({
@@ -393,8 +446,8 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
     if (!message) {
       return reply.status(400).send({ error: "message_required" });
     }
-    if (message.length > 8_000) {
-      return reply.status(400).send({ error: "message_too_long", message: "Keep each message under 8000 chars." });
+    if (message.length > ONBOARD_TEXT_MAX_CHARS) {
+      return reply.status(400).send({ error: "message_too_long", message: `Keep each message under ${ONBOARD_TEXT_MAX_CHARS} chars.` });
     }
     if (Object.prototype.hasOwnProperty.call(body, "model")) {
       return reply.status(400).send({
@@ -463,17 +516,11 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    if (!canOnboardChatGlobally()) {
-      return reply.status(429).send({
-        error: "chat_busy",
-        message: "The onboarding chat is busy right now. Try again later.",
-        retry_after_seconds: ONBOARD_CHAT_GLOBAL_WINDOW_MS / 1000,
-      });
-    }
     const toolByName = new Map<string, AgentPackageTool>();
     for (const t of pkg.tools) {
       if (!t.name || !t.input_schema) continue;
       if (t.endpoint?.path === "/api/auth" || t.endpoint?.path.startsWith("/api/auth/")) continue;
+      if (!isOnboardingTool(t.endpoint?.path)) continue;
       toolByName.set(t.name, t);
     }
     const tools = Array.from(toolByName.values()).map((t) => ({
@@ -481,15 +528,43 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
       description: t.description ?? "",
       input_schema: t.input_schema,
     }));
+    const caller = paidCallCallerOf(req);
+    const baseTokens = tokensOf(pkg.system_prompt) + tokensOf(tools);
+    const nextCallTokens = () => baseTokens + record.messages.reduce((sum, m) => sum + tokensOf(m), 0);
+    if (conversationTokensSpent(record.messages, baseTokens) + nextCallTokens() > ONBOARD_CHAT_CONVERSATION_TOKENS) {
+      return reply.status(400).send({
+        error: "conversation_too_long",
+        message: "Start a new conversation — this one has reached its token limit.",
+      });
+    }
 
     // ── Multi-turn tool-use loop ────────────────────────────────────
     const toolCalls: ToolCallTrace[] = [];
     let lastAssistantText = "";
     let turns = 0;
     let totalToolCalls = 0;
-    let doneReason: "end_turn" | "max_turns" | "tool_call_budget" | "paused" = "paused";
+    let doneReason: "end_turn" | "max_turns" | "tool_call_budget" | "paused" | "paid_call_budget" | "conversation_token_limit" = "paused";
+    let retryAfterSeconds: number | undefined;
 
     while (turns < MAX_TURNS_PER_MESSAGE) {
+      if (turns > 0 && conversationTokensSpent(record.messages, baseTokens) + nextCallTokens() > ONBOARD_CHAT_CONVERSATION_TOKENS) {
+        doneReason = "conversation_token_limit";
+        break;
+      }
+      // Each model call is counted before it is made, the loop's calls one by one.
+      const budget = reservePaidCall("onboard_chat", caller);
+      if (!budget.ok) {
+        if (turns === 0) {
+          return sendPaidCallRefusal(reply, budget, {
+            error: "chat_busy",
+            message: "The onboarding chat is busy right now. Try again later.",
+            retry_after_seconds: budget.retryAfterSeconds,
+          });
+        }
+        doneReason = "paid_call_budget";
+        retryAfterSeconds = budget.retryAfterSeconds;
+        break;
+      }
       turns += 1;
 
       let res;
@@ -502,16 +577,17 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
           messages: record.messages,
         });
       } catch (err) {
-        const errMsg = (err as Error).message;
+        // The provider's own text stays in the log; the caller and the stored history get ours.
+        req.log.error({ err }, "onboard-chat model call failed");
         record.messages.push({
           role: "assistant",
-          content: `(LLM call failed: ${errMsg}. Try again or contact support.)`,
+          content: "(The model call failed. Try again or contact support.)",
         });
         record.updatedAt = new Date().toISOString();
         saveConversation(record);
         return reply.status(502).send({
           error: "anthropic_call_failed",
-          message: errMsg,
+          message: "The model call failed. Try again shortly.",
           conversationId: record.id,
         });
       }
@@ -594,6 +670,37 @@ export async function onboardChatRoutes(app: FastifyInstance): Promise<void> {
       done: doneReason === "end_turn",
       doneReason,
       turns,
+      ...(retryAfterSeconds !== undefined ? { retry_after_seconds: retryAfterSeconds } : {}),
     };
   });
+}
+
+/** Conversations this process is answering a message of right now. */
+const conversationsAnswering = new Set<string>();
+
+/**
+ * One message of a conversation at a time: a second message to a conversation that is still
+ * being answered gets 409, so two answers never start from the same stored history and the
+ * spending of one never drops out of it (the token limit is counted from that history).
+ */
+function oneMessageAtATime<Req extends FastifyRequest, Result>(
+  handler: (req: Req, reply: FastifyReply) => Promise<Result>,
+): (req: Req, reply: FastifyReply) => Promise<Result | FastifyReply> {
+  return async (req, reply) => {
+    const asked = (req.body as { conversationId?: unknown } | undefined)?.conversationId;
+    const id = typeof asked === "string" ? asked : undefined;
+    if (id === undefined) return handler(req, reply);
+    if (conversationsAnswering.has(id)) {
+      return reply.status(409).send({
+        error: "conversation_busy",
+        message: "This conversation is still answering its last message. Send again when it is done.",
+      });
+    }
+    conversationsAnswering.add(id);
+    try {
+      return await handler(req, reply);
+    } finally {
+      conversationsAnswering.delete(id);
+    }
+  };
 }

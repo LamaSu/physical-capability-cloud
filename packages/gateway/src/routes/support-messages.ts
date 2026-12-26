@@ -5,16 +5,26 @@
  * directly from pcc-node. Admin sees all threads and can reply.
  * Operators poll for replies.
  *
- *   POST /api/operator/support              — send a support message
+ *   POST /api/operator/support              — send a support message (the kernel's operator)
  *   GET  /api/operator/support              — list all threads (admin)
- *   GET  /api/operator/support/mine         — operator checks their thread
- *   GET  /api/operator/support/:threadId    — get a specific thread
- *   POST /api/operator/support/:threadId/reply — reply to a thread
+ *   GET  /api/operator/support/mine         — operator checks their thread (the kernel's operator)
+ *   GET  /api/operator/support/:threadId    — get a specific thread (admin, or the kernel's operator)
+ *   POST /api/operator/support/:threadId/reply — reply to a thread (admin, or the kernel's operator)
  *   PATCH /api/operator/support/:threadId   — update thread status (admin)
+ *
+ * A thread belongs to its kernel. "The kernel's operator" is the "operate" rule of
+ * auth/kernel-authority.ts: the kernel's own principal (the key its daemon runs with), a wallet
+ * proven to be its operator, or the admin. The admin is the gateway admin secret, an admin-scoped
+ * key, or a proven wallet listed in BROKER_OPERATORS. Anybody else gets the answer of a thread or
+ * kernel that does not exist. The sender's network address is served to the admin only.
  */
 
-import type { FastifyInstance } from "fastify";
+import { addressKeyOf } from "../middleware/address-key.js";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { v4 as uuidv4 } from "uuid";
+import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction, refuseKernelRead, SUPPORT_READ_NEEDS_OPERATOR_PROOF } from "../auth/kernel-authority.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { isBrokerOperator } from "../middleware/security-hardening.js";
 
 // Discord webhook for #bug-reports notifications
 const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL ?? "";
@@ -47,7 +57,8 @@ async function notifyDiscord(thread: SupportThread, msg: Message): Promise<void>
     const res = await fetch(DISCORD_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, username: "PCC Support" }),
+      // Operator text never pings @everyone, @here, a role or a user.
+      body: JSON.stringify({ content, username: "PCC Support", allowed_mentions: { parse: [] } }),
     });
     if (!res.ok) {
       console.error(`Discord webhook failed: ${res.status}`);
@@ -125,6 +136,47 @@ function inferPriority(text: string): SupportThread["priority"] {
   return "low";
 }
 
+const THREAD_NOT_FOUND = { error: "thread not found" };
+const KERNEL_NOT_FOUND = { error: "kernel_not_found", message: "No kernel with this id is registered." };
+const ADMIN_REQUIRED = { error: "admin_required", message: "This support view is for the gateway admin." };
+
+/** The gateway admin: its secret, an admin-scoped key, or a proven wallet listed as a broker operator. */
+function isSupportAdmin(req: FastifyRequest): boolean {
+  const a = authorityOf(req);
+  return a.admin || isAdminCaller(req) || isBrokerOperator(a.provenWallet);
+}
+
+/**
+ * Null when the caller may take `action` on the kernel; otherwise the refusal. Creating a thread
+ * and answering in it take "operate" (the kernel's own key posts its diagnostics); reading a thread
+ * takes "read" (a proven operator wallet or the admin), because a key that only names a wallet
+ * proves nothing. A kernel the caller may not act on answers like a kernel that is not registered.
+ */
+function refuseKernelOperator(req: FastifyRequest, kernelId: string, action: "operate" | "read"): { status: number; body: Record<string, string> } | null {
+  const a = authorityOf(req);
+  if (isAnonymous(a)) return { status: 401, body: AUTHENTICATION_REQUIRED };
+  const refused = refuseKernelAction(req, a, kernelId, action);
+  if (!refused) return null;
+  return refused.status === 403 ? { status: 404, body: KERNEL_NOT_FOUND } : refused;
+}
+
+/**
+ * Null when the caller may read the kernel's threads. A caller who may run the kernel but hasn't
+ * proven its operator learns what is missing (403); anybody else gets the answer of a thread
+ * that does not exist.
+ */
+function refuseThreadRead(req: FastifyRequest, kernelId: string): { status: number; body: Record<string, string> } | null {
+  const refused = refuseKernelRead(req, authorityOf(req), kernelId, SUPPORT_READ_NEEDS_OPERATOR_PROOF);
+  if (!refused) return null;
+  return refused.status === 404 ? { status: 404, body: THREAD_NOT_FOUND } : refused;
+}
+
+/** A thread as its operator sees it: everything but the sender's network address. */
+function forOperator(t: SupportThread): Omit<SupportThread, "operatorIp"> {
+  const { operatorIp: _ip, ...rest } = t;
+  return rest;
+}
+
 export async function supportMessageRoutes(app: FastifyInstance) {
   /**
    * POST /api/operator/support
@@ -152,7 +204,7 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     };
   }>("/api/operator/support", async (req, reply) => {
     // Rate limit: 5 support messages per operator per 10 minutes (Discord webhook flood prevention, R5 NEW-04)
-    const callerId = (req as any).operatorId ?? (req as any).userId ?? req.ip;
+    const callerId = (req as any).operatorId ?? (req as any).userId ?? addressKeyOf(req.ip);
     const { checkCallerRate } = await import("../middleware/security-hardening.js");
     if (!checkCallerRate(callerId, "support_create", 5, 600_000)) {
       return reply.code(429).send({
@@ -167,6 +219,9 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     if (!kernelId) {
       return reply.code(400).send({ error: "kernelId required" });
     }
+    // A message joins the kernel's open thread as from its operator.
+    const refused = refuseKernelOperator(req, String(kernelId), "operate");
+    if (refused) return reply.code(refused.status).send(refused.body);
     if (!message) {
       return reply.code(400).send({ error: "message required" });
     }
@@ -249,7 +304,9 @@ export async function supportMessageRoutes(app: FastifyInstance) {
    */
   app.get<{
     Querystring: { status?: string; limit?: string };
-  }>("/api/operator/support", async (req) => {
+  }>("/api/operator/support", async (req, reply) => {
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    if (!isSupportAdmin(req)) return reply.code(403).send(ADMIN_REQUIRED);
     const { status, limit: limitStr } = req.query;
     const limit = Math.min(parseInt(limitStr ?? "50", 10) || 50, 200);
 
@@ -290,6 +347,11 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     if (!kernelId) {
       return reply.code(400).send({ error: "kernelId query param required" });
     }
+    // A caller who may run the kernel learns what is missing (403); anybody else gets 404.
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const refused = refuseKernelRead(req, authority, String(kernelId), SUPPORT_READ_NEEDS_OPERATOR_PROOF);
+    if (refused) return reply.code(refused.status).send(refused.body);
 
     const myThreads = threads
       .filter((t) => t.kernelId === kernelId)
@@ -320,11 +382,15 @@ export async function supportMessageRoutes(app: FastifyInstance) {
   app.get<{
     Params: { threadId: string };
   }>("/api/operator/support/:threadId", async (req, reply) => {
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const thread = findThread(req.params.threadId);
     if (!thread) {
-      return reply.code(404).send({ error: "thread not found" });
+      return reply.code(404).send(THREAD_NOT_FOUND);
     }
-    return { thread };
+    if (isSupportAdmin(req)) return { thread };
+    const refused = refuseThreadRead(req, thread.kernelId);
+    if (refused) return reply.code(refused.status).send(refused.body);
+    return { thread: forOperator(thread) };
   });
 
   /**
@@ -348,20 +414,20 @@ export async function supportMessageRoutes(app: FastifyInstance) {
       return reply.code(400).send({ error: "message required" });
     }
 
-    // Derive `from` from caller identity — never trust body.from (admin impersonation fix, R5 NEW-03)
-    const callerId = (req as any).operatorId ?? (req as any).userId;
-    const { isBrokerOperator } = await import("../middleware/security-hardening.js");
-    const isAdmin = callerId ? isBrokerOperator(callerId) : false;
+    // `from` comes from what the caller proved, never from body.from.
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const isAdmin = isSupportAdmin(req);
     const from: "admin" | "operator" = isAdmin ? "admin" : "operator";
 
     const thread = findThread(req.params.threadId);
     if (!thread) {
-      return reply.code(404).send({ error: "thread not found" });
+      return reply.code(404).send(THREAD_NOT_FOUND);
     }
 
-    // Ownership check: operators can only reply to their own threads
-    if (!isAdmin && callerId && thread.operatorId && thread.operatorId !== callerId) {
-      return reply.code(403).send({ error: "forbidden", message: "You can only reply to your own threads" });
+    // A reply takes what opening the thread takes: a caller who may run the kernel.
+    if (!isAdmin) {
+      const refused = refuseKernelOperator(req, thread.kernelId, "operate");
+      if (refused) return reply.code(refused.status).send(refused.status === 404 ? THREAD_NOT_FOUND : refused.body);
     }
 
     const now = new Date().toISOString();
@@ -398,9 +464,17 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     Body: { status?: string; priority?: string };
   }>("/api/operator/support/:threadId", async (req, reply) => {
     const { status, priority } = req.body ?? {};
+    if (isAnonymous(authorityOf(req))) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const thread = findThread(req.params.threadId);
     if (!thread) {
-      return reply.code(404).send({ error: "thread not found" });
+      return reply.code(404).send(THREAD_NOT_FOUND);
+    }
+    // States and priorities are the admin's. The thread's operator learns that; anybody else
+    // gets the answer of a thread that does not exist.
+    if (!isSupportAdmin(req)) {
+      const refused = refuseThreadRead(req, thread.kernelId);
+      if (refused) return reply.code(refused.status).send(refused.body);
+      return reply.code(403).send(ADMIN_REQUIRED);
     }
 
     if (status) {
@@ -427,4 +501,9 @@ export async function supportMessageRoutes(app: FastifyInstance) {
       updatedAt: thread.updatedAt,
     };
   });
+}
+
+/** Test helper. */
+export function _clearSupportThreadsForTests(): void {
+  threads.length = 0;
 }

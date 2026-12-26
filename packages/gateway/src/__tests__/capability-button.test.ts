@@ -13,7 +13,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { capabilityRoutes } from "../routes/capabilities.js";
-import { initStore, closeStore } from "../db.js";
+import { initStore, closeStore, getStore } from "../db.js";
+import { execFileSync } from "node:child_process";
 
 // ---------------------------------------------------------------------------
 // Test app — registers only the capability routes, no auth middleware
@@ -71,6 +72,31 @@ describe("GET /api/capabilities/:id/button", () => {
     expect(res.statusCode).toBe(404);
     const body = res.json();
     expect(body.error).toBeDefined();
+  });
+
+  // ── Command line of the button ───────────────────────────────────────────
+
+  it("puts a capability type with shell characters into the command as one quoted argument", async () => {
+    const client = (getStore().db as unknown as { $client: { prepare(sql: string): { get(...a: unknown[]): unknown; run(...a: unknown[]): unknown } } }).$client;
+    const before = client.prepare("SELECT type FROM capabilities WHERE id = ?").get(capId) as { type: string };
+    const odd = "TEST_type; echo TEST_ran 'x'";
+    client.prepare("UPDATE capabilities SET type = ? WHERE id = ?").run(odd, capId);
+    try {
+      const res = await app.inject({ method: "GET", url: `/api/capabilities/${capId}/button` });
+      expect(res.statusCode).toBe(200);
+      const command: string = res.json().button.command;
+      const args = command.replace(/^pcc negotiate /, "");
+      const words = execFileSync("sh", ["-c", `set -- ${args}; printf '%s\\n' "$@"`], { encoding: "utf8" }).split("\n").filter(Boolean);
+      expect(words.slice(0, 2)).toEqual(["--capability", odd]);
+      expect(words).toHaveLength(4);
+    } finally {
+      client.prepare("UPDATE capabilities SET type = ? WHERE id = ?").run(before.type, capId);
+    }
+  });
+
+  it("leaves a plain capability type unquoted in the command", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/capabilities/${capId}/button` });
+    expect(res.json().button.command).not.toContain("'");
   });
 
   // ── JSON format (default) ────────────────────────────────────────────────

@@ -727,18 +727,68 @@ describe("print-host run loop", () => {
     expect(setup.timers.count).toBe(0);
   });
 
-  it("the watcher aborts on a mid-print poll failure", async () => {
+  it.each([
+    ["rate_limited with retry-after 8 s", failed("rate_limited", 8), 8_000],
+    ["network failure", failed("network"), 5_000],
+  ] as const)("a mid-print %s keeps printing, keeps the heartbeat and asks again only after the backoff", async (_name, failure, waitMs) => {
     const setup = await fixture();
-    setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll()).mockResolvedValueOnce(failed("network"));
+    setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll()).mockResolvedValueOnce(failure)
+      .mockResolvedValue(poll());
     setup.adapter.scriptStart({ outcome: "success", jobId: 303 });
     const tick = setup.host.runOnce();
     await finishedWithin(setup.adapter.started());
     await setup.timers.advance(5_000);
-    // Prove the watcher sent cancel before the kernel's independent timeout can fire.
-    expect(setup.adapter.cancels).toEqual([303]);
+    expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+    expect(setup.adapter.cancels).toEqual([]);
+    await setup.timers.advance(waitMs - 1);
+    expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+    await setup.timers.advance(1);
+    expect(setup.gw.pollJobs).toHaveBeenCalledTimes(4);
+    await setup.timers.advance(30_000);
+    expect(setup.gw.heartbeat).toHaveBeenCalledTimes(2);
+    expect(setup.adapter.cancels).toEqual([]);
+    setup.adapter.emit("execution_started", { ippJobId: 303 });
+    setup.adapter.emit("execution_completed", { ippJobId: 303, totalPages: 2 });
     await finishedWithin(tick);
-    expect(await states(setup)).toContain("print_failed");
-    expectSigned(setup.gw.postRelayEvidence.mock.calls[0]![1], setup.deviceKey);
+    expect(setup.adapter.cancels).toEqual([]);
+    expect(await states(setup)).toContain("printed");
+    expect(await states(setup)).not.toContain("print_failed");
+  });
+
+  it.each(["unavailable", "absent", "malformed", "reader_unavailable"] as const)(
+    "a mid-print poll whose stop state reads %s keeps printing, asks again after the backoff and finishes without a cancel",
+    async (why) => {
+      const setup = await fixture();
+      setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll())
+        .mockResolvedValueOnce(poll([], { proceed: false, why })).mockResolvedValue(poll());
+      setup.adapter.scriptStart({ outcome: "success", jobId: 305 });
+      const tick = setup.host.runOnce();
+      await finishedWithin(setup.adapter.started());
+      await setup.timers.advance(5_000);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+      expect(setup.logs).toContain(why);
+      expect(setup.adapter.cancels).toEqual([]);
+      await setup.timers.advance(4_999);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(3);
+      await setup.timers.advance(1);
+      expect(setup.gw.pollJobs).toHaveBeenCalledTimes(4);
+      expect(setup.adapter.cancels).toEqual([]);
+      setup.adapter.emit("execution_started", { ippJobId: 305 });
+      setup.adapter.emit("execution_completed", { ippJobId: 305, totalPages: 2 });
+      await finishedWithin(tick);
+      expect(setup.adapter.cancels).toEqual([]);
+      expect(await states(setup)).toEqual(["claimed", "in_progress_reported", "printing", "printed", "bundle_saved", "evidence_stored"]);
+      expect(setup.timers.count).toBe(0);
+    },
+  );
+
+  it("a poll whose stop state reads unavailable before the print starts still blocks the start", async () => {
+    const setup = await fixture();
+    setup.gw.pollJobs.mockResolvedValueOnce(poll()).mockResolvedValueOnce(poll([jobId], { proceed: false, why: "unavailable" }));
+    const result = await setup.host.runOnce();
+    expect(result.kind).toBe("blocked");
+    expect(setup.adapter.commands).toEqual([]);
+    expect(await states(setup)).toEqual(["claimed", "in_progress_reported"]);
   });
 
   it.each([2, 4])("the watcher keeps polling after clear and aborts at watcher poll %i with signed failure evidence", async (stopAt) => {

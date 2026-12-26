@@ -79,11 +79,14 @@ let server: FastifyInstance;
 let relayUrl: string;
 let serverPort: number;
 
-// Any string starting with `pcc_` passes the relay's requireA2AAuth preHandler.
-// See packages/a2a/src/relay-routes.ts#requireA2AAuth (added in 351433c —
-// "security: comprehensive hardening"). Real deployments use
-// `pcc_live_<uuid>`; tests can use any non-empty `pcc_` prefixed string.
+// The relay asks its host who a credential belongs to. This stand-in knows one
+// test key; the gateway's resolver looks real keys and sessions up.
 const TEST_API_KEY = "pcc_test_networked_bus";
+const STAND_IN_resolvePrincipal = (req: { headers: Record<string, unknown>; query: unknown }): string | null => {
+  const header = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : (req.query as { apiKey?: string } | undefined)?.apiKey;
+  return token === TEST_API_KEY ? "TEST_principal_networked_bus" : null;
+};
 const AUTH_HEADERS = {
   "Content-Type": "application/json",
   Authorization: `Bearer ${TEST_API_KEY}`,
@@ -92,7 +95,7 @@ const AUTH_HEADERS = {
 beforeAll(async () => {
   server = Fastify({ logger: false });
   await server.register(websocket);
-  await server.register(a2aRelayRoutes);
+  await server.register(a2aRelayRoutes, { resolvePrincipal: STAND_IN_resolvePrincipal as never });
   const address = await server.listen({ port: 0, host: "127.0.0.1" });
   // address is like "http://127.0.0.1:XXXXX"
   relayUrl = address;

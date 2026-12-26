@@ -466,14 +466,18 @@ describe.each(["inject", "socket"] as const)("relay admin gate through createGat
 
   it.each(["anonymous", "non-admin bearer"] as const)("F2: audits exactly one refused write from %s without resolving identity", async (caller) => {
     const path = `/api/relay/kernel-audit-${transport}-${caller === "anonymous" ? "anon" : "bearer"}/scope`;
-    expectRefused(await request("POST", path, caller === "anonymous" ? {} : bearer()));
+    // The audit row holds the route's pattern, never the concrete path.
+    const pattern = "/api/relay/:kernelId/scope";
     const rows = () => getRepos().auditLog.query({ eventType: "http.write", limit: 10_000 })
-      .filter((row) => (row.metadata as Record<string, unknown> | null)?.url === path);
-    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+      .filter((row) => (row.metadata as Record<string, unknown> | null)?.url === pattern);
+    const before = rows().length;
+    expectRefused(await request("POST", path, caller === "anonymous" ? {} : bearer()));
+    await vi.waitFor(() => expect(rows()).toHaveLength(before + 1));
     await new Promise((resolve) => setTimeout(resolve, 100));
     const matchingRows = rows();
-    expect(matchingRows).toHaveLength(1);
-    expect(matchingRows[0].metadata).toMatchObject({ url: path, statusCode: 403, method: "POST" });
+    expect(matchingRows).toHaveLength(before + 1);
+    expect(JSON.stringify(matchingRows)).not.toContain(path);
+    expect(matchingRows[0].metadata).toMatchObject({ url: pattern, statusCode: 403, method: "POST" });
     expect(matchingRows[0].actor).toBe(caller === "anonymous" ? "anonymous" : "authenticated");
     expect(matchingRows[0].actor).not.toBe(nonAdminKeyId);
     expect(matchingRows[0].actor).not.toBe("relay-gate-non-admin");

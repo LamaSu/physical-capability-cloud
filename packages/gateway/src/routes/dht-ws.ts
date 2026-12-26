@@ -10,9 +10,58 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
-import { DHTNode, dhtTelemetry } from "@pcc/dht";
+import type { CapabilityAnnouncement } from "@pcc/spec";
+import { DHTNode, dhtTelemetry, verifyAnnouncementSignature, type AnnouncementVerdict } from "@pcc/dht";
+import { schema, eq } from "@pcc/store";
 import { pipelineTelemetry } from "../telemetry.js";
-import { canOpenSSE, trackSSEOpen, trackSSEClose } from "../middleware/security-hardening.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "../sse/stream-slots.js";
+import { getStore } from "../db.js";
+import { callerPrincipal, type CallerPrincipal } from "../auth/ws-principal.js";
+import { refuseKernelAction } from "../auth/kernel-authority.js";
+
+/** The caller behind each connected /ws/dht peer, looked up when its socket opened. */
+const peerCallers = new Map<string, { req: FastifyRequest; caller: CallerPrincipal }>();
+
+const ED25519_PUBLIC_KEY = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * Admission of an announcement that a /ws/dht peer sends. The kernel must be registered,
+ * the DID must be `did:pcc:<kernelId>`, and the signature must verify against the kernel's
+ * registered Ed25519 signing key. An announcement that a peer sends as its own must come
+ * from the kernel's operator (refuseKernelAction "operate", the rule of the heartbeat), and
+ * counts toward that operator's entries. A search result relayed by a peer needs only the
+ * kernel's own signature.
+ */
+export function admitAnnouncement(
+  peerId: string,
+  a: CapabilityAnnouncement,
+  via: "announce" | "query_result",
+): AnnouncementVerdict {
+  if (a.kernelDid !== `did:pcc:${a.kernelId}`) return { ok: false, reason: "kernel_did_mismatch" };
+  let kernel: { signingKeyAlgorithm: string | null; signingKeyPublicKey: string | null } | undefined;
+  try {
+    kernel = getStore().db
+      .select({ signingKeyAlgorithm: schema.shopKernels.signingKeyAlgorithm, signingKeyPublicKey: schema.shopKernels.signingKeyPublicKey })
+      .from(schema.shopKernels)
+      .where(eq(schema.shopKernels.id, a.kernelId))
+      .get();
+  } catch {
+    return { ok: false, reason: "kernel_read_failed" };
+  }
+  if (!kernel) return { ok: false, reason: "kernel_not_found" };
+  const pub = kernel.signingKeyPublicKey;
+  if (kernel.signingKeyAlgorithm !== "ed25519" || !pub || !ED25519_PUBLIC_KEY.test(pub)) {
+    return { ok: false, reason: "kernel_signing_key_missing" };
+  }
+  if (!verifyAnnouncementSignature(a, pub.slice(2).toLowerCase())) return { ok: false, reason: "bad_signature" };
+  if (via === "query_result") return { ok: true, owner: peerId };
+  const peer = peerCallers.get(peerId);
+  if (!peer) return { ok: false, reason: "peer_unknown" };
+  if (refuseKernelAction(peer.req, peer.caller.authority, a.kernelId, "operate")) {
+    return { ok: false, reason: "not_kernel_operator" };
+  }
+  return { ok: true, owner: peer.caller.principal };
+}
 
 /**
  * POST /api/dht/announce is disabled (board N43, gate half).
@@ -54,9 +103,15 @@ function getGatewayDHTNode(): DHTNode {
       port: 0, // Don't listen on a separate port; use Fastify's WS
       defaultTTL: 5,
       queryTimeoutMs: 5000,
+      admit: admitAnnouncement,
     });
   }
   return gatewayDHTNode;
+}
+
+/** The gateway node's registry, or null before the routes are registered (tests read entry expiry). */
+export function getGatewayDHTRegistryForTests() {
+  return gatewayDHTNode?.getRegistry() ?? null;
 }
 
 export async function dhtWebSocketRoutes(app: FastifyInstance) {
@@ -65,19 +120,17 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
   // Start the node (pruning timer, etc.)
   await dhtNode.start();
 
-  // ── WebSocket endpoint (auth required to prevent unauthorized DHT peers) ──
+  // ── WebSocket endpoint: the key or session is looked up; a key that only looks like one is closed ──
   app.get("/ws/dht", { websocket: true }, (socket: any, req: FastifyRequest) => {
-    // Require API key in query string or Authorization header
-    const { apiKey } = req.query as { apiKey?: string };
-    const authHeader = req.headers.authorization;
-    const hasAuth = authHeader?.startsWith("Bearer pcc_") || apiKey?.startsWith("pcc_") || !!(req as any).userId;
-
-    if (!hasAuth) {
+    const caller = callerPrincipal(req);
+    if (!caller) {
       socket.close(4001, "Authentication required for DHT peer connections");
       return;
     }
 
-    dhtNode.handleConnection(socket);
+    const peerId = dhtNode.handleConnection(socket);
+    peerCallers.set(peerId, { req, caller });
+    socket.on("close", () => peerCallers.delete(peerId));
   });
 
   // ── REST: query capabilities ───────────────────────────────────────
@@ -157,24 +210,24 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
 
   // ── SSE: live DHT event stream (auth + connection limit) ────────────
   app.get("/api/dht/events/stream", async (req, reply: FastifyReply) => {
-    // Require auth (this endpoint was missed in SEC-17/SEC-18)
-    const apiKeyId = (req as any).apiKeyId;
-    const userId = (req as any).userId;
-    if (!apiKeyId && !userId) {
+    // "/api/dht/" is a public read for apiGate, which then resolves nobody: look the credential up here.
+    if (!callerPrincipal(req)) {
       return reply.status(401).send({ error: "Authentication required for DHT event stream" });
     }
 
     // SSE connection limit
-    if (!canOpenSSE(req.ip)) {
-      return reply.status(429).send({ error: "too_many_connections" });
-    }
-    trackSSEOpen(req.ip);
+    const refusal = takeStreamSlot(req, reply);
+    if (refusal) return sendStreamRefusal(reply, refusal);
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+    // The page connects again by itself after the stream's lifetime (sse/stream-slots.ts).
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
+    const lifetime = endAfterLifetime(reply.raw);
 
     // Send the current metrics snapshot on connect
     const snapshot = JSON.stringify({
@@ -203,17 +256,18 @@ export async function dhtWebSocketRoutes(app: FastifyInstance) {
     }, 15_000);
 
     req.raw.on("close", () => {
+      clearTimeout(lifetime);
       clearInterval(heartbeat);
       dhtTelemetry.removeListener("metric", onMetric as (...args: unknown[]) => void);
-      trackSSEClose(req.ip);
     });
 
-    // Keep the Fastify handler alive until the client disconnects
-    await new Promise<void>(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   // Clean up on shutdown
   app.addHook("onClose", async () => {
+    peerCallers.clear();
     await dhtNode.stop();
     gatewayDHTNode = null;
   });

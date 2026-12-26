@@ -20,6 +20,17 @@ import { normalizeAssuranceTier } from "./job.populator.js";
 import { locationVisibilityOf, publicLocation, publicPhysicalAddress } from "./public-location.js";
 
 /**
+ * The operator a kernel shows: its recorded operator when that is a wallet address, otherwise
+ * null. A kernel registered with a key that names an e-mail address records the e-mail as its
+ * operator; that address is never served.
+ */
+export function publicOperatorAddress(operatorAddress: unknown): string | null {
+  return typeof operatorAddress === "string" && /^0x[0-9a-fA-F]{40}$/.test(operatorAddress.trim())
+    ? operatorAddress.trim()
+    : null;
+}
+
+/**
  * Raw kernel DB row — matches what KernelRepository.findById/findAll returns.
  * The spec's ShopKernel type has `capabilities: Capability[]` as a required field
  * that is only populated in-memory (never from the DB). We use this local type
@@ -162,7 +173,7 @@ export function populateKernelDTO(
   return {
     id: model.id,
     name: model.name,
-    operatorAddress: model.operatorAddress,
+    operatorAddress: publicOperatorAddress(model.operatorAddress),
     location: place.location,
     locationPrecision: place.locationPrecision,
     locationCell: place.locationCell,
@@ -237,9 +248,46 @@ export function populateKernelList(
   );
 }
 
+/**
+ * A stored device row as its registration answers it: its columns picked by name (an allow-list, so a
+ * column added later is not answered until someone decides it should be), never the settings, and
+ * whether settings are stored. The settings stay in the store for the machine's runner, not even
+ * echoed to the caller who sent them.
+ */
+export function deviceRowWithoutSettings(row: Record<string, unknown>) {
+  const pick = (k: string) => (row[k] === undefined ? null : row[k]);
+  const settings = row.adapterConfig;
+  return {
+    id: row.id, kernelId: row.kernelId, type: row.type, model: row.model, firmware: pick("firmware"),
+    status: pick("status"), healthStatus: pick("healthStatus"), adapterType: pick("adapterType"),
+    capabilities: pick("capabilities"), contributesToCapabilities: pick("contributesToCapabilities"),
+    lastUpdated: pick("lastUpdated"), lastHealthCheck: pick("lastHealthCheck"), emits: pick("emits"),
+    adapterConfigStored: typeof settings === "string" ? settings.length > 0 : settings != null,
+  };
+}
+
+/**
+ * A device's error text (a health check's details) without its settings: credentials inside an
+ * address become "***", and so does every stored settings value of four or more characters.
+ */
+export function withoutDeviceSettings(text: string | null | undefined, adapterConfig: unknown): string | null {
+  if (text === null || text === undefined) return null;
+  let out = String(text).replace(/:\/\/[^/@\s]+@/g, "://***@");
+  const values: string[] = [];
+  const collect = (v: unknown): void => {
+    if (typeof v === "string") { if (v.length >= 4) values.push(v); }
+    else if (Array.isArray(v)) v.forEach(collect);
+    else if (v && typeof v === "object") Object.values(v).forEach(collect);
+  };
+  try { collect(typeof adapterConfig === "string" ? JSON.parse(adapterConfig) : adapterConfig); } catch { /* unreadable settings: only the address rule applies */ }
+  for (const v of values.sort((a, b) => b.length - a.length)) out = out.split(v).join("***");
+  return out;
+}
+
 // ── Private helpers ────────────────────────────────────────────────────────
 
-function populateDeviceStatusDTO(raw: RawDevice): DeviceStatusDTO {
+/** A device as every reader sees it: never its settings (adapterConfig), which hold addresses and keys. */
+export function populateDeviceStatusDTO(raw: RawDevice): DeviceStatusDTO {
   return {
     id: raw.id,
     type: raw.type,

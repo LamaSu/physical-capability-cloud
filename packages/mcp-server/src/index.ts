@@ -8,7 +8,7 @@
  * directly over stdio.
  *
  * Usage:
- *   PCC_URL=https://pcc-gateway-production.up.railway.app node dist/index.js
+ *   PCC_URL=https://capability.network node dist/index.js
  *
  * Add to Claude Code settings:
  *   "pcc": { "command": "node", "args": ["packages/mcp-server/dist/index.js"] }
@@ -20,6 +20,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { PCC_URL, pccFetch, pccFetchEach } from "./api.js";
+import { ESCROW_EVENTS_DESCRIPTION, readEscrowHistory } from "./tools/escrow-events.js";
 import { registerCaptureTools } from "./tools/capture.js";
 import { registerNegotiateTools } from "./tools/negotiate.js";
 import { buyerConfigFromEnv, registerBuyerTools } from "./tools/buyer.js";
@@ -257,18 +258,22 @@ server.tool(
 
 server.tool(
   "pcc_get_escrow_events",
-  "Get the on-chain event log for an escrow contract by address (Funded, MilestoneReleased, Disputed, EvidenceSubmitted, etc.). Optionally start from a block number to page through history. Read-only chain query.",
+  ESCROW_EVENTS_DESCRIPTION,
   {
     address: z.string().describe("On-chain escrow contract address (0x...)"),
     fromBlock: z
       .string()
       .optional()
-      .describe("Optional start block number (decimal string) to read events from"),
+      .describe("Optional oldest block number (decimal string) to read back to; default: the escrow's beginning"),
+    toBlock: z
+      .string()
+      .optional()
+      .describe("Optional newest block number (decimal string) to read back from; default: the newest block"),
   },
-  async ({ address, fromBlock }: { address: string; fromBlock?: string }) => {
-    const data = await pccFetch(
-      `/api/escrow/chain/${encodeURIComponent(address)}/events`,
-      { query: { fromBlock } },
+  async ({ address, fromBlock, toBlock }: { address: string; fromBlock?: string; toBlock?: string }) => {
+    const data = await readEscrowHistory(
+      (query) => pccFetch(`/api/escrow/chain/${encodeURIComponent(address)}/events`, { query }),
+      { fromBlock, toBlock },
     );
     return toolResult(data);
   },
@@ -858,7 +863,7 @@ server.tool(
 
 server.tool(
   "pcc_csd_register",
-  "Register a new CSD (Capability StructureDefinition) in the PCC registry. Validates the document against the CSD schema before storing.",
+  "Register a new CSD (Capability StructureDefinition) in the PCC registry. Validates the document against the CSD schema before storing. Kept until the server restarts (`kept` in the answer): hand the same document in again after a restart; the same content gives the same `digest`.",
   {
     csd: z
       .record(z.unknown())

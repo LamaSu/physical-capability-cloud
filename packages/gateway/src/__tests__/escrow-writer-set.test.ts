@@ -388,6 +388,9 @@ describe("escrow writer set", () => {
 });
 
 const ESCROW_MENTION_FILES = [
+  "packages/gateway/src/contracts/protocol-client.ts",
+  "packages/gateway/src/routes/settlement.ts",
+  "packages/gateway/src/services/server-spend.ts",
   "apps/dashboard/src/api/gateway.ts",
   "apps/dashboard/src/api/hooks/use-pcc-data.ts",
   "apps/dashboard/src/api/wire-vocabulary.ts",

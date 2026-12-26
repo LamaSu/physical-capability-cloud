@@ -9,6 +9,7 @@ import { eq, schema, sql } from "@pcc/store";
 import { closeStore, getStore, initStore } from "../db.js";
 import { readReputationProfile } from "../readmodels/reputation-profile.js";
 import { recordStepOutcome, reputationRoutes } from "../routes/reputation.js";
+import { actAsAdministrator } from "./act-as-administrator.js";
 
 const NOW = Date.parse("2026-12-16T12:00:00.000Z");
 const DAY = 24 * 60 * 60 * 1000;
@@ -48,6 +49,7 @@ async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(reputationRoutes);
   await app.ready();
+  actAsAdministrator(app);
   return app;
 }
 

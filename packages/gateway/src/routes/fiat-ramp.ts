@@ -11,8 +11,16 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  *   WISE_API_TOKEN, WISE_PROFILE_ID
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isAddress, type Address } from "viem";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { AUTHENTICATION_REQUIRED, authorityOf, provenCallerWallet } from "../auth/kernel-authority.js";
+import { adminOnlySpend, takeServerSpend } from "../services/server-spend.js";
+import { serverSpendCallerOf } from "../services/server-spend-caller.js";
+
+const FAUCET_TOKEN = "0x6c7ce5d5decee9983feaa3e637ea3fe3e6945cdb";
+const FAUCET_DEFAULT_DRIP = 100;
+const FAUCET_MAX_DRIP = 1000;
 import {
   StripeOnrampClient,
   StripeCreditService,
@@ -169,6 +177,59 @@ function onrampRefusal(walletAddress: unknown): {
 }
 
 // ---------------------------------------------------------------------------
+// Who made a ramp record
+// ---------------------------------------------------------------------------
+
+/**
+ * The caller as a ramp record names it, from what the caller has proven: the wallet it proved
+ * (a wallet sign-in, or a key minted from one), else the API key it presented. Null for nobody.
+ * A key that only names a wallet or an e-mail address is that key, never the wallet it names.
+ */
+function rampPrincipal(req: FastifyRequest): string | null {
+  const wallet = provenCallerWallet(req);
+  if (wallet) return `wallet:${wallet}`;
+  const { apiKeyId } = authorityOf(req);
+  return apiKeyId ? `key:${apiKeyId}` : null;
+}
+
+/**
+ * Who made each ramp session listed by GET /api/fiat-ramp/sessions, by session id. The provider
+ * clients keep their sessions in this process's memory, so this record lives exactly as long as
+ * they do. A session with no entry here is listed to the administrator alone.
+ */
+const sessionCreators = new Map<string, string>();
+function recordSessionCreator(sessionId: unknown, principal: string | null): void {
+  if (typeof sessionId === "string" && principal) sessionCreators.set(sessionId, principal);
+}
+
+/** Who made each smart wallet through POST /cdp/wallet or /cdp/provision, by lower-cased address. */
+const walletCreators = new Map<string, string>();
+function recordWalletCreator(address: unknown, principal: string | null): void {
+  if (typeof address === "string" && principal) walletCreators.set(address.toLowerCase(), principal);
+}
+
+/**
+ * A spending permission over `account` is given or taken back by the administrator, by the caller
+ * who proved that wallet, or by the caller who made it here. Nobody else, whatever the body names.
+ */
+function maySpendFrom(req: FastifyRequest, account: string): boolean {
+  if (isAdminCaller(req)) return true;
+  const a = account.toLowerCase();
+  if (provenCallerWallet(req) === a) return true;
+  const principal = rampPrincipal(req);
+  return principal !== null && walletCreators.get(a) === principal;
+}
+
+const WALLET_NOT_FOUND = {
+  error: "wallet_not_found",
+  message: "No wallet with this address was made here by this caller or proven by it; nothing was issued.",
+};
+const SPEND_PERMISSION_NOT_FOUND = {
+  error: "spend_permission_not_found",
+  message: "No spending permission with this id is recorded for a wallet this caller made here or proved; nothing was revoked.",
+};
+
+// ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
 
@@ -227,9 +288,10 @@ export async function fiatRampRoutes(app: FastifyInstance) {
   // gasless USDC on Base via the paymaster (receive payments, hold an identity,
   // operate). No card, no gas. They fund it later (only when they want to SPEND).
   // Pair with POST /api/auth/provision for an API key.
-  app.post("/api/fiat-ramp/cdp/wallet", async () => {
+  app.post("/api/fiat-ramp/cdp/wallet", async (req) => {
     const { wallet } = getCdp();
     const w = await wallet.createWallet();
+    recordWalletCreator(w.address, rampPrincipal(req));
     return {
       walletAddress: w.address,
       network: w.network,
@@ -247,6 +309,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
     const body = (req.body ?? {}) as { presetAmountUSD?: number };
     const { wallet, onramp } = getCdp();
     const w = await wallet.createWallet();
+    recordWalletCreator(w.address, rampPrincipal(req));
     const session = await onramp.createSession({
       destinationAddress: w.address,
       presetAmountUSD: body.presetAmountUSD,
@@ -285,6 +348,11 @@ export async function fiatRampRoutes(app: FastifyInstance) {
         .status(400)
         .send({ error: "walletAddress, spender, allowanceUSDC required" });
     }
+    if (typeof body.walletAddress !== "string" || !isAddress(body.walletAddress)) {
+      return reply.status(400).send({ error: "invalid_wallet_address", message: "walletAddress must be a valid EVM address" });
+    }
+    if (rampPrincipal(req) === null && !isAdminCaller(req)) return reply.status(401).send(AUTHENTICATION_REQUIRED);
+    if (!maySpendFrom(req, body.walletAddress)) return reply.status(404).send(WALLET_NOT_FOUND);
     return getCdp().spendPerm.issue({
       account: body.walletAddress as `0x${string}`,
       spender: body.spender as `0x${string}`,
@@ -294,9 +362,13 @@ export async function fiatRampRoutes(app: FastifyInstance) {
     });
   });
 
-  app.delete("/api/fiat-ramp/cdp/spend-permission/:id", async (req) => {
+  app.delete("/api/fiat-ramp/cdp/spend-permission/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
-    return getCdp().spendPerm.revoke(id);
+    if (rampPrincipal(req) === null && !isAdminCaller(req)) return reply.status(401).send(AUTHENTICATION_REQUIRED);
+    const { spendPerm } = getCdp();
+    const permission = await spendPerm.get(id);
+    if (!permission || !maySpendFrom(req, permission.account)) return reply.status(404).send(SPEND_PERMISSION_NOT_FOUND);
+    return spendPerm.revoke(id);
   });
 
   // ── Coinbase Onramp (PRIMARY — no merchant account needed) ──────
@@ -428,6 +500,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
         customerEmail: body.customerEmail as string | undefined,
         escrowId: body.escrowId as string | undefined,
       });
+      recordSessionCreator(`stripe_${session.id}`, rampPrincipal(req));
 
       return {
         session,
@@ -569,6 +642,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
         escrowId: body.escrowId as string | undefined,
       });
 
+      recordSessionCreator(result.session?.id, rampPrincipal(req));
       return { ...result, provider: "yellowcard" };
     } catch (err) {
       return reply.status(502).send({
@@ -628,6 +702,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
         escrowId: body.escrowId as string | undefined,
       });
 
+      recordSessionCreator(result.session?.id, rampPrincipal(req));
       return { ...result, provider: "yellowcard" };
     } catch (err) {
       return reply.status(502).send({
@@ -675,6 +750,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
         escrowId: body.escrowId as string | undefined,
       });
 
+      recordSessionCreator(result.session?.id, rampPrincipal(req));
       return { ...result, provider: "wise" };
     } catch (err) {
       return reply.status(502).send({
@@ -729,6 +805,7 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       });
 
       const result = await payout.sendBatch(requests);
+      for (const sent of result.successful) recordSessionCreator(sent.session?.id, rampPrincipal(req));
       return { ...result, provider: "wise" };
     } catch (err) {
       return reply.status(502).send({
@@ -790,7 +867,11 @@ export async function fiatRampRoutes(app: FastifyInstance) {
 
   app.get<{
     Querystring: { provider?: string };
-  }>("/api/fiat-ramp/sessions", async (req) => {
+  }>("/api/fiat-ramp/sessions", async (req, reply) => {
+    // Each caller sees the sessions it made; the administrator sees every session.
+    const admin = isAdminCaller(req);
+    const principal = rampPrincipal(req);
+    if (!admin && principal === null) return reply.status(401).send(AUTHENTICATION_REQUIRED);
     const provider = req.query.provider;
     const sessions = [];
 
@@ -806,126 +887,106 @@ export async function fiatRampRoutes(app: FastifyInstance) {
       sessions.push(...getWise().payout.listSessions());
     }
 
-    return { sessions };
+    return { sessions: admin ? sessions : sessions.filter((s) => sessionCreators.get(s.id) === principal) };
   });
 
-  // ── Testnet USDC Faucet (FREE — no fees, no KYC, no merchant) ───
+  // ── Testnet USDC faucet: the administrator's ─────────────────────
 
   /**
    * POST /api/faucet/usdc
    *
-   * Mints testnet USDC to any wallet address. Free. No fees.
-   * Uses the deployed MockUSDC contract on Sepolia which has a
-   * public mint() function.
-   *
-   * For testnet/hackathon use. In production, replace with real
-   * USDC acquisition (direct transfer, Coinbase, etc.)
+   * Mints test USDC to one address with the server's key (MockUSDC on Sepolia). Only the
+   * administrator may call it, within the server-spend limits (services/server-spend.ts). The
+   * address must be a valid EVM address and the amount a whole number from 1 to FAUCET_MAX_DRIP,
+   * both checked before anything is built. A sending that fails is answered as failed (502),
+   * and no answer carries a transaction that was not sent.
    */
   app.post("/api/faucet/usdc", async (req, reply) => {
-    const body = req.body as { walletAddress: string; amount?: number } | undefined;
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("testnet_faucet");
+      return reply.status(refusal.status).send(refusal.body);
+    }
+    const body = req.body as { walletAddress?: unknown; amount?: unknown } | undefined;
 
-    if (!body?.walletAddress) {
-      return reply.status(400).send({ error: "walletAddress is required" });
+    if (typeof body?.walletAddress !== "string" || !isAddress(body.walletAddress, { strict: false })) {
+      return reply.status(400).send({ error: "invalid_wallet_address", message: "walletAddress must be a valid EVM address (0x + 40 hex chars)." });
     }
 
-    const amount = body.amount ?? 100; // Default: 100 USDC
-    const maxDrip = 1000; // Max 1000 USDC per request
-    if (amount <= 0 || amount > maxDrip) {
-      return reply.status(400).send({ error: `Amount must be 1-${maxDrip} USDC` });
+    const amount = body.amount ?? FAUCET_DEFAULT_DRIP;
+    if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 1 || amount > FAUCET_MAX_DRIP) {
+      return reply.status(400).send({ error: "invalid_amount", message: `amount must be a whole number from 1 to ${FAUCET_MAX_DRIP} USDC.` });
     }
 
-    const MOCK_USDC = "0x6c7ce5d5decee9983feaa3e637ea3fe3e6945cdb";
+    const MOCK_USDC = FAUCET_TOKEN;
     const amountRaw = BigInt(amount) * BigInt(1e6); // 6 decimals
 
-    // Check if we have a private key for on-chain minting
     const privateKey = process.env.DEPLOYER_PRIVATE_KEY || process.env.PCC_GATEWAY_PRIVATE_KEY;
-
-    if (privateKey) {
-      try {
-        // Real on-chain mint via viem
-        const { createWalletClient, http, encodeFunctionData } = await import("viem");
-        const { privateKeyToAccount } = await import("viem/accounts");
-        const { sepolia } = await import("viem/chains");
-
-        const account = privateKeyToAccount(privateKey as `0x${string}`);
-        const client = createWalletClient({
-          account,
-          chain: sepolia,
-          transport: http("https://rpc.sepolia.org"),
-        });
-
-        const mintData = encodeFunctionData({
-          abi: [{ name: "mint", type: "function", inputs: [{ name: "to", type: "address" }, { name: "amount", type: "uint256" }], outputs: [] }],
-          functionName: "mint",
-          args: [body.walletAddress as `0x${string}`, amountRaw],
-        });
-
-        const txHash = await client.sendTransaction({
-          to: MOCK_USDC as `0x${string}`,
-          data: mintData,
-        });
-
-        return {
-          success: true,
-          provider: "faucet",
-          walletAddress: body.walletAddress,
-          amount: `${amount}.00`,
-          currency: "mUSDC",
-          network: "sepolia",
-          txHash,
-          tokenContract: MOCK_USDC,
-          note: "Testnet USDC minted. Free, no fees. Transaction confirming on Sepolia.",
-        };
-      } catch (err) {
-        // Fall through to mock if on-chain fails
-        console.warn("[faucet] On-chain mint failed, using mock:", err instanceof Error ? err.message : err);
-      }
+    if (!privateKey) {
+      return reply.status(503).send({
+        error: "faucet_not_configured",
+        message: "The faucet has no signing key: set DEPLOYER_PRIVATE_KEY or PCC_GATEWAY_PRIVATE_KEY. Nothing was sent.",
+      });
     }
 
-    // Mock mode — no private key, just acknowledge
-    return {
-      success: true,
-      provider: "faucet",
-      mock: true,
-      walletAddress: body.walletAddress,
-      amount: `${amount}.00`,
-      currency: "mUSDC",
-      network: "sepolia",
-      txHash: `0x${"f".repeat(64)}`,
-      tokenContract: MOCK_USDC,
-      note: "Mock faucet (no DEPLOYER_PRIVATE_KEY set). Set the env var to mint real testnet USDC.",
-    };
+    const limited = takeServerSpend("testnet_faucet", serverSpendCallerOf(req));
+    if (limited) return reply.status(limited.status).send(limited.body);
+
+    try {
+      const { createWalletClient, http, encodeFunctionData } = await import("viem");
+      const { privateKeyToAccount } = await import("viem/accounts");
+      const { sepolia } = await import("viem/chains");
+
+      const account = privateKeyToAccount(privateKey as `0x${string}`);
+      const client = createWalletClient({
+        account,
+        chain: sepolia,
+        transport: http("https://rpc.sepolia.org"),
+      });
+
+      const mintData = encodeFunctionData({
+        abi: [{ name: "mint", type: "function", inputs: [{ name: "to", type: "address" }, { name: "amount", type: "uint256" }], outputs: [] }],
+        functionName: "mint",
+        args: [body.walletAddress as `0x${string}`, amountRaw],
+      });
+
+      const txHash = await client.sendTransaction({
+        to: MOCK_USDC as `0x${string}`,
+        data: mintData,
+      });
+
+      return {
+        success: true,
+        provider: "faucet",
+        walletAddress: body.walletAddress,
+        amount: `${amount}.00`,
+        currency: "mUSDC",
+        network: "sepolia",
+        txHash,
+        tokenContract: MOCK_USDC,
+        note: "Testnet USDC mint sent. Transaction confirming on Sepolia.",
+      };
+    } catch (err) {
+      req.log?.warn({ err: err instanceof Error ? err.message : String(err) }, "faucet mint failed");
+      return reply.status(502).send({
+        success: false,
+        error: "faucet_send_failed",
+        message: "The mint transaction could not be sent. Nothing was minted.",
+      });
+    }
   });
 
-  /** GET /api/faucet/usdc — Quick drip via query params */
-  app.get("/api/faucet/usdc", async (req) => {
-    const { wallet, amount } = req.query as { wallet?: string; amount?: string };
-
-    if (!wallet) {
-      return {
-        endpoint: "POST /api/faucet/usdc",
-        body: { walletAddress: "0x...", amount: 100 },
-        description: "Free testnet USDC faucet. Mints mUSDC to any wallet on Sepolia. No fees, no KYC.",
-        limits: { maxPerRequest: 1000, currency: "mUSDC", network: "sepolia" },
-        tokenContract: "0x6c7ce5d5decee9983feaa3e637ea3fe3e6945cdb",
-        quickUrl: "/api/faucet/usdc?wallet=0x...&amount=100",
-      };
+  /** GET /api/faucet/usdc — the administrator's description of the faucet. It sends nothing. */
+  app.get("/api/faucet/usdc", async (req, reply) => {
+    if (!isAdminCaller(req)) {
+      const refusal = adminOnlySpend("testnet_faucet");
+      return reply.status(refusal.status).send(refusal.body);
     }
-
-    // Redirect to POST handler logic
-    const amountNum = parseInt(amount ?? "100", 10);
-    const MOCK_USDC = "0x6c7ce5d5decee9983feaa3e637ea3fe3e6945cdb";
-
     return {
-      success: true,
-      provider: "faucet",
-      mock: !process.env.DEPLOYER_PRIVATE_KEY,
-      walletAddress: wallet,
-      amount: `${amountNum}.00`,
-      currency: "mUSDC",
-      network: "sepolia",
-      tokenContract: MOCK_USDC,
-      note: "Use POST /api/faucet/usdc for real on-chain minting. GET is for quick testing.",
+      endpoint: "POST /api/faucet/usdc",
+      body: { walletAddress: "0x...", amount: FAUCET_DEFAULT_DRIP },
+      description: "Testnet USDC faucet for the administrator. Mints mUSDC to one wallet on Sepolia. A GET sends nothing.",
+      limits: { maxPerRequest: FAUCET_MAX_DRIP, currency: "mUSDC", network: "sepolia" },
+      tokenContract: FAUCET_TOKEN,
     };
   });
 }

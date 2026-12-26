@@ -49,6 +49,8 @@ export interface LingBotAdapterInput {
   modelPath?: string;
   /** Logical device id stamped into the trace. */
   deviceId?: string;
+  /** Ends the program when it fires (the caller's time limit). */
+  signal?: AbortSignal;
 }
 
 /** Top-level adapter result. */
@@ -78,7 +80,7 @@ export class LingBotAdapterError extends Error {
  * that writes a canned trace, bypassing Python entirely.
  */
 export interface LingBotSpawner {
-  (cmd: string, args: string[], outPath: string): Promise<{
+  (cmd: string, args: string[], outPath: string, signal?: AbortSignal): Promise<{
     code: number;
     stdout: string;
     stderr: string;
@@ -196,7 +198,7 @@ export async function runLingBotInference(
   // Test spawner gets the outPath so it can drop a canned trace there.
   let spawnRes: { code: number; stdout: string; stderr: string };
   try {
-    spawnRes = await spawnWithEnv(spawner, pythonBin, args, outPath, childEnv);
+    spawnRes = await spawnWithEnv(spawner, pythonBin, args, outPath, childEnv, input.signal);
   } catch (err) {
     safeUnlink(outPath);
     throw new LingBotAdapterError(
@@ -266,10 +268,11 @@ function spawnWithEnv(
   args: string[],
   outPath: string,
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   if (spawner === DEFAULT_SPAWNER) {
     return new Promise((resolve) => {
-      const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env });
+      const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env, signal, killSignal: "SIGKILL" });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (d: Buffer) => {
@@ -286,7 +289,7 @@ function spawnWithEnv(
       });
     });
   }
-  return spawner(cmd, args, outPath);
+  return spawner(cmd, args, outPath, signal);
 }
 
 function safeUnlink(p: string): void {

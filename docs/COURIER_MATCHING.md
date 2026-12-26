@@ -102,6 +102,19 @@ delivered/cancelled/expired, returns 409 with `error: "not_open"` +
 chain mutex, so 10 concurrent claims yield exactly 1 × 200 + 9 × 409 — all
 losers see the same winner. (Tested: `courier-jobs.test.ts` "race-safe".)
 
+A claim under a free name (a `driverAgent` that is no registered kernel of the
+caller) lapses an hour after the latest of the claim, `pickupReadyAt`, the
+driver's last event that is not a `note` and the claim plus the driver's `etaMin`
+(a finite number of minutes above zero; anything else counts as none), and at the latest 24 hours after the
+later of the claim and `pickupReadyAt`; a `pickup` begins the work and ends the
+lapsing. A lapsed claim opens the job again, or leaves it `expired` when its
+time is over (30 minutes after `pickupReadyAt`, or two hours after posting
+without one, unless the poster gave it a time of its own). One driver holds at most 20 free-name claims that are not delivered,
+picked-up ones included (409 `open_claim_limit` with `limit`); delivering one,
+the poster cancelling one, or a claim lapsing frees a place. The driver alone reads `claimLapsesAt` in the claim's answer, its
+events' answers and `GET /api/courier-jobs/:id`. A `deliveryId` another poster
+used answers 409 `offer_key_taken`. See `docs/JOB_OFFERS.md`.
+
 ### Driver progress events
 
 ```http
@@ -196,7 +209,8 @@ while (true) {
       body: JSON.stringify({ driverAgent: MY_AGENT_ID, etaMin: estimateEtaMin(j) }),
     });
     if (claim.status === 200) {
-      // Picked it up! Fulfill, then send `pickup` + `delivered` events.
+      // The job is yours. Send `pickup` when the parcel is in hand and `delivered` at the end;
+      // a claim without a step lapses an hour after the latest of the claim, pickupReadyAt and claim + etaMin.
       break;
     }
   }

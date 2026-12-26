@@ -15,7 +15,7 @@ import { isFeatureEnabled, featurePaused } from "../services/feature-switches.js
  */
 
 import crypto from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { getStore, getRepos } from "../db.js";
 import { pipelineTelemetry } from "../telemetry.js";
 import { schema, eq } from "@pcc/store";
@@ -34,9 +34,10 @@ import type {
   DemandEnvelope,
 } from "@pcc/spec";
 import { DEFAULT_OPERATOR_POLICY, SESSION_TTL_MS, computeCompositionSignature, budgetToBand } from "@pcc/spec";
-import { createJobFromSession, isMockSettlement } from "./paid-job-flow.js";
+import { createJobFromSession, isMockSettlement, openServerPaidOrder } from "./paid-job-flow.js";
 import { authorityOf } from "../auth/kernel-authority.js";
 import { bindBuyer } from "../auth/buyer-identity.js";
+import { gateJobRead } from "../readmodels/job-read-gate.js";
 import { getEventBus } from "../services/event-bus.js";
 import {
   captureUnmetThenEmit,
@@ -148,6 +149,15 @@ function findRecordedEscrowAddress(
 }
 
 // assertLive is imported from ./session-liveness.js (shared with a2a-tasks.ts).
+
+/**
+ * The session's buyer (userAgentId, bound to the creator's proven wallet at creation) or the
+ * admin. bindBuyer is the same rule commit and retry use; anyone else is answered as if the
+ * session did not exist.
+ */
+function isSessionBuyer(req: FastifyRequest, row: { userAgentId: string }): boolean {
+  return bindBuyer(authorityOf(req), row.userAgentId).ok;
+}
 
 export async function negotiationRoutes(app: FastifyInstance) {
   // ═════════════════════════════════════════════════════════════════
@@ -274,7 +284,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           : null;
 
       // Issue a WorkflowChallenge anchored to a mock block (no live RPC in gateway by default).
-      // This proves the session was created after a specific block, preventing replay attacks.
+      // This proves the session was created after a specific block, so a recorded signature cannot be replayed.
       let challenge: WorkflowChallenge | null = null;
       try {
         const mockBlockNumber = BigInt(Math.floor(Date.now() / 12_000)); // ~12s block time
@@ -381,6 +391,20 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) {
+          // Whoever may read the job made from this session reads what the work needs: the machine
+          // program that claimed the job takes its parameters from here. The same decision as every
+          // other read of a job (gateJobRead, on the session's own jobId); a session no job was made
+          // from stays its buyer's. Nothing of the buyer's (quotes, notes, contact) and no write:
+          // this read never sets a session to expired.
+          const gate = row.jobId ? gateJobRead(req, row.jobId) : null;
+          if (gate && !gate.ok && gate.kind === "unavailable") {
+            return reply.status(503).send({ error: "read_model_unavailable", message: "The job record could not be read. Try again shortly." });
+          }
+          if (!gate?.ok) return reply.status(404).send({ error: "Session not found" });
+          const { id, capabilityType, status, jobId, kernelId, selections, committedAt } = row;
+          return { session: { id, capabilityType, status, jobId, kernelId, selections: selections ?? {}, committedAt } };
+        }
 
         // Check expiry
         if (new Date(row.expiresAt) < new Date() && row.status !== "committed") {
@@ -419,6 +443,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         if (row.status === "committed") return reply.status(409).send({ error: "Session already committed" });
         if (row.status === "expired" || row.status === "cancelled") {
           return reply.status(410).send({ error: `Session ${row.status}` });
@@ -479,6 +504,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         const violation = assertLive(db, row);
         if (violation) return reply.status(violation.status).send(violation.body);
 
@@ -588,6 +614,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         const violation = assertLive(db, row);
         if (violation) return reply.status(violation.status).send(violation.body);
         if (!row.quote) return reply.status(400).send({ error: "Must compute quote first (POST /quote)" });
@@ -664,6 +691,10 @@ export async function negotiationRoutes(app: FastifyInstance) {
           return reply.status(410).send({ error: "Quote expired — re-quote before commit" });
         }
 
+        // An order the server would pay for itself is the administrator's: refused by name before the session is written.
+        const open = openServerPaidOrder(row.kernelId, row.userAgentId, req);
+        if (!open.ok) return reply.status(open.status).send(open.body);
+
         const jobId = `job-${crypto.randomUUID().slice(0, 12)}`;
         const cwmId = `cwm-${crypto.randomUUID().slice(0, 12)}`;
         const now = new Date().toISOString();
@@ -697,7 +728,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
             .where(eq(negotiationSessions.id, req.params.id))
             .get();
           if (committedRow) {
-            paidJobResult = await createJobFromSession(committedRow);
+            paidJobResult = await createJobFromSession(committedRow, open.opener);
           }
         } catch (err) {
           settlementError = err instanceof Error ? err.message : String(err);
@@ -850,6 +881,8 @@ export async function negotiationRoutes(app: FastifyInstance) {
         }
 
         // ── 3. Safe to (re-)mint. Mirror /commit: mark committed, then wire. ─────
+        const open = openServerPaidOrder(row.kernelId, row.userAgentId, req);
+        if (!open.ok) return reply.status(open.status).send(open.body);
         const now = new Date().toISOString();
         const jobId = row.jobId ?? `job-${crypto.randomUUID().slice(0, 12)}`;
         const cwmId = row.cwmId ?? `cwm-${crypto.randomUUID().slice(0, 12)}`;
@@ -872,7 +905,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           const committedRow = db.select().from(negotiationSessions)
             .where(eq(negotiationSessions.id, req.params.id))
             .get();
-          if (committedRow) paidJobResult = await createJobFromSession(committedRow);
+          if (committedRow) paidJobResult = await createJobFromSession(committedRow, open.opener);
         } catch (err) {
           settlementError = err instanceof Error ? err.message : String(err);
           console.warn("[negotiation] retry-settlement wiring failed:", settlementError);
@@ -934,6 +967,7 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
         // A "committed" session is an active funded deal — never cancellable here.
         // A "settlement_failed" session is NOT committed: cancel cleanly closes the
         // negotiation record (the recovery exit besides /retry-settlement). Cancel

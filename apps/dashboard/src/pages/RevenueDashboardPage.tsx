@@ -4,7 +4,7 @@ import { classifySettlementRead, statusPillText } from "@pcc/spec";
 import { AnimatedNumber, DataCell, EmptyState, GlassPanel, GlowBadge, LoadingShell } from "@pcc/ui";
 import { useEscrows, useJobs } from "../api/hooks/use-pcc-data.js";
 import { EscrowAmount } from "../components/EscrowAmount.js";
-import { SKIPPED_ESCROWS_NOTICE, StaleNotice, UnavailableState } from "../components/ReadState.js";
+import { ESCROWS_SCOPE, SKIPPED_ESCROWS_NOTICE, StaleNotice, UnavailableState } from "../components/ReadState.js";
 import { formatCount, isActiveJob, JOBS_PAGE_SIZE, mayBeTruncated } from "../lib/live-list.js";
 import { moneyToneColor } from "../lib/money-badge.js";
 import { useUIStore } from "../stores/ui-store.js";
@@ -32,7 +32,8 @@ export function RevenueDashboardPage() {
 
   return (
     <div className="space-y-6">
-      <p className="text-xs text-white/30">Your jobs, and escrows across the network (earnings need settled income, not yet served)</p>
+      <p className="text-xs text-white/30">{ESCROWS_SCOPE}</p>
+      <p className="text-xs text-white/30">Jobs are your own. Earnings need settled income, which is not yet served.</p>
       {loading ? <LoadingShell rows={4} /> : !jobs || !escrows ? (
         <GlassPanel padding="lg"><UnavailableState what={!jobs ? "jobs" : "escrows"} error={!jobs ? jobsQuery.error : escrowsQuery.error} onRetry={retry} /></GlassPanel>
       ) : (

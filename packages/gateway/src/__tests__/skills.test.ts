@@ -15,8 +15,27 @@ let app: FastifyInstance;
 const SF = { lat: 37.7749, lng: -122.4194 };
 const NYC = { lat: 40.7128, lng: -74.006 };
 
+// Local chain 31337 public test accounts. The owner of a skill and the poster of a job are the
+// caller's proven wallet; a humanDid or posterDid in the body is replaced by it.
+const ALICE = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+const BOB = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+const MALLORY = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc";
+const SEED = "0x90f79bf6eb2c4f870365e785982e1f101e93b906";
+const as = (wallet: string) => ({ "x-test-wallet": wallet });
+
+/** Sets what apiGate would set for a signed-in wallet named by the test header. */
+function STAND_IN_apiGate(req: { headers: Record<string, unknown> }): void {
+  const wallet = req.headers["x-test-wallet"];
+  if (typeof wallet !== "string") return;
+  Object.assign(req, { provenWallet: wallet, provenWalletVia: "siwe-session", provenWalletCarrier: "bearer-session", userId: wallet });
+}
+
 beforeAll(async () => {
   app = Fastify({ logger: false });
+  for (const field of ["provenWallet", "provenWalletVia", "provenWalletCarrier", "userId", "operatorId", "apiKeyId"]) {
+    app.decorateRequest(field, null);
+  }
+  app.addHook("onRequest", async (req) => STAND_IN_apiGate(req));
   await app.register(skillsRoutes);
   await app.ready();
 });
@@ -35,7 +54,7 @@ beforeEach(() => {
 
 async function registerSkill(overrides: Record<string, unknown> = {}) {
   const payload = {
-    humanDid: "did:pcc:alice",
+    humanDid: ALICE,
     name: "Alice the Plumber",
     description: "Licensed plumber, 10 years",
     skillType: "plumbing",
@@ -44,14 +63,14 @@ async function registerSkill(overrides: Record<string, unknown> = {}) {
     weeklyAvailableHours: 40,
     ...overrides,
   };
-  return app.inject({ method: "POST", url: "/api/skills/register", payload });
+  return app.inject({ method: "POST", url: "/api/skills/register", headers: as(ALICE), payload });
 }
 
 function makeSeedSkill(overrides: Partial<SkillCapability> = {}): SkillCapability {
   const now = new Date().toISOString();
   return {
     id: "skill_seed",
-    humanDid: "did:pcc:seed",
+    humanDid: SEED,
     name: "Seeded Skill",
     description: "seeded",
     skillType: "plumbing",
@@ -77,10 +96,11 @@ async function driveToInProgress(skill: {
   hourlyRateUSD: number;
 }): Promise<string> {
   const hireRes = await app.inject({
+    headers: as(BOB),
     method: "POST",
     url: `/api/skills/${skill.id}/hire`,
     payload: {
-      posterDid: "did:pcc:bob",
+      posterDid: BOB,
       description: "Fix the kitchen sink",
       budgetUSD: skill.hourlyRateUSD * 2,
       expectedDurationHours: 2,
@@ -89,12 +109,14 @@ async function driveToInProgress(skill: {
   });
   const job = hireRes.json();
   await app.inject({
+    headers: as(skill.humanDid),
     method: "POST",
     url: `/api/skills/jobs/${job.jobId}/accept`,
     payload: { humanDid: skill.humanDid },
   });
   await app.inject({
     method: "POST",
+    headers: as(skill.humanDid),
     url: `/api/skills/jobs/${job.jobId}/start`,
     payload: {},
   });
@@ -121,9 +143,10 @@ describe("POST /api/skills/register", () => {
 
   it("rejects an invalid payload (400)", async () => {
     const res = await app.inject({
+      headers: as(ALICE),
       method: "POST",
       url: "/api/skills/register",
-      payload: { humanDid: "did:pcc:alice" }, // missing name, skillType, rate, ...
+      payload: { humanDid: ALICE }, // missing name, skillType, rate, ...
     });
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toBe("invalid_body");
@@ -231,9 +254,10 @@ describe("PATCH /api/skills/:id", () => {
   it("succeeds with a matching humanDid", async () => {
     const created = (await registerSkill()).json();
     const res = await app.inject({
+      headers: as(ALICE),
       method: "PATCH",
       url: `/api/skills/${created.id}`,
-      payload: { humanDid: "did:pcc:alice", hourlyRateUSD: 99, active: false },
+      payload: { humanDid: ALICE, hourlyRateUSD: 99, active: false },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
@@ -241,12 +265,13 @@ describe("PATCH /api/skills/:id", () => {
     expect(body.active).toBe(false);
   });
 
-  it("rejects a mismatched humanDid (403)", async () => {
+  it("rejects a stranger's wallet even when the body names the owner (403)", async () => {
     const created = (await registerSkill()).json();
     const res = await app.inject({
+      headers: as(MALLORY),
       method: "PATCH",
       url: `/api/skills/${created.id}`,
-      payload: { humanDid: "did:pcc:mallory", description: "hijack" },
+      payload: { humanDid: ALICE, description: "stranger edit" },
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toBe("forbidden");
@@ -261,10 +286,11 @@ describe("POST /api/skills/:id/hire", () => {
   it("creates a job for an active skill (201)", async () => {
     const skill = (await registerSkill()).json();
     const res = await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "Fix the sink",
         budgetUSD: 200,
         expectedDurationHours: 2,
@@ -281,15 +307,17 @@ describe("POST /api/skills/:id/hire", () => {
   it("rejects an inactive skill (409 inactive_skill)", async () => {
     const skill = (await registerSkill()).json();
     await app.inject({
+      headers: as(ALICE),
       method: "PATCH",
       url: `/api/skills/${skill.id}`,
-      payload: { humanDid: "did:pcc:alice", active: false },
+      payload: { humanDid: ALICE, active: false },
     });
     const res = await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "x",
         budgetUSD: 200,
         expectedDurationHours: 2,
@@ -303,10 +331,11 @@ describe("POST /api/skills/:id/hire", () => {
   it("rejects an insufficient budget (409 budget_insufficient)", async () => {
     const skill = (await registerSkill({ hourlyRateUSD: 50 })).json();
     const res = await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "x",
         budgetUSD: 50, // needs 50 * 2 = 100
         expectedDurationHours: 2,
@@ -320,10 +349,11 @@ describe("POST /api/skills/:id/hire", () => {
   it("rejects an out-of-range location (409 out_of_range)", async () => {
     const skill = (await registerSkill({ location: SF })).json();
     const res = await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "x",
         budgetUSD: 200,
         expectedDurationHours: 2,
@@ -337,10 +367,11 @@ describe("POST /api/skills/:id/hire", () => {
   it("rejects low reputation when minReputation is set (409 reputation_too_low)", async () => {
     const skill = (await registerSkill()).json(); // reputation 0
     const res = await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "x",
         budgetUSD: 200,
         expectedDurationHours: 2,
@@ -362,10 +393,11 @@ describe("job lifecycle", () => {
     const skill = (await registerSkill()).json();
     const job = (
       await app.inject({
+        headers: as(BOB),
         method: "POST",
         url: `/api/skills/${skill.id}/hire`,
         payload: {
-          posterDid: "did:pcc:bob",
+          posterDid: BOB,
           description: "x",
           budgetUSD: 200,
           expectedDurationHours: 2,
@@ -374,9 +406,10 @@ describe("job lifecycle", () => {
       })
     ).json();
     const res = await app.inject({
+      headers: as(ALICE),
       method: "POST",
       url: `/api/skills/jobs/${job.jobId}/accept`,
-      payload: { humanDid: "did:pcc:alice" },
+      payload: { humanDid: ALICE },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
@@ -384,14 +417,15 @@ describe("job lifecycle", () => {
     expect(body.acceptedAt).toBeDefined();
   });
 
-  it("accept rejects a mismatched humanDid (403)", async () => {
+  it("accept rejects a stranger's wallet even when the body names the owner (403)", async () => {
     const skill = (await registerSkill()).json();
     const job = (
       await app.inject({
+        headers: as(BOB),
         method: "POST",
         url: `/api/skills/${skill.id}/hire`,
         payload: {
-          posterDid: "did:pcc:bob",
+          posterDid: BOB,
           description: "x",
           budgetUSD: 200,
           expectedDurationHours: 2,
@@ -400,9 +434,10 @@ describe("job lifecycle", () => {
       })
     ).json();
     const res = await app.inject({
+      headers: as(MALLORY),
       method: "POST",
       url: `/api/skills/jobs/${job.jobId}/accept`,
-      payload: { humanDid: "did:pcc:mallory" },
+      payload: { humanDid: ALICE },
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toBe("forbidden");
@@ -412,10 +447,11 @@ describe("job lifecycle", () => {
     const skill = (await registerSkill()).json();
     const job = (
       await app.inject({
+        headers: as(BOB),
         method: "POST",
         url: `/api/skills/${skill.id}/hire`,
         payload: {
-          posterDid: "did:pcc:bob",
+          posterDid: BOB,
           description: "x",
           budgetUSD: 200,
           expectedDurationHours: 2,
@@ -424,12 +460,14 @@ describe("job lifecycle", () => {
       })
     ).json();
     await app.inject({
+      headers: as(ALICE),
       method: "POST",
       url: `/api/skills/jobs/${job.jobId}/accept`,
-      payload: { humanDid: "did:pcc:alice" },
+      payload: { humanDid: ALICE },
     });
     const res = await app.inject({
       method: "POST",
+      headers: as(ALICE),
       url: `/api/skills/jobs/${job.jobId}/start`,
       payload: {},
     });
@@ -443,10 +481,11 @@ describe("job lifecycle", () => {
     const skill = (await registerSkill()).json();
     const job = (
       await app.inject({
+        headers: as(BOB),
         method: "POST",
         url: `/api/skills/${skill.id}/hire`,
         payload: {
-          posterDid: "did:pcc:bob",
+          posterDid: BOB,
           description: "x",
           budgetUSD: 200,
           expectedDurationHours: 2,
@@ -457,26 +496,48 @@ describe("job lifecycle", () => {
     // No accept — still pending_acceptance.
     const res = await app.inject({
       method: "POST",
+      headers: as(ALICE),
       url: `/api/skills/jobs/${job.jobId}/start`,
       payload: {},
     });
     expect(res.statusCode).toBe(409);
   });
 
-  it("complete transitions in_progress → completed, increments completedJobs, bumps reputation", async () => {
+  it("complete transitions in_progress → completed; reputation moves only when the poster confirms", async () => {
     const skill = (await registerSkill()).json();
     const jobId = await driveToInProgress(skill);
     const res = await app.inject({
       method: "POST",
+      headers: as(ALICE),
       url: `/api/skills/jobs/${jobId}/complete`,
       payload: {},
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().status).toBe("completed");
+    const unconfirmed = (await app.inject({ method: "GET", url: `/api/skills/${skill.id}` })).json();
+    expect(unconfirmed.completedJobs).toBe(0);
+    expect(unconfirmed.reputation).toBe(0);
 
+    const confirm = await app.inject({ method: "POST", headers: as(BOB), url: `/api/skills/jobs/${jobId}/confirm` });
+    expect(confirm.statusCode).toBe(200);
     const after = (await app.inject({ method: "GET", url: `/api/skills/${skill.id}` })).json();
     expect(after.completedJobs).toBe(1);
     expect(after.reputation).toBe(20);
+    const again = await app.inject({ method: "POST", headers: as(BOB), url: `/api/skills/jobs/${jobId}/confirm` });
+    expect(again.statusCode).toBe(409);
+  });
+
+  it("a skill's owner hiring their own skill moves no reputation", async () => {
+    const skill = (await registerSkill()).json();
+    const hire = await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/${skill.id}/hire`, payload: { posterDid: BOB, description: "x", budgetUSD: 200, expectedDurationHours: 2, location: SF } });
+    const jobId = hire.json().jobId;
+    for (const step of ["accept", "start", "complete"]) {
+      expect((await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/jobs/${jobId}/${step}`, payload: {} })).statusCode).toBe(200);
+    }
+    const confirm = await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/jobs/${jobId}/confirm` });
+    expect(confirm.statusCode).toBe(409);
+    expect(confirm.json().error).toBe("self_hire");
+    expect((await app.inject({ method: "GET", url: `/api/skills/${skill.id}` })).json().reputation).toBe(0);
   });
 
   it("complete sets proofBundleId when photoBase64 is supplied", async () => {
@@ -484,6 +545,7 @@ describe("job lifecycle", () => {
     const jobId = await driveToInProgress(skill);
     const res = await app.inject({
       method: "POST",
+      headers: as(ALICE),
       url: `/api/skills/jobs/${jobId}/complete`,
       payload: { photoBase64: "iVBORw0KGgoAAAANS", notes: "done" },
     });
@@ -495,17 +557,19 @@ describe("job lifecycle", () => {
     _seedSkillForTests(makeSeedSkill({ id: "skill_cap", reputation: 990 }));
     const jobId = await driveToInProgress({
       id: "skill_cap",
-      humanDid: "did:pcc:seed",
+      humanDid: SEED,
       location: SF,
       hourlyRateUSD: 50,
     });
     await app.inject({
       method: "POST",
+      headers: as(SEED),
       url: `/api/skills/jobs/${jobId}/complete`,
       payload: {},
     });
+    await app.inject({ method: "POST", headers: as(BOB), url: `/api/skills/jobs/${jobId}/confirm` });
     const after = (await app.inject({ method: "GET", url: "/api/skills/skill_cap" })).json();
-    expect(after.reputation).toBe(1000); // 990 + 20 clamped to 1000
+    expect(after.reputation).toBe(1000); // 990 + 20 on the poster's confirmation, clamped to 1000
     expect(after.completedJobs).toBe(1);
   });
 });
@@ -519,10 +583,11 @@ describe("job queries", () => {
     const skill = (await registerSkill()).json();
     const job = (
       await app.inject({
+        headers: as(BOB),
         method: "POST",
         url: `/api/skills/${skill.id}/hire`,
         payload: {
-          posterDid: "did:pcc:bob",
+          posterDid: BOB,
           description: "x",
           budgetUSD: 200,
           expectedDurationHours: 2,
@@ -530,11 +595,11 @@ describe("job queries", () => {
         },
       })
     ).json();
-    const ok = await app.inject({ method: "GET", url: `/api/skills/jobs/${job.jobId}` });
+    const ok = await app.inject({ method: "GET", url: `/api/skills/jobs/${job.jobId}`, headers: as(ALICE) });
     expect(ok.statusCode).toBe(200);
     expect(ok.json().jobId).toBe(job.jobId);
 
-    const missing = await app.inject({ method: "GET", url: "/api/skills/jobs/sjob_nope" });
+    const missing = await app.inject({ method: "GET", url: "/api/skills/jobs/sjob_nope", headers: as(ALICE) });
     expect(missing.statusCode).toBe(404);
   });
 
@@ -542,10 +607,11 @@ describe("job queries", () => {
     const skill = (await registerSkill()).json();
     // Two jobs: one stays pending, one is driven to in_progress.
     await app.inject({
+      headers: as(BOB),
       method: "POST",
       url: `/api/skills/${skill.id}/hire`,
       payload: {
-        posterDid: "did:pcc:bob",
+        posterDid: BOB,
         description: "pending one",
         budgetUSD: 200,
         expectedDurationHours: 2,
@@ -555,7 +621,7 @@ describe("job queries", () => {
     await driveToInProgress(skill);
 
     const all = (
-      await app.inject({ method: "GET", url: `/api/skills/${skill.id}/jobs` })
+      await app.inject({ method: "GET", url: `/api/skills/${skill.id}/jobs`, headers: as(ALICE) })
     ).json();
     expect(all.count).toBe(2);
     expect(all.entries).toHaveLength(2);
@@ -563,10 +629,59 @@ describe("job queries", () => {
     const inProgress = (
       await app.inject({
         method: "GET",
+        headers: as(ALICE),
         url: `/api/skills/${skill.id}/jobs?status=in_progress`,
       })
     ).json();
     expect(inProgress.count).toBe(1);
     expect(inProgress.entries[0].status).toBe("in_progress");
   });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// Every route with a stranger's wallet and with nobody signed in
+// ───────────────────────────────────────────────────────────────────────────
+
+describe("skills routes refuse a stranger and nobody signed in", () => {
+  for (const [who, headers, status] of [["a stranger's wallet", as(MALLORY), 403], ["nobody signed in", {}, 401]] as const) {
+    it(`${who}: can't edit the skill, accept, start, complete, confirm or read its jobs`, async () => {
+      const skill = (await registerSkill()).json();
+      const hire = await app.inject({ method: "POST", headers: as(BOB), url: `/api/skills/${skill.id}/hire`, payload: { posterDid: BOB, description: "x", budgetUSD: 200, expectedDurationHours: 2, location: SF } });
+      const jobId = hire.json().jobId;
+      expect(hire.json().posterDid).toBe(BOB);
+
+      const patch = await app.inject({ method: "PATCH", headers, url: `/api/skills/${skill.id}`, payload: { humanDid: ALICE, active: false, hourlyRateUSD: 1 } });
+      expect(patch.statusCode).toBe(status);
+      const accept = await app.inject({ method: "POST", headers, url: `/api/skills/jobs/${jobId}/accept`, payload: { humanDid: ALICE } });
+      expect(accept.statusCode).toBe(status);
+      // Drive the job on as its owner, checking a stranger at every step.
+      expect((await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/jobs/${jobId}/accept`, payload: {} })).statusCode).toBe(200);
+      expect((await app.inject({ method: "POST", headers, url: `/api/skills/jobs/${jobId}/start`, payload: {} })).statusCode).toBe(status);
+      expect((await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/jobs/${jobId}/start`, payload: {} })).statusCode).toBe(200);
+      expect((await app.inject({ method: "POST", headers, url: `/api/skills/jobs/${jobId}/complete`, payload: {} })).statusCode).toBe(status);
+      expect((await app.inject({ method: "POST", headers: as(ALICE), url: `/api/skills/jobs/${jobId}/complete`, payload: {} })).statusCode).toBe(200);
+      const confirm = await app.inject({ method: "POST", headers, url: `/api/skills/jobs/${jobId}/confirm` });
+      expect(confirm.statusCode).toBe(status === 401 ? 401 : 404);
+
+      const read = await app.inject({ method: "GET", headers, url: `/api/skills/jobs/${jobId}` });
+      const missing = await app.inject({ method: "GET", headers, url: "/api/skills/jobs/sjob_TEST_missing" });
+      expect(read.statusCode).toBe(404);
+      expect(missing.statusCode).toBe(404);
+      const list = (await app.inject({ method: "GET", headers, url: `/api/skills/${skill.id}/jobs` })).json();
+      expect(list.count).toBe(0);
+
+      const after = (await app.inject({ method: "GET", url: `/api/skills/${skill.id}` })).json();
+      expect(after).toMatchObject({ active: true, hourlyRateUSD: 50, reputation: 0, humanDid: ALICE });
+    });
+
+    it(`${who}: registers and hires only as itself`, async () => {
+      const reg = await app.inject({ method: "POST", headers, url: "/api/skills/register", payload: { humanDid: ALICE, name: "x", description: "x", skillType: "plumbing", hourlyRateUSD: 50, location: SF, weeklyAvailableHours: 40 } });
+      if (status === 401) {
+        expect(reg.statusCode).toBe(401);
+      } else {
+        expect(reg.statusCode).toBe(201);
+        expect(reg.json().humanDid).toBe(MALLORY);
+      }
+    });
+  }
 });

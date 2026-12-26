@@ -65,6 +65,7 @@ describe("capability reads and request planning list only live visible capabilit
     unsetEnv("DATABASE_URL");
     unsetEnv("RAILWAY_VOLUME_MOUNT_PATH");
     vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PCC_PUBLIC_URL", "http://127.0.0.1:3200"); // production refuses to run without a public address
     unsetEnv("PCC_DEMOS_ENABLED");
     closeStore();
     initStore({ seed: false });

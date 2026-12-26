@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { paidJobFlowRoutes } from "../routes/paid-job-flow.js";
 import { negotiationRoutes } from "../routes/negotiation.js";
@@ -109,15 +110,15 @@ async function createSession(app: FastifyInstance, userAgentId: string): Promise
   return res.json().session.id;
 }
 const quote = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` });
+  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: asAdmin });
 const review = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` });
+  app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: asAdmin });
 const commit = (app: FastifyInstance, id: string) =>
   app.inject({ method: "POST", url: `/api/negotiate/session/${id}/commit`, headers: asAdmin });
 const retry = (app: FastifyInstance, id: string) =>
   app.inject({ method: "POST", url: `/api/negotiate/session/${id}/retry-settlement`, headers: asAdmin });
 const cancel = (app: FastifyInstance, id: string) =>
-  app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` });
+  app.inject({ method: "DELETE", url: `/api/negotiate/session/${id}` , headers: asAdmin });
 
 async function toReview(app: FastifyInstance, userAgentId: string): Promise<string> {
   const id = await createSession(app, userAgentId);
@@ -148,12 +149,18 @@ describe("settlement_failed session — status transition + safe recovery", () =
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    // The administrator's server-paid order runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
     app = await buildApp();
   });
 
   afterEach(async () => {
     await app.close();
     closeStore();
+    vi.unstubAllEnvs();
     if (ORIG.mock === undefined) delete process.env.MOCK_SETTLEMENT;
     else process.env.MOCK_SETTLEMENT = ORIG.mock;
     if (ORIG.pk === undefined) delete process.env.PCC_GATEWAY_PRIVATE_KEY;

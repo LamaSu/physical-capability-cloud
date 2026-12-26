@@ -7,8 +7,11 @@
  * PAYMENT-SIGNATURE header, the middleware verifies + settles the payment
  * and passes through to the route handler.
  *
- * In production: use @x402/express or @x402/hono with a real facilitator.
- * This is a framework-agnostic implementation for the PCC MVP.
+ * This class holds no facilitator connection and no secret to verify a payment signature with,
+ * so a PAYMENT-SIGNATURE header never counts as payment here: a protected route answers 402 with
+ * or without one, verifyPayment refuses with "payment_verification_unavailable", and
+ * settlePayment reports no settlement and no transaction. A real facilitator (for example
+ * @x402/express or @x402/hono) is what can accept a payment.
  */
 
 import type {
@@ -63,12 +66,10 @@ export class X402Middleware {
       return { requiresPayment: false }; // Free route
     }
 
-    if (paymentSignatureHeader) {
-      // Payment provided — in production, verify with facilitator
-      return { requiresPayment: false };
-    }
+    // A payment header this class cannot verify is not payment: the route still answers 402.
+    void paymentSignatureHeader;
 
-    // No payment — return 402
+    // No verified payment — return 402
     const priceInAtomicUnits = this.parsePrice(routeConfig.price);
 
     const paymentRequired: X402PaymentRequired = {
@@ -93,29 +94,28 @@ export class X402Middleware {
   }
 
   /**
-   * Verify a payment payload. In production: call facilitator /verify.
-   * For MVP: always returns valid (mock).
+   * Verify a payment payload. Without a facilitator and its secret there is nothing to verify the
+   * signature against, so this refuses every payload.
    */
   async verifyPayment(paymentPayload: X402PaymentPayload): Promise<{
     valid: boolean;
     payer?: Address;
     error?: string;
   }> {
-    // MVP: mock verification — always valid
-    const payer = paymentPayload.payload.authorization.from;
-    return { valid: true, payer };
+    void paymentPayload;
+    return { valid: false, error: "payment_verification_unavailable" };
   }
 
   /**
-   * Settle a payment. In production: call facilitator /settle.
-   * For MVP: returns mock settlement.
+   * Settle a payment. Without a facilitator nothing is settled: the answer says so and carries no
+   * transaction.
    */
   async settlePayment(paymentPayload: X402PaymentPayload): Promise<X402SettlementResponse> {
-    // MVP: mock settlement
+    void paymentPayload;
     return {
-      success: true,
-      payer: paymentPayload.payload.authorization.from,
-      transaction: `0x${"0".repeat(64)}`, // mock tx hash
+      success: false,
+      errorReason: "payment_settlement_unavailable",
+      transaction: "",
       network: this.config.network,
     };
   }

@@ -21,6 +21,9 @@ import type { RegistrationRow } from "@pcc/store";
 // (public discovery). See packages/gateway/src/config/tenant-enforce.ts.
 import { inCallerTenant, registrationAccess } from "./onboard.js";
 import { tenantOpts } from "../config/tenant-enforce.js";
+import { gateJobRead } from "../readmodels/job-read-gate.js";
+import { JOB_READ_REFUSAL } from "../readmodels/job-execution.js";
+import { ownerOf } from "../auth/kernel-authority.js";
 
 // ── Public sanitisation ─────────────────────────────────────────────────
 //
@@ -177,14 +180,6 @@ export async function operatorsPublicRoutes(app: FastifyInstance) {
       const reg = repos.registrations.findById(operatorId);
       if (!reg) return reply.status(404).send({ error: "operator_not_found" });
 
-      const buyerId = (req as any).operatorId
-        ?? (req as any).apiKeyId
-        ?? (req as any).userId
-        ?? (req as any).walletAddress;
-      if (!buyerId) {
-        return reply.status(401).send({ error: "auth_required" });
-      }
-
       const body = req.body ?? {};
       const rating = body.rating;
       if (typeof rating !== "number" || rating < 1 || rating > 5 || !Number.isInteger(rating)) {
@@ -198,24 +193,44 @@ export async function operatorsPublicRoutes(app: FastifyInstance) {
       }
       const comment = typeof body.comment === "string" ? body.comment.slice(0, 1000) : null;
 
-      // TODO(wave-4): verify caller is the buyer-of-jobId by joining against
-      // jobs / negotiation_sessions. For Tier 2, the buyer is the
-      // authenticated caller and the rating is keyed by (jobId, buyerId)
-      // so a bad-faith caller can rate at most 1× per job they hold a key
-      // for and cannot impersonate another buyer.
+      // Only the recorded buyer of a finished job on one of this operator's kernels rates, once
+      // per job. The buyer is the job read gate's (a proven wallet that the job's one negotiation
+      // session names); a job the caller did not buy, or one on another operator's kernel,
+      // answers like a job that does not exist.
+      const JOB_NOT_FOUND = { error: "job_not_found", message: "No finished order of yours with this operator has this job id." };
+      const gate = gateJobRead(req, body.jobId);
+      if (!gate.ok) {
+        if (gate.kind === "unauthenticated" || gate.kind === "identity_unverified") {
+          const refusal = JOB_READ_REFUSAL[gate.kind];
+          return reply.status(refusal.status).send(refusal.body);
+        }
+        if (gate.kind === "unavailable") return reply.status(503).send({ error: "read_failed", message: "The job could not be read. Try again shortly." });
+        return reply.status(404).send(JOB_NOT_FOUND);
+      }
+      const buyerWallet = typeof (req as { provenWallet?: unknown }).provenWallet === "string"
+        ? ((req as { provenWallet: string }).provenWallet).toLowerCase()
+        : null;
+      if (gate.as !== "buyer" || buyerWallet === null) return reply.status(404).send(JOB_NOT_FOUND);
+      const kernel = repos.kernels.findById(gate.job.kernelId as string);
+      const operatorWallet = ownerOf((reg.operator as { walletAddress?: unknown } | null)?.walletAddress);
+      if (!kernel || operatorWallet === null || ownerOf(kernel.operatorAddress) !== operatorWallet) {
+        return reply.status(404).send(JOB_NOT_FOUND);
+      }
+      if (gate.job.status !== "completed") {
+        return reply.status(409).send({ error: "job_not_finished", message: "A job is rated once it is completed." });
+      }
+      const buyerId = `wallet:${buyerWallet}`;
 
-      const existing = repos.ratings.findByJobAndBuyer(body.jobId, String(buyerId));
+      // The look and the write below happen without a pause (no await between them), so in one
+      // server process a second rating of the same job, sent at the same moment, finds the first.
+      const existing = repos.ratings.findByJob(body.jobId);
       if (existing) {
-        // Idempotent: re-rating the same job updates the score in place.
-        // Repos stay simple; we delete + insert to avoid an update method.
         return reply.status(409).send({
           error: "already_rated",
-          message: "You've already rated this job. PATCH endpoint is Wave 4.",
-          existing: {
-            id: existing.id,
-            rating: existing.rating,
-            createdAt: existing.createdAt,
-          },
+          message: "This job has already been rated.",
+          ...(existing.buyerId === buyerId
+            ? { existing: { id: existing.id, rating: existing.rating, createdAt: existing.createdAt } }
+            : {}),
         });
       }
 

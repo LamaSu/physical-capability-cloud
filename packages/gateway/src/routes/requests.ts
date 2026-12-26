@@ -27,7 +27,7 @@ import { isFeatureEnabled } from "../services/feature-switches.js";
  * aggregation. Requester PII (email/wallet) is hashed before payload write.
  */
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { createHash } from "node:crypto";
 import type {
   CapabilityRequest,
@@ -39,12 +39,15 @@ import type {
   DecompositionResult,
   AnalyticsEvent,
 } from "@pcc/spec";
-import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions } from "@pcc/spec";
+import { computeCompositionSignature, budgetToBand, commitmentReportForRequest, normalizeCapabilityNodeConventions, CURRENCY_PATTERN } from "@pcc/spec";
 import { decomposeRequest, decomposeDirectMatch } from "../services/request-decomposer.js";
+import { requestTextRefusal } from "../services/request-text-limits.js";
 import { matchListings, selectListingsForExactRequest } from "../services/request-matcher.js";
 import { produceJobOffersForRequest } from "../services/job-offer-producer.js";
 import { namesAdminOnlyRequestField, servedRequest } from "../services/request-public.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
+import { EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, provenByCookieOnly } from "../auth/kernel-authority.js";
+import { creatorOf } from "./compose.js";
 import {
   decomposeAgentic,
   createMatcher,
@@ -61,8 +64,9 @@ import {
   intentActor,
   isUnmetCaptureEnabled,
 } from "../services/unmet-capture.js";
-import { schema } from "@pcc/store";
+import { schema, eq, and, desc } from "@pcc/store";
 import { shouldSeedDemoData } from "../config/seed-policy.js";
+import { PaidCallRefused, paidCallCallerOf, sendPaidCallRefusal } from "../services/paid-call-budget.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -170,11 +174,11 @@ export function loadCapabilityCandidates(): CapabilityLite[] {
 
 /**
  * Run agentic decompose against the current registry. Returns null when
- * the feature is off — caller falls back to `decomposeRequest`.
+ * the feature is off — caller falls back to `decomposeRequest` — and the refusal when the planner's budget is full.
  */
 async function tryAgenticDecompose(
-  request: CapabilityRequest,
-): Promise<DecompositionResult | null> {
+  request: CapabilityRequest, caller?: string,
+): Promise<DecompositionResult | PaidCallRefused | null> {
   if (!isFeatureEnabled("request_planner")) return null;
   if (!agenticEnabled()) return null;
   const matcher = createMatcher(loadCapabilityCandidates);
@@ -182,8 +186,9 @@ async function tryAgenticDecompose(
   const legacyFallback = (r: CapabilityRequest): DecompositionResult =>
     decomposeRequest(r, { availableTypes: liveCapabilityTypes() });
   try {
-    return await decomposeAgentic(request, { llm, matcher, legacyFallback });
-  } catch {
+    return await decomposeAgentic(request, { llm, matcher, legacyFallback, caller });
+  } catch (err) {
+    if (err instanceof PaidCallRefused) return err;
     return null;
   }
 }
@@ -290,6 +295,186 @@ function emitIntent(envelope: DemandEnvelope, actor: string, actorType: Analytic
 }
 
 // ---------------------------------------------------------------------------
+// Who may change a request
+// ---------------------------------------------------------------------------
+
+/**
+ * A request row records no creator: requesterEmail and requesterWallet are what the body named at
+ * creation, not something the caller proved. While it runs, this server remembers who created each
+ * of its newest requests (RequestCreators); the row does not, so after a restart the creator is
+ * forgotten. Every write (change, cancel, decompose, publish, node assignment, node status) is the
+ * gateway admin's and, while the server remembers it, the creator's. The refusal comes before the
+ * row is read, so it is the same for a request that exists and one that does not.
+ */
+const REQUEST_WRITE_REFUSAL = {
+  error: "forbidden",
+  reason: "request_creator_unrecorded",
+  message:
+    "Only the request's creator, while this server remembers who created it, or the gateway admin can change, cancel, decompose, publish, assign or mark a request. After a restart of the server only the admin can.",
+} as const;
+
+/** How many requests the server remembers the creator of, in all; the places are shared out between creators (below). */
+export const REQUEST_CREATORS_REMEMBERED = 10_000;
+
+/**
+ * Request id -> the digest of its creator's proven identity (creatorOf: offerCaller, identityDigest),
+ * in memory only and for at most `max` requests. A full memory gives up the oldest entry of the
+ * creator who holds the most; when the newcomer's creator holds as many as anybody, its own oldest
+ * (the rule of services/fair-place.ts, kept here per creator so that no new request walks every
+ * entry). On a tie between other creators, the one that reached that count first gives. One
+ * creator can't push everybody else out. Never served, logged or published.
+ */
+export class RequestCreators {
+  private readonly byRequest = new Map<string, string>();
+  /** Creator -> its remembered request ids, oldest first. */
+  private readonly byCreator = new Map<string, Set<string>>();
+  /** How many entries a creator holds -> the creators that hold that many, in the order they reached it. */
+  private readonly holdingCount = new Map<number, Set<string>>();
+  private most = 0;
+  constructor(readonly max: number = REQUEST_CREATORS_REMEMBERED) {}
+  remember(requestId: string, creator: string): void {
+    if (this.byRequest.has(requestId)) this.forget(requestId);
+    if (this.byRequest.size >= this.max) {
+      const own = this.byCreator.get(creator)?.size ?? 0;
+      const giver = own > 0 && own >= this.most ? creator : this.holdingCount.get(this.most)?.values().next().value;
+      const oldest = giver === undefined ? undefined : this.byCreator.get(giver)?.values().next().value;
+      if (oldest !== undefined) this.forget(oldest);
+    }
+    this.byRequest.set(requestId, creator);
+    let ids = this.byCreator.get(creator);
+    if (!ids) this.byCreator.set(creator, ids = new Set());
+    this.moveCount(creator, ids.size, ids.size + 1);
+    ids.add(requestId);
+  }
+  creatorOf(requestId: string): string | undefined {
+    return this.byRequest.get(requestId);
+  }
+  get size(): number {
+    return this.byRequest.size;
+  }
+  private forget(requestId: string): void {
+    const creator = this.byRequest.get(requestId);
+    if (creator === undefined) return;
+    this.byRequest.delete(requestId);
+    const ids = this.byCreator.get(creator)!;
+    ids.delete(requestId);
+    this.moveCount(creator, ids.size + 1, ids.size);
+    if (ids.size === 0) this.byCreator.delete(creator);
+  }
+  private moveCount(creator: string, from: number, to: number): void {
+    const before = this.holdingCount.get(from);
+    if (before) {
+      before.delete(creator);
+      if (before.size === 0) this.holdingCount.delete(from);
+    }
+    if (to > 0) {
+      let after = this.holdingCount.get(to);
+      if (!after) this.holdingCount.set(to, after = new Set());
+      after.add(creator);
+    }
+    if (to > this.most) this.most = to;
+    else if (from === this.most && !this.holdingCount.has(from)) this.most = from - 1;
+  }
+}
+
+/** The refusal to send, or null when the admin or the remembered creator writes request `id`. */
+function requestWriteRefusal(req: FastifyRequest, creators: RequestCreators, id: string): Record<string, string> | null {
+  if (isAdminCaller(req)) return null;
+  const caller = creatorOf(req);
+  const remembered = creators.creatorOf(id);
+  if (caller === null || remembered === undefined || caller !== remembered) return REQUEST_WRITE_REFUSAL;
+  if (provenByCookieOnly(authorityOf(req))) return EXPLICIT_CREDENTIAL_REQUIRED;
+  return null;
+}
+
+/** The words of CapabilityRequest["urgency"]. */
+const REQUEST_URGENCIES: ReadonlyArray<CapabilityRequest["urgency"]> = ["standard", "rush", "emergency"];
+
+/**
+ * A refusal when a named budget, urgency or currency can't be stored: the same check for a creation
+ * and a change. A field that is not named is not checked; rows stored before are served as they are.
+ */
+function requestFieldsRefusal(body: { budget?: unknown; urgency?: unknown; currency?: unknown }): { error: string; field?: string; message: string } | null {
+  if (body.budget !== undefined && !(typeof body.budget === "number" && Number.isFinite(body.budget) && body.budget > 0)) {
+    return { error: "bad_request", message: "budget must be a positive number" };
+  }
+  if (body.urgency !== undefined && !REQUEST_URGENCIES.includes(body.urgency as CapabilityRequest["urgency"])) {
+    return { error: "bad_request", field: "urgency", message: `urgency must be one of ${REQUEST_URGENCIES.join(", ")}` };
+  }
+  if (body.currency !== undefined && !(typeof body.currency === "string" && CURRENCY_PATTERN.test(body.currency))) {
+    return { error: "bad_request", field: "currency", message: "currency must be a short code such as USDC: a capital letter, then 2 to 11 capital letters or digits" };
+  }
+  return null;
+}
+
+/** Latest deadline a request may name, counted from now (docs/JOB_OFFERS.md, "Limits"). */
+export const MAX_REQUEST_DEADLINE_MS = 2 * 366 * 24 * 60 * 60 * 1000;
+/** Default and largest page of GET /api/requests. */
+export const REQUEST_PAGE_DEFAULT = 100;
+export const REQUEST_PAGE_MAX = 500;
+
+/** A refusal when a named deadline is no date, or further ahead than MAX_REQUEST_DEADLINE_MS. */
+function deadlineRefusal(deadline: unknown): { error: string; message: string } | null {
+  if (deadline === undefined) return null;
+  const ms = typeof deadline === "string" ? Date.parse(deadline) : NaN;
+  if (!Number.isFinite(ms) || ms - Date.now() > MAX_REQUEST_DEADLINE_MS) {
+    return { error: "invalid_deadline", message: "deadline must be an ISO date at most two years ahead" };
+  }
+  return null;
+}
+
+/** A refusal when a named quantity is not a finite number above 0. */
+function quantityRefusal(quantity: unknown): { error: string; message: string } | null {
+  if (quantity === undefined) return null;
+  if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0) {
+    return { error: "invalid_quantity", message: "quantity must be a finite number above 0" };
+  }
+  return null;
+}
+
+/** Nodes an operator may be assigned to: not yet taken by anybody. */
+const ASSIGNABLE_NODE_STATUSES: ReadonlySet<CapabilityNodeStatus> = new Set(["pending", "bidding"]);
+/** Requests whose nodes may be assigned: the buyer published them. */
+const ASSIGNABLE_REQUEST_STATUSES: ReadonlySet<RequestStatus> = new Set(["published", "in_progress"]);
+
+/**
+ * Writes `data` to the request only when it is unchanged since it was read (same updatedAt).
+ * False when another write came between.
+ */
+function updateRequestIfUnchanged(id: string, readUpdatedAt: string, data: Record<string, unknown>): boolean {
+  const { db } = getStore();
+  const row = db
+    .update(schema.capabilityRequests)
+    .set(data)
+    .where(and(eq(schema.capabilityRequests.id, id), eq(schema.capabilityRequests.updatedAt, readUpdatedAt)))
+    .returning({ id: schema.capabilityRequests.id })
+    .get();
+  return row !== undefined;
+}
+
+const REQUEST_CHANGED = {
+  error: "request_changed",
+  message: "The request changed after it was read; read it again and repeat.",
+} as const;
+
+/** A node as served to anyone but the admin: who was assigned is left out. */
+function withoutAssignee(node: CapabilityNode): CapabilityNode {
+  if (!("assignedOperator" in node)) return node;
+  const { assignedOperator: _assignee, ...rest } = node;
+  return rest as CapabilityNode;
+}
+
+function servedNodes(req: FastifyRequest, nodes: CapabilityNode[]): CapabilityNode[] {
+  return isAdminCaller(req) ? nodes : nodes.map(withoutAssignee);
+}
+
+/** servedRequest, and the DAG without assignees for anyone but the admin. */
+function served(req: FastifyRequest, request: CapabilityRequest): CapabilityRequest {
+  const view = servedRequest(req, request);
+  return { ...view, capabilityDag: servedNodes(req, view.capabilityDag ?? []) };
+}
+
+// ---------------------------------------------------------------------------
 // Seed — moltpod example, persisted via the repo
 // ---------------------------------------------------------------------------
 
@@ -360,7 +545,9 @@ export function resetRequestsStore(): void {
 // Route plugin
 // ---------------------------------------------------------------------------
 
-export async function requestRoutes(app: FastifyInstance) {
+export async function requestRoutes(app: FastifyInstance, opts: { creators?: RequestCreators } = {}) {
+  // Each server remembers the creators of its own requests, from its start.
+  const creators = opts.creators ?? new RequestCreators();
   // Preserve this demo's existing always-on default; explicit false opts out.
   try {
     if (shouldSeedDemoData(process.env.PCC_SEED_DATA, process.env.NODE_ENV, true)) {
@@ -393,13 +580,15 @@ export async function requestRoutes(app: FastifyInstance) {
         message: "title and description are required",
       });
     }
+    const textRefusal = requestTextRefusal(body);
+    if (textRefusal) return reply.status(400).send(textRefusal);
 
-    if (body.budget !== undefined && body.budget <= 0) {
-      return reply.status(400).send({
-        error: "bad_request",
-        message: "budget must be a positive number",
-      });
-    }
+    const fieldsProblem = requestFieldsRefusal(body);
+    if (fieldsProblem) return reply.status(400).send(fieldsProblem);
+    const deadlineProblem = deadlineRefusal(body.deadline);
+    if (deadlineProblem) return reply.status(400).send(deadlineProblem);
+    const quantityProblem = quantityRefusal(body.quantity);
+    if (quantityProblem) return reply.status(400).send(quantityProblem);
 
     const now = new Date().toISOString();
     const request: CapabilityRequest = {
@@ -442,13 +631,17 @@ export async function requestRoutes(app: FastifyInstance) {
         });
       }
       result = decomposeDirectMatch(request, match.matches[0], body.quantity);
+      if (!Number.isFinite(result.totalEstimatedCost)) {
+        return reply.status(400).send({ error: "invalid_quantity", message: "quantity times the listing's price is not a finite amount" });
+      }
     } else {
       // Composite path: try agentic (LLM + semantic matcher) first, else
       // fall through to the legacy live-vocab-aware template decomposer.
       // Composite decomposes NEVER auto-publish — buyer explicitly publishes
       // after reviewing the DAG. This is the composition-keystone fix per
       // coord bulletin 223 / inbox lane 133.
-      const agentic = await tryAgenticDecompose(request);
+      const agentic = await tryAgenticDecompose(request, paidCallCallerOf(req));
+      if (agentic instanceof PaidCallRefused) return sendPaidCallRefusal(reply, agentic.decision);
       result =
         agentic ??
         decomposeRequest(request, { availableTypes: liveCapabilityTypes() });
@@ -485,6 +678,9 @@ export async function requestRoutes(app: FastifyInstance) {
       createdAt: request.createdAt,
       updatedAt: request.updatedAt,
     });
+    // Remembered only once the row is stored; a caller who proved no identity leaves no entry.
+    const creator = creatorOf(req);
+    if (creator !== null) creators.remember(request.id, creator);
 
     // ── Demand-intel capture point A — composite request ───────────
     // With PCC_UNMET_CAPTURE_ENABLED (R44 D2) the server records which types
@@ -585,14 +781,28 @@ export async function requestRoutes(app: FastifyInstance) {
     if (q.requesterEmail !== undefined && !isAdminCaller(req)) {
       return reply.status(403).send({ error: "forbidden", reason: "requester_filter_admin_only" });
     }
-    const repos = getRepos();
-    const rows = repos.requests.findAll({
-      status: q.status,
-      urgency: q.urgency,
-      requesterEmail: q.requesterEmail,
-    });
-    const results = rows.map((row) => servedRequest(req, rowToRequest(row)));
-    return { requests: results, count: results.length };
+    // Read in pages, newest first and then by id: ?limit= (default REQUEST_PAGE_DEFAULT, at most REQUEST_PAGE_MAX) and ?offset=.
+    const limitRaw = q.limit !== undefined ? Number(q.limit) : REQUEST_PAGE_DEFAULT;
+    const offsetRaw = q.offset !== undefined ? Number(q.offset) : 0;
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > REQUEST_PAGE_MAX || !Number.isInteger(offsetRaw) || offsetRaw < 0) {
+      return reply.status(400).send({ error: "invalid_page", message: `limit must be an integer from 1 to ${REQUEST_PAGE_MAX}, offset an integer of at least 0` });
+    }
+    const t = schema.capabilityRequests;
+    const conds = [
+      ...(q.status ? [eq(t.status, q.status)] : []),
+      ...(q.urgency ? [eq(t.urgency, q.urgency)] : []),
+      ...(q.requesterEmail ? [eq(t.requesterEmail, q.requesterEmail)] : []),
+    ];
+    const { db } = getStore();
+    const rows = db.select().from(t)
+      .where(conds.length > 0 ? and(...conds) : undefined)
+      .orderBy(desc(t.createdAt), desc(t.id))
+      .limit(limitRaw + 1)
+      .offset(offsetRaw)
+      .all();
+    const more = rows.length > limitRaw;
+    const results = rows.slice(0, limitRaw).map((row) => served(req, rowToRequest(row as Record<string, unknown>)));
+    return { requests: results, count: results.length, limit: limitRaw, offset: offsetRaw, nextOffset: more ? offsetRaw + limitRaw : null };
   });
 
   // ── GET /api/requests/:id ─────────────────────────────────────────
@@ -602,11 +812,13 @@ export async function requestRoutes(app: FastifyInstance) {
     if (!row) {
       return reply.status(404).send({ error: "request_not_found" });
     }
-    return { request: servedRequest(req, rowToRequest(row)) };
+    return { request: served(req, rowToRequest(row)) };
   });
 
   // ── POST /api/requests/:id/decompose ──────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/decompose", async (req, reply) => {
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -617,14 +829,20 @@ export async function requestRoutes(app: FastifyInstance) {
     if (request.status === "cancelled") {
       return reply.status(409).send({ error: "conflict", message: "Cannot decompose a cancelled request" });
     }
+    // A stored row is checked again: the planner model never receives an over-long text.
+    const storedTextRefusal = requestTextRefusal(request);
+    if (storedTextRefusal) return reply.status(422).send({ ...storedTextRefusal, requestId: request.id });
 
+    // The decomposition is written only if the request is unchanged since this read.
+    const readUpdatedAt = request.updatedAt;
     request.status = "decomposing";
     request.updatedAt = new Date().toISOString();
 
     // Try agentic (LLM + semantic match) first; fall through to template.
     // Composition-keystone fix: NEVER auto-publish here; leave the request in
     // status="decomposed" for the buyer to review + explicit publish.
-    const agentic = await tryAgenticDecompose(request);
+    const agentic = await tryAgenticDecompose(request, paidCallCallerOf(req));
+    if (agentic instanceof PaidCallRefused) return sendPaidCallRefusal(reply, agentic.decision);
     const result =
       agentic ??
       decomposeRequest(request, { availableTypes: liveCapabilityTypes() });
@@ -638,7 +856,7 @@ export async function requestRoutes(app: FastifyInstance) {
     request.updatedAt = new Date().toISOString();
 
     const signature = signatureFromDag(request.capabilityDag);
-    repos.requests.update(request.id, {
+    const written = updateRequestIfUnchanged(request.id, readUpdatedAt, {
       status: request.status,
       capabilityDag: request.capabilityDag,
       totalEstimatedCost: request.totalEstimatedCost,
@@ -647,12 +865,15 @@ export async function requestRoutes(app: FastifyInstance) {
       compositionSignature: signature,
       updatedAt: request.updatedAt,
     });
+    if (!written) return reply.status(409).send({ ...REQUEST_CHANGED, requestId: request.id });
 
-    return { request: servedRequest(req, request), decomposition: result };
+    return { request: served(req, request), decomposition: result };
   });
 
   // ── POST /api/requests/:id/publish ───────────────────────────────
   app.post<{ Params: { id: string } }>("/api/requests/:id/publish", async (req, reply) => {
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -700,7 +921,7 @@ export async function requestRoutes(app: FastifyInstance) {
     const jobOffers = await produceJobOffersForRequest(request);
 
     return {
-      request: servedRequest(req, request),
+      request: served(req, request),
       publishedBounties,
       publishedCount: publishedBounties.length,
       jobOffers,
@@ -709,6 +930,8 @@ export async function requestRoutes(app: FastifyInstance) {
 
   // ── PUT /api/requests/:id ─────────────────────────────────────────
   app.put<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     if (namesAdminOnlyRequestField(req.body) && !isAdminCaller(req)) {
       return reply.status(403).send({ error: "forbidden", reason: "requester_fields_admin_only" });
     }
@@ -724,6 +947,12 @@ export async function requestRoutes(app: FastifyInstance) {
     }
 
     const body = (req.body ?? {}) as Partial<CapabilityRequest>;
+    const textRefusal = requestTextRefusal(body);
+    if (textRefusal) return reply.status(400).send({ ...textRefusal, requestId: request.id });
+    const fieldsProblem = requestFieldsRefusal(body);
+    if (fieldsProblem) return reply.status(400).send({ ...fieldsProblem, requestId: request.id });
+    const deadlineProblem = deadlineRefusal(body.deadline);
+    if (deadlineProblem) return reply.status(400).send({ ...deadlineProblem, requestId: request.id });
     const updates: Record<string, unknown> = {};
     const allowed: Array<keyof CapabilityRequest> = [
       "title", "description", "budget", "deadline", "urgency",
@@ -741,11 +970,13 @@ export async function requestRoutes(app: FastifyInstance) {
     repos.requests.update(request.id, updates);
 
     const refreshed = repos.requests.findById(request.id);
-    return { request: servedRequest(req, refreshed ? rowToRequest(refreshed) : request) };
+    return { request: served(req, refreshed ? rowToRequest(refreshed) : request) };
   });
 
   // ── DELETE /api/requests/:id ──────────────────────────────────────
   app.delete<{ Params: { id: string } }>("/api/requests/:id", async (req, reply) => {
+    const refusal = requestWriteRefusal(req, creators, req.params.id);
+    if (refusal) return reply.status(403).send(refusal);
     const repos = getRepos();
     const row = repos.requests.findById(req.params.id);
     if (!row) {
@@ -763,7 +994,7 @@ export async function requestRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: "request_not_found" });
     }
     const request = rowToRequest(row);
-    const nodes = request.capabilityDag;
+    const nodes = servedNodes(req, request.capabilityDag);
     const edges = nodes.flatMap((n) => n.dependencies.map((dep) => ({ from: dep, to: n.id })));
     return {
       requestId: request.id,
@@ -842,77 +1073,64 @@ export async function requestRoutes(app: FastifyInstance) {
     return {
       requestId: request.id,
       criticalPath: result.criticalPath,
-      criticalNodes,
+      criticalNodes: servedNodes(req, criticalNodes),
       totalHours,
     };
   });
 
   // ── POST /api/requests/:id/nodes/:nodeId/assign ───────────────────
+  // The admin or the request's remembered creator names the operator in the body; an operator
+  // does not assign themselves.
   app.post<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/assign",
     async (req, reply) => {
+      const refusal = requestWriteRefusal(req, creators, req.params.id);
+      if (refusal) return reply.status(403).send(refusal);
+      const body = (req.body ?? {}) as { operatorId?: unknown };
+      if (typeof body.operatorId !== "string" || body.operatorId.trim().length === 0) {
+        return reply.status(400).send({ error: "invalid_type", message: "operatorId must name the operator to assign" });
+      }
+      const targetOperator = body.operatorId.trim();
+
       const repos = getRepos();
       const row = repos.requests.findById(req.params.id);
       if (!row) {
         return reply.status(404).send({ error: "request_not_found" });
       }
       const request = rowToRequest(row);
+      // A step is taken only from a published request, and only while nobody holds it.
+      if (!ASSIGNABLE_REQUEST_STATUSES.has(request.status)) {
+        return reply.status(409).send({ error: "request_not_published", requestId: request.id, currentStatus: request.status });
+      }
 
       const node = request.capabilityDag.find((n) => n.id === req.params.nodeId);
       if (!node) {
         return reply.status(404).send({ error: "node_not_found" });
       }
-
-      const callerId = (req as any).operatorId ?? (req as any).userId;
-      if (!callerId) {
-        return reply.status(401).send({ error: "authentication_required" });
-      }
-
-      const { checkCallerRate, isBrokerOperator } = await import("../middleware/security-hardening.js");
-      if (!checkCallerRate(callerId, "request_assign", 30, 60_000)) {
-        return reply.status(429).send({ error: "rate_limited", message: "Too many node assignments" });
-      }
-
-      const body = (req.body ?? {}) as { operatorId?: string };
-      let targetOperator: string;
-
-      if (body.operatorId && body.operatorId !== callerId) {
-        if (!isBrokerOperator(callerId)) {
-          return reply.status(403).send({
-            error: "forbidden",
-            message: "Only broker operators can assign nodes to other operators. " +
-                     "Set BROKER_OPERATORS env var to allowlist callers.",
-          });
-        }
-        if (typeof body.operatorId !== "string") {
-          return reply.status(400).send({ error: "invalid_type", message: "operatorId must be a string" });
-        }
-        targetOperator = body.operatorId;
-      } else {
-        targetOperator = callerId;
+      if (!ASSIGNABLE_NODE_STATUSES.has(node.status)) {
+        return reply.status(409).send({ error: "node_not_open", nodeId: node.id, currentStatus: node.status });
       }
 
       node.assignedOperator = targetOperator;
       node.status = "assigned";
 
+      const updatedAt = new Date().toISOString();
+      if (!updateRequestIfUnchanged(request.id, request.updatedAt, { capabilityDag: request.capabilityDag, updatedAt })) {
+        return reply.status(409).send({ ...REQUEST_CHANGED, requestId: request.id });
+      }
+
       try {
         const { auditService } = await import("../services/audit-service.js");
         auditService.log({
           eventType: "request.node.assigned",
-          actor: callerId,
+          actor: isAdminCaller(req) ? "admin" : "creator",
           resourceType: "request_node",
           resourceId: node.id,
           action: "assign",
-          metadata: { requestId: request.id, targetOperator, broker: callerId !== targetOperator },
+          metadata: { requestId: request.id, targetOperator },
           ip: req.ip,
         });
       } catch { /* non-fatal */ }
-
-      const updatedAt = new Date().toISOString();
-      repos.requests.update(request.id, {
-        capabilityDag: request.capabilityDag,
-        updatedAt,
-      });
 
       return { node, requestId: request.id };
     },
@@ -922,10 +1140,8 @@ export async function requestRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string; nodeId: string } }>(
     "/api/requests/:id/nodes/:nodeId/status",
     async (req, reply) => {
-      const callerId = (req as any).operatorId ?? (req as any).userId;
-      if (!callerId) {
-        return reply.status(401).send({ error: "authentication_required" });
-      }
+      const refusal = requestWriteRefusal(req, creators, req.params.id);
+      if (refusal) return reply.status(403).send(refusal);
 
       const repos = getRepos();
       const row = repos.requests.findById(req.params.id);
@@ -937,14 +1153,6 @@ export async function requestRoutes(app: FastifyInstance) {
       const node = request.capabilityDag.find((n) => n.id === req.params.nodeId);
       if (!node) {
         return reply.status(404).send({ error: "node_not_found" });
-      }
-
-      const { isBrokerOperator } = await import("../middleware/security-hardening.js");
-      if (node.assignedOperator && node.assignedOperator !== callerId && !isBrokerOperator(callerId)) {
-        return reply.status(403).send({
-          error: "forbidden",
-          message: "Only the assigned operator can update this node's status",
-        });
       }
 
       const body = (req.body ?? {}) as { status?: CapabilityNodeStatus };

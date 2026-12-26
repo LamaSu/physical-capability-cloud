@@ -1,9 +1,9 @@
 /**
  * Visualizer SSE proxy + replay endpoint.
  *
- * Provides an *unauthenticated*, *CORS-permissive* fan-out of the global
- * StreamHub topic, scoped to non-PII lifecycle events that drive the
- * substrate visualizer at /visualizer.html.
+ * Provides the administrator's fan-out of the global StreamHub topic, scoped
+ * to the lifecycle events that drive the substrate visualizer at
+ * /visualizer.html.
  *
  * Two surfaces:
  *
@@ -18,16 +18,12 @@
  *     Used to generate the offline fixtures file at
  *     apps/dashboard/public/visualizer-test-fixtures.json.
  *
- * Auth model: read-only, public. The visualizer never exposes operator
- * identifiers, monetary balances, or any PII — only event types, kernel/
- * device IDs, and aggregate counts. If a payload contains sensitive
- * fields they are stripped here, not in the visualizer.
- *
- * Why a new endpoint (not reuse /sse/notifications): notifications.ts
- * requires auth and has a strict CORS allowlist. The visualizer is a
- * public demo surface — we want it loadable from any local dev server,
- * any docs page, any conference projector. This route never returns
- * 401 and never enforces an origin.
+ * Who may read: the administrator only (auth/admin-caller.ts). The global topic
+ * mirrors every job's events, and these carry no per-record read rule here, so
+ * the stream and the snapshot belong to the administrator; anybody else gets a
+ * named 403 and /visualizer.html falls back to its offline fixtures. A stream
+ * takes a place per address and in the total (sse/stream-slots.ts) and ends
+ * after its lifetime; the client reconnects.
  *
  * Why a replay window: the demo must survive a brief network drop and
  * support "rewind to a wow moment" via ?since=<ISO>. StreamHub already
@@ -36,6 +32,13 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { streamHub, type StreamEvent } from "../sse/stream-hub.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "../sse/stream-slots.js";
+
+const ADMIN_ONLY = {
+  error: "admin_required",
+  message: "The visualizer events are the administrator's: send an admin key.",
+} as const;
 
 // Event types the visualizer cares about. Other event types pass
 // through but are tagged in the payload for the renderer to ignore.
@@ -178,19 +181,22 @@ export async function visualizerEvents(app: FastifyInstance): Promise<void> {
   ensureHubSubscription();
 
   app.get("/api/visualizer/events", async (req: FastifyRequest, reply) => {
+    if (!isAdminCaller(req)) return reply.status(403).send(ADMIN_ONLY);
     const { since } = (req.query ?? {}) as { since?: string };
+    const refusal = takeStreamSlot(req, reply);
+    if (refusal) return sendStreamRefusal(reply, refusal);
 
+    reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no", // disable nginx buffering
-      // Public, no credentials. The visualizer is a demo surface.
-      "Access-Control-Allow-Origin": "*",
     });
 
     // Send a hello so the client knows the stream is alive even
     // before any real events arrive.
+    reply.raw.write(`retry: ${STREAM_RETRY_MS}\n\n`);
     reply.raw.write(`: visualizer stream\n\n`);
     reply.raw.write(`event: hello\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
 
@@ -199,6 +205,7 @@ export async function visualizerEvents(app: FastifyInstance): Promise<void> {
     for (const ev of snapshot) writeSSE(reply, ev);
 
     clients.add(reply);
+    const lifetime = endAfterLifetime(reply.raw);
 
     // Keep-alive comments so intermediaries don't close idle SSE.
     const ka = setInterval(() => {
@@ -207,19 +214,19 @@ export async function visualizerEvents(app: FastifyInstance): Promise<void> {
 
     req.raw.on("close", () => {
       clearInterval(ka);
+      clearTimeout(lifetime);
       clients.delete(reply);
     });
 
-    // Hold the connection open. Fastify's reply stream stays alive
-    // as long as we don't return anything that closes it.
-    await new Promise(() => {});
+    // Held until the client leaves or the stream's lifetime ends.
+    await new Promise<void>((resolve) => req.raw.on("close", () => resolve()));
   });
 
   app.get("/api/visualizer/events.json", async (req: FastifyRequest, reply) => {
+    if (!isAdminCaller(req)) return reply.status(403).send(ADMIN_ONLY);
     const { since, limit } = (req.query ?? {}) as { since?: string; limit?: string };
     const n = Math.max(1, Math.min(2000, Number.parseInt(limit ?? "600", 10) || 600));
     const events = snapshotEvents(since, n);
-    reply.header("Access-Control-Allow-Origin", "*");
     reply.header("Cache-Control", "no-cache");
     return { events, count: events.length, capturedAt: new Date().toISOString() };
   });

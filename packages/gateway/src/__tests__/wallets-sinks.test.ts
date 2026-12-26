@@ -378,7 +378,7 @@ describe("wallet request values never reach gateway sinks", () => {
     // must not hide a missing breadcrumb or child-span filter.
     Sentry.captureMessage("wallet sink control");
     const { trackServerEvent } = await import("../services/posthog-service.js");
-    trackServerEvent("wallet_sink_control", { count: 1 });
+    trackServerEvent("document_analyzed", { mode: "wallet_sink_control" });
     await Sentry.flush(2000);
     expect(sinks.sentry.length, JSON.stringify(consoleCalls)).toBeGreaterThan(0);
     expect(JSON.stringify(sinks.sentry)).toContain("wallet privacy observer");

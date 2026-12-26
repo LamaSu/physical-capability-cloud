@@ -58,11 +58,14 @@ describe("T1.9 — tenantContext middleware", () => {
     expect(body.ctx.bySession).toBe(false);
   });
 
-  it("sets req.tenantId from a resolved API key (operatorId)", async () => {
+  it("sets req.tenantId from a resolved API key's own sign-up handle", async () => {
     const { resolveApiKey } = await import("../auth/api-key-auth.js");
     (resolveApiKey as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       id: "key-1",
-      operatorId: "operator@example.com",
+      operatorId: "signup_0123456789abcdef0123456789abcdef",
+      revokedAt: null,
+      expiresAt: null,
+      metadata: null,
     });
     const res = await app.inject({
       method: "GET",
@@ -70,8 +73,24 @@ describe("T1.9 — tenantContext middleware", () => {
       headers: { authorization: "Bearer pcc_live_real_key" },
     });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.tenantId).toBe("operator@example.com");
+    expect(res.json().tenantId).toBe("signup_0123456789abcdef0123456789abcdef");
+  });
+
+  it("a key whose operatorId only names an e-mail address or a wallet is a tenant of its own, never that name's", async () => {
+    const { resolveApiKey } = await import("../auth/api-key-auth.js");
+    for (const named of ["operator@example.com", "0xdeadbeef00000000000000000000000000000000"]) {
+      (resolveApiKey as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+        id: "key-1", operatorId: named, revokedAt: null, expiresAt: null,
+        metadata: JSON.stringify({ source: "landing-page" }),
+      });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/probe",
+        headers: { authorization: "Bearer pcc_live_real_key" },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().tenantId).toBe("apikey:key-1");
+    }
   });
 
   it("sets req.tenantId from a SIWE session (wallet address)", async () => {

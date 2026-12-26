@@ -6,6 +6,7 @@ import {
   IDENTIFY_DEVICE_GLOBAL_WINDOW_MS,
   identifyDeviceRoutes,
 } from "../routes/identify-device.js";
+import { paidCallCallerLimit, reservePaidCall } from "../services/paid-call-budget.js";
 
 const sdk = vi.hoisted(() => ({ create: vi.fn(), constructed: vi.fn() }));
 vi.mock("@anthropic-ai/sdk", () => ({
@@ -75,9 +76,17 @@ function send(app: FastifyInstance, remoteAddress: string, payload: object = VAL
 
 type Response = Awaited<ReturnType<typeof send>>;
 
-function expectBusy(response: Response): void {
+// The refusal says how many seconds remain until the window that is full opens again. With
+// fake time the test passes the exact number; with real time a few seconds may have passed.
+function expectBusy(response: Response, retryAfterSeconds?: number): void {
   expect(response.statusCode).toBe(429);
-  expect(response.json()).toEqual(BUSY_BODY);
+  const body = response.json();
+  expect(body.error).toBe(BUSY_BODY.error);
+  expect(Object.keys(body).sort()).toEqual(["error", "retry_after_seconds"]);
+  if (retryAfterSeconds !== undefined) expect(body.retry_after_seconds).toBe(retryAfterSeconds);
+  else expect(body.retry_after_seconds).toBeGreaterThanOrEqual(BUSY_BODY.retry_after_seconds - 10);
+  expect(body.retry_after_seconds).toBeLessThanOrEqual(BUSY_BODY.retry_after_seconds);
+  expect(response.headers["retry-after"]).toBe(String(body.retry_after_seconds));
 }
 
 beforeEach(() => {
@@ -162,7 +171,7 @@ describe("device identification model-call budget", () => {
     }
 
     vi.setSystemTime(t0 + IDENTIFY_DEVICE_GLOBAL_WINDOW_MS);
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 1);
     expect(sdk.create).toHaveBeenCalledTimes(LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT);
 
@@ -171,7 +180,7 @@ describe("device identification model-call budget", () => {
     for (let i = 0; i < LIMIT - 1; i++) {
       expect((await send(app, newAddress())).statusCode).toBe(200);
     }
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 3600);
     expect(sdk.create).toHaveBeenCalledTimes(LIMIT * 2);
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT * 2);
   });
@@ -190,7 +199,7 @@ describe("device identification model-call budget", () => {
     for (let i = 0; i < LIMIT - 1; i++) {
       expect((await send(app, newAddress())).statusCode).toBe(200);
     }
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 1);
     expect(sdk.create).toHaveBeenCalledTimes(LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT);
 
@@ -198,12 +207,12 @@ describe("device identification model-call budget", () => {
     for (let i = 0; i < LIMIT; i++) {
       expect((await send(app, newAddress())).statusCode).toBe(200);
     }
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 3600);
     expect(sdk.create).toHaveBeenCalledTimes(2 * LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(2 * LIMIT);
 
     vi.setSystemTime(t0 + 2 * IDENTIFY_DEVICE_GLOBAL_WINDOW_MS + 1);
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 1);
     expect(sdk.create).toHaveBeenCalledTimes(2 * LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(2 * LIMIT);
 
@@ -398,7 +407,7 @@ describe("device identification model-call budget", () => {
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT);
 
     vi.setSystemTime(t0 + IDENTIFY_DEVICE_GLOBAL_WINDOW_MS / 2);
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 1800);
     expect(sdk.create).toHaveBeenCalledTimes(LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT);
 
@@ -409,12 +418,12 @@ describe("device identification model-call budget", () => {
     for (let i = 0; i < LIMIT; i++) {
       expect((await send(app, newAddress())).statusCode).toBe(200);
     }
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 3600);
     expect(sdk.create).toHaveBeenCalledTimes(2 * LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(2 * LIMIT);
 
     vi.setSystemTime(t0 + IDENTIFY_DEVICE_GLOBAL_WINDOW_MS + 1);
-    expectBusy(await send(app, newAddress()));
+    expectBusy(await send(app, newAddress()), 1800);
     expect(sdk.create).toHaveBeenCalledTimes(2 * LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(2 * LIMIT);
 
@@ -444,5 +453,18 @@ describe("device identification model-call budget", () => {
     expectBusy(await send(app, newAddress()));
     expect(sdk.create).toHaveBeenCalledTimes(LIMIT);
     expect(sdk.constructed).toHaveBeenCalledTimes(LIMIT);
+  });
+
+  it("KD11 a caller whose share of the budget is used is told the seconds until it opens", async () => {
+    const app = await buildApp();
+    const address = newAddress();
+    for (let i = 0; i < paidCallCallerLimit("identify_device"); i++) reservePaidCall("identify_device", `address:${address}`);
+    const refused = await send(app, address);
+    expect(refused.statusCode).toBe(429);
+    const body = refused.json();
+    expect(body.retry_after_seconds).toBeGreaterThan(0);
+    expect(body.error).toBe(`Too many identification requests, try again in ${body.retry_after_seconds} seconds`);
+    expect(refused.headers["retry-after"]).toBe(String(body.retry_after_seconds));
+    expect(sdk.create).not.toHaveBeenCalled();
   });
 });

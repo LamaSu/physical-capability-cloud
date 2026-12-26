@@ -413,13 +413,14 @@ def test_an_unconfirmed_first_heartbeat_cleans_up_and_never_runs(surroundings, m
     with pytest.raises(Exception) as unconfirmed:
         daemon.run_daemon(_config(gateway), on_running=lambda: running.append(True))
     assert isinstance(unconfirmed.value, daemon.FirstHeartbeatError)
-    assert str(unconfirmed.value) == "the first heartbeat was not confirmed on either heartbeat route"
+    assert str(unconfirmed.value) == "the first heartbeat was not confirmed by the gateway"
     assert running == []
-    assert gateway.paths() == [CHALLENGES, KERNELS, "/api/operator/heartbeat", "/api/kernels/k1/heartbeat"]
+    # A refusal or no answer is not a missing route: no second, counted call on the fallback route.
+    assert gateway.paths() == [CHALLENGES, KERNELS, "/api/operator/heartbeat"]
     assert not os.path.exists(pid_file)
     assert not os.path.exists(state_file)
     assert ("pcc-node.daemon", logging.ERROR,
-            "Initial heartbeat not confirmed on either heartbeat route; daemon not started.") in caplog.record_tuples
+            "Initial heartbeat not confirmed by the gateway; daemon not started.") in caplog.record_tuples
     assert "Daemon running" not in caplog.text
 
 
@@ -440,15 +441,14 @@ def test_an_unconfirmed_first_heartbeat_stops_start(surroundings, tmp_path, monk
         "then run pcc-node start again.\n"
     )
     config = json.loads((tmp_path / "node-config.json").read_text())
-    assert gateway.paths() == [CHALLENGES, KERNELS, CHALLENGES, KERNELS, "/api/operator/heartbeat",
-                               f"/api/kernels/{config['kernel_id']}/heartbeat"]
+    assert gateway.paths() == [CHALLENGES, KERNELS, CHALLENGES, KERNELS, "/api/operator/heartbeat"]
     assert not os.path.exists(pid_file)
     assert not os.path.exists(state_file)
 
 
 @pytest.mark.parametrize("heartbeat", [
-    pytest.param(_wire_answer(401, b'{"error":"denied"}'), id="fallback-after-a-refusal"),
-    pytest.param(_NoAnswer(), id="fallback-after-no-answer"),
+    pytest.param(_wire_answer(404, b'{"error":"not_found"}'), id="fallback-where-the-route-is-missing-404"),
+    pytest.param(_wire_answer(405, b'{"error":"method_not_allowed"}'), id="fallback-where-the-route-is-missing-405"),
 ])
 def test_a_first_heartbeat_the_fallback_route_confirms_starts_the_node(surroundings, tmp_path, monkeypatch,
                                                                     caplog, heartbeat):
@@ -471,7 +471,7 @@ def test_an_unreadable_fallback_heartbeat_cleans_up_and_never_runs(surroundings,
     with open(state_file, "w") as f:
         json.dump({"kernel_id": "k-old", "pid": os.getpid()}, f)
     gateway = WireGateway(monkeypatch, _wire_answer(404, b'{"error":"not_found"}'), _wire_answer(201, BOUND_BYTES),
-                          _wire_answer(401, b'{"error":"denied"}'), _wire_answer(200, b'{"ok":true}', 100))
+                          _wire_answer(404, b'{"error":"not_found"}'), _wire_answer(200, b'{"ok":true}', 100))
     running = []
     with pytest.raises(http.client.IncompleteRead):
         daemon.run_daemon(_config(gateway), on_running=lambda: running.append(True))

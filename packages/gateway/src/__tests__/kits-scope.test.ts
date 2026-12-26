@@ -155,12 +155,16 @@ describe("scope-checker — Capability Kit routes", () => {
   });
 
   describe("GET /api/kits stays open", () => {
-    it("ALLOWS GET /api/kits to an under-scoped key (no requirement matches a GET)", async () => {
-      keyScopes = JSON.stringify(["contributor:read"]);
+    it("ALLOWS GET /api/kits to a self-service key (no requirement matches a GET), and to a contributor-only key: it is open without a key", async () => {
+      keyScopes = JSON.stringify(["operator:basic"]);
       const app = await buildApp();
       const res = await app.inject({ method: "GET", url: "/api/kits" });
       expect(res.statusCode).toBe(200);
       expect(res.json().reached).toBe(true);
+      keyScopes = JSON.stringify(["contributor:read"]);
+      const narrow = await app.inject({ method: "GET", url: "/api/kits" });
+      expect(narrow.statusCode, narrow.body).toBe(200);
+      expect(narrow.json().reached).toBe(true);
       await app.close();
     });
   });

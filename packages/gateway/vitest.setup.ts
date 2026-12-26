@@ -13,6 +13,7 @@
 
 process.env.PCC_DB_PATH = process.env.PCC_DB_PATH ?? ":memory:";
 process.env.WORKFLOW_DB_PATH = process.env.WORKFLOW_DB_PATH ?? ":memory:";
+process.env.PCC_TRUSTED_PROXY_HOPS = process.env.PCC_TRUSTED_PROXY_HOPS ?? "1"; // production must set it (middleware/rate-limiter.ts)
 
 // Existing route suites predate deploy-off key minting and may replace the store.
 // Install before test imports/beforeAll; N400 suites unmock this module to exercise

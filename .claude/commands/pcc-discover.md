@@ -14,7 +14,7 @@ Device discovery, network scanning, and full operator onboarding — from zero t
 
 ## Prerequisites
 - Build the CLI first: `cd packages/mcp-server && npx tsc`
-- Gateway reachable at `PCC_URL` (default: https://pcc-gateway-production.up.railway.app)
+- Gateway reachable at `PCC_URL` (default: https://capability.network)
 - For device registration: the physical device must be network-accessible from the machine running the CLI
 
 ## Commands

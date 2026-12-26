@@ -115,6 +115,8 @@ function cannedTrace(
 }
 
 let app: FastifyInstance;
+const RUNNER_ADMIN = "TEST_runner_admin";
+const PREV_ADMIN_KEY = process.env.PCC_ADMIN_KEY;
 
 beforeAll(async () => {
   // bodyLimit raised to 96 MB so the route's 32 MB cap is exercised by the
@@ -126,11 +128,21 @@ beforeAll(async () => {
   app.decorateRequest("userId", null);
   app.decorateRequest("apiKeyId", null);
   app.decorateRequest("operatorId", null);
+  // These cases check the runner and its answers, not who may name a job: the admin key stands in
+  // for the job's operator, and the time limit is set as a deployment sets it.
+  process.env.PCC_ADMIN_KEY = RUNNER_ADMIN;
+  process.env.PCC_CAPTURE_RUNNER_TIMEOUT_MS = "30000";
+  app.addHook("onRequest", async (req) => {
+    if (req.headers["x-admin-key"] === undefined) req.headers["x-admin-key"] = RUNNER_ADMIN;
+  });
   await app.register(captureSimRoutes);
   await app.ready();
 });
 
 afterAll(async () => {
+  if (PREV_ADMIN_KEY === undefined) delete process.env.PCC_ADMIN_KEY;
+  else process.env.PCC_ADMIN_KEY = PREV_ADMIN_KEY;
+  delete process.env.PCC_CAPTURE_RUNNER_TIMEOUT_MS;
   await app.close();
   setGenesisSpawnerForTests(null);
 });

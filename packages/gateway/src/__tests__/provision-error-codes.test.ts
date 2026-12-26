@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { ContractFunctionExecutionError, HttpRequestError, TransactionExecutionError } from "viem";
 
@@ -59,6 +60,11 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     process.env.PCC_DB_PATH = ":memory:";
+    // The sign-up's chain write runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
     initStore({ seed: false });
     logs = [];
     app = Fastify({ logger: { level: "warn", stream: { write: (line: string) => logs.push(line) } } });
@@ -76,6 +82,7 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await app.close();
     closeStore();
   });
@@ -164,8 +171,9 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
 
   it("the real key limit throws a typed code", async () => {
     const actual = await vi.importActual<typeof import("../auth/api-key-auth.js")>("../auth/api-key-auth.js");
-    for (let i = 0; i < 5; i++) actual.provisionApiKey({ operatorId: "limit@example.com" });
-    expect(() => actual.provisionApiKey({ operatorId: "limit@example.com" })).toThrowError(
+    const handle = actual.newSignupHandle();
+    for (let i = 0; i < 5; i++) actual.provisionApiKey({ operatorId: handle });
+    expect(() => actual.provisionApiKey({ operatorId: handle })).toThrowError(
       expect.objectContaining({ code: "too_many_keys" }),
     );
   });
@@ -173,12 +181,15 @@ describe("provision error codes at every sink (T1, T2, T5)", () => {
   it("the real reentrant provisioning lock throws a typed code", async () => {
     const actual = await vi.importActual<typeof import("../auth/api-key-auth.js")>("../auth/api-key-auth.js");
     const repo = getRepos().apiKeys;
-    vi.spyOn(repo, "countByOperator").mockImplementationOnce(() => {
+    // The insert runs inside the lock, after the key count; a second provisioning there must be refused.
+    const realInsert = repo.insert.bind(repo);
+    const insert = vi.spyOn(repo, "insert").mockImplementationOnce((row) => {
       expect(() => actual.provisionApiKey({ operatorId: "lock@example.com" })).toThrowError(
         expect.objectContaining({ code: "provision_in_progress" }),
       );
-      return 0;
+      return realInsert(row);
     });
     actual.provisionApiKey({ operatorId: "lock@example.com" });
+    expect(insert).toHaveBeenCalledTimes(1);
   });
 });

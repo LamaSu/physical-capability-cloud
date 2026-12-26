@@ -25,8 +25,9 @@ afterEach(async () => {
 
 function makeApp() {
   const app = Fastify({ logger: false });
-  app.addHook("onRequest", async (req) => {
-    (req as typeof req & { operatorId: string }).operatorId = "catalog-test-caller";
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
+    // A stand-in for apiGate: a caller whose wallet a SIWE session proved.
+    Object.assign(req, { operatorId: "0x00000000000000000000000000000000000c0ffe", provenWallet: "0x00000000000000000000000000000000000c0ffe" });
   });
   void app.register(toolCatalogRoutes, { rootDir });
   apps.push(app);

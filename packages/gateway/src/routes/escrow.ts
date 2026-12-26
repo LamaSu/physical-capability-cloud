@@ -21,11 +21,16 @@ import {
   releaseMilestoneV3,
   isWriteEnabled as escrowWriteEnabled,
   encodeApproveAndReleaseV3,
+  resolveChainConfig,
 } from "../contracts/escrow-client.js";
 import { withSignerLock } from "../contracts/signer-lock.js";
 import { getRepos, getStore } from "../db.js";
 import { isBuyerFundedEscrowRow, ESCROW_BUYER_FUNDED } from "../services/buyer-funded-escrow.js";
 import { authorityOf } from "../auth/kernel-authority.js";
+import { jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
+import { jobReadCallerOf } from "../readmodels/job-execution.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
+import { eventLogPiece, guardedChainRead, sendChainReadRefusal } from "../services/chain-read-guard.js";
 
 /**
  * Look up an escrow row by its on-chain contract address. The single DB query
@@ -153,6 +158,44 @@ function sendResult<T>(reply: FastifyReply, result: Result<T>): unknown {
   });
 }
 
+// ── Who may read a stored escrow ──────────────────────────────────────────────
+
+type EscrowKey = { id: string; cwmId: string; contractAddress: string; payer: string };
+
+/**
+ * The stored escrows a caller may read: every one for the admin; for a proven wallet, those it
+ * pays (the recorded payer) and those tied to a job it may read by the job read rule (a job with
+ * the escrow's CWM, or a negotiation session that names the escrow's address or CWM). A caller
+ * with no proven wallet is refused as the job reads refuse it. An escrow given by its chain
+ * address is read from the public chain and is not filtered here.
+ */
+function escrowReaderOf(req: FastifyRequest):
+  | { ok: true; mayRead?: (escrow: EscrowKey) => boolean }
+  | { ok: false; refusal: Extract<ReturnType<typeof jobReadScopeOf>, { ok: false }> } {
+  if (isAdminCaller(req)) return { ok: true };
+  const scope = jobReadScopeOf(req);
+  if (!scope.ok) return { ok: false, refusal: scope };
+  if (scope.jobIds === null) return { ok: true };
+  const wallet = jobReadCallerOf(req as unknown as { headers: Record<string, unknown> }).provenWallet;
+  const readable = scope.jobIds;
+  return {
+    ok: true,
+    mayRead: (escrow) => {
+      if (wallet !== null && typeof escrow.payer === "string" && escrow.payer.trim().toLowerCase() === wallet) return true;
+      const { db } = getStore();
+      const byCwm = db.select({ id: schema.jobs.id }).from(schema.jobs).where(eq(schema.jobs.cwmId, escrow.cwmId)).all() as Array<{ id: string }>;
+      if (byCwm.some((j) => readable.has(j.id))) return true;
+      const ns = schema.negotiationSessions;
+      const sessions = db
+        .select({ jobId: ns.jobId })
+        .from(ns)
+        .where(or(eq(ns.escrowAddress, escrow.contractAddress), eq(ns.cwmId, escrow.cwmId)))
+        .all() as Array<{ jobId: string | null }>;
+      return sessions.some((s) => typeof s.jobId === "string" && readable.has(s.jobId));
+    },
+  };
+}
+
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 export async function escrowRoutes(app: FastifyInstance) {
@@ -168,7 +211,17 @@ export async function escrowRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { status?: string } }>(
     "/api/escrow",
     async (req, reply) => {
-      const result = await facade.listEscrows({ status: req.query.status });
+      const reader = escrowReaderOf(req);
+      if (!reader.ok && reader.refusal.kind === "identity_unverified") {
+        return reply.code(403).send({
+          error: "identity_unverified",
+          message:
+            "Escrows are shown only to a proven identity: sign in with a wallet (SIWE), or use an API key " +
+            "minted from a wallet session. An email or a self-declared operator id is not proof.",
+        });
+      }
+      if (!reader.ok) return refuseJobRead(reply, reader.refusal);
+      const result = await facade.listEscrows({ status: req.query.status }, undefined, reader.mayRead);
       if (result.success) return { escrows: result.data };
       return sendResult(reply, result);
     },
@@ -181,26 +234,59 @@ export async function escrowRoutes(app: FastifyInstance) {
    * Returns { escrow, source: "on-chain"|"db" }.
    */
   app.get<{ Params: { escrowId: string } }>("/api/escrow/:escrowId", async (req, reply) => {
-    const result = await facade.getEscrow(req.params.escrowId);
+    const reader = escrowReaderOf(req);
+    if (!reader.ok) return refuseJobRead(reply, reader.refusal);
+    const result = await facade.getEscrow(req.params.escrowId, undefined, reader.mayRead);
     return sendResult(reply, result);
   });
 
   // ── On-chain reads ────────────────────────────────────────────────────
 
   /**
-   * Get on-chain event log for an escrow contract.
-   * Returns { events }.
+   * Get one piece of an escrow contract's event log: at most MAX_CHAIN_LOG_BLOCKS blocks ending
+   * at `toBlock` (default: the latest block). The answer names the blocks it covers, whether
+   * earlier events may exist, and `nextToBlock`, the upper end of the next earlier piece. A start
+   * block alone further back than one piece gets the piece that begins there; `nextFromBlock` names
+   * where the next later piece begins (null at the newest block).
+   *
+   * `complete` means the piece reaches the beginning of the history (the escrow's creation block,
+   * else block 0) or is an empty look (below); a fromBlock above it is answered with `nextToBlock`. It does not mean
+   * "everything up to now": `latestBlock` names the newest block at the time of reading and
+   * `nextFromBlock` where later events have to be asked from. `chainId` names the network.
+   * A start one past the end (or past the newest block, without an end below it) is an empty look: no events,
+   * complete, and `nextFromBlock` to ask from next time; any other start after the end is
+   * refused (400 invalid_block_range, naming both blocks). This is what the chain's log says for
+   * these blocks; by itself it doesn't prove that a payment is final or that work was done.
    */
-  app.get<{ Params: { address: string }; Querystring: { fromBlock?: string } }>(
+  app.get<{ Params: { address: string }; Querystring: { fromBlock?: string; toBlock?: string } }>(
     "/api/escrow/chain/:address/events",
     async (req, reply) => {
       const { address } = req.params;
       if (!isAddress(address)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const fromBlock = req.query.fromBlock ? BigInt(req.query.fromBlock) : undefined;
-      const result = await facade.getChainEvents(address as Address, fromBlock);
-      if (result.success) return { events: result.data };
+      const range = await eventLogPiece(address, req.query.fromBlock, req.query.toBlock);
+      if (!range.ok) return sendChainReadRefusal(reply, range.refusal);
+      const piece = range.piece;
+      const window = {
+        chainId: resolveChainConfig().chain.id,
+        latestBlock: piece.latestBlock.toString(),
+        fromBlock: piece.fromBlock.toString(),
+        toBlock: piece.toBlock.toString(),
+        creationBlock: piece.creationBlock === null ? null : piece.creationBlock.toString(),
+        complete: piece.complete,
+        earlierMayExist: piece.nextToBlock !== null,
+        nextToBlock: piece.nextToBlock === null ? null : piece.nextToBlock.toString(),
+        nextFromBlock: piece.nextFromBlock === null ? null : piece.nextFromBlock.toString(),
+      };
+      if (piece.empty) return { events: [], ...window };
+      const read = await guardedChainRead(`events:${address.toLowerCase()}:${piece.fromBlock}:${piece.toBlock}`,
+        () => facade.getChainEvents(address as Address, piece.fromBlock, piece.toBlock), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      const result = read.answer;
+      if (result.success) {
+        return { events: result.data, ...window };
+      }
       return sendResult(reply, result);
     },
   );
@@ -215,11 +301,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(tokenAddress) || !isAddress(account)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getTokenBalance(
-        tokenAddress as Address,
-        account as Address,
-      );
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`balance:${tokenAddress.toLowerCase()}:${account.toLowerCase()}`,
+        () => facade.getTokenBalance(tokenAddress as Address, account as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -233,12 +318,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(tokenAddress) || !isAddress(owner) || !isAddress(spender)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getTokenAllowance(
-        tokenAddress as Address,
-        owner as Address,
-        spender as Address,
-      );
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`allowance:${tokenAddress.toLowerCase()}:${owner.toLowerCase()}:${spender.toLowerCase()}`,
+        () => facade.getTokenAllowance(tokenAddress as Address, owner as Address, spender as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -256,8 +339,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (isNaN(idx) || idx < 0) {
         return reply.status(400).send({ error: "Invalid milestone index" });
       }
-      const result = await facade.getDispute(address as Address, idx);
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`dispute:${address.toLowerCase()}:${idx}`,
+        () => facade.getDispute(address as Address, idx), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 
@@ -271,8 +356,10 @@ export async function escrowRoutes(app: FastifyInstance) {
       if (!isAddress(address)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const result = await facade.getChainState(address as Address);
-      return sendResult(reply, result);
+      const read = await guardedChainRead(`state:${address.toLowerCase()}`,
+        () => facade.getChainState(address as Address), (r) => r.success);
+      if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
+      return sendResult(reply, read.answer);
     },
   );
 

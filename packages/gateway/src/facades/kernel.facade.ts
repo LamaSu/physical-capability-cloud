@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import { recoverMessageAddress } from "viem";
 import { kernelSigningProofMessage } from "@pcc/kernel";
-import { type Result, type RegisteredSigner, type KernelRegistrationProof, ok, err, Errors } from "@pcc/spec";
+import { type Result, type RegisteredSigner, type KernelRegistrationProof, ok, err, Errors, isValidKernelId } from "@pcc/spec";
 import { verifyEd25519Signature, normalizePublicKeyHex } from "../auth/ed25519.js";
 import { getStore } from "../db.js";
 import { EXPLICIT_CREDENTIAL_REQUIRED, mayWriteKernelAsOwner, provenByCookieOnly, type KernelAuthority } from "../auth/kernel-authority.js";
@@ -30,6 +30,7 @@ import type {
   LocationVisibility,
 } from "./types.js";
 import {
+  populateDeviceStatusDTO,
   populateKernelDTO,
   populateKernelHealthSnapshot,
   populateKernelList,
@@ -283,16 +284,7 @@ export class KernelFacade extends BaseFacade {
    */
   async getDevices(kernelId: string): Promise<Result<DeviceStatusDTO[]>> {
     return this.execute("getDevices", async () => {
-      const raw = this.repos.kernels.findDevicesByKernel(kernelId);
-      return raw.map((d: any) => ({
-        id: d.id,
-        type: d.type,
-        model: d.model,
-        status: (d.status ?? "offline") as DeviceStatusDTO["status"],
-        healthStatus: (d.healthStatus ?? "unknown") as DeviceStatusDTO["healthStatus"],
-        adapterType: d.adapterType ?? undefined,
-        capabilities: d.capabilities ?? d.contributesToCapabilities ?? [],
-      }));
+      return this.repos.kernels.findDevicesByKernel(kernelId).map(populateDeviceStatusDTO);
     });
   }
 
@@ -349,6 +341,13 @@ export class KernelFacade extends BaseFacade {
         throw Object.assign(new Error('locationVisibility must be "exact" or "approximate"'), {
           name: "BadRequestError",
           code: "invalid_location_visibility",
+        });
+      }
+      // A chosen id takes the kernel-id form (1-128 printable ASCII, no space, no principal prefix).
+      if (body.id !== undefined && body.id !== null && body.id !== "" && !isValidKernelId(body.id)) {
+        throw Object.assign(new Error("id is not a valid kernel id: 1-128 printable ASCII characters, no space, not starting with eip155: or ed25519:."), {
+          name: "BadRequestError",
+          code: "invalid_kernel_id",
         });
       }
       const id = body.id || `kernel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -490,6 +489,21 @@ export class KernelFacade extends BaseFacade {
 
         // New rows take the authenticated actor as their owner.
         const operatorAddress = actorId || body.operatorAddress || "0x0000000000000000000000000000000000000000";
+        // A kernel announces its capabilities as "cap-<kernel>-<type>", so a new kernel id that begins
+        // with a registered kernel's id and "-", or that a registered kernel's id begins with (and
+        // "-"), shares announcement ids with it. Next to another operator's kernel (or an unowned
+        // one) such an id is refused, and the kernel registered first keeps its ids.
+        const ownerKey = (v: unknown) => String(v ?? "").trim().toLowerCase();
+        const unowned = new Set(["", "0x0000000000000000000000000000000000000000"]);
+        const clashes = repos.kernels.findAll().some((k: { id: string; operatorAddress?: string }) =>
+          (id.startsWith(`${k.id}-`) || k.id.startsWith(`${id}-`)) &&
+          (unowned.has(ownerKey(k.operatorAddress)) || ownerKey(k.operatorAddress) !== ownerKey(operatorAddress)));
+        if (clashes) {
+          throw Object.assign(new Error("This kernel id begins with another operator's kernel id and \"-\", or that kernel's id begins with it and \"-\"; their capability ids would collide. Choose another id."), {
+            name: "BadRequestError",
+            code: "reserved_kernel_id",
+          });
+        }
         // Exact location publication requires the admin secret or proven owner wallet.
         const visibility = (requestedVisibility as LocationVisibility | undefined) ?? "approximate";
         if (visibility === "exact") {
@@ -616,6 +630,8 @@ export class KernelFacade extends BaseFacade {
             const existing = repos.capabilities.findById(capId);
             // Kernel/type pairs can share a generated id; never refresh another kernel's row.
             if (existing && existing.kernelId !== kernelId) continue;
+            // A new capability id takes the kernel-id form (printable ASCII, no space, 1-128).
+            if (!existing && !isValidKernelId(capId)) continue;
             if (!existing) {
               repos.capabilities.insert({
                 id: capId,

@@ -7,8 +7,8 @@
  *
  * POST /api/gasless/onboard
  *   - Accepts agent's EOA address
- *   - Returns counterfactual smart account address + paymaster status
- *   - No transaction sent — just computes the address
+ *   - Returns that EOA's own counterfactual smart account address (or none) + paymaster status
+ *   - No transaction sent — just reads the address from the account factory
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
@@ -28,8 +28,10 @@ interface OnboardRequest {
 }
 
 interface OnboardResponse {
-  /** The counterfactual smart account address (exists before deployment) */
-  smartAccountAddress: string;
+  /** The signer's own counterfactual smart account address, or null when it could not be computed */
+  smartAccountAddress: string | null;
+  /** Why no address is given, when smartAccountAddress is null */
+  addressUnavailable?: string;
   /** Whether the smart account has been deployed on-chain */
   deployed: boolean;
   /** Chain name */
@@ -73,56 +75,42 @@ function detectPaymaster(): {
   return { active: false };
 }
 
+/** Each chain is read through its own endpoint: Base through BASE_RPC_URL, which has no default. */
+function rpcUrlFor(chainName: string): string | null {
+  return chainName === "base"
+    ? process.env.BASE_RPC_URL?.trim() || null
+    : process.env.BASE_SEPOLIA_RPC ?? "https://sepolia.base.org";
+}
+
 /**
- * Compute a counterfactual SimpleAccount address via CREATE2.
- *
- * This implements the same logic as permissionless.js toSimpleSmartAccount
- * without requiring a live bundler connection. The formula:
- *
- *   initCode = factory.createAccount(owner, salt)
- *   initCodeHash = keccak256(initCode)
- *   address = keccak256(0xff ++ factory ++ salt32 ++ initCodeHash)[12:]
- *
- * Since we can't call getSenderAddress without a live RPC, we delegate to
- * the bundler package when available, or return a deterministic placeholder
- * based on the signer address for offline environments.
+ * The counterfactual SimpleAccount address of `signerAddress` (salt 0), read from the v0.7
+ * SimpleAccountFactory's getAddress view: the same CREATE2 address permissionless's
+ * toSimpleSmartAccount computes for that owner. It uses no key of the server's, so it can only ever
+ * name the caller's own account. Null when the chain cannot be read; the answer then names no address.
  */
 async function computeCounterfactualAddress(
   signerAddress: string,
+  chainName: string,
 ): Promise<string | null> {
   try {
-    // Import dynamically to handle environments where bundler may not be built
-    const { SmartAccountClient } = await import("@pcc/bundler");
-    const { baseSepolia } = await import("viem/chains");
-
-    // We need a private key to initialize SmartAccountClient.
-    // For counterfactual address lookup, we use a deterministic placeholder key
-    // derived from the signer address — the smart account address depends only
-    // on the owner address and salt, not this key.
-    //
-    // In production, the agent would provide its own private key.
-    // Here we use the gateway's own key if available, or generate a deterministic one.
-    const gatewayKey = process.env.PCC_GATEWAY_PRIVATE_KEY;
-    const bundlerUrl =
-      resolveBundlerConfig().bundlerUrl ??
-      "https://api.pimlico.io/v2/base-sepolia/rpc?apikey=placeholder";
-    const rpcUrl = process.env.BASE_SEPOLIA_RPC ?? "https://sepolia.base.org";
-
-    if (!gatewayKey) {
-      return null;
-    }
-
-    const client = await SmartAccountClient.create({
-      privateKey: gatewayKey as `0x${string}`,
-      bundler: {
-        bundlerUrl,
-        rpcUrl,
-        chain: baseSepolia,
-        entryPoint: "0.7",
-      },
+    const { SIMPLE_ACCOUNT_FACTORY_V07 } = await import("@pcc/bundler");
+    const { createPublicClient, http } = await import("viem");
+    const { baseSepolia, base } = await import("viem/chains");
+    const chain = chainName === "base" ? base : baseSepolia;
+    const rpcUrl = rpcUrlFor(chainName);
+    if (!rpcUrl) return null;
+    const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
+    const address = await publicClient.readContract({
+      address: SIMPLE_ACCOUNT_FACTORY_V07,
+      abi: [{
+        name: "getAddress", type: "function", stateMutability: "view",
+        inputs: [{ name: "owner", type: "address" }, { name: "salt", type: "uint256" }],
+        outputs: [{ name: "", type: "address" }],
+      }] as const,
+      functionName: "getAddress",
+      args: [signerAddress as `0x${string}`, 0n],
     });
-
-    return client.smartAccountAddress;
+    return typeof address === "string" && isEthAddress(address) ? address : null;
   } catch {
     return null;
   }
@@ -175,7 +163,7 @@ export async function gaslessRoutes(app: FastifyInstance) {
       const entryPoint = "0.7";
 
       // Try to compute actual counterfactual address
-      const computedAddress = await computeCounterfactualAddress(body.signerAddress);
+      const computedAddress = await computeCounterfactualAddress(body.signerAddress, chainName);
 
       // Check if deployed (only if we have an address)
       let deployed = false;
@@ -184,7 +172,8 @@ export async function gaslessRoutes(app: FastifyInstance) {
           const { createPublicClient, http } = await import("viem");
           const { baseSepolia, base } = await import("viem/chains");
           const chain = chainName === "base" ? base : baseSepolia;
-          const rpcUrl = process.env.BASE_SEPOLIA_RPC ?? "https://sepolia.base.org";
+          const rpcUrl = rpcUrlFor(chainName);
+          if (!rpcUrl) throw new Error("no endpoint for this chain");
 
           const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
           const code = await publicClient.getCode({
@@ -197,12 +186,10 @@ export async function gaslessRoutes(app: FastifyInstance) {
         }
       }
 
-      // Build response
-      const smartAccountAddress =
-        computedAddress ?? `counterfactual:${body.signerAddress}:${chainName}`;
-
+      // Build response: the signer's own address, or none at all.
       const response: OnboardResponse = {
-        smartAccountAddress,
+        smartAccountAddress: computedAddress,
+        ...(computedAddress ? {} : { addressUnavailable: "The smart account address of this signer could not be read from the chain. Do not fund any address for it until one is given." }),
         deployed,
         chain: chainName,
         paymasterActive: paymaster.active,

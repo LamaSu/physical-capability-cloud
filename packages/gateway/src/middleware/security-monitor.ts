@@ -7,6 +7,7 @@
  * 4. Full request fingerprinting to PostHog on every request
  */
 
+import { addressKeyOf, setCounted } from "./address-key.js";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { createHmac, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
@@ -14,6 +15,31 @@ import { isIP } from "node:net";
 // ---------------------------------------------------------------------------
 // Attack Signatures
 // ---------------------------------------------------------------------------
+
+interface Signature { source: string; test(input: string): boolean }
+
+/**
+ * The linear form of `/open[^stop]+close/` (and of `/open.*close/` with the line
+ * terminators as stops): true when, inside one stretch free of the stop
+ * characters, `open` occurs and `close` follows it with at least `gap`
+ * characters between. Scanning each stretch once keeps the time proportional to
+ * the input's length; the backtracking regex form takes time that grows with
+ * the square of it on input such as "$(" repeated.
+ */
+export function openThenClose(source: string, open: string, close: string, stops: RegExp, gap: number, ignoreCase: boolean): Signature {
+  return {
+    source,
+    test(input: string): boolean {
+      const text = ignoreCase ? input.toLowerCase() : input;
+      for (const part of text.split(stops)) {
+        const at = part.indexOf(open);
+        if (at >= 0 && part.indexOf(close, at + open.length + gap) >= 0) return true;
+      }
+      return false;
+    },
+  };
+}
+const LINE_TERMINATORS = /[\n\r\u2028\u2029]/;
 
 const SQLI_PATTERNS = [
   /(\b(union|select|insert|update|delete|drop|alter|create|exec)\b.*?\b(from|into|table|database|where)\b)/i,
@@ -24,12 +50,12 @@ const SQLI_PATTERNS = [
 ];
 
 // STRICT patterns: clear attacks, always block (return 403)
-const XSS_PATTERNS = [
+const XSS_PATTERNS: Signature[] = [
   /<script[\s>]/i,
   /javascript\s*:/i,
   /on(error|load|click|mouse|focus|blur)\s*=/i,
   /<iframe[\s>]/i,
-  /<img[^>]+onerror/i,
+  openThenClose("<img[^>]+onerror", "<img", "onerror", />/, 1, true),
   /eval\s*\(/i,
   /document\.(cookie|domain|write)/i,
 ];
@@ -37,10 +63,10 @@ const XSS_PATTERNS = [
 // SOFT patterns: suspicious but possibly legitimate (rich content, icons,
 // custom styles). Logged as bot/attack signal, not blocked. Some user fields
 // may legitimately contain SVG icons or inline styles.
-const XSS_SOFT_PATTERNS = [
-  /<svg[^>]+onload/i,             // svg with event handler - real attack
-  /<details[^>]+ontoggle/i,
-  /<meta[^>]+http-equiv/i,
+const XSS_SOFT_PATTERNS: Signature[] = [
+  openThenClose("<svg[^>]+onload", "<svg", "onload", />/, 1, true), // svg with an event handler
+  openThenClose("<details[^>]+ontoggle", "<details", "ontoggle", />/, 1, true),
+  openThenClose("<meta[^>]+http-equiv", "<meta", "http-equiv", />/, 1, true),
   /<style[\s>]/i,                  // CSS injection - usually attack but blocks legit rich content
   /on(toggle)\s*=/i,
 ];
@@ -62,9 +88,9 @@ const PATH_TRAVERSAL_PATTERNS = [
   /\.git\//i,
 ];
 
-const CMD_INJECTION_PATTERNS = [
+const CMD_INJECTION_PATTERNS: Signature[] = [
   /[;&|`]\s*(cat|ls|id|whoami|curl|wget|nc|ncat|bash|sh|python|perl|ruby|node)\b/i,
-  /\$\(.*\)/,
+  openThenClose("\\$\\(.*\\)", "$(", ")", LINE_TERMINATORS, 0, false),
   /`[^`]+`/,
   /\|\s*(bash|sh|cmd|powershell)/i,
 ];
@@ -232,7 +258,7 @@ function trackRate(ip: string): { overLimit: boolean; count: number } {
   let entry = ipCounts.get(ip);
   if (!entry || now - entry.windowStart > RATE_WINDOW_MS) {
     entry = { count: 0, windowStart: now, flagged: false };
-    ipCounts.set(ip, entry);
+    setCounted(ipCounts, ip, entry);
   }
   entry.count++;
   const overLimit = entry.count > RATE_LIMIT;
@@ -394,7 +420,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         honeypotPath: path,
         severity: "high",
       });
-      app.log.warn({ msg: "HONEYPOT", ip: clientIpOf(req), path, uaClass: fp.uaClass });
+      app.log.warn({ msg: "HONEYPOT", clientId: fp.clientId, path, uaClass: fp.uaClass });
       // Add random delay (50-200ms) to match real 404 timing — prevents timing side-channel
       await new Promise((r) => setTimeout(r, 50 + Math.random() * 150));
       return reply.status(404).send({ error: "not_found" });
@@ -417,7 +443,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         ...attackSummary(req, urlAttack, "url", req.url),
         severity: "critical",
       });
-      app.log.warn({ msg: "ATTACK_DETECTED", type: urlAttack, ip: clientIpOf(req), source: "url", path: fp.path });
+      app.log.warn({ msg: "ATTACK_DETECTED", type: urlAttack, clientId: fp.clientId, source: "url", path: fp.path });
       // BLOCK known attacks — detection-only is insufficient for tonight
       return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
     }
@@ -429,7 +455,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         const attack = detectAttack(str);
         if (attack) {
           emitSecurityEvent("attack_detected", { ...fp, ...attackSummary(req, attack, "query", str), severity: "critical" });
-          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: "query", path: fp.path });
+          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: "query", path: fp.path });
           return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
         }
       }
@@ -442,7 +468,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         const attack = detectAttack(val);
         if (attack) {
           emitSecurityEvent("attack_detected", { ...fp, ...attackSummary(req, attack, `header:${h}`, val), severity: "critical" });
-          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: `header:${h}`, path: fp.path });
+          app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: `header:${h}`, path: fp.path });
           return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
         }
       }
@@ -454,17 +480,15 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
       emitSecurityEvent("bot_detected", {
         ...fp,
         botType: bot.type,
-        confidence: bot.confidence,
-        reason: bot.reason,
         severity: bot.confidence >= 0.8 ? "high" : "medium",
       });
       if (bot.confidence >= 0.7) {
-        app.log.warn({ msg: "BOT_DETECTED", type: bot.type, ip: clientIpOf(req), reason: bot.reason });
+        app.log.warn({ msg: "BOT_DETECTED", type: bot.type, clientId: fp.clientId, reason: bot.reason });
       }
     }
 
     // 3. Rate tracking
-    const rate = trackRate(req.ip);
+    const rate = trackRate(addressKeyOf(req.ip));
     if (rate.overLimit && rate.count === RATE_LIMIT + 1) {
       emitSecurityEvent("rate_limit_exceeded", {
         ...fp,
@@ -472,7 +496,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         windowMs: RATE_WINDOW_MS,
         severity: "medium",
       });
-      app.log.warn({ msg: "RATE_LIMIT", ip: clientIpOf(req), count: rate.count });
+      app.log.warn({ msg: "RATE_LIMIT", clientId: fp.clientId, count: rate.count });
     }
   });
 
@@ -495,7 +519,7 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
         ...attackSummary(req, attack, "body", bodyStr),
         severity: "critical",
       });
-      app.log.warn({ msg: "ATTACK_DETECTED", type: attack, ip: clientIpOf(req), source: "body", path: fp.path });
+      app.log.warn({ msg: "ATTACK_DETECTED", type: attack, clientId: fp.clientId, source: "body", path: fp.path });
       return reply.status(403).send({ error: "forbidden", message: "Request blocked by security policy" });
     }
   });
@@ -511,7 +535,6 @@ export async function securityMonitorPlugin(app: FastifyInstance) {
       ...fp,
       statusCode: reply.statusCode,
       durationMs: Math.round(reply.elapsedTime ?? 0),
-      responseSize: reply.getHeader("content-length") ?? null,
     });
   });
 

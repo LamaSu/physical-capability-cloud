@@ -20,6 +20,9 @@ const KERNEL = "kernel-nyc";
 const DEVICE = "gate-service-device";
 const HASH = `sha256:${"ab".repeat(32)}`;
 const ADAPTER = "gate-service-recording";
+/** A caller-chosen jobId is kept only for the admin, so the API submissions below carry the admin key. */
+const TEST_ADMIN_KEY = "TEST_kernel_service_gate_admin";
+const ADMIN = { "x-admin-key": TEST_ADMIN_KEY };
 class RecordingMachine implements MachineAdapter {
   readonly type = "fdm";
   readonly id = DEVICE;
@@ -47,7 +50,7 @@ let svc: KernelService;
 let machine: RecordingMachine;
 let app: FastifyInstance;
 beforeEach(async () => {
-  vi.stubEnv("NODE_ENV", "test"); vi.stubEnv("PCC_DB_PATH", ":memory:"); vi.stubEnv("DATABASE_URL", ":memory:"); vi.stubEnv("PCC_JOB_SUBMIT_QUEUE_ONLY", "false"); vi.stubEnv("KERNEL_CONFIG", ""); vi.stubEnv("KERNEL_CONFIG_FILE", "");
+  vi.stubEnv("NODE_ENV", "test"); vi.stubEnv("PCC_DB_PATH", ":memory:"); vi.stubEnv("DATABASE_URL", ":memory:"); vi.stubEnv("PCC_JOB_SUBMIT_QUEUE_ONLY", "false"); vi.stubEnv("KERNEL_CONFIG", ""); vi.stubEnv("KERNEL_CONFIG_FILE", ""); vi.stubEnv("PCC_ADMIN_KEY", TEST_ADMIN_KEY);
   closeStore(); initStore({ seed: true }); resetKernelService(); resetSafetyGateway();
   registerMachineAdapter(ADAPTER, () => (machine = new RecordingMachine()));
   getRepos().kernels.insertDevice({ id: DEVICE, kernelId: KERNEL, type: "machine", model: "Recording machine", firmware: "1", status: "idle", contributesToCapabilities: [], lastUpdated: new Date().toISOString(), adapterType: ADAPTER, adapterConfig: "{}" });
@@ -95,10 +98,10 @@ describe("kernel service gate", () => {
     expect(response.json()).toEqual({ error: "program_hash_required", message: `Nothing was sent to device "${DEVICE}" on kernel "${KERNEL}": a job runs on this gateway only with a program hash of the form sha256: followed by 64 lowercase hex digits, and this test job carries none.`, kernelId: KERNEL, deviceId: DEVICE, ran: false, passed: false });
     expect(machine.calls).toEqual([]);
   });
-  it("G6 API jobs with missing or 0x hashes fail through the facade", async () => {
+  it("G6 the admin's API jobs with missing or 0x hashes fail through the facade", async () => {
     for (const [index, gcodeHash] of [undefined, "0x" + "ab".repeat(32)].entries()) {
       const jobId = `api-hash-${index}`;
-      const response = await app.inject({ method: "POST", url: "/api/jobs/submit", payload: { jobId, kernelId: KERNEL, deviceId: DEVICE, stepId: "step", gcodeHash } });
+      const response = await app.inject({ method: "POST", url: "/api/jobs/submit", headers: ADMIN, payload: { jobId, kernelId: KERNEL, deviceId: DEVICE, stepId: "step", gcodeHash } });
       expect(response.statusCode).toBe(409);
       expect(response.json()).toEqual({ error: "program_hash_required", message: "Nothing was sent to the device: a job runs on this gateway only with a gcodeHash of the form sha256: followed by 64 lowercase hex digits, and this job's gcodeHash is missing or in another form." });
       expect(getRepos().jobs.findById(jobId)?.status).toBe("failed");
@@ -116,7 +119,7 @@ describe("kernel service gate", () => {
     expect(admission).not.toHaveBeenCalled(); expect(trace).not.toHaveBeenCalled();
     expect(update.mock.calls.filter(([, status]) => status === "executing")).toEqual([]); expect(machine.calls).toEqual([]);
     for (const jobId of ["", 7]) {
-      const response = await app.inject({ method: "POST", url: "/api/jobs/submit", payload: { jobId, kernelId: KERNEL, deviceId: DEVICE, stepId: "step", gcodeHash: HASH } });
+      const response = await app.inject({ method: "POST", url: "/api/jobs/submit", headers: ADMIN, payload: { jobId, kernelId: KERNEL, deviceId: DEVICE, stepId: "step", gcodeHash: HASH } });
       expect(response.statusCode).toBe(409);
       expect(response.json()).toEqual({ error: "job_id_required", message: "Nothing was sent: a job runs on this gateway only with a jobId that is a non-empty string, and this job's jobId is empty or not a string." });
       expect(internal.runningJobs.has(jobId)).toBe(false); expect(internal.jobAdapters.has(jobId)).toBe(false);

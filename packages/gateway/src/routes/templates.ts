@@ -31,12 +31,45 @@
 //   GET    /api/templates/suggest?machineModel=&capabilityType=&industry=
 //                                                     — onboarding suggestions
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
-import { getRepos } from "../db.js";
+import { schema, and, eq } from "@pcc/store";
+import { getRepos, getStore } from "../db.js";
+import { gateCaller } from "../auth/ws-principal.js";
+import { isAdminCaller } from "../auth/admin-caller.js";
 import { TemplateSuggestionService } from "../services/template-suggestion-service.js";
 
 const suggestionService = new TemplateSuggestionService();
+
+/**
+ * Template writes are attributed to and authorized by what the caller proved (apiGate's
+ * resolution): the proven wallet, else `key:<api key id>`. The author edits, publishes and
+ * changes the status of their own; the administrator may too. Anyone else gets the answer of
+ * a template that doesn't exist. A published capability template is not edited in place: it
+ * is forked into a new version. A rating needs a proven wallet: one per wallet, and a later
+ * one replaces the earlier.
+ */
+const TEMPLATE_AUTH_REQUIRED = {
+  error: "authentication_required",
+  message: "Template writes need an API key or a signed-in wallet.",
+} as const;
+const RATING_WALLET_REQUIRED = {
+  error: "proven_wallet_required",
+  message: "Rating a template needs a signed-in wallet, or a key minted from one.",
+} as const;
+
+function requireAuthor(req: FastifyRequest, reply: FastifyReply): string | null {
+  const principal = gateCaller(req)?.principal ?? null;
+  if (!principal) void reply.status(401).send(TEMPLATE_AUTH_REQUIRED);
+  return principal;
+}
+
+/** The recorded author is the caller (addresses compared without case), or the caller is the administrator. */
+function mayEdit(req: FastifyRequest, authorId: string | null | undefined, principal: string): boolean {
+  if (isAdminCaller(req)) return true;
+  if (typeof authorId !== "string" || authorId.length === 0) return false;
+  return authorId === principal || (/^0x[0-9a-fA-F]{40}$/.test(authorId) && authorId.toLowerCase() === principal);
+}
 
 export async function templateRoutes(app: FastifyInstance) {
   // ── Capability Templates ────────────────────────────────────────────────────
@@ -63,7 +96,8 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/capabilities",
     async (req, reply) => {
       const repos = getRepos();
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
+      const operatorId = requireAuthor(req, reply);
+      if (!operatorId) return reply;
 
       const body = req.body ?? {};
       const capabilityType = body.capabilityType as string | undefined;
@@ -104,8 +138,17 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/capabilities/:id",
     async (req, reply) => {
       const repos = getRepos();
+      const actor = requireAuthor(req, reply);
+      if (!actor) return reply;
       const existing = repos.templateStore.findCapabilityTemplateById(req.params.id);
-      if (!existing) return reply.status(404).send({ error: "not_found" });
+      if (!existing || !mayEdit(req, existing.authorId, actor)) return reply.status(404).send({ error: "not_found" });
+      // A published version is pinned by those who use it: changes go into a fork.
+      if (existing.status !== "draft") {
+        return reply.status(409).send({
+          error: "published_immutable",
+          message: "A published template is not edited in place; fork it to make a new version.",
+        });
+      }
 
       const body = req.body ?? {};
       const updated = repos.templateStore.updateCapabilityTemplate(req.params.id, {
@@ -126,13 +169,10 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/capabilities/:id/publish",
     async (req, reply) => {
       const repos = getRepos();
+      const operatorId = requireAuthor(req, reply);
+      if (!operatorId) return reply;
       const existing = repos.templateStore.findCapabilityTemplateById(req.params.id);
-      if (!existing) return reply.status(404).send({ error: "not_found" });
-
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
-      if (existing.authorId && existing.authorId !== operatorId) {
-        return reply.status(403).send({ error: "forbidden", message: "Only the author can publish this template" });
-      }
+      if (!existing || !mayEdit(req, existing.authorId, operatorId)) return reply.status(404).send({ error: "not_found" });
 
       const updated = repos.templateStore.updateCapabilityTemplate(req.params.id, {
         status: "active",
@@ -148,10 +188,11 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/capabilities/:id/fork",
     async (req, reply) => {
       const repos = getRepos();
+      const operatorId = requireAuthor(req, reply);
+      if (!operatorId) return reply;
       const source = repos.templateStore.findCapabilityTemplateById(req.params.id);
       if (!source) return reply.status(404).send({ error: "not_found" });
 
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
       const body = req.body ?? {};
       const now = new Date().toISOString();
 
@@ -191,14 +232,28 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/capabilities/:id/rate",
     async (req, reply) => {
       const repos = getRepos();
+      if (!gateCaller(req)) return reply.status(401).send(TEMPLATE_AUTH_REQUIRED);
+      const wallet = gateCaller(req)?.authority.provenWallet?.toLowerCase() ?? null;
+      if (!wallet) return reply.status(403).send(RATING_WALLET_REQUIRED);
       const existing = repos.templateStore.findCapabilityTemplateById(req.params.id);
       if (!existing) return reply.status(404).send({ error: "not_found" });
+      const author = existing.authorId ?? "";
+      if (author.length > 0 && (author === gateCaller(req)?.principal || author.toLowerCase() === wallet)) {
+        return reply.status(403).send({ error: "own_template", message: "A template is rated by others than its author." });
+      }
 
-      const operatorId = (req as any).operatorId ?? (req as any).userId ?? "anonymous";
+      const operatorId = wallet;
       const score = req.body?.score;
-      if (!score || score < 1 || score > 5) {
+      if (typeof score !== "number" || !Number.isFinite(score) || score < 1 || score > 5) {
         return reply.status(400).send({ error: "score must be between 1 and 5" });
       }
+
+      // One rating per wallet: a later rating replaces the earlier one.
+      getStore().db.delete(schema.templateRatings).where(and(
+        eq(schema.templateRatings.templateId, req.params.id),
+        eq(schema.templateRatings.templateType, "capability"),
+        eq(schema.templateRatings.raterId, operatorId),
+      )).run();
 
       // Insert rating record
       repos.templateStore.insertRating({
@@ -249,7 +304,8 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/machines",
     async (req, reply) => {
       const repos = getRepos();
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
+      const operatorId = requireAuthor(req, reply);
+      if (!operatorId) return reply;
 
       const body = req.body ?? {};
       const capabilityType = body.capabilityType as string | undefined;
@@ -286,8 +342,10 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/machines/:id",
     async (req, reply) => {
       const repos = getRepos();
+      const actor = requireAuthor(req, reply);
+      if (!actor) return reply;
       const existing = repos.templateStore.findMachineProfileById(req.params.id);
-      if (!existing) return reply.status(404).send({ error: "not_found" });
+      if (!existing || !mayEdit(req, existing.authorId, actor)) return reply.status(404).send({ error: "not_found" });
 
       const body = req.body ?? {};
       const updated = repos.templateStore.updateMachineProfile(req.params.id, {
@@ -326,7 +384,8 @@ export async function templateRoutes(app: FastifyInstance) {
     "/api/templates/verification",
     async (req, reply) => {
       const repos = getRepos();
-      const operatorId = (req as any).operatorId ?? (req as any).userId;
+      const operatorId = requireAuthor(req, reply);
+      if (!operatorId) return reply;
 
       const body = req.body ?? {};
       const capabilityType = body.capabilityType as string | undefined;

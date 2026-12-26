@@ -40,7 +40,7 @@ function AgentPromptBanner() {
  * useSpatialTelemetry — tracks panel opens, chat commands, and gesture usage
  * in the spatial interface so we know what users WANT (to improve the context pack).
  */
-function useSpatialTelemetry() {
+export function useSpatialTelemetry() {
   // Track that the user loaded the spatial fallback UI
   useEffect(() => {
     trackEvent("spatial_app_loaded", { source: "web_fallback" });
@@ -53,10 +53,8 @@ function useSpatialTelemetry() {
 
   // Track chat commands
   const trackChatCommand = useCallback((command: string) => {
-    trackEvent("spatial_chat_command", {
-      command: command.slice(0, 100), // Truncate for privacy
-      length: command.length,
-    });
+    // Only the count: never what was typed.
+    trackEvent("spatial_chat_command", { length: command.length });
   }, []);
 
   // Track gesture toggle

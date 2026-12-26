@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createHmac, createHash } from "node:crypto";
 import { verifyEventHash } from "@pcc/spec";
@@ -80,12 +81,22 @@ function testClient(extra: Partial<EasyPostClientConfig> = {}): EasyPostClient {
   return new EasyPostClient({ webhookSecret: WEBHOOK_SECRET, blobStore: memBlobStore(), ...extra });
 }
 
-/** Test app: carrier routes + a stand-in for apiGate that maps X-Test-Operator -> req.operatorId. */
+/**
+ * Test app: carrier routes + a stand-in for apiGate. X-Test-Operator is a key minted from a wallet
+ * sign-in (operatorId and the proven wallet, carried by the key); X-Test-Named is a key whose
+ * operatorId only names a wallet, with nothing proven.
+ */
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
-  app.addHook("onRequest", async (req) => {
+  app.addHook("onRequest", async function STAND_IN_apiGate(req) {
+    const r = req as unknown as { operatorId?: string; provenWallet?: string; provenWalletCarrier?: string };
     const h = req.headers["x-test-operator"];
-    if (typeof h === "string" && h) (req as unknown as { operatorId?: string }).operatorId = h;
+    if (typeof h === "string" && h) Object.assign(r, { operatorId: h, provenWallet: h, provenWalletCarrier: "key" });
+    const named = req.headers["x-test-named"];
+    if (typeof named === "string" && named) r.operatorId = named;
+    // A key whose operator id is its own sign-up handle (nothing proven beyond holding the key).
+    const handle = req.headers["x-test-handle"];
+    if (typeof handle === "string" && handle) Object.assign(r, { operatorId: handle, apiKeyId: `TEST_key-${handle}` });
   });
   await app.register(carrierRoutes);
   await app.ready();
@@ -148,11 +159,11 @@ beforeAll(async () => {
     OWNER,
   );
   if (!k.success) throw new Error(`kernel register failed: ${JSON.stringify(k.error)}`);
-  const j = await getJobFacade().submit({ jobId: JOB, stepId: "step-print-mail", kernelId: KERNEL, capabilityId: "cap-test-print-mail" }, OWNER);
+  const j = await getJobFacade().submit({ jobId: JOB, stepId: "step-print-mail", kernelId: KERNEL, capabilityId: "cap-test-print-mail" }, "decide");
   if (!j.success) throw new Error(`job submit failed: ${JSON.stringify(j.error)}`);
-  const j2 = await getJobFacade().submit({ jobId: "job-on-other-kernel", stepId: "s", kernelId: "kernel-somebody-else", capabilityId: "cap-x" }, STRANGER);
+  const j2 = await getJobFacade().submit({ jobId: "job-on-other-kernel", stepId: "s", kernelId: "kernel-somebody-else", capabilityId: "cap-x" }, "decide");
   if (!j2.success) throw new Error(`job2 submit failed: ${JSON.stringify(j2.error)}`);
-  const j3 = await getJobFacade().submit({ jobId: "job-completed", stepId: "s", kernelId: KERNEL, capabilityId: "cap-test-print-mail" }, OWNER);
+  const j3 = await getJobFacade().submit({ jobId: "job-completed", stepId: "s", kernelId: KERNEL, capabilityId: "cap-test-print-mail" }, "decide");
   if (!j3.success) throw new Error(`job3 submit failed: ${JSON.stringify(j3.error)}`);
   const done = await getJobFacade().updateStatus("job-completed", "completed");
   if (!done.success) throw new Error(`job3 complete failed: ${JSON.stringify(done.error)}`);
@@ -160,15 +171,22 @@ beforeAll(async () => {
 
 afterAll(() => closeStore());
 
+// A label is a spend of the server's: its limits are set, as an operator must.
+const SPEND_LIMITS = { PCC_SERVER_SPEND_PER_CALLER: "1000", PCC_SERVER_SPEND_ALL: "1000", PCC_SERVER_SPEND_WINDOW_MS: "3600000" };
+
 beforeEach(() => {
   _resetCarrierShipmentStoreForTests();
   initCarrierShipmentStore({});
   _setEasyPostClientForTests(testClient());
+  Object.assign(process.env, SPEND_LIMITS);
+  __resetServerSpendForTests();
 });
 
 afterEach(() => {
   _resetCarrierShipmentStoreForTests();
   _setEasyPostClientForTests(undefined);
+  for (const name of Object.keys(SPEND_LIMITS)) delete process.env[name];
+  __resetServerSpendForTests();
 });
 
 describe("GET /api/carrier/healthz", () => {
@@ -243,6 +261,40 @@ describe("POST /api/carrier/shipments — authorization (findings 3/4)", () => {
       const res = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: { ...validBody, jobId: "job-completed" }, headers: asOwner });
       expect(res.statusCode).toBe(409);
       expect(res.json().error).toBe("job_not_active");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("403s for a key that only names the kernel's operator wallet: buying a label needs that wallet proven", async () => {
+    const app = await buildApp();
+    try {
+      const res = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: validBody, headers: { "x-test-named": OWNER } });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error).toBe("not_kernel_operator");
+      expect(getCarrierShipmentStore().size()).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a kernel registered under a sign-up handle: the key holding that handle buys its label, another handle is refused", async () => {
+    const handle = `signup_${"a1".repeat(16)}`;
+    const kernelId = "TEST_kernel-handle-owned";
+    const jobId = "TEST_job-handle-owned";
+    expect((await getKernelFacade().register(
+      { id: kernelId, name: "TEST kernel", operatorAddress: handle, location: { lat: 1, lng: 1 }, physicalAddress: "TEST", maxAssuranceTier: 2 } as never,
+      handle,
+    )).success).toBe(true);
+    expect((await getJobFacade().submit({ jobId, stepId: "s", kernelId, capabilityId: "cap-test-print-mail" }, "decide")).success).toBe(true);
+    const app = await buildApp();
+    try {
+      const body = { ...validBody, jobId, kernelId };
+      const other = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: body, headers: { "x-test-handle": `signup_${"b2".repeat(16)}` } });
+      expect(other.statusCode).toBe(403);
+      expect(other.json().error).toBe("not_kernel_operator");
+      const mine = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: body, headers: { "x-test-handle": handle } });
+      expect(mine.statusCode, mine.body).toBe(201);
     } finally {
       await app.close();
     }
@@ -951,6 +1003,38 @@ describe("POST /api/carrier/webhook/easypost", () => {
       expect(store.getByJobId(JOB)!.status).toBe("label_bought");
       const retryRes = await store.recordCarrierEvent(evt, () => null);
       expect(retryRes.ok && retryRes.outcome).toBe("applied");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("carrier routes walked by a stranger's proven wallet, a key that only names the owner, and nobody", () => {
+  it("every route answers each of them as for a shipment that is not theirs", async () => {
+    const app = await buildApp();
+    try {
+      const bought = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: validBody, headers: asOwner });
+      expect(bought.statusCode).toBe(201);
+      const stranger = { "x-test-operator": STRANGER };
+      const named = { "x-test-named": OWNER };
+      for (const headers of [stranger, named]) {
+        const buy = await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: validBody, headers });
+        expect(buy.statusCode).toBe(403);
+        expect(buy.json().error).toBe("not_kernel_operator");
+      }
+      // A key that only names the owner is the owner's record holder by operatorId, so it keeps the
+      // machine's evidence pull; a stranger gets the answer of a missing record.
+      for (const url of [`/api/carrier/shipments/${JOB}`, `/api/carrier/shipments/${JOB}/evidence`]) {
+        expect((await app.inject({ method: "GET", url, headers: stranger })).statusCode).toBe(404);
+        expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+      }
+      expect((await app.inject({ method: "POST", url: "/api/carrier/shipments", payload: validBody })).statusCode).toBe(401);
+      for (const headers of [{}, stranger]) {
+        const hook = await app.inject({ method: "POST", url: "/api/carrier/webhook/easypost", payload: "{}", headers: { ...headers, "content-type": "application/json", "x-hmac-signature": "hmac-sha256-hex=deadbeef" } });
+        expect(hook.statusCode).toBe(401);
+        expect((await app.inject({ method: "GET", url: "/api/carrier/healthz", headers })).statusCode).toBe(200);
+      }
+      expect(getCarrierShipmentStore().size()).toBe(1);
     } finally {
       await app.close();
     }

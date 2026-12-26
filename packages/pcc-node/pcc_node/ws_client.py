@@ -32,6 +32,7 @@ def _http(
     body: Optional[dict] = None,
     api_key: str = "",
     timeout: int = 30,
+    response_headers: Optional[dict] = None,
 ) -> tuple:
     """One gateway request. Returns (status_code, parsed_body).
 
@@ -43,7 +44,21 @@ def _http(
     headers = {"User-Agent": USER_AGENT}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    return gateway_request(method, url, body, headers, timeout=timeout)
+    if response_headers is None:
+        return gateway_request(method, url, body, headers, timeout=timeout)
+    return gateway_request(method, url, body, headers, timeout=timeout, response_headers=response_headers)
+
+
+def _retry_after_seconds(headers: dict) -> float:
+    """The Retry-After seconds of a refusal's headers, or 0 when there is none or it is not a number."""
+    for name, value in headers.items():
+        if name.lower() == "retry-after":
+            try:
+                seconds = float(value)
+            except (TypeError, ValueError):
+                return 0.0
+            return seconds if 0 <= seconds < float("inf") else 0.0
+    return 0.0
 
 
 class PCCGatewayClient:
@@ -80,6 +95,9 @@ class PCCGatewayClient:
         self._thread: Optional[threading.Thread] = None
         # Track seen job IDs in this session to avoid double-execution
         self._seen_jobs: set = set()
+        # A heartbeat refused with Retry-After waits until then; an outage is logged once.
+        self._heartbeat_not_before = 0.0
+        self._heartbeat_ok = True
 
     # ------------------------------------------------------------------
     # Public API
@@ -215,14 +233,29 @@ class PCCGatewayClient:
             "timestamp": time.time(),
             **marker,
         }
-        http_status, _ = self._post("/api/operator/heartbeat", payload)
-        if http_status not in (200, 201):
-            # Fall back to the standard kernel heartbeat endpoint
+        if time.time() < self._heartbeat_not_before:
+            return False  # the gateway asked this node to wait (Retry-After)
+        headers: Dict[str, str] = {}
+        http_status, _ = self._post("/api/operator/heartbeat", payload, response_headers=headers)
+        if http_status in (404, 405):
+            # Only where that route doesn't exist: the standard kernel heartbeat endpoint
+            headers = {}
             http_status, _ = self._post(
                 f"/api/kernels/{self.kernel_id}/heartbeat",
                 {"status": status_str, **marker},
+                response_headers=headers,
             )
-        return http_status in (200, 201)
+        if http_status in (429, 503):
+            wait = _retry_after_seconds(headers)
+            if wait > 0:
+                self._heartbeat_not_before = time.time() + wait
+        ok = http_status in (200, 201)
+        if not ok and self._heartbeat_ok:
+            log.warning(f"Heartbeat not accepted (HTTP {http_status or 'no answer'}); the node keeps trying")
+        elif ok and not self._heartbeat_ok:
+            log.info("Heartbeat accepted again")
+        self._heartbeat_ok = ok
+        return ok
 
     def mark_job_seen(self, job_id: str):
         """Record a job ID so we don't re-execute it this session."""
@@ -257,8 +290,10 @@ class PCCGatewayClient:
     def _url(self, path: str) -> str:
         return f"{self.gateway_url}{path}"
 
-    def _post(self, path: str, body: dict) -> tuple:
-        return _http("POST", self._url(path), body=body, api_key=self.api_key)
+    def _post(self, path: str, body: dict, response_headers: Optional[dict] = None) -> tuple:
+        if response_headers is None:
+            return _http("POST", self._url(path), body=body, api_key=self.api_key)
+        return _http("POST", self._url(path), body=body, api_key=self.api_key, response_headers=response_headers)
 
     def _patch(self, path: str, body: dict) -> tuple:
         return _http("PATCH", self._url(path), body=body, api_key=self.api_key)

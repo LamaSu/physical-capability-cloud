@@ -157,9 +157,9 @@ describe("completion attests at the job's real assurance tier (finding #3 / A-3)
     });
     expect(create.statusCode).toBe(200);
     const id = create.json().session.id as string;
-    expect((await app.inject({ method: "PATCH", url: `/api/negotiate/session/${id}/select`, payload: { selections } })).statusCode).toBe(200);
-    expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` })).statusCode).toBe(200);
-    expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` })).statusCode).toBe(200);
+    expect((await app.inject({ method: "PATCH", url: `/api/negotiate/session/${id}/select`, headers: asAdmin, payload: { selections } })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/quote` , headers: asAdmin })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/review` , headers: asAdmin })).statusCode).toBe(200);
     const commit = await app.inject({ method: "POST", url: `/api/negotiate/session/${id}/commit`, headers: asAdmin });
     expect(commit.statusCode).toBe(200);
     const jobId = commit.json().jobId as string;

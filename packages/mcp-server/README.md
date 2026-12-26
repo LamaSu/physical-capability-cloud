@@ -60,7 +60,7 @@ PCC_URL=http://localhost:3200 pcc jobs list
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PCC_URL` | `https://pcc-gateway-production.up.railway.app` | Gateway base URL. Production is `https://capability.network`. |
+| `PCC_URL` | `https://capability.network` | Gateway base URL (production). |
 | `PCC_API_KEY` | none | Bearer token sent on every API call (provisioned via `POST /api/auth/provision`). Optional for public endpoints; required for write operations. |
 | `PCC_BUYER_CHAIN_ID` | `84532` | The buyer tools' chain. Only `84532` (Base Sepolia, a test network) and `31337` (a local anvil chain) are accepted. |
 | `PCC_BUYER_PRIVATE_KEY` | none | A dedicated test-network wallet's key, for the buyer tools. Never use a wallet that holds real funds. |

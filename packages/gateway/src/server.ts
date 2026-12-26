@@ -4,7 +4,7 @@ import { buildReportHint, decorateWithReportHint } from "./report-hint.js";
 initSentry();
 
 import { initPostHog, shutdownPostHog } from "./services/posthog-service.js";
-import { writeAuditHook } from "./services/write-audit-hook.js";
+import { writeAuditHook, startWriteAuditRetention } from "./services/write-audit-hook.js";
 import { GATEWAY_LOGGER_OPTIONS, telemetryLookalikeHook, isWalletRequest } from "./services/telemetry-privacy.js";
 import { walletsRoutes } from "./routes/wallets.js";
 import { walletFaucetRoutes } from "./routes/wallet-faucet.js";
@@ -153,7 +153,7 @@ import { supportMessageRoutes } from "./routes/support-messages.js";
 import { analyticsRoutes } from "./routes/analytics.js";
 import { securityMonitorPlugin } from "./middleware/security-monitor.js";
 import { corsDelegator, irCorsReadProjection, securityHeaders } from "./middleware/security-hardening.js";
-import { rateLimiter } from "./middleware/rate-limiter.js";
+import { logProxyTrust, PAGE_FILE_MARK, type PageFileMark, proxyTrustOf, rateLimiter } from "./middleware/rate-limiter.js";
 import { isRelayGateOpen, rejectRelayWithoutAdminKey } from "./middleware/relay-admin-gate.js";
 import { dlpRedactor } from "./middleware/dlp-redactor.js";
 import { scopeChecker, hasAdminScope } from "./middleware/scope-checker.js";
@@ -181,13 +181,18 @@ import { agentFeedbackRoutes } from "./routes/agent-feedback.js";
 import { funnelTrackerPlugin } from "./services/funnel-tracker.js";
 import { adminObservabilityRoutes } from "./routes/admin-observability.js";
 import { adminPostureRoutes } from "./routes/admin-posture.js";
+import { adminKeyAuditRoutes } from "./routes/admin-key-audit.js";
 import { adminFeatureRoutes } from "./routes/admin-features.js";
 import { logBootPosture } from "./services/posture.js";
+import { publicOrigin } from "./services/public-origin.js";
 import { setSessionStore } from "@pcc/orchestrator-sdk";
 import { OrchestratorSessionStore } from "./services/orchestrator-session-store.js";
 import { startEventBusOtelBridge } from "./services/event-bus-otel-bridge.js";
 import { initAgentBridge, getAgentStatus, getConversations, getRecentMessages, getAgentCards, isAgentBridgeReady } from "./agent-bridge.js";
 import { a2aRelayRoutes } from "@pcc/a2a";
+import { checkMemoryBoundSettings, relayBoundsFromSettings } from "./config/memory-bounds.js";
+import { logMissingSettings } from "./services/missing-settings.js";
+import { relayNameOwner, relayPrincipal } from "./auth/ws-principal.js";
 import { notificationSSE } from "./sse/notifications.js";
 import { topicSSE } from "./sse/topic-sse.js";
 import { ProducerManager } from "./sse/producers.js";
@@ -197,6 +202,8 @@ import { jobSubmitQueueOnly, localJobDispatchDecision } from "./services/local-j
 export async function createGateway(port = 3200) {
   const host = resolveListenHost(process.env.PCC_LISTEN_HOST);
   warnInvalidSeedDataOverride(process.env.PCC_SEED_DATA, process.env.NODE_ENV);
+  // A bound or retention setting that isn't a whole number above zero stops the start by its name.
+  checkMemoryBoundSettings();
   // Seed outside production by default; exact true/false overrides always win.
   initStore({ seed: shouldSeedDemoData(process.env.PCC_SEED_DATA, process.env.NODE_ENV) });
 
@@ -204,13 +211,18 @@ export async function createGateway(port = 3200) {
   const { initKernelService } = await import("./services/kernel-service.js");
   const kernelService = initKernelService();
 
+  const proxyTrust = proxyTrustOf(); // refuses a bad PCC_TRUSTED_PROXY_HOPS or PCC_OUTER_PROXY by name
   const app = Fastify({
-    // Default pino logger, with a request serializer that never logs the public
-    // telemetry sink's raw URL, IP or host details (#458 round 3).
+    // Default pino logger; each request is logged by method and route pattern only, never its query, IP or host.
     logger: GATEWAY_LOGGER_OPTIONS,
     bodyLimit: 1_048_576, // 1 MB body limit (prevents oversized payload attacks)
-    trustProxy: true, // Trust Railway/Cloudflare proxy headers for real client IP
+    trustProxy: proxyTrust.trust, // Exactly the proxies in front of the gateway (PCC_TRUSTED_PROXY_HOPS, PCC_OUTER_PROXY)
   });
+  logProxyTrust(app.log, proxyTrust);
+
+  // Every route this server registers, as registered (the route table's test walks this list).
+  const routes: Array<{ method: string | string[]; url: string }> = [];
+  app.addHook("onRoute", (route) => { routes.push({ method: route.method, url: route.url }); });
 
   app.log.info(isRelayGateOpen()
     ? "[relay] The device relay is open."
@@ -219,6 +231,7 @@ export async function createGateway(port = 3200) {
   app.log.info({ queueOnly: jobSubmitQueueOnly(), localDispatch: dispatch.ok, reason: dispatch.ok ? undefined : dispatch.reason },
     "[jobs] Effective local dispatch policy");
   logBootPosture(app.log);
+  logMissingSettings(app.log);
 
   // Sentry error handler — captures Fastify errors and attaches request context
   // Must be registered before other error handlers
@@ -352,39 +365,47 @@ export async function createGateway(port = 3200) {
   // Rate limiter — token bucket per API key with weighted endpoint costs
   await app.register(rateLimiter);
   // HMAC-sign session cookies to detect tampering (red team #52)
-  // COOKIE_SECRET must be set in production; falls back to a randomized value in dev.
+  // COOKIE_SECRET must be set in production; without it the secret is random per process (never a fixed text).
   const cookieSecret =
     process.env.COOKIE_SECRET ||
     (process.env.NODE_ENV === "production"
       ? (() => {
-          app.log.error("[security] COOKIE_SECRET env var is not set in production. Cookies will not be signed.");
-          return "insecure-default-do-not-use";
+          app.log.error("[security] COOKIE_SECRET is not set in production: sign-in cookies use a random per-process secret and end at each restart.");
+          return randomBytes(32).toString("hex");
         })()
       : randomBytes(32).toString("hex"));
   await app.register(cookie, { secret: cookieSecret });
-  await app.register(websocket);
+  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
 
   // OpenAPI 3.x spec generator — MUST register BEFORE any route plugins so the
   // onRoute hook captures their schema declarations. Spec exposed at
   // GET /openapi.json (raw JSON) and GET /docs (Swagger UI). Required for
   // APIs.guru / Smithery / mcp.so submission per docs/AGENT_NETWORK_RUNBOOK.md.
-  const gatewayUrlForOpenApi =
-    process.env.PCC_GATEWAY_URL ?? "https://capability.network";
   await app.register(fastifySwagger, {
     // Stamps a stable, unique operationId onto every operation (derived from
     // method + URL when a route doesn't declare one explicitly). Required for
     // ChatGPT GPT Actions import and other OpenAPI-driven tooling that needs
     // operationId — see openapi/operation-id.ts.
     transform: createOperationIdTransform(),
+    // The server's address is the one public address, read when the document is first made.
+    transformObject: (document) => {
+      if (!("openapiObject" in document)) return document.swaggerObject;
+      const base = publicOrigin().baseUrl;
+      const spec = document.openapiObject as Record<string, any>;
+      return {
+        ...spec,
+        servers: [{ url: base }],
+        "x-payment-info": { ...spec["x-payment-info"], discovery: `${base}/api/x402/routes` },
+      };
+    },
     openapi: {
       info: {
         title: "Physical Capability Cloud Gateway",
         version: process.env.npm_package_version ?? "0.1.0",
         description:
           "Agent-native API for discovering and invoking physical capabilities. " +
-          "See https://capability.network/agent-package.json for the agent package.",
+          "See /agent-package.json for the agent package.",
       },
-      servers: [{ url: gatewayUrlForOpenApi }],
       components: {
         securitySchemes: {
           bearer: {
@@ -399,7 +420,6 @@ export async function createGateway(port = 3200) {
         "x-payment-info": {
           description:
             "Machine-payment metadata for deployment-configured paid routes. MPP is the current default; x402 v2 remains a real legacy opt-in transport.",
-          discovery: `${gatewayUrlForOpenApi}/api/x402/routes`,
           x402: {
             version: 2,
             status: "legacy-opt-in",
@@ -451,6 +471,7 @@ export async function createGateway(port = 3200) {
   // POST/PUT/PATCH/DELETE requests to the audit log. The public telemetry sink's
   // audit rows omit the caller's IP and User-Agent (#458 round 1).
   app.addHook("onResponse", writeAuditHook);
+  startWriteAuditRetention();
   // An unrouted lookalike of the public telemetry sink gets a fixed 404 before the
   // default not-found handler can log its raw URL (#458 round 3).
   app.addHook("onRequest", telemetryLookalikeHook);
@@ -679,6 +700,7 @@ export async function createGateway(port = 3200) {
   // PCC_FUNNEL_ENABLED=true.
   await app.register(adminObservabilityRoutes);
   await app.register(adminPostureRoutes);
+  await app.register(adminKeyAuditRoutes);
   await app.register(adminFeatureRoutes);
 
   // REST routes
@@ -879,12 +901,13 @@ export async function createGateway(port = 3200) {
   // Sports-commentator LLM narration over event streams
   await app.register(commentaryRoutes);
 
-  // Public, unauthenticated SSE fan-out for the substrate visualizer
-  // (apps/dashboard/public/visualizer.html). Read-only, no PII.
+  // The administrator's SSE fan-out for the substrate visualizer
+  // (apps/dashboard/public/visualizer.html); see routes/visualizer-events.ts.
   await app.register(visualizerEvents);
 
   // A2A relay — WebSocket + REST relay for networked agent-to-agent messaging
-  await app.register(a2aRelayRoutes);
+  // Its bounds come from PCC_RELAY_MAX_CONVERSATIONS, PCC_RELAY_MAX_QUEUED_AGENTS and PCC_RELAY_MAX_HELD_MB.
+  await app.register(a2aRelayRoutes, { resolvePrincipal: relayPrincipal, nameOwner: relayNameOwner, bounds: relayBoundsFromSettings() });
 
   // DHT — distributed capability discovery (WebSocket gossip + REST fallback)
   await app.register(dhtWebSocketRoutes);
@@ -937,18 +960,33 @@ export async function createGateway(port = 3200) {
 
   // Serve dashboard static files in production
   if (process.env.SERVE_DASHBOARD === "true") {
-    const { resolve } = await import("node:path");
+    const { resolve, relative, sep } = await import("node:path");
     const dashboardPath = resolve(process.env.DASHBOARD_PATH ?? "./apps/dashboard/dist");
 
-    await app.register(fastifyStatic, {
-      root: dashboardPath,
-      prefix: "/",
-      decorateReply: true,
-      wildcard: false,
-      // index:false so the bare "/" is NOT auto-served the SPA index here — the
-      // explicit GET "/" route below owns the root (serves the AEO landing page).
-      // Directory index behaviour is preserved by the setNotFoundHandler fallback.
-      index: false,
+    // The static routes are registered in their own scope, whose onRoute hook marks each of
+    // them as a file of the pages: the rate limiter counts those in their own allowance.
+    await app.register(async (pages) => {
+      pages.addHook("onRoute", (route) => {
+        route.config = { ...(route.config ?? {}), [PAGE_FILE_MARK]: true satisfies PageFileMark };
+      });
+      await pages.register(fastifyStatic, {
+        root: dashboardPath,
+        prefix: "/",
+        decorateReply: true,
+        wildcard: false,
+        // index:false so the bare "/" is NOT auto-served the SPA index here — the
+        // explicit GET "/" route below owns the root (serves the AEO landing page).
+        // Directory index behaviour is preserved by the setNotFoundHandler fallback.
+        index: false,
+        // Called only for a file that is being sent, before the plugin's own default
+        // (public, max-age=0), which then stays for every other file.
+        setHeaders: (res, filePath) => {
+          const inDist = relative(dashboardPath, filePath).split(sep).join("/");
+          // The build names every file under assets/ by its content hash: it never changes.
+          if (inDist.startsWith("assets/")) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          else if (inDist.startsWith("fonts/")) res.setHeader("Cache-Control", "public, max-age=604800");
+        },
+      });
     });
 
     // SPA fallback — serve index.html for all non-API/SSE routes
@@ -973,23 +1011,30 @@ export async function createGateway(port = 3200) {
       config: { cspStaticHtmlPath: landingHtml !== null ? "/landing.html" : "/index.html" },
     }, async (req, reply) => {
       if (req.query.mode === "agent") {
+        // This server's own public address, the way the agent card names it (services/public-origin.ts).
+        let base: string;
+        try {
+          base = publicOrigin().baseUrl;
+        } catch {
+          return reply.status(503).send({ error: "public_origin_unconfigured" });
+        }
         reply.header("Cache-Control", "public, max-age=300");
         return reply.type("application/json").send({
           schema: "pcc-agent-view/1.0",
           name: "Physical Capability Cloud",
           description:
             "Turn abilities and inventions into trusted, economically callable capacity that other agents can immediately build on. Public beta: payments settle on a test network.",
-          apiBase: "https://capability.network",
+          apiBase: base,
           auth: {
             method: "api-key",
             provision: {
               method: "POST",
-              url: "https://capability.network/api/auth/provision",
+              url: `${base}/api/auth/provision`,
               requiredIdentifier: "email or walletAddress",
               optionalFields: ["name", "capability"],
             },
             use: "Authorization: Bearer pcc_live_...",
-            guide: "https://capability.network/auth.md",
+            guide: `${base}/auth.md`,
           },
           keyCapabilities: [
             "Discover physical manufacturing, laboratory, and logistics capabilities",
@@ -1000,25 +1045,25 @@ export async function createGateway(port = 3200) {
             "Onboard operators and publish machine capabilities",
           ],
           discovery: {
-            naturalLanguage: "https://capability.network/ask",
-            capabilities: "https://capability.network/api/capabilities",
-            openapi: "https://capability.network/openapi.json",
-            documentation: "https://capability.network/docs",
+            naturalLanguage: `${base}/ask`,
+            capabilities: `${base}/api/capabilities`,
+            openapi: `${base}/openapi.json`,
+            documentation: `${base}/docs`,
             agentPackage: {
-              url: "https://capability.network/agent-package.json",
+              url: `${base}/agent-package.json`,
             },
             a2aAgentCard:
-              "https://capability.network/.well-known/agent-card.json",
+              `${base}/.well-known/agent-card.json`,
             agentSkills:
-              "https://capability.network/.well-known/agent-skills/index.json",
+              `${base}/.well-known/agent-skills/index.json`,
             mcp: {
               transport: "stdio",
-              discovery: "https://capability.network/.well-known/mcp",
+              discovery: `${base}/.well-known/mcp`,
               serverCard:
-                "https://capability.network/.well-known/mcp/server-card.json",
+                `${base}/.well-known/mcp/server-card.json`,
             },
           },
-          pricing: "https://capability.network/pricing.md",
+          pricing: `${base}/pricing.md`,
         });
       }
       return reply.type("text/html").send(landingHtml ?? indexHtml);
@@ -1038,7 +1083,15 @@ export async function createGateway(port = 3200) {
     const { resolve: resolvePath } = await import("node:path");
     const resolvedDashboardRoot = resolvePath(dashboardPath);
 
-    app.setNotFoundHandler(async (req, reply) => {
+    // The fallback answers a page or a file for every unmatched path except the API, the
+    // streams, /mcp and /.well-known/: those stay in the rate limiter's allowance of the API.
+    const NOT_PAGES = ["/api", "/sse", "/mcp", "/.well-known"];
+    const fallbackPageFile: PageFileMark = (path) =>
+      !NOT_PAGES.some((prefix) => path === prefix || path.startsWith(prefix + "/"));
+    // Fastify reads `config` for the not-found handler as for a route; its types list only the hooks.
+    const fallbackOptions = { config: { [PAGE_FILE_MARK]: fallbackPageFile } } as Record<string, unknown>;
+
+    app.setNotFoundHandler(fallbackOptions, async (req, reply) => {
       if (req.url.startsWith("/api/") || req.url.startsWith("/sse/")) {
         return reply.status(404).send({ error: "not_found" });
       }
@@ -1079,6 +1132,11 @@ export async function createGateway(port = 3200) {
       if (wellKnown404) {
         return reply.status(404).type("application/json").send(wellKnown404);
       }
+      // A script or style file this version does not have answers 404, never the page: a cache in
+      // front would otherwise keep the page under the file's name.
+      if (cleanPath.startsWith("/assets/")) {
+        return reply.status(404).header("Cache-Control", "no-store").type("application/json").send({ error: "not_found" });
+      }
       return reply.type("text/html").send(indexHtml);
     });
 
@@ -1087,7 +1145,11 @@ export async function createGateway(port = 3200) {
 
   return {
     app,
+    routes,
     start: async () => {
+      // Sign-in, passkeys and generated links name this origin; production refuses to start without it.
+      publicOrigin();
+
       // Initialize agent bridge in background (non-blocking)
       initAgentBridge().catch((err) =>
         console.warn("[gateway] Agent bridge init failed:", err),

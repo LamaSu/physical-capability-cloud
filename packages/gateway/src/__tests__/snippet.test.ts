@@ -18,6 +18,8 @@ describe("snippetRoutes", () => {
   let app: FastifyInstance;
 
   beforeEach(async () => {
+    // The served text names the installation's configured public address; here it is the public network's.
+    process.env.PCC_PUBLIC_URL = "https://capability.network";
     app = Fastify({ logger: false });
     await app.register(snippetRoutes);
     await app.ready();
@@ -25,6 +27,7 @@ describe("snippetRoutes", () => {
 
   afterEach(async () => {
     await app.close();
+    delete process.env.PCC_PUBLIC_URL;
   });
 
   describe("GET /snippet.md", () => {
@@ -75,7 +78,13 @@ describe("snippetRoutes", () => {
       expect(json.version).toBe(SNIPPET_VERSION);
       expect(json.gateway).toBe("https://capability.network");
       expect(json.body).toBe(SNIPPET_BODY);
-      expect(json.npx).toBe("npx @pcc/onboard");
+    });
+
+    it("names no package to install, and says the snippet is pasted or fetched from /snippet.md", async () => {
+      const json = (await app.inject({ method: "GET", url: "/onboard/snippet.json" })).json() as Record<string, unknown>;
+      expect(json).not.toHaveProperty("npx");
+      expect(JSON.stringify(json)).not.toMatch(/npx|npm i|@pcc\/onboard/);
+      expect(json.use).toContain("/snippet.md");
     });
 
     it("sets CORS to *", async () => {

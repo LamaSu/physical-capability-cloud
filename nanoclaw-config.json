@@ -24,7 +24,7 @@
     "currency": "USDC"
   },
   "gateway": {
-    "url": "https://pcc-gateway-production.up.railway.app",
+    "url": "https://capability.network",
     "_local": "http://localhost:3200"
   },
   "deployment": {
@@ -36,9 +36,9 @@
         "requirements": "Node.js 22+, 2GB RAM, network to OT-2 (port 31950) and internet (PCC gateway)"
       },
       {
-        "platform": "dgx-spark-vps",
-        "notes": "Run as a container on the DGX Spark (192.168.108.72). SSH in, start kernel process. OT-2 must be on same network or tunneled.",
-        "requirements": "SSH access to spark, Node.js 22+"
+        "platform": "own-machine-ssh",
+        "notes": "Run on a machine of your own, reached by SSH (example address 192.0.2.10). SSH in, start kernel process. OT-2 must be on same network or tunneled.",
+        "requirements": "SSH access to your machine, Node.js 22+"
       },
       {
         "platform": "railway",
@@ -52,11 +52,11 @@
     "how": "The kernel-agent registers capabilities on each network's message bus. Set 'networks' array to list all networks. The gateway routes discovery requests across all registered networks.",
     "biopunk": {
       "description": "BioPunk Lab network — your lab inventory and biotech equipment",
-      "gatewayUrl": "https://pcc-gateway-production.up.railway.app"
+      "gatewayUrl": "https://capability.network"
     },
     "frontier-devices": {
       "description": "Frontier Tower 4F Lab — shared lab equipment at Frontier",
-      "gatewayUrl": "https://pcc-gateway-production.up.railway.app"
+      "gatewayUrl": "https://capability.network"
     }
   },
   "fiatRamp": {

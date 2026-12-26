@@ -144,6 +144,10 @@ When a tool call fails within a scope:
   queued are rejected. Scopes are not revoked, and a call the node already
   claimed is not recalled.
 - **Recovery**: The operator resumes (`POST /api/operator/emergency-resume`).
+  It is the only route that ends a stop: while the kernel is stopped, a `PUT` or
+  `PATCH /api/operator/policy/:kernelId` that would leave it no longer stopped
+  (`emergencyStop` false or missing) stores nothing and answers 409
+  `emergency_stop_kept`, for the admin too.
   The calls the stop rejected are not replayed; submit them again. A scope still
   inside its expiry works again after the resume; revoke it to end it sooner.
 

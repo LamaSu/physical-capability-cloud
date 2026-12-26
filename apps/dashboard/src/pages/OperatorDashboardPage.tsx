@@ -9,6 +9,7 @@ import { authorizedFetch } from "../lib/authorized-fetch.js";
 import { OPERATOR_SIGN_IN_NOTICE, requiresOperatorSignIn } from "../lib/auth-notices.js";
 import { emergencyResume, emergencyStop, kernelsOf, machineLabel, type OperatorMachine } from "../lib/operator-api.js";
 import { InboxPanel } from "../components/inbox/InboxPanel.js";
+import { pendingApprovalsOf, readOperatorWork, refusalText, staleOperatorWork, type PendingApproval } from "../lib/operator-work-read.js";
 import { OpenOffersPanel } from "../components/inbox/OpenOffersPanel.js";
 
 const tabs = ["inbox", "overview", "approvals"] as const;
@@ -133,17 +134,11 @@ function EmergencyStopPanel({ kernels, loading }: { kernels: ReturnType<typeof k
 }
 
 /* ---------- Approval types ---------- */
-interface Approval {
-  id: string;
-  agentId: string;
-  capabilityType: string;
-  estimatedCost: number;
-  submittedAt: string;
-  status: "pending" | "approved" | "rejected";
-}
+type Approval = PendingApproval;
 
 /* ---------- Time-ago helper ---------- */
-function timeAgo(iso: string): string {
+function timeAgo(iso: string | null): string {
+  if (!iso) return "";
   const diff = Date.now() - new Date(iso).getTime();
   const mins = Math.floor(diff / 60_000);
   if (mins < 1) return "just now";
@@ -195,10 +190,14 @@ export function OperatorDashboardPage() {
     setApprovalsLoading(true);
     setApprovalsError(null);
     try {
-      const res = await authorizedFetch("/api/operator/approvals?status=pending");
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      const data = await res.json();
-      setApprovals(data.approvals ?? []);
+      // The same read as the Inbox (lib/operator-work-read.ts): the approvals of the caller's
+      // own kernels. Listing every kernel's approvals is the administrator's alone.
+      const res = await readOperatorWork().catch(() => { throw new Error("The server can't be reached."); });
+      const body = await res.json();
+      if (!res.ok) throw new Error(refusalText(body) ?? `The server refused the list (${res.status}).`);
+      const pending = pendingApprovalsOf(body);
+      if (!pending) throw new Error("The server's answer could not be read.");
+      setApprovals(pending);
     } catch (err) {
       setApprovalsError(err instanceof Error ? err.message : "Failed to fetch approvals");
     } finally {
@@ -215,7 +214,7 @@ export function OperatorDashboardPage() {
 
   async function handleApprovalAction(id: string, action: "approve" | "reject") {
     try {
-      const res = await authorizedFetch(`/api/operator/approvals/${id}/${action}`, {
+      const res = await authorizedFetch(`/api/operator/approvals/${encodeURIComponent(id)}/${action}`, {
         method: "POST",
       });
       if (await requiresOperatorSignIn(res)) {
@@ -223,6 +222,7 @@ export function OperatorDashboardPage() {
         return;
       }
       if (res.ok) setApprovalSignIn((principal) => principal === identity ? null : principal);
+      staleOperatorWork();
       setApprovals((prev) => prev.filter((a) => a.id !== id));
     } catch {
       // silently fail — next auto-refresh will reconcile
@@ -311,18 +311,14 @@ export function OperatorDashboardPage() {
                       <GlowBadge color="cyan">{a.capabilityType}</GlowBadge>
                       <span className="text-[10px] text-white/20">{timeAgo(a.submittedAt)}</span>
                     </div>
-                    <div className="flex items-center gap-4 text-xs">
-                      <span className="text-white/30">
-                        Agent{" "}
-                        <span className="font-mono text-white/50">
-                          {a.agentId.length > 12 ? `${a.agentId.slice(0, 6)}...${a.agentId.slice(-4)}` : a.agentId}
+                    {a.kernelId && (
+                      <div className="flex items-center gap-4 text-xs">
+                        <span className="text-white/30">
+                          Machine{" "}
+                          <span className="font-mono text-white/50">{a.kernelId}</span>
                         </span>
-                      </span>
-                      <span className="text-white/30">
-                        Est. cost{" "}
-                        <span className="font-mono text-yellow-400/70">${a.estimatedCost.toFixed(2)}</span>
-                      </span>
-                    </div>
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button

@@ -14,6 +14,7 @@ const WRITER_REVIEW_MESSAGE = "EXPECTED_WRITES: a new provenWalletVia writer nee
 const COMMENT_FREE_PRINTER = ts.createPrinter({ removeComments: true });
 const WRITER_FILES = [
   "auth/kernel-authority.ts",
+  "auth/ws-principal.ts",
   "routes/a2a-tasks.ts",
   "services/wallet-links/proven-wallet.ts",
 ];
@@ -315,6 +316,16 @@ const EXPECTED_WRITES: Write[] = [
     file: "auth/kernel-authority.ts",
     kind: "object-property",
     value: 'typeof r.provenWalletVia === "string" ? r.provenWalletVia : null',
+  },
+  {
+    file: "auth/ws-principal.ts",
+    kind: "object-property",
+    value: 'proven ? "siwe-session" : null',
+  },
+  {
+    file: "auth/ws-principal.ts",
+    kind: "object-property",
+    value: '"siwe-session"',
   },
   {
     file: "middleware/api-gate.ts",

@@ -24,6 +24,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { actAsAdmin } from "./helpers/act-as-admin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   attachChannel,
@@ -287,6 +288,7 @@ describe("POST /api/operators/:slug/channels/test — email through the route", 
 
   beforeEach(async () => {
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorChannelsRoutes);
     await app.ready();
   });

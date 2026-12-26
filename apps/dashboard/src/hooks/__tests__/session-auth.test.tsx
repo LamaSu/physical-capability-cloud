@@ -6,6 +6,7 @@ import { useAuth } from "../use-auth.js";
 import { adoptApiKey, useAuthStore } from "../../stores/auth-store.js";
 import { authorizedFetch, hasStoredApiKey } from "../../lib/authorized-fetch.js";
 import { LoginPage } from "../../pages/LoginPage.js";
+import { buildSiweMessage } from "../../lib/siwe-message.js";
 
 const wallet = vi.hoisted(() => ({
   address: "0xAbCd12345678901234567890123456789012345678" as `0x${string}`,
@@ -91,6 +92,19 @@ async function request(path = "/api/jobs/submit") {
 }
 
 describe("wallet session credentials", () => {
+  it("signs the message for the wallet's current chain and sends exactly that message", async () => {
+    await signIn();
+    const verifyCall = calls.find((call) => call.path === "/api/auth/verify")!;
+    const sent = JSON.parse(String(verifyCall.init.body)) as { message: string; signature: string };
+    const issuedAt = /^Issued At: (.+)$/m.exec(sent.message)![1]!;
+    expect(sent.message).toBe(buildSiweMessage({
+      domain: window.location.host, address: wallet.address, statement: "Sign in to Physical Capability Cloud",
+      uri: window.location.origin, version: "1", chainId: 1, nonce: "nonce", issuedAt,
+    }));
+    expect(wallet.signMessageAsync).toHaveBeenCalledWith({ message: sent.message });
+    expect(sent.signature).toBe("signed");
+  });
+
   it("mints once after verification with the bearer and adopts volatile metadata", async () => {
     const writes = vi.spyOn(Storage.prototype, "setItem");
     await signIn();
@@ -827,5 +841,29 @@ describe("renewal requires the sign-in bearer", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60 * 1000); });
     expect(auth.authNotice).toBe("Your wallet is signed in. Sign in again to enable operator actions.");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("a refused sign-in says why", () => {
+  const refuse = (path: string, status: number, body: unknown) => {
+    const inner = (globalThis.fetch as unknown as { getMockImplementation(): (i: RequestInfo | URL, init?: RequestInit) => Promise<Response> }).getMockImplementation();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (pathOf(input) === path) { calls.push({ path, init }); return reply(status, body); }
+      return inner(input, init);
+    }));
+  };
+
+  it.each([
+    ["/api/auth/nonce", 429, { error: "TEST_busy", message: "TEST wait a minute and try again." }, "TEST wait a minute and try again."],
+    ["/api/auth/nonce", 503, { error: "TEST_nonce_store_full" }, "TEST_nonce_store_full"],
+    ["/api/auth/nonce", 500, "not json", "Failed to get nonce"],
+    ["/api/auth/verify", 401, { error: "Domain mismatch", message: "TEST sign in at the address the server names." }, "TEST sign in at the address the server names."],
+    ["/api/auth/verify", 401, { error: "TEST_expired" }, "TEST_expired"],
+    ["/api/auth/verify", 401, {}, "Verification failed"],
+  ])("%s %s shows the server's message, else its error, else its own sentence", async (path, status, body, shown) => {
+    refuse(path, status, body);
+    await signIn();
+    expect(auth.error).toBe(shown);
+    expect(auth.isAuthenticated).toBe(false);
   });
 });

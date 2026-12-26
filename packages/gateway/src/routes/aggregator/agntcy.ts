@@ -20,6 +20,7 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { requireAggregatorAdmin } from "./ingest.js";
 import {
   AgntcyAdsPublisher,
   AgntcyAdsSourceAdapter,
@@ -54,41 +55,10 @@ export function resetAgntcyBridgeState(): void {
   state.lastError = undefined;
 }
 
-// ── Admin allowlist (mirror of routes/aggregator/ingest.ts) ───────────────
+// ── Admin allowlist: the same gate as routes/aggregator/ingest.ts ─────────
 
-function isAggregatorAdmin(operatorId: string | undefined | null): boolean {
-  if (!operatorId) return false;
-  const raw = process.env.PCC_AGGREGATOR_ADMINS ?? "";
-  const set = new Set(
-    raw
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean),
-  );
-  return set.has(operatorId.toLowerCase());
-}
-
-function requireAggregatorAdmin(
-  req: FastifyRequest,
-  reply: FastifyReply,
-): string | null {
-  const callerId =
-    (req as unknown as { operatorId?: string }).operatorId ??
-    (req as unknown as { userId?: string }).userId;
-  if (!callerId) {
-    void reply.status(401).send({ error: "authentication_required" });
-    return null;
-  }
-  if (!isAggregatorAdmin(callerId)) {
-    void reply.status(403).send({
-      error: "forbidden",
-      message:
-        "AGNTCY bridge endpoints require operator on PCC_AGGREGATOR_ADMINS allowlist.",
-    });
-    return null;
-  }
-  return callerId;
-}
+const requireBridgeAdmin = (req: FastifyRequest, reply: FastifyReply) =>
+  requireAggregatorAdmin(req, reply, "AGNTCY bridge endpoints");
 
 // ── Body schemas ──────────────────────────────────────────────────────────
 
@@ -121,7 +91,9 @@ interface AgntcyPublishBody {
 
 export async function agntcyAdminRoutes(app: FastifyInstance): Promise<void> {
   /** Bridge status — counters + last error + env configuration. */
-  app.get("/api/aggregator/agntcy/status", async () => {
+  // The bridge's settings and last upstream error are for the same admin list as its other routes.
+  app.get("/api/aggregator/agntcy/status", async (req, reply) => {
+    if (!requireBridgeAdmin(req, reply)) return reply;
     return {
       bridge: "agntcy-ads",
       endpoint:
@@ -145,7 +117,7 @@ export async function agntcyAdminRoutes(app: FastifyInstance): Promise<void> {
   }>(
     "/api/aggregator/ingest/agntcy",
     async (req, reply) => {
-      const caller = requireAggregatorAdmin(req, reply);
+      const caller = requireBridgeAdmin(req, reply);
       if (!caller) return reply;
       const body = req.body ?? {};
       if (!body.skill || typeof body.skill !== "string") {
@@ -195,7 +167,7 @@ export async function agntcyAdminRoutes(app: FastifyInstance): Promise<void> {
   }>(
     "/api/aggregator/publish/agntcy",
     async (req, reply) => {
-      const caller = requireAggregatorAdmin(req, reply);
+      const caller = requireBridgeAdmin(req, reply);
       if (!caller) return reply;
       const token = process.env.AGNTCY_OIDC_TOKEN;
       if (!token) {

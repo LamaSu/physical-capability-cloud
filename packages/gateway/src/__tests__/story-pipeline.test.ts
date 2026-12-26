@@ -112,6 +112,8 @@ vi.mock("../contracts/escrow-client.js", () => ({
     transactionHash: "0xrelease_tx",
     status: "submitted",
   }),
+  // A release is reported released only for a mined, successful receipt.
+  waitForReceipt: vi.fn().mockResolvedValue({ status: "success", blockNumber: 1 }),
   isWriteEnabled: vi.fn().mockReturnValue(false),
   getSignerAddress: vi.fn().mockReturnValue(undefined),
   isBatchEnabled: vi.fn().mockReturnValue(false),
@@ -193,8 +195,12 @@ function makeBundle(overrides: Partial<EvidenceBundle> = {}): EvidenceBundle {
 // App builders
 // ---------------------------------------------------------------------------
 
+/** Publishing a capability definition needs a caller; these tests publish as the admin. */
+const CSD_PUBLISHER = { "x-admin-key": "TEST_csd_admin_key" };
+
 async function buildCsdApp(): Promise<FastifyInstance> {
   process.env.PCC_DB_PATH = ":memory:";
+  process.env.PCC_ADMIN_KEY = CSD_PUBLISHER["x-admin-key"];
   initStore({ seed: true });
   resetCsdRegistry();
 
@@ -220,12 +226,14 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     await app.close();
     closeStore();
     resetCsdRegistry();
+    delete process.env.PCC_ADMIN_KEY;
   });
 
   it("POST /api/csd succeeds even when Story registration is not mocked to fail", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: VALID_CSD,
     });
 
@@ -240,6 +248,7 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: VALID_CSD,
     });
 
@@ -251,6 +260,7 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: VALID_CSD,
     });
 
@@ -268,6 +278,7 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: VALID_CSD,
     });
 
@@ -285,6 +296,7 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: { url: "bad", name: "only name" },
     });
 
@@ -305,6 +317,7 @@ describe("CSD Publish → Auto Story IP Registration", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/csd",
+      headers: CSD_PUBLISHER,
       payload: csdWithoutDesigner,
     });
 

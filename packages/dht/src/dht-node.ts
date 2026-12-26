@@ -19,12 +19,27 @@
  */
 
 import type { CapabilityAnnouncement, PeerIdentity, PeerEndpoint } from "@pcc/spec";
-import { AnnouncementRegistry } from "./registry.js";
+import { AnnouncementRegistry, DEFAULT_MAX_TTL_SECONDS } from "./registry.js";
 import { DHTTransport, type DHTMessage } from "./transport.js";
 import type { CapabilityQuery } from "./query.js";
 import { rankResults } from "./query.js";
 import { loadBootstrapNodes } from "./bootstrap.js";
 import { dhtTelemetry } from "./telemetry.js";
+import { isWellFormedAnnouncement } from "./announcement.js";
+
+/** The answer of an admission check: the principal the entry counts for, or a refusal. */
+export type AnnouncementVerdict = { ok: true; owner: string } | { ok: false; reason: string };
+
+/**
+ * Decides whether an announcement that arrived from `peerId` may be stored and forwarded
+ * (`via: "announce"`) or returned from a search (`via: "query_result"`). The host checks
+ * the signature against the machine's registered key and who the peer is.
+ */
+export type AnnouncementAdmission = (
+  peerId: string,
+  announcement: CapabilityAnnouncement,
+  via: "announce" | "query_result",
+) => AnnouncementVerdict;
 
 export interface DHTNodeOpts {
   identity: PeerIdentity;
@@ -37,6 +52,17 @@ export interface DHTNodeOpts {
   queryTimeoutMs?: number;
   /** Announcement TTL prune interval in ms */
   pruneIntervalMs?: number;
+  /**
+   * Admission check for announcements from peers. Without it every well-formed
+   * announcement is stored, counted for the peer it came from.
+   */
+  admit?: AnnouncementAdmission;
+  /** Longest time an announcement is kept, whatever TTL it names (default 3600 s). */
+  maxTtlSeconds?: number;
+  /** Most entries kept for one sender (default 100). */
+  maxEntriesPerSender?: number;
+  /** Most entries kept in all (default 10000). */
+  maxEntries?: number;
 }
 
 export class DHTNode {
@@ -54,6 +80,10 @@ export class DHTNode {
   private started = false;
   /** Track which announcements we've already seen (prevent gossip loops) */
   private seenAnnouncements = new Set<string>();
+  private admit: AnnouncementAdmission | undefined;
+  private maxEntriesPerSender: number;
+  private maxEntries: number;
+  private maxTtlSeconds: number;
 
   constructor(opts: DHTNodeOpts) {
     this.identity = opts.identity;
@@ -61,8 +91,13 @@ export class DHTNode {
     this.port = opts.port ?? 0;
     this.defaultTTL = opts.defaultTTL ?? 3;
     this.queryTimeoutMs = opts.queryTimeoutMs ?? 3000;
+    this.admit = opts.admit;
+    this.maxEntriesPerSender = opts.maxEntriesPerSender ?? 100;
+    this.maxEntries = opts.maxEntries ?? 10_000;
+    this.maxTtlSeconds = opts.maxTtlSeconds ?? DEFAULT_MAX_TTL_SECONDS;
     this.registry = new AnnouncementRegistry({
       pruneIntervalMs: opts.pruneIntervalMs,
+      maxTtlSeconds: opts.maxTtlSeconds,
     });
     this.transport = new DHTTransport();
 
@@ -94,6 +129,9 @@ export class DHTNode {
 
   /** Announce capabilities to the network */
   async announce(announcement: CapabilityAnnouncement): Promise<void> {
+    if (!isWellFormedAnnouncement(announcement)) {
+      throw new Error("announcement is not well formed");
+    }
     // Store locally
     this.registry.store(announcement, 0);
 
@@ -232,7 +270,7 @@ export class DHTNode {
         this.handleQuery(peerId, msg);
         break;
       case "query_result":
-        this.handleQueryResult(msg);
+        this.handleQueryResult({ ...msg, peerId });
         break;
       case "ping":
         this.transport.send(peerId, {
@@ -254,6 +292,37 @@ export class DHTNode {
     peerId: string,
     msg: Extract<DHTMessage, { type: "announce" }>,
   ): void {
+    if (!isWellFormedAnnouncement(msg.announcement)) {
+      dhtTelemetry.gossipDropped("malformed", "malformed");
+      return;
+    }
+    if (!this.isLive(msg.announcement)) {
+      dhtTelemetry.gossipDropped(msg.announcement.kernelDid, "expired");
+      return;
+    }
+    const verdict: AnnouncementVerdict = this.admit
+      ? safeAdmit(this.admit, peerId, msg.announcement, "announce")
+      : { ok: true, owner: peerId };
+    if (!verdict.ok) {
+      dhtTelemetry.gossipDropped(msg.announcement.kernelDid, verdict.reason);
+      return;
+    }
+    // Bounded store: entries per sender and in all; replacing one's own entry is always allowed.
+    const existing = this.registry.get(msg.announcement.kernelDid);
+    if (!existing || existing.owner !== verdict.owner) {
+      if (this.registry.countByOwner(verdict.owner) >= this.maxEntriesPerSender) {
+        dhtTelemetry.gossipDropped(msg.announcement.kernelDid, "sender_limit");
+        return;
+      }
+      if (!existing && this.registry.size >= this.maxEntries) {
+        this.registry.prune();
+        if (this.registry.size >= this.maxEntries) {
+          dhtTelemetry.gossipDropped(msg.announcement.kernelDid, "registry_full");
+          return;
+        }
+      }
+    }
+    const hopTtl = Number.isInteger(msg.ttl) ? Math.max(1, Math.min(msg.ttl, this.defaultTTL)) : 1;
     const key = announcementKey(msg.announcement);
 
     // Dedup: skip if we've already seen this announcement
@@ -279,15 +348,15 @@ export class DHTNode {
     }
 
     // Store locally
-    this.registry.store(msg.announcement, this.defaultTTL - msg.ttl + 1);
+    this.registry.store(msg.announcement, this.defaultTTL - hopTtl + 1, verdict.owner);
 
     // Forward to other peers if TTL > 1
-    if (msg.ttl > 1) {
+    if (hopTtl > 1) {
       this.transport.broadcast(
-        { type: "announce", announcement: msg.announcement, ttl: msg.ttl - 1 },
+        { type: "announce", announcement: msg.announcement, ttl: hopTtl - 1 },
         peerId, // exclude the sender
       );
-      dhtTelemetry.gossipForwarded(key, msg.ttl - 1);
+      dhtTelemetry.gossipForwarded(key, hopTtl - 1);
     } else {
       dhtTelemetry.gossipDropped(key, "ttl_exhausted");
     }
@@ -306,11 +375,23 @@ export class DHTNode {
   }
 
   private handleQueryResult(
-    msg: Extract<DHTMessage, { type: "query_result" }>,
+    msg: Extract<DHTMessage, { type: "query_result" }> & { peerId?: string },
   ): void {
     const pending = this.pendingQueries.get(msg.id);
-    if (!pending) return;
-    pending.results.push(...msg.results);
+    if (!pending || !Array.isArray(msg.results)) return;
+    for (const a of msg.results) {
+      if (pending.results.length >= this.maxEntries) break;
+      if (!isWellFormedAnnouncement(a) || !this.isLive(a)) continue;
+      if (this.admit && !safeAdmit(this.admit, msg.peerId ?? "", a, "query_result").ok) continue;
+      pending.results.push(a);
+    }
+  }
+
+  /** True while the announcement's own time (its timestamp plus its bounded TTL) has not run out. */
+  private isLive(a: CapabilityAnnouncement): boolean {
+    const at = Date.parse(a.timestamp);
+    const ttl = Math.min(Number(a.ttlSeconds), this.maxTtlSeconds);
+    return Number.isFinite(at) && at + ttl * 1000 > Date.now();
   }
 
   private handlePeerConnect(peerId: string): void {
@@ -327,6 +408,20 @@ export class DHTNode {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
+
+/** An admission check that throws refuses. */
+function safeAdmit(
+  admit: AnnouncementAdmission,
+  peerId: string,
+  a: CapabilityAnnouncement,
+  via: "announce" | "query_result",
+): AnnouncementVerdict {
+  try {
+    return admit(peerId, a, via);
+  } catch {
+    return { ok: false, reason: "admission_failed" };
+  }
+}
 
 /** Unique key for deduplication: kernelDid + timestamp */
 function announcementKey(a: CapabilityAnnouncement): string {

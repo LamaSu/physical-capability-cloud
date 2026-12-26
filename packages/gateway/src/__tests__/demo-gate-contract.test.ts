@@ -18,6 +18,8 @@ beforeAll(async () => {
   vi.stubEnv("PCC_SEED_DATA", "false");
   vi.stubEnv("SERVE_DASHBOARD", "true");
   vi.stubEnv("COOKIE_SECRET", "pcc_live_test");
+  // A production server starts only with its public origin configured.
+  vi.stubEnv("PCC_PUBLIC_URL", "http://127.0.0.1:3200");
   dashboard = await mkdtemp(join(tmpdir(), "demo-gate-"));
   await writeFile(join(dashboard, "index.html"), "<!doctype html><title>PCC</title>");
   for (const file of PAGES) await copyFile(join(ROOT, "apps/dashboard/public", file), join(dashboard, file));

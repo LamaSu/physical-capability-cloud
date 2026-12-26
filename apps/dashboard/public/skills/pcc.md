@@ -145,7 +145,7 @@ API base: the gateway you were given (`PCC_BASE`). Production is `https://capabi
 |--------|------|-------------|
 | POST | `/api/job-offers` | Post a job-offer. Body: `{ capabilityType, requirements, pricing, idempotencyKey? }`. |
 | GET | `/api/job-offers/:id` | Get offer status. |
-| POST | `/api/job-offers/:id/claim` | Operator claims an offer. Body: `{ kernelId }`. |
+| POST | `/api/job-offers/:id/claim` | Operator claims an offer. Body: `{ kernelId, etaMin? }`. A claim under a free name (no kernel you operate) lapses an hour after the latest of the claim, `requirements.pickupReadyAt`, your last event that is not a `note` and the claim plus `etaMin` (minutes, a finite number above zero), at most 24 hours after the later of the claim and `pickupReadyAt`; the claim's answer carries `claimLapsesAt`; a lapsed claim leaves the offer `open`, or `expired` when its `validUntil` has passed. One caller holds at most 20 free-name claims that are not finished, begun ones included (409 `open_claim_limit`); delivering one, the poster cancelling one, or one lapsing before its work begins frees a place. |
 | POST | `/api/job-offers/:id/heartbeat` | Poster keepalive (when `requireHeartbeat=true`). |
 | PATCH | `/api/job-offers/:id` | Poster updates the offer (poster-only: an operator gets 403). |
 | POST | `/api/storage` | Upload a binary artifact: the raw bytes with a binary `Content-Type` (e.g. `application/octet-stream`); JSON and multipart bodies are refused. Returns `{ cid }`. |
@@ -188,7 +188,7 @@ User: "I run a 3D-print shop. Tell me when there's an FDM job in my area."
 
 1. `GET /api/job-offers/open?capabilityType=manufacturing.fdm&within=<their-coords>,50` — list current offers.
 2. Format the list with price, deadline, requirements summary.
-3. If they want to claim one: `POST /api/job-offers/:id/claim` with their `kernelId`.
+3. If they want to claim one: `POST /api/job-offers/:id/claim` with their `kernelId`. Under a name that is no kernel they operate, the claim lapses unless they take a step (any event but a `note`) before the `claimLapsesAt` its answer carries.
 4. Help them keep evidence after printing (`POST /api/storage` with the photo's raw bytes) and share its CID with the buyer. To mark progress or delivery, post an event: `POST /api/job-offers/:id/events` with `{"event": "delivered"}`. That marks the offer `delivered`, but it is only a claim: the buyer checks the photo.
 
 ## When the user is an operator (not a buyer)

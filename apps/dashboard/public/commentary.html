@@ -5,10 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PCC Commentary — Live Narration of the Substrate</title>
 <link rel="icon" type="image/svg+xml" href="/pcc-icon.svg" />
-<link
-  href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap"
-  rel="stylesheet"
-/>
+<link rel="stylesheet" href="/fonts/inter/400.css" />
+<link rel="stylesheet" href="/fonts/inter/600.css" />
+<link rel="stylesheet" href="/fonts/inter/700.css" />
+<link rel="stylesheet" href="/fonts/jetbrains-mono/400.css" />
+<link rel="stylesheet" href="/fonts/jetbrains-mono/600.css" />
+<link rel="stylesheet" href="/fonts/jetbrains-mono/700.css" />
+<link rel="stylesheet" href="/fonts/space-grotesk/400.css" />
+<link rel="stylesheet" href="/fonts/space-grotesk/600.css" />
+<link rel="stylesheet" href="/fonts/space-grotesk/700.css" />
 <style>
   :root {
     --bg: #050a0e;
@@ -474,6 +479,12 @@
       typeof body.message === "string" && body.message.length > 0 ? body.message : null;
   }
 
+  function refusalMessage(body) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    if (typeof body.message === "string" && body.message.trim()) return body.message;
+    return typeof body.error === "string" && body.error.trim() ? body.error : null;
+  }
+
   function showPaused(message) {
     ensurePlaceholderHidden();
     const div = document.createElement("div");
@@ -570,11 +581,17 @@
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         let body;
-        if (res.status === 409) {
+        if (res.status === 409 || res.status === 401 || res.status === 403) {
           try { body = JSON.parse(text); } catch (_) {}
         }
         const message = pausedMessage(body);
-        if (message !== null) {
+        const refusal = (res.status === 401 || res.status === 403) ? refusalMessage(body) : null;
+        if (refusal !== null) {
+          // A refusal of the caller says what is missing; the narration key advice doesn't apply.
+          stopStream();
+          setLive("error", "refused");
+          showPaused(refusal);
+        } else if (message !== null) {
           stopStream();
           setLive("error", "paused");
           showPaused(message);

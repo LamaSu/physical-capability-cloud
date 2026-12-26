@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import { createHash, randomUUID } from "node:crypto";
@@ -42,7 +43,7 @@ type Headers = Record<string, string>;
 const BIND_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
   message: "Binding needs a wallet sign-in proof that you control the kernel's operator wallet. The admin secret and wallet-link proofs don't bind." };
 const SHARED_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
-  message: "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof." };
+  message: "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server." };
 const ME_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
   message: "Your bindings need a wallet sign-in proof that you control a kernel's operator wallet." };
 const manifest = {
@@ -121,12 +122,12 @@ function seedCapability(id = CAPABILITY, kernelId = KERNEL) {
 }
 
 async function signIn(account = OWNER) {
-  const host = "localhost";
+  const { host } = publicOrigin();
   const nonce = await app.inject({ url: "/api/auth/nonce", headers: { host } });
   expect(nonce.statusCode).toBe(200);
   const message = [
     `${host} wants you to sign in with your Ethereum account:`, account.address.toLowerCase(),
-    "", "Sign in to PCC.", "", `URI: http://${host}`, "Version: 1", "Chain ID: 8453",
+    "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
     `Nonce: ${nonce.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
   ].join("\n");
   const response = await app.inject({ method: "POST", url: "/api/auth/verify", headers: { host },
@@ -145,13 +146,18 @@ async function ownerCredentials(account = OWNER) {
     cookie: { cookie: `pcc_session=${app.signCookie(session.token)}` }, keyId: key.key_id };
 }
 
+/**
+ * A self-service key whose operatorId names the owner's wallet without proof. Sign-up no longer
+ * makes these (a named wallet stays a remark), so this writes one as sign-up wrote it before.
+ */
 async function selfProvision() {
-  const response = await app.inject({ method: "POST", url: "/api/auth/provision",
-    payload: { walletAddress: OWNER.address.toLowerCase(), name: "claimed owner" } });
-  expect(response.statusCode).toBe(201);
-  expect(response.json().operator_id).toBe(OWNER.address.toLowerCase());
-  expect(response.json().scopes).toEqual(["operator:basic"]);
-  return bearer(response.json<{ api_key: string }>().api_key);
+  const { rawKey, record } = provisionApiKey({
+    operatorId: OWNER.address.toLowerCase(), name: "claimed owner", scopes: ["operator:basic"],
+    metadata: { source: "landing-page" },
+  });
+  expect(record!.operatorId).toBe(OWNER.address.toLowerCase());
+  expect(JSON.parse(record!.scopes)).toEqual(["operator:basic"]);
+  return bearer(rawKey);
 }
 
 const bind = (headers: Headers, kernelId = KERNEL, capabilityId = CAPABILITY) => app.inject({

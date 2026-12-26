@@ -60,14 +60,17 @@ beforeEach(() => {
       identity: { operator: "operator-a" },
       kernels: { count: 1, items: [{ id: MACHINE_ID, name: MACHINE_NAME, status: "online", last_heartbeat: null }] },
     });
-    if (path === "/api/operator/approvals?status=pending") return json({ approvals: [{
-      id: APPROVAL_ID,
-      agentId: "agent-a",
-      capabilityType: "fdm",
-      estimatedCost: 2,
-      submittedAt: "2026-10-16T10:00:00.000Z",
-      status: "pending",
-    }] });
+    // The Approvals tab reads the caller's pending approvals from the Inbox's own list.
+    if (path === "/api/operator/work?limit=200") return json({
+      schemaId: "pcc.operator-work/v1",
+      kernels: [{ kernelId: MACHINE_ID, name: MACHINE_NAME }],
+      items: [{
+        id: `approval:${APPROVAL_ID}`, source: "approval", capabilityType: "decision-capability", phase: "awaiting_me",
+        postedAt: "2026-10-16T10:00:00.000Z", kernelId: MACHINE_ID, refs: { approvalId: APPROVAL_ID },
+        actions: ["approve", "reject"].map((op) => ({ op, allowed: true, reasonIfNot: null, route: { method: "POST", path: `/api/operator/approvals/${APPROVAL_ID}/${op}` } })),
+      }],
+      sources: {}, truncated: false,
+    });
     if (path === "/api/operator/emergency-stop") return json({ stopped: true, kernelId: MACHINE_ID });
     throw new Error(`Unexpected request: ${path}`);
   });
@@ -111,7 +114,7 @@ async function renderPage() {
 
 async function showApprovals() {
   await act(async () => useOperatorStore.setState({ activeTab: "approvals" }));
-  expect(container.textContent).toContain("agent-a");
+  expect(container.textContent).toContain("decision-capability");
 }
 
 function label(action: Decision) {
@@ -127,13 +130,13 @@ async function requireSignInAcrossPoll(action: Decision) {
   authorizedFetch.mockResolvedValueOnce(explicitCredentialResponse(403));
   await click(label(action));
   expect(container.textContent).toContain(`Error: ${SIGN_IN_AGAIN}`);
-  expect(container.textContent).toContain("agent-a");
-  const pollsBefore = authorizedFetch.mock.calls.filter(([path]) => path === "/api/operator/approvals?status=pending").length;
+  expect(container.textContent).toContain("decision-capability");
+  const pollsBefore = authorizedFetch.mock.calls.filter(([path]) => path === "/api/operator/work?limit=200").length;
   await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-  const pollsAfter = authorizedFetch.mock.calls.filter(([path]) => path === "/api/operator/approvals?status=pending").length;
+  const pollsAfter = authorizedFetch.mock.calls.filter(([path]) => path === "/api/operator/work?limit=200").length;
   expect(pollsAfter).toBe(pollsBefore + 1);
   expect(container.textContent).toContain(`Error: ${SIGN_IN_AGAIN}`);
-  expect(container.textContent).toContain("agent-a");
+  expect(container.textContent).toContain("decision-capability");
   expect(button("Approve").disabled).toBe(false);
   expect(button("Reject").disabled).toBe(false);
   expectNoResponseDetails();
@@ -166,16 +169,16 @@ describe("OperatorDashboardPage decision notice persistence", () => {
         authorizedFetch.mockResolvedValueOnce(explicitCredentialResponse(status));
         await click(label(action));
         expect(container.textContent).toContain("No pending approvals.");
-        expect(container.textContent).not.toContain("agent-a");
+        expect(container.textContent).not.toContain("decision-capability");
         expect(container.textContent).not.toContain(SIGN_IN_AGAIN);
         expectNoResponseDetails();
         // The next poll returns a pending decision, as the current response rule allows.
         await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-        expect(container.textContent).toContain("agent-a");
+        expect(container.textContent).toContain("decision-capability");
         await requireSignInAcrossPoll(action);
         authorizedFetch.mockResolvedValueOnce(explicitCredentialResponse(status));
         await click(label(action));
-        expect(container.textContent).not.toContain("agent-a");
+        expect(container.textContent).not.toContain("decision-capability");
         expect(container.textContent).toContain(`Error: ${SIGN_IN_AGAIN}`);
         expectNoResponseDetails();
       });
@@ -188,12 +191,12 @@ describe("OperatorDashboardPage decision notice persistence", () => {
       authorizedFetch.mockRejectedValueOnce(new Error("Temporary connection failure"));
       await click(label(action));
       expect(container.textContent).toContain(`Error: ${SIGN_IN_AGAIN}`);
-      expect(container.textContent).toContain("agent-a");
+      expect(container.textContent).toContain("decision-capability");
       authorizedFetch.mockResolvedValueOnce(json({ ok: true }));
       await click(label(action));
       expect(container.textContent).not.toContain(SIGN_IN_AGAIN);
       expect(container.textContent).toContain("No pending approvals.");
-      expect(container.textContent).not.toContain("agent-a");
+      expect(container.textContent).not.toContain("decision-capability");
     });
 
     it(`${action} sign-in notice survives a poll and clears on a different principal`, async () => {

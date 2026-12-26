@@ -335,8 +335,6 @@ export const PUBLISHED_SURFACES: readonly string[] = [
 export const UNCHECKED_SURFACES: Readonly<Record<string, string>> = {
   "apps/dashboard/src/pages/LandingPage.tsx":
     "Retiring: shell PR #354 makes in-app links to / load the static landing; aeo folds its agent entrypoints into landing.html",
-  "packages/gateway/src/routes/snippet.ts":
-    "adk (R4): the /onboard/snippet.json `npx` field names @pcc/onboard, which is not on npm; publish the package or drop the field",
   "packages/onboard-kit/AGENT_INSTRUCTIONS.md":
     "adk (R3): served as /docs/agent-guide and docs://pcc/agent-guide; the rewrite replaces the fixed taxonomy and 'broker compiles'",
   "PCC-NETWORK.md":

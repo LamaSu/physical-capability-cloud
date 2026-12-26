@@ -75,13 +75,10 @@ The Claude Code skill is for one-off transactions. If you're an operator
 who wants to be alerted when a job-offer lands in your area, that's a
 different need:
 
-```bash
-npm install -g @pcc/operator-agent-runtime
-pcc-operator start --capability manufacturing.fdm --area "37.78,-122.42,10"
-```
-
-The runtime polls in the background and pings you (or your local printer)
-when there's a match.
+Run the operator node, `pcc-node`, which polls for work in the background
+and hands a match to your machine. It is not on a package registry yet;
+the onboarding runbook installs a pinned build
+(`starter/runbook/00-prerequisites.md`, section 2).
 
 ## Troubleshoot
 

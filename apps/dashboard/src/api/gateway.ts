@@ -1,4 +1,6 @@
 import { authorizedFetch } from "../lib/authorized-fetch.js";
+import { ApiError as BaseApiError, askAgainAfter, heldError, noteRetryAfter } from "../lib/api.js";
+import { retryAfterDate } from "../lib/refusal-text.js";
 import type { JobExecutionDTO } from "@pcc/spec";
 import type {
   CapabilityDTO,
@@ -23,16 +25,18 @@ let sessionId: string | undefined;
  * exist" (404) from "this could not be read right now" (401, 5xx, network): the two must
  * never render the same way.
  */
-export class ApiError extends Error {
-  readonly status: number;
-  constructor(status: number, statusText: string) {
-    super(`API error: ${status} ${statusText}`);
+export class ApiError extends BaseApiError {
+  constructor(status: number, statusText: string, retryAfterS: number | null = null, message?: string) {
+    super(message ?? `API error: ${status} ${statusText}`, status, retryAfterS);
     this.name = "ApiError";
-    this.status = status;
   }
 }
 
 async function fetchAPI<T>(path: string, options?: RequestInit): Promise<T> {
+  // The server's last 429 holds this client too (lib/api.ts).
+  const held = askAgainAfter();
+  if (held) { const e = heldError(held); throw new ApiError(429, "", e.retryAfterS, e.message); }
+
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(sessionId ? { "x-pcc-session": sessionId } : {}),
@@ -44,7 +48,10 @@ async function fetchAPI<T>(path: string, options?: RequestInit): Promise<T> {
   });
 
   if (!res.ok) {
-    throw new ApiError(res.status, res.statusText);
+    const now = Date.now();
+    noteRetryAfter(res, now);
+    const at = retryAfterDate(res.headers.get("retry-after"), now);
+    throw new ApiError(res.status, res.statusText, at === null ? null : Math.max(0, (at.getTime() - now) / 1000));
   }
 
   // Capture session ID from response if returned

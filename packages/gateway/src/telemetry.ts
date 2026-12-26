@@ -69,7 +69,58 @@ export interface TelemetryStats {
   successRate: number;
   totalEvents: number;
   byPhase: Record<PipelinePhase, { total: number; failed: number }>;
+  /** Events per minute: the kept events of the last ten minutes by the clock, averaged over the minutes that have any. */
   eventsPerMinute: number;
+  /** Jobs whose oldest events were dropped at the per-job limit; their counts and rate cover only the kept events. */
+  cutOffJobs: string[];
+}
+
+/** The window of eventsPerMinute, in minutes. */
+export const RATE_WINDOW_MINUTES = 10;
+
+/**
+ * The pipeline statistics over the given timelines. Every statistics answer (all jobs, or
+ * only the jobs a caller may read) is computed here, so both use one window and one count.
+ */
+export function statsOverTimelines(
+  timelines: Iterable<{ jobId: string; events: readonly TelemetryEvent[]; cutOff: boolean }>,
+  nowMs: number = Date.now(),
+): TelemetryStats {
+  const byPhase = Object.fromEntries(PIPELINE_PHASES.map((p) => [p, { total: 0, failed: 0 }])) as TelemetryStats["byPhase"];
+  let totalJobs = 0, activeJobs = 0, totalDuration = 0, durationCount = 0, successCount = 0, completedOrFailed = 0, totalEvents = 0;
+  const now = Math.floor(nowMs / 60_000);
+  const buckets = new Map<number, number>();
+  const cutOffJobs: string[] = [];
+  for (const { jobId, events: evts, cutOff } of timelines) {
+    if (evts.length === 0) continue;
+    totalJobs++;
+    totalEvents += evts.length;
+    if (cutOff) cutOffJobs.push(jobId);
+    const last = evts[evts.length - 1]!;
+    if (last.status === "started") activeJobs++;
+    if (last.status === "completed") { successCount++; completedOrFailed++; }
+    if (last.status === "failed") completedOrFailed++;
+    for (const evt of evts) {
+      if (byPhase[evt.phase]) {
+        byPhase[evt.phase].total++;
+        if (evt.status === "failed") byPhase[evt.phase].failed++;
+      }
+      if (evt.duration_ms !== undefined) { totalDuration += evt.duration_ms; durationCount++; }
+      const minute = Math.floor(Date.parse(evt.timestamp) / 60_000);
+      if (Number.isFinite(minute) && now - minute >= 0 && now - minute < RATE_WINDOW_MINUTES) buckets.set(minute, (buckets.get(minute) ?? 0) + 1);
+    }
+  }
+  const filled = [...buckets.values()];
+  return {
+    totalJobs,
+    activeJobs,
+    avgDuration_ms: durationCount > 0 ? totalDuration / durationCount : 0,
+    successRate: completedOrFailed > 0 ? successCount / completedOrFailed : 0,
+    totalEvents,
+    byPhase,
+    eventsPerMinute: filled.length > 0 ? filled.reduce((a, b) => a + b, 0) / filled.length : 0,
+    cutOffJobs,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -121,8 +172,8 @@ export class PipelineTelemetryService {
   private events = new Map<string, TelemetryEvent[]>();
   /** Track insertion order for eviction */
   private jobOrder: string[] = [];
-  /** Track per-minute event count buckets (unix minute → count) */
-  private minuteBuckets = new Map<number, number>();
+  /** Jobs whose oldest events were dropped at MAX_EVENTS_PER_JOB */
+  private cutOff = new Set<string>();
 
   // ── Public API ────────────────────────────────────────────────────────────
 
@@ -151,14 +202,6 @@ export class PipelineTelemetryService {
 
     // Store in per-job buffer
     this._addEvent(jobId, event);
-
-    // Track event/minute rate
-    const bucket = Math.floor(Date.now() / 60_000);
-    this.minuteBuckets.set(bucket, (this.minuteBuckets.get(bucket) ?? 0) + 1);
-    // Keep only last 10 minutes
-    for (const k of this.minuteBuckets.keys()) {
-      if (bucket - k > 10) this.minuteBuckets.delete(k);
-    }
 
     // Publish to StreamHub so SSE clients receive it live
     streamHub.publish(
@@ -240,61 +283,14 @@ export class PipelineTelemetryService {
     return [...this.events.keys()];
   }
 
-  getStats(): TelemetryStats {
-    let totalJobs = 0;
-    let activeJobs = 0;
-    let totalDuration = 0;
-    let durationCount = 0;
-    let successCount = 0;
-    let completedOrFailed = 0;
-    let totalEvents = 0;
+  /** Whether the job's oldest events were dropped at the per-job limit. */
+  isCutOff(jobId: string): boolean {
+    return this.cutOff.has(jobId);
+  }
 
-    const byPhase: TelemetryStats["byPhase"] = {} as TelemetryStats["byPhase"];
-    for (const phase of PIPELINE_PHASES) {
-      byPhase[phase] = { total: 0, failed: 0 };
-    }
-
-    for (const evts of this.events.values()) {
-      if (evts.length === 0) continue;
-      totalJobs++;
-      totalEvents += evts.length;
-
-      const last = evts[evts.length - 1];
-      if (last.status === "started") activeJobs++;
-      if (last.status === "completed") {
-        successCount++;
-        completedOrFailed++;
-      }
-      if (last.status === "failed") completedOrFailed++;
-
-      for (const evt of evts) {
-        if (byPhase[evt.phase]) {
-          byPhase[evt.phase].total++;
-          if (evt.status === "failed") byPhase[evt.phase].failed++;
-        }
-        if (evt.duration_ms !== undefined) {
-          totalDuration += evt.duration_ms;
-          durationCount++;
-        }
-      }
-    }
-
-    // Events/minute: average over last 5 filled buckets
-    const bucketValues = [...this.minuteBuckets.values()];
-    const eventsPerMinute =
-      bucketValues.length > 0
-        ? bucketValues.reduce((a, b) => a + b, 0) / bucketValues.length
-        : 0;
-
-    return {
-      totalJobs,
-      activeJobs,
-      avgDuration_ms: durationCount > 0 ? totalDuration / durationCount : 0,
-      successRate: completedOrFailed > 0 ? successCount / completedOrFailed : 0,
-      totalEvents,
-      byPhase,
-      eventsPerMinute,
-    };
+  /** The statistics over the given jobs (all kept jobs when none are given). */
+  getStats(jobIds: readonly string[] = this.getAllJobIds()): TelemetryStats {
+    return statsOverTimelines(jobIds.map((jobId) => ({ jobId, events: this.getTimeline(jobId), cutOff: this.cutOff.has(jobId) })));
   }
 
   // ── Private ────────────────────────────────────────────────────────────
@@ -306,6 +302,7 @@ export class PipelineTelemetryService {
       if (this.events.size >= MAX_JOBS && this.jobOrder.length > 0) {
         const oldest = this.jobOrder.shift()!;
         this.events.delete(oldest);
+        this.cutOff.delete(oldest);
       }
       buf = [];
       this.events.set(jobId, buf);
@@ -315,6 +312,7 @@ export class PipelineTelemetryService {
     buf.push(event);
     if (buf.length > MAX_EVENTS_PER_JOB) {
       buf.shift();
+      this.cutOff.add(jobId);
     }
   }
 }

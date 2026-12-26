@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publicOrigin } from "../services/public-origin.js";
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -8,7 +9,7 @@ import { apiGate } from "../middleware/api-gate.js";
 import * as sc from "../middleware/scope-checker.js";
 import { initStore, closeStore, getRepos } from "../db.js";
 import { generateApiKey } from "../auth/api-key-auth.js";
-import { siweAuthPlugin } from "../auth/siwe-auth.js";
+import { findSessionByToken, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { fiatRampRoutes } from "../routes/fiat-ramp.js";
 import {
   SCOPE_COVERED_ROUTES, UNSCOPED_ROUTES, PUBLIC_SCOPED_URL,
@@ -79,7 +80,7 @@ function issueEmptyScopeKey() {
 }
 
 function requiredScopes(route: ScopeCoveredRoute) {
-  if (route.requirement === "money-default-deny") return ["operator", "admin"];
+  if (route.requirement === "money-default-deny") return ["settlement", "admin"];
   if (route.requirement.includes("operator") && route.class !== "money-write" && route.class !== "admin") {
     return [...route.requirement, "operator:basic"];
   }
@@ -196,7 +197,7 @@ describe("a wallet session holds no scopes", () => {
 
   it("SIWE authentication routes remain open through the real login and session flow", async () => {
     const app = await buildApp("siwe");
-    const hostname = "localhost";
+    const { host: hostname } = publicOrigin();
     const nonceResponse = await app.inject({
       method: "GET", url: "/api/auth/nonce", headers: { host: hostname },
     });
@@ -204,7 +205,7 @@ describe("a wallet session holds no scopes", () => {
     const account = privateKeyToAccount(generatePrivateKey());
     const message = [
       `${hostname} wants you to sign in with your Ethereum account:`, account.address,
-      "", "Sign in to PCC.", "", `URI: http://${hostname}`, "Version: 1", "Chain ID: 8453",
+      "", "Sign in to PCC.", "", `URI: ${publicOrigin().origin}`, "Version: 1", "Chain ID: 84532",
       `Nonce: ${nonceResponse.json().nonce}`, `Issued At: ${new Date().toISOString()}`,
     ].join("\n");
     const signature = await account.signMessage({ message });
@@ -221,9 +222,10 @@ describe("a wallet session holds no scopes", () => {
     const sessions = await app.inject({ method: "GET", url: "/api/auth/sessions", headers });
     expect(sessions.statusCode).toBe(200);
     expect(sessions.json().count).toBe(1);
+    expect(findSessionByToken(token)).toBeDefined();
     const logout = await app.inject({ method: "POST", url: "/api/auth/logout", headers });
     expect(logout.statusCode).toBe(200);
     expect(logout.json()).toEqual({ ok: true });
-    expect(getRepos().sessions.findByToken(token)).toBeUndefined();
+    expect(findSessionByToken(token)).toBeUndefined();
   });
 });

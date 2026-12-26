@@ -124,6 +124,7 @@ export class BountyService {
       status: "active",
     };
     this.#demandSignals.set(signal.id, signal);
+    if (this.#demandSignals.size > 10_000) this.#demandSignals.delete(this.#demandSignals.keys().next().value as string); // keeps the newest 10,000
     return snapshot(signal);
   }
 

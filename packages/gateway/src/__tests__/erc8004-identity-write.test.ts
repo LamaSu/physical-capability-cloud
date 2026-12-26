@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { __resetServerSpendForTests } from "../services/server-spend.js";
 import Fastify, { type FastifyInstance } from "fastify";
 
 // All external services mocked at the module level.
@@ -80,10 +81,16 @@ describe("POST /api/auth/provision — ERC-8004 wire-up", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     app = await buildApp();
+    // The sign-up's chain write runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
   });
 
   afterEach(async () => {
     if (app) await app.close();
+    vi.unstubAllEnvs();
     closeStore();
   });
 
@@ -138,9 +145,10 @@ describe("POST /api/auth/provision — ERC-8004 wire-up", () => {
     expect(stored?.onchainStatus).toBe("written");
     expect(stored?.onchainChainId).toBe(84532);
 
-    // The helper should have been called with a did:pcc:<wallet> DID
+    // The named wallet is not proven in this call, so the on-chain identity names the key, never the wallet
     const call = mockRegisterAgentOnChain.mock.calls[0][0];
-    expect(call.agentDid).toMatch(/^did:pcc:0x61b4e2/);
+    expect(call.agentDid).toBe(`did:pcc:${body.key_id}`);
+    expect(call.agentDid).not.toMatch(/0x61b4e2/i);
   });
 
   it("returns 201 with onchain='pending' when chain write throws", async () => {
@@ -179,10 +187,16 @@ describe("ERC-8004 identity retry sweeper", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     app = await buildApp();
+    // The sign-up's chain write runs only within the server-spend limits.
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "100");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "60000");
+    __resetServerSpendForTests();
   });
 
   afterEach(async () => {
     if (app) await app.close();
+    vi.unstubAllEnvs();
     closeStore();
   });
 

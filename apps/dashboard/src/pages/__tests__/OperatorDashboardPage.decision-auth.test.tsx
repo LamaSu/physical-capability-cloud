@@ -65,14 +65,17 @@ beforeEach(() => {
       ok: true,
       kernels: { count: 1, items: [{ id: MACHINE_ID, name: MACHINE_NAME, status: "online", last_heartbeat: null }] },
     });
-    if (path === "/api/operator/approvals?status=pending") return json({ approvals: [{
-      id: APPROVAL_ID,
-      agentId: "agent-a",
-      capabilityType: "fdm",
-      estimatedCost: 2,
-      submittedAt: "2026-10-16T10:00:00.000Z",
-      status: "pending",
-    }] });
+    // The Approvals tab reads the caller's pending approvals from the Inbox's own list.
+    if (path === "/api/operator/work?limit=200") return json({
+      schemaId: "pcc.operator-work/v1",
+      kernels: [{ kernelId: MACHINE_ID, name: MACHINE_NAME }],
+      items: [{
+        id: `approval:${APPROVAL_ID}`, source: "approval", capabilityType: "decision-capability", phase: "awaiting_me",
+        postedAt: "2026-10-16T10:00:00.000Z", kernelId: MACHINE_ID, refs: { approvalId: APPROVAL_ID },
+        actions: ["approve", "reject"].map((op) => ({ op, allowed: true, reasonIfNot: null, route: { method: "POST", path: `/api/operator/approvals/${APPROVAL_ID}/${op}` } })),
+      }],
+      sources: {}, truncated: false,
+    });
     if (path === "/api/operator/emergency-stop") return json({ stopped: true, kernelId: MACHINE_ID });
     throw new Error("Unexpected request");
   });
@@ -141,7 +144,7 @@ function expectSignInAgain(action: Action) {
   } else {
     expect(container.textContent).toContain(`Error: ${SIGN_IN_AGAIN}`);
     expect(container.textContent).not.toContain("No pending approvals.");
-    expect(container.textContent).toContain("agent-a");
+    expect(container.textContent).toContain("decision-capability");
     expect(button("Approve").disabled).toBe(false);
     expect(button("Reject").disabled).toBe(false);
   }
@@ -157,7 +160,7 @@ function expectApprovedResult(action: Action) {
   } else {
     expect([...container.querySelectorAll("button")].some((element) => element.textContent === actionLabel(action))).toBe(false);
     expect(container.textContent).toContain("No pending approvals.");
-    expect(container.textContent).not.toContain("agent-a");
+    expect(container.textContent).not.toContain("decision-capability");
     expect(container.textContent).not.toContain("Error:");
   }
   expect(container.textContent).not.toContain(SIGN_IN_AGAIN);
@@ -205,4 +208,26 @@ describe("OperatorDashboardPage decision sign-in notices", () => {
       }
     }
   }
+});
+
+describe("OperatorDashboardPage approval ids", () => {
+  it("encodes the approval id into the decision path", async () => {
+    const id = "TEST_a/b c";
+    const base = authorizedFetch.getMockImplementation()!;
+    authorizedFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path !== "/api/operator/work?limit=200") return base(path, init);
+      return json({
+        schemaId: "pcc.operator-work/v1", kernels: [{ kernelId: MACHINE_ID, name: MACHINE_NAME }], sources: {}, truncated: false,
+        items: [{
+          id: "approval:TEST", source: "approval", capabilityType: "decision-capability", phase: "awaiting_me",
+          postedAt: "2026-10-16T10:00:00.000Z", kernelId: MACHINE_ID,
+          actions: [{ op: "approve", allowed: true, reasonIfNot: null, route: { method: "POST", path: `/api/operator/approvals/${encodeURIComponent(id)}/approve` } }],
+        }],
+      });
+    });
+    await renderPage("approve", "key held");
+    authorizedFetch.mockResolvedValueOnce(json({ ok: true }));
+    await click("approve");
+    expect(authorizedFetch).toHaveBeenCalledWith("/api/operator/approvals/TEST_a%2Fb%20c/approve", { method: "POST" });
+  });
 });

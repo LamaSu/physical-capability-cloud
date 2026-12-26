@@ -2,22 +2,26 @@ import type { FastifyInstance } from "fastify";
 import type { OperatorPolicy } from "@pcc/spec";
 import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 import { getStore } from "../db.js";
-import { schema, eq, and } from "@pcc/store";
-import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
+import { schema, eq, and, or } from "@pcc/store";
+import {
+  AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, provenByCookieOnly, refuseKernelAction, refuseKernelRead,
+} from "../auth/kernel-authority.js";
 import { SCOPE_AWAITING_ACCEPTANCE, SCOPE_AWAITING_FUNDING, scopeFundingVerdict } from "../services/scope-acceptance.js";
 import { reconcileAnswer, reconcileFundingRefusal, reconcilePaidScope, type ReconcileResult } from "../services/reconcile-paid-scope.js";
 import { paidScopeActivationTerms } from "../services/paid-scope-activation-terms.js";
 import { emergencyStopState, stopRefusal } from "./device-relay.js";
 import { scopeExpiryMs } from "../services/scope-expiry.js";
+import { KernelPolicyStopKept, stopKeptBody, writeKernelPolicy } from "../services/kernel-policy-write.js";
 
 const { operatorPolicies, pendingApprovals, toolCallRelay, executionScopes } = schema;
 
 /*
  * Board N31: every write here checks who may act on the kernel through auth/kernel-authority.ts
- * ("decide" for approve, reject, resume and policy writes; "stop_or_submit" for the e-stop and a
- * pending approval). GET policy checks "read": the admin and the kernel's proven owner read the
- * whole policy, and any other caller reads the emergency-stop bit alone. GET approvals is
- * unchanged here.
+ * ("decide" for approve, reject, resume and policy writes; "stop" for the e-stop; "stop_or_submit"
+ * for a pending approval). GET policy checks "read": the admin and the kernel's proven owner read the
+ * whole policy, and any other caller reads the emergency-stop bit alone. GET approvals names one
+ * kernel and checks "read" for it; the list across every kernel is the admin's. Consuming an
+ * approved approval checks "read" too, the right of the listing that hands out its id.
  */
 
 /**
@@ -140,7 +144,10 @@ export async function operatorRoutes(app: FastifyInstance) {
       if (!policy || policy.version !== 1) {
         return reply.status(400).send({ error: "Invalid policy: version must be 1" });
       }
-      // N31: replacing the policy can clear the stop and every guardrail, so it is a decision.
+      // Replacing the policy changes every guardrail, so it is a decision. It never ends an emergency stop:
+      // writeKernelPolicy rolls back a write that would leave a stopped kernel no longer stopped (emergencyStop
+      // false or missing), for the admin too, and the route answers 409 emergency_stop_kept. Only the resume
+      // route ends a stop.
       const refusal = refuseKernelAction(req, authority, req.params.kernelId, "decide");
       if (refusal) return reply.code(refusal.status).send(refusal.body);
 
@@ -148,21 +155,24 @@ export async function operatorRoutes(app: FastifyInstance) {
         const { db } = getStore();
         const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({
-            kernelId: req.params.kernelId,
-            policy: policy as any,
-            updatedAt: now,
-            updatedBy: "api",
-          })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy: policy as any, updatedAt: now, updatedBy: "api" },
-          })
-          .run();
+        writeKernelPolicy(req.params.kernelId, () => {
+          db.insert(operatorPolicies)
+            .values({
+              kernelId: req.params.kernelId,
+              policy: policy as any,
+              updatedAt: now,
+              updatedBy: "api",
+            })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy: policy as any, updatedAt: now, updatedBy: "api" },
+            })
+            .run();
+        });
 
         return { policy, updated: true, updatedAt: now };
-      } catch {
+      } catch (err) {
+        if (err instanceof KernelPolicyStopKept) return reply.status(409).send(stopKeptBody());
         return reply.status(500).send({ error: "Failed to save policy" });
       }
     },
@@ -174,36 +184,44 @@ export async function operatorRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const authority = authorityOf(req);
       if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
-      // N31: PATCH {emergencyStop:false} is a resume by another name, so a patch is a decision.
+      // A patch changes guardrails, so it is a decision. It never ends an emergency stop: a patch that would
+      // leave a stopped kernel no longer stopped is rolled back by writeKernelPolicy and answers 409
+      // emergency_stop_kept, for the admin too. Only the resume route ends a stop.
       const refusal = refuseKernelAction(req, authority, req.params.kernelId, "decide");
       if (refusal) return reply.code(refusal.status).send(refusal.body);
       const patch = req.body as Partial<OperatorPolicy>;
 
       try {
         const { db } = getStore();
-        const row = db.select().from(operatorPolicies)
-          .where(eq(operatorPolicies.kernelId, req.params.kernelId))
-          .get();
+        // The read and the write are one transaction that takes the write lock first (writeKernelPolicy), so a
+        // write by another connection (an emergency stop) lands before the read or after the write.
+        const merged = writeKernelPolicy(req.params.kernelId, () => {
+          const row = db.select().from(operatorPolicies)
+            .where(eq(operatorPolicies.kernelId, req.params.kernelId))
+            .get();
 
-        const existing = (row?.policy ?? DEFAULT_OPERATOR_POLICY) as unknown as OperatorPolicy;
-        const merged = { ...existing, ...patch, version: 1 } as OperatorPolicy;
-        const now = new Date().toISOString();
+          const existing = (row?.policy ?? DEFAULT_OPERATOR_POLICY) as unknown as OperatorPolicy;
+          const next = { ...existing, ...patch, version: 1 } as OperatorPolicy;
+          const now = new Date().toISOString();
 
-        db.insert(operatorPolicies)
-          .values({
-            kernelId: req.params.kernelId,
-            policy: merged as any,
-            updatedAt: now,
-            updatedBy: "api",
-          })
-          .onConflictDoUpdate({
-            target: operatorPolicies.kernelId,
-            set: { policy: merged as any, updatedAt: now, updatedBy: "api" },
-          })
-          .run();
+          db.insert(operatorPolicies)
+            .values({
+              kernelId: req.params.kernelId,
+              policy: next as any,
+              updatedAt: now,
+              updatedBy: "api",
+            })
+            .onConflictDoUpdate({
+              target: operatorPolicies.kernelId,
+              set: { policy: next as any, updatedAt: now, updatedBy: "api" },
+            })
+            .run();
+          return next;
+        });
 
         return { policy: merged, updated: true };
-      } catch {
+      } catch (err) {
+        if (err instanceof KernelPolicyStopKept) return reply.status(409).send(stopKeptBody());
         return reply.status(500).send({ error: "Failed to update policy" });
       }
     },
@@ -219,52 +237,60 @@ export async function operatorRoutes(app: FastifyInstance) {
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { kernelId, reason } = (req.body ?? {}) as { kernelId?: unknown; reason?: string };
     if (typeof kernelId !== "string" || !kernelId) return reply.status(400).send({ error: "kernelId required" });
-    // N31: the kernel's own operator may always stop it, even by a claimed identity (fail-safe).
-    const refusal = refuseKernelAction(req, authority, kernelId, "stop_or_submit");
+    // Whoever may run the kernel (the rule of its heartbeats) may stop it, and so may its proven operator (any
+    // credential, the sign-in cookie included), the admin, and the API key that made the kernel's signed
+    // registration (registeringKeyOf): stopping is the safe direction.
+    const refusal = refuseKernelAction(req, authority, kernelId, "stop");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
     try {
       const { db } = getStore();
-      const row = db.select().from(operatorPolicies)
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .get();
-
-      const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as unknown as OperatorPolicy;
-      policy.emergencyStop = true;
       const now = new Date().toISOString();
+      // The policy's read, its write and the rejections are one transaction that takes the write lock
+      // first, so a write by another connection lands before the read or after the stop.
+      db.transaction(() => {
+        const row = db.select().from(operatorPolicies)
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .get();
 
-      db.insert(operatorPolicies)
-        .values({ kernelId, policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" })
-        .onConflictDoUpdate({
-          target: operatorPolicies.kernelId,
-          set: { policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" },
-        })
-        .run();
+        const policy = (row?.policy ?? { ...DEFAULT_OPERATOR_POLICY }) as unknown as OperatorPolicy;
+        policy.emergencyStop = true;
 
-      // Cancel all pending approvals for this kernel
-      db.update(pendingApprovals)
-        .set({
-          status: "rejected",
-          decidedAt: now,
-          rejectionReason: `Emergency stop: ${reason ?? "operator activated"}`,
-        })
-        .where(and(
-          eq(pendingApprovals.kernelId, kernelId),
-          eq(pendingApprovals.status, "pending"),
-        ))
-        .run();
+        db.insert(operatorPolicies)
+          .values({ kernelId, policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" })
+          .onConflictDoUpdate({
+            target: operatorPolicies.kernelId,
+            set: { policy: policy as any, updatedAt: now, updatedBy: "emergency-stop" },
+          })
+          .run();
 
-      // Reject the relay calls still queued for this kernel. A reset must not
-      // restart motion (ISO 13850): a command queued before a stop must not run
-      // after the resume, even if the node never polled during the stop. Calls
-      // the node has already claimed are the operator node's to stop.
-      db.update(toolCallRelay)
-        .set({ status: "rejected", error: "emergency_stopped", completedAt: now })
-        .where(and(
-          eq(toolCallRelay.kernelId, kernelId),
-          eq(toolCallRelay.status, "pending"),
-        ))
-        .run();
+        // Reject every approval of this kernel that has not run: the pending ones, and the approved
+        // ones no machine has consumed yet, so an approval made before the stop does not run after
+        // the resume. Consumed ones have already been handed to the machine.
+        db.update(pendingApprovals)
+          .set({
+            status: "rejected",
+            decidedAt: now,
+            rejectionReason: `Emergency stop: ${reason ?? "operator activated"}`,
+          })
+          .where(and(
+            eq(pendingApprovals.kernelId, kernelId),
+            or(eq(pendingApprovals.status, "pending"), eq(pendingApprovals.status, "approved")),
+          ))
+          .run();
+
+        // Reject the relay calls still queued for this kernel. A reset must not
+        // restart motion (ISO 13850): a command queued before a stop must not run
+        // after the resume, even if the node never polled during the stop. Calls
+        // the node has already claimed are the operator node's to stop.
+        db.update(toolCallRelay)
+          .set({ status: "rejected", error: "emergency_stopped", completedAt: now })
+          .where(and(
+            eq(toolCallRelay.kernelId, kernelId),
+            eq(toolCallRelay.status, "pending"),
+          ))
+          .run();
+      }, { behavior: "immediate" });
 
       return { stopped: true, kernelId, reason, timestamp: now };
     } catch {
@@ -278,27 +304,31 @@ export async function operatorRoutes(app: FastifyInstance) {
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { kernelId } = (req.body ?? {}) as { kernelId?: unknown };
     if (typeof kernelId !== "string" || !kernelId) return reply.status(400).send({ error: "kernelId required" });
-    // N31: undoing a stop is a decision; a claimed identity may stop but never resume.
+    // Undoing a stop is a decision, which needs the proof carried by a key or bearer session.
     const refusal = refuseKernelAction(req, authority, kernelId, "decide");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
     try {
       const { db } = getStore();
-      const row = db.select().from(operatorPolicies)
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .get();
-
-      if (!row) return reply.status(404).send({ error: "No policy found for kernel" });
-
-      const policy = row.policy as unknown as OperatorPolicy;
-      policy.emergencyStop = false;
       const now = new Date().toISOString();
+      // The read and the write are one transaction that takes the write lock first, so a write by
+      // another connection lands before the read or after the resume.
+      const found = db.transaction(() => {
+        const row = db.select().from(operatorPolicies)
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .get();
+        if (!row) return false;
 
-      db.update(operatorPolicies)
-        .set({ policy: policy as any, updatedAt: now, updatedBy: "emergency-resume" })
-        .where(eq(operatorPolicies.kernelId, kernelId))
-        .run();
+        const policy = row.policy as unknown as OperatorPolicy;
+        policy.emergencyStop = false;
+        db.update(operatorPolicies)
+          .set({ policy: policy as any, updatedAt: now, updatedBy: "emergency-resume" })
+          .where(eq(operatorPolicies.kernelId, kernelId))
+          .run();
+        return true;
+      }, { behavior: "immediate" });
 
+      if (!found) return reply.status(404).send({ error: "No policy found for kernel" });
       return { resumed: true, kernelId, timestamp: now };
     } catch {
       return reply.status(500).send({ error: "Failed to resume" });
@@ -337,7 +367,7 @@ export async function operatorRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "invalid_body", message: "parameters must be a plain object." });
     }
     // N31: a pre-approved submission is an approval decision; a pending one is a request the
-    // kernel's own principal may queue.
+    // kernel's proven operator may queue.
     const refusal = refuseKernelAction(req, authority, kernelId, preApproved ? "decide" : "stop_or_submit");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
     try {
@@ -389,6 +419,23 @@ export async function operatorRoutes(app: FastifyInstance) {
     }
     const kernelId = query.kernelId as string | undefined;
     const status = query.status as string | undefined;
+
+    // A list names one kernel and needs the right to read its approvals (the admin, or a wallet
+    // proven to be its operator). The list across every kernel is the admin's alone. A kernel
+    // the caller may not read answers like a kernel that is not registered.
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    if (!kernelId && !authority.admin) {
+      return reply.code(400).send({
+        error: "kernel_id_required",
+        message: "Name the kernel whose approvals you want: GET /api/operator/approvals?kernelId=<your kernel id>. The list across every kernel is for the gateway admin.",
+      });
+    }
+    if (kernelId) {
+      // A caller who may run the kernel learns what is missing (403); anybody else gets 404.
+      const refused = refuseKernelRead(req, authority, kernelId);
+      if (refused) return reply.code(refused.status).send(refused.body);
+    }
 
     try {
       const { db } = getStore();
@@ -501,6 +548,86 @@ export async function operatorRoutes(app: FastifyInstance) {
         return { approval: row, rejected: true };
       } catch {
         return reply.status(500).send({ error: "Failed to reject" });
+      }
+    },
+  );
+
+  /**
+   * POST /api/operator/approvals/:id/consume: the machine takes an approved job, once. A node
+   * (scripts/ot2-agent.py) lists GET /api/operator/approvals?status=approved&kernelId=... and runs
+   * a job only after this answers 200 {consumed: true}; every later consume of the same approval
+   * answers 409, and the approved listing no longer shows it.
+   *
+   * Who: the gateway admin, or a caller with the right to read the kernel's approvals (the same
+   * right as the listing that hands out the id: a wallet proven to be the kernel's operator, or the
+   * key of the sign-up the kernel is registered under), carried by a key or a bearer session: the
+   * operator's sign-in cookie alone gets 403 explicit_credential_required, as approve does. Anyone
+   * else gets the answer of an approval that does not exist.
+   *
+   * The stop, the expiry and the move from approved to consumed are one write: an IMMEDIATE
+   * transaction takes the database's write lock before the stop is read, so no stop, in this
+   * process or another one on the same file, commits between the check and the update.
+   *   - 409 kernel_emergency_stopped while the kernel's stop is engaged; 503 policy_unavailable
+   *     when its policy cannot be read. Nothing is consumed. POST /api/operator/emergency-stop
+   *     rejects the kernel's approved approvals in its own write, so one approved before the stop
+   *     answers 409 approval_not_consumable after the resume.
+   *   - 409 approval_expired once its expiry has passed or cannot be read.
+   *   - 409 approval_not_consumable with the current status for anything not approved.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/api/operator/approvals/:id/consume",
+    async (req, reply) => {
+      const authority = authorityOf(req);
+      if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+      const notFound = { error: "approval_not_found", message: "No approval with this id is recorded." };
+      try {
+        const { db } = getStore();
+        const target = db.select({ kernelId: pendingApprovals.kernelId }).from(pendingApprovals)
+          .where(eq(pendingApprovals.id, req.params.id))
+          .get();
+        if (!target) return reply.status(404).send(notFound);
+        // A refused caller learns only what a missing approval says; a failed kernel read stays a 503.
+        const refusal = refuseKernelAction(req, authority, target.kernelId, "read");
+        if (refusal) return reply.code(refusal.status === 503 ? 503 : 404).send(refusal.status === 503 ? refusal.body : notFound);
+        // A state change, so the operator's sign-in cookie alone does not carry it, as for approve.
+        if (provenByCookieOnly(authority)) return reply.code(403).send(EXPLICIT_CREDENTIAL_REQUIRED);
+
+        type Outcome =
+          | { kind: "stop"; state: "stopped" | "unavailable" }
+          | { kind: "expired" }
+          | { kind: "not_consumable"; status: string }
+          | { kind: "consumed" };
+        const outcome = db.transaction((tx): Outcome => {
+          const stop = emergencyStopState(target.kernelId);
+          if (stop !== "clear") return { kind: "stop", state: stop };
+          const row = tx.select({ status: pendingApprovals.status, expiresAt: pendingApprovals.expiresAt })
+            .from(pendingApprovals).where(eq(pendingApprovals.id, req.params.id)).get();
+          if (!row) return { kind: "not_consumable", status: "unknown" };
+          if (row.status !== "approved") return { kind: "not_consumable", status: row.status };
+          // An expiry that can't be read is an expired one.
+          if (scopeExpiryMs(row.expiresAt) <= Date.now()) return { kind: "expired" };
+          const { changes } = tx.update(pendingApprovals)
+            .set({ status: "consumed" })
+            .where(and(eq(pendingApprovals.id, req.params.id), eq(pendingApprovals.status, "approved")))
+            .run();
+          return changes === 1 ? { kind: "consumed" } : { kind: "not_consumable", status: "unknown" };
+        }, { behavior: "immediate" });
+
+        if (outcome.kind === "stop") return stopRefusal(reply, outcome.state);
+        if (outcome.kind === "expired") {
+          return reply.status(409).send({ error: "approval_expired", message: "This approval has expired; this request changed nothing." });
+        }
+        if (outcome.kind === "not_consumable") {
+          return reply.status(409).send({
+            error: "approval_not_consumable",
+            status: outcome.status,
+            message: `This approval is ${outcome.status}, not approved; this request changed nothing.`,
+          });
+        }
+        return { consumed: true, approvalId: req.params.id };
+      } catch (err) {
+        req.log.warn({ approvalId: req.params.id, err }, "approval consume failed");
+        return reply.status(500).send({ error: "consume_failed", message: "The approval could not be consumed; nothing changed." });
       }
     },
   );

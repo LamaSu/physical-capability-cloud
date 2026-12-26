@@ -268,14 +268,27 @@ describe("session keys are bound to the session address and self-service scope s
     expect(getRepos().apiKeys.countByOperator(session.walletAddress)).toBe(1);
   });
 
-  it("five live non-session keys retain the cap and return only too_many_keys", async () => {
+  it("five live keys that only name the wallet never fill its places", async () => {
     const app = await buildApp();
     const session = issueSession();
-    const keys = Array.from({ length: 5 }, () => insertKey({ metadata: { source: "landing-page" } }));
+    const named = Array.from({ length: 5 }, () => insertKey({ metadata: { source: "landing-page" } }));
+    const response = await mint(app, session.token);
+    expect(response.statusCode, response.body).toBe(201);
+    for (const { record } of named) expect(getRepos().apiKeys.findById(record.id)).toEqual(record);
+  });
+
+  it("five live keys the wallet proved keep the cap, whatever their capital letters, and return only too_many_keys", async () => {
+    const app = await buildApp();
+    const session = issueSession();
+    const mixedCase = `0x${session.walletAddress.slice(2).toUpperCase()}`;
+    const keys = Array.from({ length: 5 }, (_, i) => insertKey({
+      operatorId: i % 2 === 0 ? mixedCase : session.walletAddress,
+      metadata: { source: "landing-page", identityProof: "siwe-session" },
+    }));
     const response = await mint(app, session.token);
     expect(response.statusCode).toBe(429);
     expect(response.json()).toEqual({ error: "too_many_keys", message: "Maximum 5 active API keys per operator" });
-    expect(getRepos().apiKeys.findByOperator(session.walletAddress)).toEqual(keys.map(({ record }) => record));
+    for (const { record } of keys) expect(getRepos().apiKeys.findById(record.id)).toEqual(record);
   });
 
   it("cleanup preserves other sessions, non-session keys and keys for another address", async () => {

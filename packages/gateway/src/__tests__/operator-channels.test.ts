@@ -30,6 +30,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterAll, beforeAll } from "vitest";
+import { actAsAdmin } from "./helpers/act-as-admin.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   attachChannel,
@@ -183,6 +184,7 @@ describe("operator-channels HTTP routes", () => {
   beforeEach(async () => {
     _clearOperatorChannelsForTests();
     app = Fastify({ logger: false });
+    actAsAdmin(app);
     await app.register(operatorChannelsRoutes);
     await app.ready();
   });
@@ -299,6 +301,8 @@ describe("A2A skills: pcc-attach-channel + author-integration extension", () => 
     process.env.PCC_A2A_AUTH_DISABLED = "true";
     initStore({ seed: true });
     app = Fastify({ logger: false });
+    // The channel skills attach only for the operator's proven wallet or the admin.
+    actAsAdmin(app);
     await app.register(a2aTasksRoutes);
     await app.ready();
   });
@@ -314,7 +318,7 @@ describe("A2A skills: pcc-attach-channel + author-integration extension", () => 
     __resetA2ATasksForTest();
   });
 
-  it("pcc-attach-channel with single-channel shorthand attaches one channel", async () => {
+  it("pcc-attach-channel with single-channel shorthand attaches one channel (as the admin)", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -342,7 +346,7 @@ describe("A2A skills: pcc-attach-channel + author-integration extension", () => 
     expect(body.result.artifacts[0].data.totalChannelsNow).toBe(1);
   });
 
-  it("pcc-attach-channel batch attaches all entries", async () => {
+  it("pcc-attach-channel batch attaches all entries (as the admin)", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",
@@ -400,7 +404,7 @@ describe("A2A skills: pcc-attach-channel + author-integration extension", () => 
     expect(body.error?.code).toBeDefined();
   });
 
-  it("pcc-author-integration with channels[] + availability attaches both in one shot", async () => {
+  it("pcc-author-integration with channels[] + availability attaches both in one shot (as the admin)", async () => {
     const res = await app.inject({
       method: "POST",
       url: "/a2a/tasks/send",

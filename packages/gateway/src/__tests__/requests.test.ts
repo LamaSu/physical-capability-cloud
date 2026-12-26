@@ -31,13 +31,19 @@ import { initJobOffersStore, _resetJobOffersStoreForTests } from "../services/jo
 // /api/requests/:id/publish now call produceJobOffersForRequest(), which
 // calls getJobOffersStore() — that throws if uninitialised, so this file's
 // routes need the same boot dependency the real server wires at startup.
+// Request writes are the gateway admin's until rows record who created them.
+const TEST_ADMIN_KEY = "TEST_requests_admin_key";
+const ADMIN = { "x-admin-key": TEST_ADMIN_KEY };
+
 beforeAll(() => {
   process.env.PCC_DB_PATH = ":memory:";
   initStore({ seed: true });
   initJobOffersStore({});
+  process.env.PCC_ADMIN_KEY = TEST_ADMIN_KEY;
 });
 
 afterAll(() => {
+  delete process.env.PCC_ADMIN_KEY;
   closeStore();
   _resetJobOffersStoreForTests();
 });
@@ -264,7 +270,7 @@ describe("GET /api/requests", () => {
 
   it("filters by status", async () => {
     // Cancel the seeded request first
-    await app.inject({ method: "DELETE", url: "/api/requests/req-moltpod-001" });
+    await app.inject({ headers: ADMIN, method: "DELETE", url: "/api/requests/req-moltpod-001" });
 
     const res = await app.inject({ method: "GET", url: "/api/requests?status=cancelled" });
     const body = res.json();
@@ -334,6 +340,7 @@ describe("POST /api/requests/:id/decompose", () => {
 
   it("re-decomposes and returns updated request", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: "/api/requests/req-moltpod-001/decompose",
     });
@@ -348,6 +355,7 @@ describe("POST /api/requests/:id/decompose", () => {
 
   it("returns 404 for unknown request", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: "/api/requests/req-fake/decompose",
     });
@@ -355,8 +363,9 @@ describe("POST /api/requests/:id/decompose", () => {
   });
 
   it("returns 409 when request is cancelled", async () => {
-    await app.inject({ method: "DELETE", url: "/api/requests/req-moltpod-001" });
+    await app.inject({ headers: ADMIN, method: "DELETE", url: "/api/requests/req-moltpod-001" });
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: "/api/requests/req-moltpod-001/decompose",
     });
@@ -391,6 +400,7 @@ describe("POST /api/requests/:id/publish", () => {
 
   it("publishes all pending nodes as bounties", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: `/api/requests/${requestId}/publish`,
     });
@@ -409,6 +419,7 @@ describe("POST /api/requests/:id/publish", () => {
 
   it("returns 404 for unknown request", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: "/api/requests/req-fake/publish",
     });
@@ -416,8 +427,9 @@ describe("POST /api/requests/:id/publish", () => {
   });
 
   it("returns 409 for cancelled request", async () => {
-    await app.inject({ method: "DELETE", url: `/api/requests/${requestId}` });
+    await app.inject({ headers: ADMIN, method: "DELETE", url: `/api/requests/${requestId}` });
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: `/api/requests/${requestId}/publish`,
     });
@@ -451,6 +463,7 @@ describe("PUT /api/requests/:id", () => {
 
   it("updates title and budget", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}`,
       payload: { title: "Updated Robot", budget: 3000 },
@@ -463,6 +476,7 @@ describe("PUT /api/requests/:id", () => {
 
   it("returns 404 for unknown request", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: "/api/requests/req-fake",
       payload: { title: "New title" },
@@ -471,8 +485,9 @@ describe("PUT /api/requests/:id", () => {
   });
 
   it("returns 409 for cancelled request", async () => {
-    await app.inject({ method: "DELETE", url: `/api/requests/${requestId}` });
+    await app.inject({ headers: ADMIN, method: "DELETE", url: `/api/requests/${requestId}` });
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}`,
       payload: { title: "New title" },
@@ -506,7 +521,7 @@ describe("DELETE /api/requests/:id", () => {
   });
 
   it("cancels the request", async () => {
-    const res = await app.inject({ method: "DELETE", url: `/api/requests/${requestId}` });
+    const res = await app.inject({ headers: ADMIN, method: "DELETE", url: `/api/requests/${requestId}` });
     expect(res.statusCode).toBe(200);
     expect(res.json().deleted).toBe(true);
 
@@ -516,7 +531,7 @@ describe("DELETE /api/requests/:id", () => {
   });
 
   it("returns 404 for unknown request", async () => {
-    const res = await app.inject({ method: "DELETE", url: "/api/requests/req-fake" });
+    const res = await app.inject({ headers: ADMIN, method: "DELETE", url: "/api/requests/req-fake" });
     expect(res.statusCode).toBe(404);
   });
 });
@@ -631,6 +646,9 @@ describe("POST /api/requests/:id/nodes/:nodeId/assign", () => {
     await bootstrap.close();
 
     app = await buildAuthedApp(OPERATOR_ID);
+    // A step is assigned only on a published request.
+    const published = await app.inject({ headers: ADMIN, method: "POST", url: `/api/requests/${requestId}/publish` });
+    expect(published.statusCode).toBe(200);
   });
 
   afterEach(async () => {
@@ -639,6 +657,7 @@ describe("POST /api/requests/:id/nodes/:nodeId/assign", () => {
 
   it("assigns an operator to a node (self-assign)", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: `/api/requests/${requestId}/nodes/${firstNodeId}/assign`,
       payload: { operatorId: OPERATOR_ID },
@@ -649,23 +668,19 @@ describe("POST /api/requests/:id/nodes/:nodeId/assign", () => {
     expect(node.status).toBe("assigned");
   });
 
-  it("self-assigns to the caller when operatorId is missing", async () => {
-    // R3 security hardening: an empty body no longer returns 400 — the route
-    // now self-assigns the node to the authenticated caller. Non-broker
-    // callers can only act on their own behalf anyway.
+  it("refuses an assignment that names no operator", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: `/api/requests/${requestId}/nodes/${firstNodeId}/assign`,
       payload: {},
     });
-    expect(res.statusCode).toBe(200);
-    const { node } = res.json();
-    expect(node.assignedOperator).toBe(OPERATOR_ID);
-    expect(node.status).toBe("assigned");
+    expect(res.statusCode).toBe(400);
   });
 
   it("returns 404 for unknown node", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "POST",
       url: `/api/requests/${requestId}/nodes/node-fake/assign`,
       payload: { operatorId: OPERATOR_ID },
@@ -710,6 +725,7 @@ describe("PUT /api/requests/:id/nodes/:nodeId/status", () => {
 
   it("updates node status to in_progress", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}/nodes/${firstNodeId}/status`,
       payload: { status: "in_progress" },
@@ -720,6 +736,7 @@ describe("PUT /api/requests/:id/nodes/:nodeId/status", () => {
 
   it("returns 400 for invalid status value", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}/nodes/${firstNodeId}/status`,
       payload: { status: "flying" },
@@ -729,6 +746,7 @@ describe("PUT /api/requests/:id/nodes/:nodeId/status", () => {
 
   it("returns 400 when status is missing", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}/nodes/${firstNodeId}/status`,
       payload: {},
@@ -738,6 +756,7 @@ describe("PUT /api/requests/:id/nodes/:nodeId/status", () => {
 
   it("returns 404 for unknown node", async () => {
     const res = await app.inject({
+      headers: ADMIN,
       method: "PUT",
       url: `/api/requests/${requestId}/nodes/node-fake/status`,
       payload: { status: "completed" },
