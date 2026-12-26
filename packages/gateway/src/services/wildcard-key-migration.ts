@@ -1,5 +1,6 @@
 import { sql, type Store } from "@pcc/store";
 import { parseStoredScopes, SELF_SERVICE_KEY_SCOPES } from "../auth/key-scopes.js";
+import { forgetProvenKeyId } from "../middleware/proven-keys.js";
 
 export const SELF_SERVICE_METADATA_PREDICATE = "json_valid(metadata) AND json_type(metadata) = 'object' AND json_extract(metadata, '$.source') = 'landing-page'";
 
@@ -62,6 +63,7 @@ export function runWildcardKeyMigration(
       } else {
         revoked += tx.run(sql`UPDATE api_keys SET revoked_at = ${now}
           WHERE id = ${id} AND revoked_at IS NULL`).changes;
+        forgetProvenKeyId(id);
       }
     }
 

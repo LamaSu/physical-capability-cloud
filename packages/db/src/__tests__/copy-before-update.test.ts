@@ -249,7 +249,8 @@ describe("how the copy is made", () => {
 
   it("starts at the same time harm neither the database nor the copy", async () => {
     earlierDatabase(dbPath, 200_000);
-    createStore({ dbPath, seed: false }).close(); // as a version that hands in no commit leaves it: store_upgrades exists
+    createStore({ dbPath, seed: false }).close(); // as a version that hands in no commit leaves it: its tables, no store_upgrades
+    const before = tables(dbPath);
     const script = join(work, "TEST_start.mjs");
     const dist = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/index.js");
     writeFileSync(script, [
@@ -269,9 +270,7 @@ describe("how the copy is made", () => {
     const db = new Database(dbPath);
     expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
     db.close();
-    const copy = new Database(copyOf(TEST_COMMIT_A), { readonly: true });
-    expect(copy.prepare("SELECT count(*) AS n FROM store_upgrades WHERE id LIKE 'opened-by-version:%'").get()).toEqual({ n: 0 });
-    copy.close();
+    expect(tables(copyOf(TEST_COMMIT_A))).toEqual(before); // every table committed before the starts, nothing they wrote
     expect(rowCount(copyOf(TEST_COMMIT_A))).toBe(200_000);
     expect(readdirSync(work).filter((n) => n.includes(".partial"))).toEqual([]);
   }, 60_000);

@@ -10,6 +10,7 @@ import { apiGate } from "../middleware/api-gate.js";
 import { scopeChecker, __resetScopeCacheForTests } from "../middleware/scope-checker.js";
 import { tenantContext } from "../middleware/tenant-context.js";
 import { rateLimiter, __resetRateLimitState } from "../middleware/rate-limiter.js";
+import { __resetProvenKeys } from "../middleware/proven-keys.js";
 import { hashApiKey, provisionApiKey } from "../auth/api-key-auth.js";
 import { findSessionByToken, siweAuthPlugin } from "../auth/siwe-auth.js";
 import { provisionRoutes } from "../routes/provision.js";
@@ -64,6 +65,7 @@ beforeEach(async () => {
   logLines = [];
   bodyStreamIterations = 0;
   __resetRateLimitState();
+  __resetProvenKeys();
   __resetScopeCacheForTests();
   const store = initStore({ seed: false });
   for (const [id, token, operatorId, scopes] of [
@@ -925,13 +927,36 @@ describe("W1 wallet ceremony", () => {
     }
   });
 
-  it("global onRequest rate limit precedes I1 without authenticating an exhausted IP", async () => {
+  it("global onRequest rate limit precedes the key-material refusal: a key not proven yet is refused by an exhausted IP without being looked up or counted", async () => {
     const { request } = await create();
     for (let i = 0; i < 201; i++) await app.inject(`${path}/${request.requestId}`);
     const before = getRepos().apiKeys.findById("owner")?.usageCount;
     const response = await app.inject({ method: "POST", url: `${path}/${request.requestId}/approve`, headers: owner, payload: { secret: "refused-sentinel" } });
     expect(response.statusCode).toBe(429); expect(response.json()).toEqual({ error: "rate_limited" });
+    expect(response.headers["ratelimit-limit"]).toBe("200");
     expect(getRepos().apiKeys.findById("owner")?.usageCount).toBe(before);
+  });
+
+  it("global onRequest rate limit precedes the key-material refusal: a proven key goes on from an exhausted IP on its own allowance and is refused when that is used up", async () => {
+    const { request } = await create();
+    const approve = () => app.inject({ method: "POST", url: `${path}/${request.requestId}/approve`, headers: owner, payload: { secret: "refused-sentinel" } });
+    const proof = await approve();
+    expect(proof.statusCode).toBe(400); expect(proof.json()).toEqual({ error: "key_material_refused" });
+    for (let i = 0; i < 201; i++) await app.inject(`${path}/${request.requestId}`);
+    expect((await app.inject(`${path}/${request.requestId}`)).statusCode).toBe(429);
+    const usage = () => Number(getRepos().apiKeys.findById("owner")?.usageCount);
+    const before = usage();
+    const onward = await approve();
+    expect(onward.statusCode).toBe(400); expect(onward.json()).toEqual({ error: "key_material_refused" });
+    expect(onward.headers["ratelimit-limit"]).toBe("600");
+    expect(usage()).toBe(before + 1);
+    for (let i = 1; i < 600; i++) expect((await approve()).statusCode).toBe(400);
+    const counted = usage();
+    const spent = await approve();
+    expect(spent.statusCode).toBe(429); expect(spent.json()).toEqual({ error: "rate_limited" });
+    expect(spent.headers["ratelimit-limit"]).toBe("600"); expect(spent.headers["retry-after"]).toMatch(/^\d+$/);
+    expect(spent.body).not.toContain("refused-sentinel");
+    expect(usage()).toBe(counted);
   });
 
   it.each(["GET", "HEAD"] as const)("%s with a body is invalid_request without reading the stream", async method => {

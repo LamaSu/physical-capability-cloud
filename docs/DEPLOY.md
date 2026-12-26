@@ -231,13 +231,31 @@ needs twice the file with its `-wal` file, plus 64 MiB free). The two newest cop
 
 To go back to the state before the version `<sha>`:
 
-1. Stop the gateway.
-2. Move away the database with its `-wal` and `-shm` files: `pcc.db`, `pcc.db-wal`, `pcc.db-shm`.
+1. Stop the gateway. Then, in the database's folder, list the machines stopped or started again since the update
+   (their rows in `operator_policies` that differ from the copy; `stopped` 1 is a stop, 0 a resume):
+
+   ```bash
+   sqlite3 pcc.db "ATTACH 'pcc.db.before-<first 12 of sha>' AS copy; SELECT kernel_id, json_extract(policy, '$.emergencyStop') AS stopped, updated_at, updated_by FROM (SELECT * FROM operator_policies EXCEPT SELECT * FROM copy.operator_policies);"
+   ```
+
+   Keep the list. The copy would undo each of these stops and resumes: a machine stopped since the update would be
+   told `"emergencyStop":"clear"` and handed its queued jobs, and one started again would be stopped.
+2. Move the database with those of its `-wal` and `-shm` files that are there (`pcc.db`, `pcc.db-wal`, `pcc.db-shm`)
+   into one folder, `moved-away/` beside it, under the same names.
 3. Copy `pcc.db.before-<first 12 of sha>` to `pcc.db`. Keep the copy itself until the old version runs. When
    `<sha>` is started again later, it makes a fresh copy under the same name, with what the old version wrote meanwhile.
+   Then write the listed rows into it, so the old version starts with every stop and resume of the list:
+
+   ```bash
+   sqlite3 pcc.db "ATTACH 'moved-away/pcc.db' AS updated; INSERT OR REPLACE INTO operator_policies SELECT * FROM updated.operator_policies EXCEPT SELECT * FROM operator_policies;"
+   ```
+
+   Both versions keep a machine's stop in the same row and field, so the row is taken over whole. To check:
+   `sqlite3 pcc.db "SELECT kernel_id, json_extract(policy, '$.emergencyStop') FROM operator_policies;"` shows each
+   machine of the list as the list shows it.
 4. Start the version that ran before `<sha>` (Rollback above). A later version would update the file again.
 
-Everything written since the update is gone. Stored files (`blobs/`, `feedback.jsonl`, `waitlist.jsonl` and the like)
+Everything else written since the update is gone. Stored files (`blobs/`, `feedback.jsonl`, `waitlist.jsonl` and the like)
 and `workflow.sqlite` are not in the copy; they stay as they are. The copy sits on the same disk as the database: it
 does not help when that disk is lost, so it is no backup.
 
@@ -446,3 +464,4 @@ An unrecognized escrow version answers HTTP 409 `escrow_version_unknown` on thos
 - **Canary / weighted rollout** — would require Cloudflare Workers or a Railway replica layer to split traffic. Skipped until capability.network has enough traffic to warrant it.
 - **Auto-rollback on error rate** — Sentry + Railway API could wire this up as a follow-up.
 - **Multi-region** — single Railway region for now.
+- **A limit on the server's spending in money.** `PCC_SERVER_SPEND_PER_CALLER` and `PCC_SERVER_SPEND_ALL` count attempts of each kind, not dollars, in the memory of one process: they start again at every start of the server, an update included, and a second gateway process counts by itself. Run exactly one gateway process, and set the money ceiling in each provider's own account.

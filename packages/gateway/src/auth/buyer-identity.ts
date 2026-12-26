@@ -27,7 +27,7 @@ export const BUYER_PROOF_REQUIRED = {
   error: "forbidden",
   reason: "buyer_proof_required",
   message:
-    "A paid job's buyer must be your proven wallet (wallet sign-in proof, WP-A), or the gateway admin acts for it. An API key's claimed identity is not proof.",
+    "A paid job's buyer must be your proven wallet (wallet sign-in proof), or the gateway admin acts for it. An API key's claimed identity is not proof.",
 } as const;
 
 export const BUYER_MISMATCH = {

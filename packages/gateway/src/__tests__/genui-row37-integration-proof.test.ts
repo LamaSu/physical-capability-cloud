@@ -94,7 +94,11 @@ const JSON_HEADERS = {
 interface McpSession {
   sessionId: string;
   protocolVersion: string;
+  serverInfo: any;
 }
+
+// Production names its public address, as the real server must before it starts; a made-up host.
+const TEST_PUBLIC_URL = "https://TEST_gateway.example";
 
 async function initSession(app: FastifyInstance, mountPath: string): Promise<McpSession> {
   const res = await app.inject({
@@ -114,13 +118,14 @@ async function initSession(app: FastifyInstance, mountPath: string): Promise<Mcp
   });
   const sessionId = String(res.headers["mcp-session-id"]);
   const protocolVersion = res.json().result.protocolVersion as string;
+  const serverInfo = res.json().result.serverInfo;
   await app.inject({
     method: "POST",
     url: mountPath,
     headers: { ...JSON_HEADERS, "mcp-session-id": sessionId, "mcp-protocol-version": protocolVersion },
     payload: { jsonrpc: "2.0", method: "notifications/initialized" },
   });
-  return { sessionId, protocolVersion };
+  return { sessionId, protocolVersion, serverInfo };
 }
 
 async function rpc(
@@ -400,6 +405,7 @@ function snapshotElement(el: any, host: Host): { classList: string[]; value: str
 describe("row-37 proof: POSITIVE + STATES (prod, open gate)", () => {
   const SAVED: Record<string, string | undefined> = {
     NODE_ENV: process.env.NODE_ENV,
+    PCC_PUBLIC_URL: process.env.PCC_PUBLIC_URL,
     PCC_MCP_APP_DOMAIN: process.env.PCC_MCP_APP_DOMAIN,
     PCC_API_BASE_URL: process.env.PCC_API_BASE_URL,
     PCC_DEPLOYMENT_ENV: process.env.PCC_DEPLOYMENT_ENV,
@@ -434,6 +440,7 @@ describe("row-37 proof: POSITIVE + STATES (prod, open gate)", () => {
 
   beforeAll(async () => {
     process.env.NODE_ENV = "production";
+    process.env.PCC_PUBLIC_URL = TEST_PUBLIC_URL;
     process.env.PCC_MCP_APP_DOMAIN = APP_DOMAIN;
     // The upstream-proxy base gate runs BEFORE the domain gate; give it a valid, isolated
     // base (mirrors mcp-apps-readonly-surface.test.ts) so this suite exercises the DOMAIN
@@ -473,6 +480,8 @@ describe("row-37 proof: POSITIVE + STATES (prod, open gate)", () => {
     expect(MCP_APP_RENDER_IR_URI).toBe(FROZEN_RENDER_IR_URI);
 
     const session = await initSession(app, "/mcp");
+    // The handshake's icon is this installation's own, under its configured address.
+    expect(session.serverInfo.icons).toEqual([{ src: "https://test_gateway.example/pcc-icon.svg", mimeType: "image/svg+xml" }]);
     const tools = await listTools(app, "/mcp", session);
     const tool = tools.find((t) => t.name === "render_pcc_dashboard_ir");
     expect(tool).toBeDefined();
@@ -793,6 +802,7 @@ describe("row-37 proof: POSITIVE + STATES (prod, open gate)", () => {
 describe("row-37 proof: NEGATIVE (prod, closed gate)", () => {
   const SAVED: Record<string, string | undefined> = {
     NODE_ENV: process.env.NODE_ENV,
+    PCC_PUBLIC_URL: process.env.PCC_PUBLIC_URL,
     PCC_MCP_APP_DOMAIN: process.env.PCC_MCP_APP_DOMAIN,
     PCC_API_BASE_URL: process.env.PCC_API_BASE_URL,
     PCC_DEPLOYMENT_ENV: process.env.PCC_DEPLOYMENT_ENV,
@@ -801,6 +811,7 @@ describe("row-37 proof: NEGATIVE (prod, closed gate)", () => {
 
   beforeAll(async () => {
     process.env.NODE_ENV = "production";
+    process.env.PCC_PUBLIC_URL = TEST_PUBLIC_URL;
     delete process.env.PCC_MCP_APP_DOMAIN; // resolveMcpAppDomain() -> the .invalid placeholder
     process.env.PCC_DEPLOYMENT_ENV = "staging";
     process.env.PCC_API_BASE_URL = "https://pcc-gateway-staging.up.railway.app";

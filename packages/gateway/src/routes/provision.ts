@@ -23,6 +23,7 @@ import { canProvision } from "../middleware/security-hardening.js";
 import { takeServerSpend } from "../services/server-spend.js";
 import { serverSpendCallerOf } from "../services/server-spend-caller.js";
 import { classifyChainError } from "../services/chain-error-code.js";
+import { forgetProvenKeyId } from "../middleware/proven-keys.js";
 import {
   registerAgentOnChain,
   isIdentityWriteEnabled,
@@ -495,6 +496,7 @@ export async function provisionRoutes(app: FastifyInstance) {
     }
 
     repo.revoke(keyId);
+    forgetProvenKeyId(keyId);
     return reply.send({ ok: true, key_id: keyId, revoked_at: new Date().toISOString() });
   });
 }

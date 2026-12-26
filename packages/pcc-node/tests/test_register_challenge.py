@@ -720,6 +720,17 @@ def test_start_exits_78_after_a_permanent_refusal(tmp_path, gateway, cell):
         assert ("self-service API key" if cell == "challenge-403" else "already bound to a different signing key") in result.stderr
 
 
+def test_start_exits_78_when_the_challenge_is_for_another_name_of_the_gateway(tmp_path, gateway):
+    from pcc_node import register
+    gateway.domain = "TEST-other-name.example.test"
+    result, daemon = invoke_start(tmp_path, gateway)
+    assert result.exit_code == register.PERMANENT_REFUSAL_EXIT == 78, result.output + result.stderr
+    assert "registration challenge is for TEST-other-name.example.test" in result.stderr
+    assert "check PCC_BASE or --pcc-base" in result.stderr
+    assert not gateway.posts()
+    daemon.assert_not_called()
+
+
 def daemon_surroundings(tmp_path, monkeypatch):
     from pcc_node import daemon
     monkeypatch.setattr(daemon, "PID_FILE", str(tmp_path / "node.pid"))

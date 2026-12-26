@@ -709,7 +709,7 @@ describe("N176 batch operator decisions", () => {
       expect(anonymous.json()).toEqual({
         error: "api_key_required",
         message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.",
-        provision_url: "/api/auth/provision", docs: "https://capability.network/whitepaper.md",
+        provision_url: "/api/auth/provision", docs: "/whitepaper.md",
       });
       const unproven = await app.inject({ method: "POST", url, payload, headers: bearer(claimed.rawKey) });
       expect(unproven.statusCode, unproven.body).toBe(403);

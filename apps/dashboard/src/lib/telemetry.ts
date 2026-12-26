@@ -87,21 +87,10 @@ export function initTelemetry(): void {
         Sentry.browserTracingIntegration({
           shouldCreateSpanForRequest: (url) => !isWalletLinkUrl(url),
         }),
-        Sentry.replayIntegration({
-          beforeAddRecordingEvent: (event) => {
-            if (event.type === 5) {
-              const { tag, payload } = event.data;
-              if (tag === "performanceSpan" && isWalletLinkUrl(payload.description)) return null;
-              if (tag === "breadcrumb" && payload.data && "url" in payload.data && isWalletLinkUrl(payload.data.url)) return null;
-            }
-            return event;
-          },
-        }),
       ],
       beforeBreadcrumb: (breadcrumb) => isWalletLinkUrl(breadcrumb.data?.url) ? null : breadcrumb,
       tracesSampleRate: 1.0, // 100% — event night, capture everything
-      replaysSessionSampleRate: 1.0, // 100% — record every session
-      replaysOnErrorSampleRate: 1.0,
+      // No session recording: an error report never carries what was on screen.
     });
   }
 
@@ -163,7 +152,7 @@ export function trackEvent(
 }
 
 // ---------------------------------------------------------------------------
-// identifyUser — tie a user identity to all three services
+// identifyUser — tie a user identity to the analytics services (never to error reports)
 // ---------------------------------------------------------------------------
 
 export function identifyUser(
@@ -176,9 +165,7 @@ export function identifyUser(
   if (GA_MEASUREMENT_ID && typeof window.gtag === "function") {
     window.gtag("set", { user_id: userId });
   }
-  if (SENTRY_DSN) {
-    Sentry.setUser({ id: userId, ...traits });
-  }
+  // Error reports stay without the signed-in identity: no Sentry.setUser.
 }
 
 // ---------------------------------------------------------------------------

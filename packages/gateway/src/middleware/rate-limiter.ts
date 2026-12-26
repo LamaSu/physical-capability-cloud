@@ -12,7 +12,13 @@
  *   /.well-known/, every other method, and addresses that only look like a file
  *   (/api/x.css, /mcp/x.js, /sse/x.png, /.well-known/x.json).
  *
- * Both have the same upper size, sweep and refusal (429 with Retry-After), and the
+ * A call outside the files of the pages whose key (`Authorization: Bearer pcc_…`) the server
+ * proved a short while ago (proven-keys.ts) counts for that key instead: 600 a minute, from any
+ * address, and its calls never touch the address's count. A key the server doesn't know (yet)
+ * counts for its address and is refused there before anything is looked up; when the gate then
+ * proves it, that call is given back to the address.
+ *
+ * All have the same upper size, sweep and refusal (429 with Retry-After), and the
  * RateLimit-* headers name the allowance that counted the call. Route-specific limits
  * (provisioning, SIWE verify, SSE, etc.) are handled by the more granular limiters in
  * security-hardening.ts.
@@ -30,10 +36,12 @@ import { isWalletRequest } from "../services/telemetry-privacy.js";
 import { BlockList, isIPv4, isIPv6 } from "node:net";
 import { addressKeyOf, MAX_COUNTED_ADDRESSES, setCounted } from "./address-key.js";
 import { CLOUDFLARE_NETWORKS } from "./cloudflare-networks.js";
+import { isKeyProven, onKeyProven, presentedKeyHash, sweepProvenKeys } from "./proven-keys.js";
 
 const WINDOW_MS = 60_000; // 1 minute
 const MAX_REQUESTS = 200; // per IP per window
 const MAX_PAGE_FILE_REQUESTS = 3_000; // files of the pages, per IP per window
+const MAX_PROVEN_KEY_REQUESTS = 600; // per proven key per window, from any address
 
 /**
  * The route config key that puts a route in the allowance of the files of the pages. Its value
@@ -187,16 +195,19 @@ const HEALTH_PATHS = new Set(["/api/health", "/health"]);
 
 const ipCounts = new Map<string, { count: number; windowStart: number }>();
 const pageFileCounts = new Map<string, { count: number; windowStart: number }>();
+const provenKeyCounts = new Map<string, { count: number; windowStart: number }>();
 /** Networks counted at once; the oldest goes first when full. Lowered only by tests. */
 let countedCap = MAX_COUNTED_ADDRESSES;
 /** The two allowances per window. Lowered only by tests. */
 let apiLimit = MAX_REQUESTS;
 let pageFileLimit = MAX_PAGE_FILE_REQUESTS;
+let provenKeyLimit = MAX_PROVEN_KEY_REQUESTS;
 
 // Cleanup stale entries every 2 minutes
 setInterval(() => {
   const cutoff = Date.now() - WINDOW_MS * 2;
-  for (const counts of [ipCounts, pageFileCounts]) {
+  sweepProvenKeys();
+  for (const counts of [ipCounts, pageFileCounts, provenKeyCounts]) {
     for (const [ip, entry] of counts) {
       if (entry.windowStart < cutoff) counts.delete(ip);
     }
@@ -225,11 +236,13 @@ async function rateLimiterImpl(app: FastifyInstance) {
     }
 
     const pageFile = isPageFile(req, path);
-    const counts = pageFile ? pageFileCounts : ipCounts;
-    const max = pageFile ? pageFileLimit : apiLimit;
+    const keyHash = pageFile ? null : presentedKeyHash(req);
+    const provenKey = keyHash !== null && isKeyProven(keyHash, now);
+    const counts = pageFile ? pageFileCounts : provenKey ? provenKeyCounts : ipCounts;
+    const max = pageFile ? pageFileLimit : provenKey ? provenKeyLimit : apiLimit;
 
-    // One network counts once (an IPv6 caller by its /64), and the map has an upper size.
-    const ip = addressKeyOf(req.ip);
+    // One network counts once (an IPv6 caller by its /64), a proven key by its hash; each map has an upper size.
+    const ip = provenKey ? keyHash : addressKeyOf(req.ip);
     let entry = counts.get(ip);
 
     if (!entry || now - entry.windowStart > WINDOW_MS) {
@@ -238,6 +251,11 @@ async function rateLimiterImpl(app: FastifyInstance) {
     }
 
     entry.count++;
+    if (keyHash !== null && !provenKey) {
+      const counted = entry;
+      // Never below zero; a window that has turned since is a fresh entry and stays untouched.
+      onKeyProven(req, () => { counted.count = Math.max(0, counted.count - 1); });
+    }
 
     const resetSeconds = Math.max(
       1,
@@ -256,7 +274,9 @@ async function rateLimiterImpl(app: FastifyInstance) {
         error: "rate_limited",
         message: pageFile
           ? `Too many page files (${max}/min). Try again later.`
-          : `Too many requests (${max}/min). Try again later.`,
+          : provenKey
+            ? `Too many requests for this key (${max}/min). Try again later.`
+            : `Too many requests (${max}/min). Try again later.`,
       });
     }
   };
@@ -275,6 +295,8 @@ export const rateLimiter = rateLimiterImpl;
 export function __resetRateLimitState(): void {
   ipCounts.clear();
   pageFileCounts.clear();
+  provenKeyCounts.clear();
+  provenKeyLimit = MAX_PROVEN_KEY_REQUESTS;
   countedCap = MAX_COUNTED_ADDRESSES;
   apiLimit = MAX_REQUESTS;
   pageFileLimit = MAX_PAGE_FILE_REQUESTS;
@@ -285,8 +307,9 @@ export function __setRateLimitCountedCapForTest(cap: number): void {
   countedCap = cap;
 }
 
-/** Test-only: smaller allowances (API, files of the pages), so both refusals can be reached quickly. */
-export function __setRateLimitMaxForTest(api: number, pageFiles: number): void {
+/** Test-only: smaller allowances (API, files of the pages, proven key), so each refusal can be reached quickly. */
+export function __setRateLimitMaxForTest(api: number, pageFiles: number, provenKey: number = MAX_PROVEN_KEY_REQUESTS): void {
   apiLimit = api;
   pageFileLimit = pageFiles;
+  provenKeyLimit = provenKey;
 }

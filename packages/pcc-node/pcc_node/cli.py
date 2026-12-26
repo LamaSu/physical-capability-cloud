@@ -1285,8 +1285,8 @@ def support_cmd(message, config_file, pcc_base, api_key, attach_logs, check):
         )
 
         if status != 200:
-            click.echo(f"Error: {body}")
-            return
+            click.echo(f"Error: {usable_message(body) or f'HTTP {status}'}")
+            sys.exit(1)
 
         threads_list = body.get("threads", [])
         if not threads_list:

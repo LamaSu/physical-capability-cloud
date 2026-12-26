@@ -158,13 +158,13 @@ const REFUSALS: Record<KernelAction, Record<string, string>> = {
     error: "forbidden",
     reason: "operator_proof_required",
     message:
-      "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof.",
+      "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server.",
   },
   read: {
     error: "forbidden",
     reason: "operator_proof_required",
     message:
-      "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof.",
+      "Reading this machine's records needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server.",
   },
   stop_or_submit: {
     error: "forbidden",
@@ -277,15 +277,23 @@ export const READ_NEEDS_OPERATOR_PROOF = {
   message:
     "Your key may run this kernel, but reading this needs more: proof that you control the kernel's operator wallet (wallet sign-in), or the gateway admin secret. A key's operator id that only names the operator is not that proof.",
 };
+/** The same refusal on the support routes, which also says how an older key's owner reads the replies. */
+export const SUPPORT_READ_NEEDS_OPERATOR_PROOF = {
+  ...READ_NEEDS_OPERATOR_PROOF,
+  message: READ_NEEDS_OPERATOR_PROOF.message + " " +
+    "Your messages still reach support. To read the replies, sign in with the operator wallet on the site and use the key it gives you (good for up to 12 hours); if the machine was registered with an e-mail address, ask the administrator of this server.",
+};
 
 /**
  * A read of a kernel's records ("read"): null when allowed. A caller who may run the kernel ("operate") but has not
  * proven it is its operator gets 403 with READ_NEEDS_OPERATOR_PROOF, so its program can say what is missing; every
  * other caller who may not read gets the answer of a kernel that is not registered (404).
  */
-export function refuseKernelRead(req: FastifyRequest, a: KernelAuthority, kernelId: string): Refusal | null {
+export function refuseKernelRead(
+  req: FastifyRequest, a: KernelAuthority, kernelId: string, proofRefusal: typeof READ_NEEDS_OPERATOR_PROOF = READ_NEEDS_OPERATOR_PROOF,
+): Refusal | null {
   const refused = refuseKernelAction(req, a, kernelId, "read");
   if (refused?.status !== 403) return refused;
   const mayRun = refuseKernelAction(req, a, kernelId, "operate") === null;
-  return mayRun ? { status: 403, body: READ_NEEDS_OPERATOR_PROOF } : { status: 404, body: KERNEL_NOT_FOUND };
+  return mayRun ? { status: 403, body: proofRefusal } : { status: 404, body: KERNEL_NOT_FOUND };
 }

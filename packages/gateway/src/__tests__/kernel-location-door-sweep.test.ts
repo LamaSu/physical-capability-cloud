@@ -43,9 +43,23 @@ let canaryCapId = "";
 let operatorId = "";
 let strangerKey = "";
 const previousRelayGate = process.env.PCC_RELAY_GATE;
+// A caller reads from an address of its own. A proven key counts for itself (600 a minute), so a caller
+// that is told 429 waits as long as Retry-After says (the clock moves on instead of the test
+// sleeping) and reads the same door again, at most five times; the sweep counts a door left at 429.
+const realNow = Date.now.bind(Date);
+let waited = 0;
+async function callerReads(opts: { method: "GET" | "POST"; url: string; headers: Record<string, string>; payload?: object }) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await app.inject({ ...opts, remoteAddress: ip() });
+    if (res.statusCode !== 429 || attempt === 5) return res;
+    const retryAfter = Number(res.headers["retry-after"]);
+    if (!(retryAfter > 0)) throw new Error(`429 without a Retry-After for ${opts.method} ${opts.url.split("?")[0]}`);
+    waited += retryAfter * 1000;
+  }
+}
 
 async function provision(email: string): Promise<{ key: string; operatorId: string }> {
-  const r = await app.inject({ method: "POST", url: "/api/auth/provision", headers: { "x-forwarded-for": ip() }, payload: { email, name: email } });
+  const r = await app.inject({ method: "POST", url: "/api/auth/provision", remoteAddress: ip(), payload: { email, name: email } });
   const b = r.json();
   if (r.statusCode !== 201) throw new Error(`provision ${r.statusCode} ${r.body.slice(0, 200)}`);
   return { key: b.api_key, operatorId: b.operator_id };
@@ -55,6 +69,7 @@ beforeAll(async () => {
   process.env.PCC_RELAY_GATE = "open";
   process.env.PCC_DB_PATH = ":memory:";
   process.env.PCC_SEED_DATA = "true";
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + waited);
   const { createGateway } = await import("../server.js");
   app = (await createGateway(0)).app as unknown as FastifyInstance;
   await app.ready();
@@ -63,16 +78,16 @@ beforeAll(async () => {
   strangerKey = (await provision("n68-stranger@example.invalid")).key;
   const auth = { authorization: `Bearer ${owner.key}` };
   const k = await app.inject({
-    method: "POST", url: "/api/kernels", headers: { ...auth, "x-forwarded-for": ip() },
+    method: "POST", url: "/api/kernels", headers: auth, remoteAddress: ip(),
     payload: { id: CANARY.kernelId, name: "N68 canary", location: { lat: CANARY.lat, lng: CANARY.lng }, physicalAddress: CANARY.address, maxAssuranceTier: 1 },
   });
   const c = await app.inject({
-    method: "POST", url: "/api/capabilities", headers: { ...auth, "x-forwarded-for": ip() },
+    method: "POST", url: "/api/capabilities", headers: auth, remoteAddress: ip(),
     payload: { kernelId: CANARY.kernelId, type: "3d-printing", name: "N68 canary FDM", location: { lat: CANARY.lat, lng: CANARY.lng }, materials: ["PLA"], assuranceTiers: [0, 1], pricing: { currency: "USDC", baseCost: "5", minimum: "5" } },
   });
   canaryCapId = c.json().capability?.id ?? "";
   const n = await app.inject({
-    method: "POST", url: "/api/kernels", headers: { ...auth, "x-forwarded-for": ip() },
+    method: "POST", url: "/api/kernels", headers: auth, remoteAddress: ip(),
     payload: { id: NOLOC, name: "N68 no location" },
   });
   console.log("SETUP kernel", k.statusCode, "capability", c.statusCode, canaryCapId, "no-location kernel", n.statusCode, "| routes", ROUTES.length);
@@ -82,6 +97,7 @@ afterAll(async () => {
   try {
     await app?.close();
   } finally {
+    vi.restoreAllMocks();
     if (previousRelayGate === undefined) delete process.env.PCC_RELAY_GATE;
     else process.env.PCC_RELAY_GATE = previousRelayGate;
   }
@@ -116,6 +132,7 @@ async function sweep(key: string | null) {
   let calls = 0;
   let timeouts = 0;
   let errors = 0;
+  let limited = 0;
   const seen = new Set<string>();
   for (const r of ROUTES) {
     const methods = Array.isArray(r.method) ? r.method : [r.method];
@@ -123,15 +140,16 @@ async function sweep(key: string | null) {
     for (const url of variants(r.url)) {
       if (seen.has(url)) continue;
       seen.add(url);
-      const headers: Record<string, string> = { "x-forwarded-for": ip() };
+      const headers: Record<string, string> = {};
       if (key) headers.authorization = `Bearer ${key}`;
       calls++;
       const res = await Promise.race([
-        app.inject({ method: "GET", url, headers }).then((x) => ({ status: x.statusCode, body: x.body })),
+        callerReads({ method: "GET", url, headers }).then((x) => ({ status: x.statusCode, body: x.body })),
         new Promise<{ status: number; body: string }>((ok) => setTimeout(() => ok({ status: -1, body: "" }), 4000)),
       ]).catch((e) => ({ status: -2, body: String(e) }));
       if (res.status < 0) timeouts++;
       else if (res.status >= 500) errors++;
+      else if (res.status === 429) limited++;
       const hit = NEEDLES.filter((n) => res.body.includes(n));
       if (hit.length) leaks.push(`${res.status} GET ${url.split("?")[0]}${url.includes("?") ? " (with query)" : ""} -> ${hit.join(",")}`);
     }
@@ -146,33 +164,43 @@ async function sweep(key: string | null) {
     ["/api/query", { query: "what are my stats" }],
     ["/api/query", { query: "find a 3d-printing for my part" }],
   ] as const) {
-    const headers: Record<string, string> = { "x-forwarded-for": ip() };
+    const headers: Record<string, string> = {};
     if (key) headers.authorization = `Bearer ${key}`;
     calls++;
-    const res = await app.inject({ method: "POST", url, headers, payload: payload as object });
+    const res = await callerReads({ method: "POST", url, headers, payload: payload as object });
+    if (res.statusCode === 429) limited++;
     const hit = NEEDLES.filter((n) => res.body.includes(n));
     if (hit.length) leaks.push(`${res.statusCode} POST ${url} ${JSON.stringify(payload).slice(0, 60)} -> ${hit.join(",")}`);
   }
-  return { leaks, calls, timeouts, errors };
+  return { leaks, calls, timeouts, errors, limited };
 }
 
 describe("N68: no read of the real gateway shows an operator's exact location or street address", () => {
   it("ANONYMOUS: no route returns the canary's exact coordinates or street address", async () => {
-    const { leaks, calls, timeouts, errors } = await sweep(null);
-    console.log(`ANON swept ${calls} calls (${timeouts} timed out, ${errors} answered 5xx); ${leaks.length} leaking responses`);
+    const before = waited;
+    const { leaks, calls, timeouts, errors, limited } = await sweep(null);
+    console.log(`ANON swept ${calls} calls (${timeouts} timed out, ${errors} answered 5xx, ${limited} left at 429, waited ${waited / 1000} s); ${leaks.length} leaking responses`);
     for (const l of leaks) console.log("ANON LEAK", l);
     expect(leaks).toEqual([]);
+    expect(limited).toBe(0);
+    // Each anonymous caller reads from an address of its own: none of them is told to wait.
+    expect(waited).toBe(before);
   }, 600_000);
 
   it("A STRANGER'S self-provisioned key: no route returns them either", async () => {
-    const { leaks, calls, timeouts, errors } = await sweep(strangerKey);
-    console.log(`KEYED swept ${calls} calls (${timeouts} timed out, ${errors} answered 5xx); ${leaks.length} leaking responses`);
+    const before = waited;
+    const { leaks, calls, timeouts, errors, limited } = await sweep(strangerKey);
+    console.log(`KEYED swept ${calls} calls (${timeouts} timed out, ${errors} answered 5xx, ${limited} left at 429, waited ${waited / 1000} s); ${leaks.length} leaking responses`);
     for (const l of leaks) console.log("KEYED LEAK", l);
     expect(leaks).toEqual([]);
+    expect(limited).toBe(0);
+    // The waiting moves the server's clock too: past 5 minutes the canary kernel turns stale and
+    // the key's proof runs out, and a door that hides them would read clean without proving anything.
+    expect(waited - before).toBeLessThan(5 * 60_000);
   }, 600_000);
 
   it("{0,0}: a kernel registered without a location is shown with no location, not at 0,0", async () => {
-    const res = await app.inject({ method: "GET", url: "/api/kernels", headers: { "x-forwarded-for": ip() } });
+    const res = await app.inject({ method: "GET", url: "/api/kernels", remoteAddress: ip() });
     const k = (res.json().kernels as Array<Record<string, unknown>>).find((x) => x.id === NOLOC)!;
     console.log("ZERO", res.statusCode, "location", JSON.stringify(k.location), "precision", JSON.stringify(k.locationPrecision));
     expect(k.location ?? null).toBeNull();
@@ -197,9 +225,9 @@ describe("a machine's operator is shown only when it is a wallet address", () =>
     }
     const answers: string[] = [];
     const read = async (url: string, key: string | null) => {
-      const headers: Record<string, string> = { "x-forwarded-for": ip() };
+      const headers: Record<string, string> = {};
       if (key) headers.authorization = `Bearer ${key}`;
-      const res = await app.inject({ method: "GET", url, headers });
+      const res = await callerReads({ method: "GET", url, headers });
       answers.push(res.body + JSON.stringify(res.headers));
       return res;
     };

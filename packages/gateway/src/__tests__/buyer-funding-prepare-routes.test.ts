@@ -45,9 +45,9 @@ const routes = [
 ] as const;
 const unavailable = { error: "buyer_funding_unavailable", message: "Buyer funding is unavailable." };
 const gateRequired = { error: "api_key_required", message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.",
-  provision_url: "/api/auth/provision", docs: "https://capability.network/whitepaper.md" };
+  provision_url: "/api/auth/provision", docs: "/whitepaper.md" };
 const operatorRequired = { error: "forbidden", reason: "operator_proof_required",
-  message: "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof." };
+  message: "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server." };
 function installTransport(fail = false, onCall?: (functionName: string) => void | Promise<void>) {
   const record = configuredVNextDeploymentRecord()!;
   const abi = [...VNextSettlementEscrowABI, ...VNextSettlementEscrowFactoryABI];

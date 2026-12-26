@@ -40,6 +40,12 @@ and all the other gateway streams.
 
 5. The left column shows the raw event feed, color-coded by category. The
    right column shows the LLM narration, one line per ~1.5-second window.
+   Each narrated window is one model call, and one caller gets 15 calls an
+   hour (all callers together 60), so with events in every window the
+   narration covers only about 20 to 25 seconds. Then the feed says
+   "Narration is paused" with the seconds until the hour is over; the raw
+   events go on showing in the left column. The work and its evidence never
+   depend on the narration.
 
 6. Optional: toggle **voice** to have the narration spoken via the browser's
    built-in `SpeechSynthesisUtterance`.

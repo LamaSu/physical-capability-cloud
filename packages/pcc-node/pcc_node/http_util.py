@@ -250,7 +250,7 @@ _GATEWAY_OPENER = build_opener(ProxyHandler(_https_proxies_only()), _NoRedirect,
                                HTTPSHandler(context=ssl.create_default_context()))
 
 
-def gateway_request(method, url, body=None, headers=None, timeout=30):
+def gateway_request(method, url, body=None, headers=None, timeout=30, response_headers=None):
     """One request to the PCC gateway. Returns (status_code, parsed_body).
 
     Refused (status 0, no connection) unless ``gateway_url_allowed(url)``.
@@ -273,6 +273,8 @@ def gateway_request(method, url, body=None, headers=None, timeout=30):
             status, raw = resp.status, resp.read().decode("utf-8", "replace")
     except HTTPError as e:
         status, raw = e.code, e.read().decode("utf-8", "replace")
+        if response_headers is not None and e.headers is not None:
+            response_headers.update(e.headers.items())
     except (URLError, OSError) as e:
         return 0, {"error": str(e)}
     try:

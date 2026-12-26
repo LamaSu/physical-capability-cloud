@@ -212,6 +212,14 @@ export async function escrowRoutes(app: FastifyInstance) {
     "/api/escrow",
     async (req, reply) => {
       const reader = escrowReaderOf(req);
+      if (!reader.ok && reader.refusal.kind === "identity_unverified") {
+        return reply.code(403).send({
+          error: "identity_unverified",
+          message:
+            "Escrows are shown only to a proven identity: sign in with a wallet (SIWE), or use an API key " +
+            "minted from a wallet session. An email or a self-declared operator id is not proof.",
+        });
+      }
       if (!reader.ok) return refuseJobRead(reply, reader.refusal);
       const result = await facade.listEscrows({ status: req.query.status }, undefined, reader.mayRead);
       if (result.success) return { escrows: result.data };

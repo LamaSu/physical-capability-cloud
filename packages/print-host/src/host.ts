@@ -620,18 +620,19 @@ export function createHost(deps: HostDeps): {
         void heartbeat().then(scheduleHeartbeat);
       }, Math.max(1, 30_000 - (now() - lastHeartbeat)));
     }
-    function scheduleWatcher(): void {
+    function scheduleWatcher(delayMs = interval): void {
       if (watcherOpen && !controller.signal.aborted) {
-        watcherTimer = timers.setTimeout(() => { void watch(); }, interval);
+        watcherTimer = timers.setTimeout(() => { void watch(); }, delayMs);
       }
     }
     async function watch(): Promise<void> {
       const decision = await poll();
       if (!watcherOpen) return;
       if (!decision.ok) {
+        // A busy or silent gateway is not a stop: the print goes on, the heartbeat
+        // keeps its own timer, and the watcher asks again after the backoff.
         log(safeGwCode(decision.code));
-        backoff(decision);
-        controller.abort();
+        scheduleWatcher(backoff(decision));
       } else if (decision.value.stop.proceed !== true) {
         stopReason(decision.value.stop);
         controller.abort();

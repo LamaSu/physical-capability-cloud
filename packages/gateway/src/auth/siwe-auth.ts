@@ -25,6 +25,7 @@ import { classifyProvisionError, provisionApiKey } from "./api-key-auth.js";
 import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
 import { canSiweVerify } from "../middleware/security-hardening.js";
 import { addressKeyOf } from "../middleware/address-key.js";
+import { forgetProvenKeyId } from "../middleware/proven-keys.js";
 import { placeForNewcomer } from "../services/fair-place.js";
 import { auditService } from "../services/audit-service.js";
 
@@ -266,6 +267,7 @@ function deleteSessionAndRevokeKeys(token: string) {
       try { metadata = JSON.parse(key.metadata ?? "{}"); } catch { continue; }
       if (metadata?.source === "siwe-session" && metadata.sessionId === session.id) {
         repos.apiKeys.revoke(key.id);
+        forgetProvenKeyId(key.id);
       }
     }
     repos.sessions.deleteByToken(session.token);
@@ -596,6 +598,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
             metadata.sessionId === sessionRow.id || (key.expiresAt && new Date(key.expiresAt).getTime() <= now.getTime())
           )) {
             repos.apiKeys.revoke(key.id);
+            forgetProvenKeyId(key.id);
           }
         }
 

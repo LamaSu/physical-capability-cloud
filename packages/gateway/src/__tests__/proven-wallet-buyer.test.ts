@@ -110,6 +110,14 @@ describe("self-link role limits buyer binding while retaining DECIDE", () => {
     expect(response.json()).toEqual(BUYER_PROOF_REQUIRED);
   });
 
+  it("the buyer refusal's words carry no internal name", async () => {
+    await selfLink("device");
+    const response = await buyerRequest(BUYER_ROUTES[0][1]);
+    expect(response.statusCode).toBe(403);
+    expect(response.json().message).toContain("proven wallet (wallet sign-in proof)");
+    expect(response.json().message).not.toContain("WP-A");
+  });
+
   it.each([
     ["commit", "created"],
     ["retry-settlement", "settlement_failed"],

@@ -29,16 +29,12 @@ describe("funding telemetry", () => {
       const posthog = mocks.posthogInit.mock.calls[0][1] as { session_recording: { maskCapturedNetworkRequestFn: (r: { name: string }) => unknown } };
       const tracing = mocks.tracing.mock.calls[0][0] as { shouldCreateSpanForRequest: (url: string) => boolean };
       const sentry = mocks.sentryInit.mock.calls[0][0] as { beforeBreadcrumb: (v: unknown) => unknown };
-      const replay = mocks.replay.mock.calls[0][0] as { beforeAddRecordingEvent: (v: unknown) => unknown };
       const request = { name: url };
       const crumb = { category: "fetch", data: { url } };
       expect(posthog.session_recording.maskCapturedNetworkRequestFn(request)).toBe(excluded ? null : request);
       expect(tracing.shouldCreateSpanForRequest(url)).toBe(!excluded);
       expect(sentry.beforeBreadcrumb(crumb)).toBe(excluded ? null : crumb);
-      for (const [tag, payload] of [["performanceSpan", { description: url }], ["breadcrumb", crumb]]) {
-        const event = { type: 5, data: { tag, payload } };
-        expect(replay.beforeAddRecordingEvent(event)).toBe(excluded ? null : event);
-      }
+      expect(mocks.replay).not.toHaveBeenCalled();
     },
   );
   it.each([["/fund/abc", "/fund/:jobId"], ["/fund/abc/", "/fund/:jobId"], ["/fund/a%2Fb", "/fund/:jobId"], ["/wallets", "/wallets"], ["/fund/abc/x", "/fund/abc/x"]])(

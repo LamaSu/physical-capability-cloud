@@ -24,7 +24,7 @@ const authenticationRequired = {
   error: "api_key_required",
   message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.",
   provision_url: "/api/auth/provision",
-  docs: "https://capability.network/whitepaper.md",
+  docs: "/whitepaper.md",
 };
 type Headers = Record<string, string>;
 type Token = "eth" | "usdc";

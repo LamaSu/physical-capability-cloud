@@ -29,7 +29,7 @@ export type ReadOutcome =
   | { kind: "unreachable"; status: number | null }
   | { kind: "answered"; body: unknown };
 
-function retryAfterDate(header: string | null, now: number): Date | null {
+export function retryAfterDate(header: string | null, now: number): Date | null {
   if (!header) return null;
   const trimmed = header.trim();
   if (/^\d+$/.test(trimmed)) return new Date(now + Number(trimmed) * 1000);

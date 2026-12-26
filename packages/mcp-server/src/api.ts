@@ -89,7 +89,11 @@ export async function pccFetch(path: string, opts: FetchOptions = {}): Promise<u
 
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(redact(`PCC API ${res.status}: ${text || res.statusText}`, [bearer, PCC_API_KEY, ...(redactionSecretsProvider?.() ?? [])]));
+    // A refusal that carries a time tells it (Retry-After in whole seconds or as a date).
+    const retryAfter = res.headers.get("retry-after")?.trim() ?? "";
+    const waitS = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000);
+    const when = waitS > 0 ? ` Try again in ${waitS} second${waitS === 1 ? "" : "s"} (Retry-After).` : "";
+    throw new Error(redact(`PCC API ${res.status}: ${text || res.statusText}${when}`, [bearer, PCC_API_KEY, ...(redactionSecretsProvider?.() ?? [])]));
   }
 
   // Some write/cancel endpoints answer 204 with no body — don't choke on json().

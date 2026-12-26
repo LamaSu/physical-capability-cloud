@@ -27,7 +27,11 @@ const JSON_HEADERS = {
 interface McpSession {
   sessionId: string;
   protocolVersion: string;
+  serverInfo: any;
 }
+
+// Production names its public address, as the real server must before it starts; a made-up host.
+const TEST_PUBLIC_URL = "https://TEST_gateway.example";
 
 /** Run the MCP initialize handshake for a mount path and return its session. */
 async function initSession(app: FastifyInstance, mountPath: string): Promise<McpSession> {
@@ -48,13 +52,14 @@ async function initSession(app: FastifyInstance, mountPath: string): Promise<Mcp
   });
   const sessionId = String(res.headers["mcp-session-id"]);
   const protocolVersion = res.json().result.protocolVersion as string;
+  const serverInfo = res.json().result.serverInfo;
   await app.inject({
     method: "POST",
     url: mountPath,
     headers: { ...JSON_HEADERS, "mcp-session-id": sessionId, "mcp-protocol-version": protocolVersion },
     payload: { jsonrpc: "2.0", method: "notifications/initialized" },
   });
-  return { sessionId, protocolVersion };
+  return { sessionId, protocolVersion, serverInfo };
 }
 
 /** Send one JSON-RPC request over an initialized session; return the parsed body. */
@@ -224,6 +229,7 @@ describe("read-only /mcp/apps surface (non-prod: surface active)", () => {
 describe("read-only /mcp/apps prod domain gate (gates 5/6)", () => {
   const OLD: Record<string, string | undefined> = {
     NODE_ENV: process.env.NODE_ENV,
+    PCC_PUBLIC_URL: process.env.PCC_PUBLIC_URL,
     PCC_MCP_APP_DOMAIN: process.env.PCC_MCP_APP_DOMAIN,
     PCC_API_BASE_URL: process.env.PCC_API_BASE_URL,
     PCC_DEPLOYMENT_ENV: process.env.PCC_DEPLOYMENT_ENV,
@@ -232,6 +238,7 @@ describe("read-only /mcp/apps prod domain gate (gates 5/6)", () => {
   // The proxy base gate runs BEFORE the domain gate; give it a valid, isolated
   // base so these tests exercise the DOMAIN gate specifically (not the base gate).
   beforeEach(() => {
+    process.env.PCC_PUBLIC_URL = TEST_PUBLIC_URL;
     process.env.PCC_DEPLOYMENT_ENV = "staging";
     process.env.PCC_API_BASE_URL = "https://pcc-gateway-staging.up.railway.app";
   });
@@ -293,6 +300,7 @@ describe("full /mcp prod domain gate on MCP App views (D14)", () => {
   // domain gate for them. Unlike /mcp/apps, its DATA tools stay up while the gate is closed.
   const OLD: Record<string, string | undefined> = {
     NODE_ENV: process.env.NODE_ENV,
+    PCC_PUBLIC_URL: process.env.PCC_PUBLIC_URL,
     PCC_MCP_APP_DOMAIN: process.env.PCC_MCP_APP_DOMAIN,
     PCC_API_BASE_URL: process.env.PCC_API_BASE_URL,
     PCC_DEPLOYMENT_ENV: process.env.PCC_DEPLOYMENT_ENV,
@@ -300,6 +308,7 @@ describe("full /mcp prod domain gate on MCP App views (D14)", () => {
 
   // A valid, isolated proxy base, so these tests exercise the DOMAIN gate (not the base gate).
   beforeEach(() => {
+    process.env.PCC_PUBLIC_URL = TEST_PUBLIC_URL;
     process.env.PCC_DEPLOYMENT_ENV = "staging";
     process.env.PCC_API_BASE_URL = "https://pcc-gateway-staging.up.railway.app";
   });
@@ -432,6 +441,8 @@ describe("full /mcp prod domain gate on MCP App views (D14)", () => {
     const app = await fullSurfaceApp();
     try {
       const session = await initSession(app, "/mcp");
+      // The handshake's icon is this installation's own, under its configured address.
+      expect(session.serverInfo.icons).toEqual([{ src: "https://test_gateway.example/pcc-icon.svg", mimeType: "image/svg+xml" }]);
       const tools = await listTools(app, "/mcp", session);
       const byName = new Map(tools.map((t) => [t.name, t]));
       expect(byName.has("render_pcc_dashboard")).toBe(true);
@@ -582,12 +593,13 @@ describe("full /mcp prod domain gate on MCP App views (D14)", () => {
 // ── MCP proxy environment isolation (the data-plane base gate) ────────────────
 describe("MCP proxy environment isolation (base gate)", () => {
   const KEYS = [
-    "NODE_ENV", "PCC_API_BASE_URL", "PCC_DEPLOYMENT_ENV", "PCC_MCP_APP_DOMAIN", "RAILWAY_ENVIRONMENT_NAME",
+    "NODE_ENV", "PCC_API_BASE_URL", "PCC_DEPLOYMENT_ENV", "PCC_MCP_APP_DOMAIN", "RAILWAY_ENVIRONMENT_NAME", "PCC_PUBLIC_URL",
   ] as const;
   let saved: Record<string, string | undefined>;
   beforeEach(() => {
     saved = {};
     for (const k of KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
+    process.env.PCC_PUBLIC_URL = TEST_PUBLIC_URL;
   });
   afterEach(() => {
     for (const k of KEYS) {

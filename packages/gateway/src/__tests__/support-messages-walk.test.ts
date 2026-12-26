@@ -7,7 +7,7 @@ import type { FastifyInstance } from "fastify";
 import { ADMIN, CLAIMED, NOBODY, OWNER, PROVEN, STRANGER, closeWalkApp, seedKernel, walkApp } from "./helpers/caller-walk.js";
 import { _clearSupportThreadsForTests, supportMessageRoutes } from "../routes/support-messages.js";
 import { operatorRoutes } from "../routes/operator.js";
-import { READ_NEEDS_OPERATOR_PROOF } from "../auth/kernel-authority.js";
+import { READ_NEEDS_OPERATOR_PROOF, SUPPORT_READ_NEEDS_OPERATOR_PROOF } from "../auth/kernel-authority.js";
 
 const K = "TEST-k-owner";
 const CODE = "TEST_retrieval_code_words";
@@ -85,7 +85,7 @@ describe("support threads belong to their kernel's operator", () => {
     // Anyone can get a key that names a wallet; the operator's wallet is public.
     const mine = await app.inject({ method: "GET", url: `/api/operator/support/mine?kernelId=${K}`, headers: CLAIMED(OWNER) });
     expect(mine.statusCode, mine.body).toBe(403);
-    expect(mine.json()).toEqual({ error: "forbidden", reason: "operator_proof_required", message: READ_NEEDS_OPERATOR_PROOF.message });
+    expect(mine.json()).toEqual({ error: "forbidden", reason: "operator_proof_required", message: SUPPORT_READ_NEEDS_OPERATOR_PROOF.message });
     expect(mine.json().message).toContain("proof that you control the kernel's operator wallet");
     expect(mine.body).not.toContain(CODE);
     expect(mine.body).not.toContain(OWNER);
@@ -105,6 +105,15 @@ describe("support threads belong to their kernel's operator", () => {
     expect(thread.json().thread.messages).toHaveLength(2);
     expect(thread.json().thread.messages[1].from).toBe("operator");
     expect(thread.json().thread.status).toBe("open");
+  });
+
+  it("the refusal of reading the replies tells an older key's owner that messages still arrive and how to read them", async () => {
+    const mine = await app.inject({ method: "GET", url: `/api/operator/support/mine?kernelId=${K}`, headers: CLAIMED(OWNER) });
+    expect(mine.statusCode, mine.body).toBe(403);
+    const message = String(mine.json().message);
+    expect(message).toContain("Your messages still reach support.");
+    expect(message).toContain("sign in with the operator wallet on the site and use the key it gives you (good for up to 12 hours)");
+    expect(message).toContain("if the machine was registered with an e-mail address, ask the administrator of this server");
   });
 
   it("a key that may not run the kernel gets the answer of a missing thread on the thread's routes", async () => {
@@ -138,6 +147,7 @@ describe("support threads belong to their kernel's operator", () => {
     expect(claimed.statusCode, claimed.body).toBe(403);
     expect(claimed.json()).toMatchObject({ reason: "operator_proof_required", message: READ_NEEDS_OPERATOR_PROOF.message });
     expect(claimed.json().message).toContain("proof that you control the kernel's operator wallet");
+    expect(claimed.json().message).not.toContain("support");
     const stranger = await app.inject({ method: "GET", url, headers: PROVEN(STRANGER) });
     expect(stranger.statusCode).toBe(404);
     expect(stranger.json().error).toBe("kernel_not_found");

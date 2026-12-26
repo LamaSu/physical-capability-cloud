@@ -474,6 +474,11 @@ transparent to in-flight offers. Any other offer (`delivered`, `settled`,
 `cancelled`, `expired`, …) is read from its row when somebody names it by id
 or repeats its idempotency key; a key stored as it was given, before keys were
 kept per poster, is still found for that poster.
+A machine's finished work is complete too, but read whole: the first time a
+machine's claimed offers are listed after a start of the server (the operator's
+work view), every finished offer it ever claimed is read from its rows into
+memory at once, and stays there until the next start. A machine with a long
+history makes that first listing slower and the server's memory larger.
 
 The `idempotency_key` column holds the server's own keys (`bridge:…`) as
 they are and a poster's key as `<poster digest>:<key>`, so the same key of two

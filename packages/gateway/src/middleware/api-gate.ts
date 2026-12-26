@@ -52,6 +52,7 @@ import { ownerOf } from "../auth/kernel-authority.js";
 import { resolveSession } from "../auth/siwe-auth.js";
 import { containsKeyMaterial } from "../services/wallet-links/guards.js";
 import { isWalletRequest } from "../services/telemetry-privacy.js";
+import { forgetPresentedKey, markKeyProven } from "./proven-keys.js";
 
 /** A public read: HEAD follows GET unless explicitly kept authenticated. */
 export interface PublicRead {
@@ -323,11 +324,13 @@ async function apiGateImpl(app: FastifyInstance) {
     const apiKey = resolveApiKey(req);
     if (apiKey) {
       req.apiKeyId = apiKey.id;
+      markKeyProven(apiKey, req);
       req.operatorId = apiKey.operatorId;
       req.userId = apiKey.operatorId as `0x${string}`;
       proveSiweWallet(req, siweSessionKeyAddress(apiKey), "key");
       return;
     }
+    forgetPresentedKey(req);
 
     // Try SIWE session (dashboard users)
     // Preserve legacy cookie authentication after a failed key, but never lend it

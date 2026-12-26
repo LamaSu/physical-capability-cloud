@@ -18,6 +18,7 @@ import { usePageTracking } from "./hooks/use-page-tracking.js";
 import { SpatialApp } from "./SpatialApp.js";
 import { AgentLandingHero } from "./components/AgentLandingHero.js";
 import { fundJobIdOf } from "./lib/fund-route.js";
+import { queryRetryDelay } from "./lib/api.js";
 
 // ---------------------------------------------------------------------------
 // Lazy-loaded pages (code-split per route)
@@ -108,11 +109,12 @@ function PageLoader() {
 // Query client
 // ---------------------------------------------------------------------------
 
-const queryClient = new QueryClient({
+export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 30_000,
       retry: 1,
+      retryDelay: queryRetryDelay,
     },
   },
 });

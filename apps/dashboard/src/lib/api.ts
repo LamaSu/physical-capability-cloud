@@ -5,8 +5,33 @@
 
 import { authorizedFetch } from "./authorized-fetch.js";
 import { scopeErrorMessage } from "./scope-notice.js";
+import { retryAfterDate } from "./refusal-text.js";
 
 const API_BASE = "/api";
+
+/** A failed call: the server's words, its status, and the Retry-After seconds when it gave them. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly retryAfterS: number | null) {
+    super(message);
+  }
+}
+
+function apiError(message: string, res: Response): ApiError {
+  const now = Date.now();
+  const at = retryAfterDate(res.headers.get("retry-after"), now);
+  return new ApiError(message, res.status, at === null ? null : Math.max(0, (at.getTime() - now) / 1000));
+}
+
+/**
+ * The query client's wait before its one retry: a 429, or a 503 with Retry-After, waits exactly the
+ * time the server gave (at most 60 s); everything else keeps the query library's default delay.
+ */
+export function queryRetryDelay(attempt: number, error: unknown): number {
+  if (error instanceof ApiError && error.retryAfterS !== null && (error.status === 429 || error.status === 503)) {
+    return Math.min(60, error.retryAfterS) * 1000;
+  }
+  return Math.min(1000 * 2 ** attempt, 30_000);
+}
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   const res = await authorizedFetch(`${API_BASE}${path}`, {
@@ -16,7 +41,7 @@ export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   });
   if (!res.ok) {
     const notice = await scopeErrorMessage(res, path.startsWith("/api/") ? path : `${API_BASE}${path}`, "POST");
-    if (notice) throw new Error(notice);
+    if (notice) throw apiError(notice, res);
     let message = `API error: ${res.status}`;
     try {
       const json = (await res.json()) as { error?: string; message?: string };
@@ -25,7 +50,7 @@ export async function apiPost<T>(path: string, body: unknown): Promise<T> {
     } catch {
       // ignore parse error — keep the status message
     }
-    throw new Error(message);
+    throw apiError(message, res);
   }
   return res.json() as Promise<T>;
 }
@@ -41,7 +66,7 @@ export async function apiGet<T>(path: string): Promise<T> {
     } catch {
       // ignore parse error — keep the status message
     }
-    throw new Error(message);
+    throw apiError(message, res);
   }
   return res.json() as Promise<T>;
 }

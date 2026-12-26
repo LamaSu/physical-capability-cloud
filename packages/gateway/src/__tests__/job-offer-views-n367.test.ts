@@ -430,12 +430,12 @@ describe("N367 offer views and real gateway readers", () => {
   });
 
   it("N367 P1: offer detail chooses the party or public view from proven callers and refuses failing Authorization", async () => {
-    const exact401 = { error: "api_key_required", message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.", provision_url: "/api/auth/provision", docs: "https://capability.network/whitepaper.md" };
+    const exact401 = { error: "api_key_required", message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.", provision_url: "/api/auth/provision", docs: "/whitepaper.md" };
     await checkMatrix(await fixtures("job-offers"), "job-offers", exact401);
   });
 
   it("N367 P2: both courier detail paths choose the party or public view and refuse failing Authorization", async () => {
-    const exact401 = { error: "api_key_required", message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.", provision_url: "/api/auth/provision", docs: "https://capability.network/whitepaper.md" };
+    const exact401 = { error: "api_key_required", message: "This endpoint requires authentication. Provide an API key via Authorization: Bearer pcc_live_... header, or sign in with your wallet.", provision_url: "/api/auth/provision", docs: "/whitepaper.md" };
     const ids = await fixtures("courier-jobs");
     await checkMatrix(ids, "courier-jobs", exact401);
     await checkMatrix(ids, "courier-jobs", exact401, true);

@@ -165,7 +165,7 @@ describe("kernel payout record", () => {
     const revoked = await revoke(app, foreign.headers);
     expect(revoked.statusCode).toBe(403);
     expect(revoked.json()).toEqual({ error: "forbidden", reason: "operator_proof_required",
-      message: "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof." });
+      message: "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server." });
     expect(bindings()).toEqual([]);
   });
 

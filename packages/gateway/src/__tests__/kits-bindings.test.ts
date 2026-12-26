@@ -25,7 +25,7 @@ const proof = (wallet = OWNER, apiKeyId = "key-a") => ({ apiKeyId, provenWallet:
 const BIND_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
   message: "Binding needs a wallet sign-in proof that you control the kernel's operator wallet. The admin secret and wallet-link proofs don't bind." };
 const SHARED_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
-  message: "This needs the gateway admin secret, or proof that you control the kernel's operator wallet (wallet sign-in proof, WP-A). An API key's claimed identity is not proof." };
+  message: "Starting the machine again, or another decision about it, needs a key or session from a sign-in with the machine's operator wallet, or the administrator of this server (the admin secret together with an API key). If your machine was registered with an e-mail address and has no wallet, ask the administrator of this server." };
 const ME_PROOF_REQUIRED = { error: "forbidden", reason: "operator_proof_required",
   message: "Your bindings need a wallet sign-in proof that you control a kernel's operator wallet." };
 const KERNEL_NOT_FOUND = { error: "kernel_not_found", message: "No kernel with this id is registered." };

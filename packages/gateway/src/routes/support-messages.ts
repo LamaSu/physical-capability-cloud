@@ -22,7 +22,7 @@
 import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { v4 as uuidv4 } from "uuid";
-import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction, refuseKernelRead } from "../auth/kernel-authority.js";
+import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction, refuseKernelRead, SUPPORT_READ_NEEDS_OPERATOR_PROOF } from "../auth/kernel-authority.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { isBrokerOperator } from "../middleware/security-hardening.js";
 
@@ -166,7 +166,7 @@ function refuseKernelOperator(req: FastifyRequest, kernelId: string, action: "op
  * that does not exist.
  */
 function refuseThreadRead(req: FastifyRequest, kernelId: string): { status: number; body: Record<string, string> } | null {
-  const refused = refuseKernelRead(req, authorityOf(req), kernelId);
+  const refused = refuseKernelRead(req, authorityOf(req), kernelId, SUPPORT_READ_NEEDS_OPERATOR_PROOF);
   if (!refused) return null;
   return refused.status === 404 ? { status: 404, body: THREAD_NOT_FOUND } : refused;
 }
@@ -350,7 +350,7 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     // A caller who may run the kernel learns what is missing (403); anybody else gets 404.
     const authority = authorityOf(req);
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
-    const refused = refuseKernelRead(req, authority, String(kernelId));
+    const refused = refuseKernelRead(req, authority, String(kernelId), SUPPORT_READ_NEEDS_OPERATOR_PROOF);
     if (refused) return reply.code(refused.status).send(refused.body);
 
     const myThreads = threads

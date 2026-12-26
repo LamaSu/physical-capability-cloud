@@ -182,8 +182,8 @@ def provision_api_key(pcc_base, email=""):
 class RegistrationChallengeError(RegistrationError):
     """A registration the node refused before sending a proof."""
 
-    def __init__(self, code, hint):
-        super().__init__(0, {"error": code, "message": hint}, hint)
+    def __init__(self, code, hint, permanent=False):
+        super().__init__(0, {"error": code, "message": hint}, hint, permanent=permanent)
 
 
 def _public_key_hex(public_key):
@@ -330,6 +330,7 @@ def _validated_registration_bytes(challenge, kernel_id, public_key_hex, host):
             "registration_challenge_domain",
             f"The gateway's registration challenge is for {domain}, but this node is configured for {host}. "
             "The node signs a challenge only for the gateway it is configured to use; check PCC_BASE or --pcc-base.",
+            permanent=True,  # only a changed configuration helps: a restart would meet the same name
         )
     return raw
 

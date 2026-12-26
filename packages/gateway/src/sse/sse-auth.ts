@@ -21,6 +21,7 @@ import type { FastifyRequest } from "fastify";
 import { PCC_API_KEY_PREFIXES } from "@pcc/spec";
 import { resolveSession } from "../auth/siwe-auth.js";
 import { resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
+import { markKeyProven } from "../middleware/proven-keys.js";
 
 // ---------------------------------------------------------------------------
 // Feature flag
@@ -116,6 +117,7 @@ export async function resolveSSEAuth(req: FastifyRequest, opts: { forCounting?: 
       if (wallet) setProvenWallet(req, wallet);
     }
     req.apiKeyId = apiKey.id;
+    markKeyProven(apiKey, req);
     req.operatorId = apiKey.operatorId ?? null;
     req.userId = (apiKey.operatorId as `0x${string}`) ?? null;
     return { authenticated: true, userId: apiKey.operatorId ?? undefined };

@@ -44,6 +44,7 @@ import { endAfterLifetime } from "../sse/stream-slots.js";
 import { publicOrigin } from "../services/public-origin.js";
 import { addressKeyOf } from "../services/paid-call-budget.js";
 import { leastRecentlyUsedOf, placeForNewcomer } from "../services/fair-place.js";
+import { markKeyProven } from "../middleware/proven-keys.js";
 
 // Branding only (server-card icon) — NOT the proxy data plane. The upstream API
 // origin the proxy forwards to is resolved per-request via resolveMcpApiBase()
@@ -379,6 +380,7 @@ export const PCC_MCP_ICON_URL = `${PCC_PUBLIC_ORIGIN}/pcc-icon.svg`;
 function deriveOpPrincipal(token: string | undefined): OpPrincipal | null {
   const record = resolveApiKeyFromToken(token);
   if (!record || !record.operatorId) return null;
+  markKeyProven(record);
   return { operatorId: record.operatorId, apiKeyId: record.id };
 }
 

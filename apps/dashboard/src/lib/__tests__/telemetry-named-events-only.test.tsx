@@ -44,17 +44,30 @@ describe("analytics send named events with counted values only", () => {
     expect(options.capture_dead_clicks).toBe(false);
   });
 
-  it("error reports record sessions when their setting is given, so the privacy statement's no-recording sentence speaks of product analytics only", async () => {
+  it("error reports record no session either, so the privacy statement's no-recording sentence holds for them too", async () => {
     vi.stubEnv("VITE_SENTRY_DSN", "TEST_dsn");
     vi.resetModules();
     const Sentry = await import("@sentry/react");
     const { initTelemetry } = await import("../telemetry.js");
     initTelemetry();
+    expect(Sentry.init).toHaveBeenCalledTimes(1);
     const options = (Sentry.init as Mock).mock.calls[0]![0] as Record<string, unknown>;
     const statement = readFileSync(resolve(__dirname, "../../../public/privacy.md"), "utf8");
     const claim = statement.split(/(?<=\.)\s+/).find((s) => s.includes("no recording of sessions"));
     expect(claim).toBeDefined();
-    if (Number(options.replaysSessionSampleRate) > 0) expect(claim).toMatch(/^The dashboard's product analytics /);
+    expect(Sentry.replayIntegration).not.toHaveBeenCalled();
+    expect(options).not.toHaveProperty("replaysSessionSampleRate");
+    expect(options).not.toHaveProperty("replaysOnErrorSampleRate");
+  });
+
+  it("identifying a user gives error reports no identity", async () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "TEST_dsn");
+    vi.resetModules();
+    const Sentry = await import("@sentry/react");
+    const { initTelemetry, identifyUser } = await import("../telemetry.js");
+    initTelemetry();
+    identifyUser("TEST_user", { wallet: "TEST_wallet" });
+    expect(Sentry.setUser).not.toHaveBeenCalled();
   });
 
   it("without a key nothing starts and nothing is sent", async () => {
