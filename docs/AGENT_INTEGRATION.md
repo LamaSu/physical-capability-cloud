@@ -87,7 +87,7 @@ State machine: `CREATED -> CONFIGURING -> QUOTED -> REVIEWING -> COMMITTED`. Ses
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/negotiate/session` | Create session. Body: `{userAgentId, kernelId, capabilityType}`. |
-| GET | `/api/negotiate/session/:id` | Get session state with all params and quote. |
+| GET | `/api/negotiate/session/:id` | Get session state with all params and quote: the session's buyer (and the admin) only. Once a job is made from it, whoever may read that job (e.g. the operator of the job's machine, as its machine program does to take the job's parameters) reads `id`, `capabilityType`, `status`, `jobId`, `kernelId`, `selections` and `committedAt`, nothing else. Anyone else gets 404, as for a session that does not exist. |
 | PATCH | `/api/negotiate/session/:id` | Update session (add selections, advance state). |
 | POST | `/api/negotiate/session/:id/commit` | Commit session (creates escrow + job). |
 

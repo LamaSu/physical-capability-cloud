@@ -236,7 +236,9 @@ export async function escrowRoutes(app: FastifyInstance) {
   /**
    * Get one piece of an escrow contract's event log: at most MAX_CHAIN_LOG_BLOCKS blocks ending
    * at `toBlock` (default: the latest block). The answer names the blocks it covers, whether
-   * earlier events may exist, and `nextToBlock`, the upper end of the next earlier piece.
+   * earlier events may exist, and `nextToBlock`, the upper end of the next earlier piece. A start
+   * block alone further back than one piece gets the piece that begins there; `nextFromBlock` names
+   * where the next later piece begins (null at the newest block).
    */
   app.get<{ Params: { address: string }; Querystring: { fromBlock?: string; toBlock?: string } }>(
     "/api/escrow/chain/:address/events",
@@ -259,8 +261,9 @@ export async function escrowRoutes(app: FastifyInstance) {
           toBlock: piece.toBlock.toString(),
           creationBlock: piece.creationBlock === null ? null : piece.creationBlock.toString(),
           complete: piece.complete,
-          earlierMayExist: !piece.complete,
+          earlierMayExist: piece.nextToBlock !== null,
           nextToBlock: piece.nextToBlock === null ? null : piece.nextToBlock.toString(),
+          nextFromBlock: piece.nextFromBlock === null ? null : piece.nextFromBlock.toString(),
         };
       }
       return sendResult(reply, result);

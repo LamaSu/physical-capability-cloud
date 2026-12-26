@@ -159,6 +159,33 @@ async function buildLobEvidenceEvent(
   return { id: randomUUID(), ...withoutHash, hash };
 }
 
+/** What a request of these routes needs and lacks at this moment (the start's line of missing settings reads it too). */
+export function missingLobSettings(): string[] {
+  const keyMode = lobKeyMode(process.env.LOB_API_KEY);
+  const production = isCarrierProductionEnv();
+  // Real-money posture follows the KEY, not the deployment label (sol lob round 2,
+  // NEW-4): a live_ key under NODE_ENV=test/development can still charge the real
+  // Lob account, so the money-path requirements apply whenever one is present.
+  // (EasyPost cannot get this rule — it documents no key prefixes; Lob does.)
+  const realMoneyPossible = keyMode === "live";
+  if (!production && !realMoneyPossible) return [];
+  const missing: string[] = [];
+  if (production) {
+    if (keyMode === "mock") {
+      missing.push("LOB_API_KEY (no key at all means MOCK letters — fabricated evidence)");
+    } else if (keyMode !== "live") {
+      missing.push("LOB_API_KEY (a live_ key is required in production — test_/unrecognized prefixes are Lob's sandbox)");
+    }
+  }
+  if (!process.env.LOB_WEBHOOK_SECRET) {
+    missing.push("LOB_WEBHOOK_SECRET (letter lifecycle events would be unauthenticatable)");
+  }
+  if (!getLobLetterStore().isDurable) {
+    missing.push("durable letter store (in-memory records + a 24h provider idempotency window cannot guarantee one-job-one-charge across restarts)");
+  }
+  return missing;
+}
+
 export async function lobRoutes(app: FastifyInstance) {
   /**
    * Production configuration requirements for the Lob capability — recomputed FRESH on
@@ -188,31 +215,7 @@ export async function lobRoutes(app: FastifyInstance) {
    *    this leg is operator_self_report tier and the event payloads now carry that
    *    provenance machine-readably.
    */
-  const computeMissingLobConfig = (): string[] => {
-    const keyMode = lobKeyMode(process.env.LOB_API_KEY);
-    const production = isCarrierProductionEnv();
-    // Real-money posture follows the KEY, not the deployment label (sol lob round 2,
-    // NEW-4): a live_ key under NODE_ENV=test/development can still charge the real
-    // Lob account, so the money-path requirements apply whenever one is present.
-    // (EasyPost cannot get this rule — it documents no key prefixes; Lob does.)
-    const realMoneyPossible = keyMode === "live";
-    if (!production && !realMoneyPossible) return [];
-    const missing: string[] = [];
-    if (production) {
-      if (keyMode === "mock") {
-        missing.push("LOB_API_KEY (no key at all means MOCK letters — fabricated evidence)");
-      } else if (keyMode !== "live") {
-        missing.push("LOB_API_KEY (a live_ key is required in production — test_/unrecognized prefixes are Lob's sandbox)");
-      }
-    }
-    if (!process.env.LOB_WEBHOOK_SECRET) {
-      missing.push("LOB_WEBHOOK_SECRET (letter lifecycle events would be unauthenticatable)");
-    }
-    if (!getLobLetterStore().isDurable) {
-      missing.push("durable letter store (in-memory records + a 24h provider idempotency window cannot guarantee one-job-one-charge across restarts)");
-    }
-    return missing;
-  };
+  const computeMissingLobConfig = missingLobSettings;
 
   {
     const missingAtBoot = computeMissingLobConfig();

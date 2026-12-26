@@ -319,15 +319,28 @@ function wholeAboveZero(raw: string | undefined): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+/** The names of the server-spend limits that are missing or malformed (their spends answer 503). */
+export function missingServerSpendSettings(): string[] {
+  const values = readLimits();
+  return LIMIT_NAMES.filter((_, i) => values[i] === null);
+}
+
+/** The three limits as read, in the order of LIMIT_NAMES; null for one that is missing or malformed. */
+function readLimits(): Array<number | null> {
+  return LIMIT_NAMES.map((name) => wholeAboveZero(process.env[name]));
+}
+
 /** The operator's limits, or null when one is missing or malformed. */
 export function serverSpendLimits(): { perCaller: number; all: number; windowMs: number } | null {
-  const [perCaller, all, windowMs] = LIMIT_NAMES.map((name) => wholeAboveZero(process.env[name]));
+  const [perCaller, all, windowMs] = readLimits();
   if (perCaller === null || all === null || windowMs === null) return null;
   return { perCaller, all, windowMs };
 }
 
 // Fixed windows per counter, the same shape as the gateway's other limiters (canProvision,
-// canOnboardChat in middleware/security-hardening.ts). Per process.
+// canOnboardChat in middleware/security-hardening.ts). Per process. Unlike the other fixed windows,
+// a time before a window's start (the clock was set back) keeps the window and its count: these
+// counters bound money the server pays, so a clock that jumps keeps them shut rather than open.
 const spendWindows = new Map<string, { count: number; windowStart: number }>();
 
 /** Whether one more call fits in `key`'s current window; counts nothing. */

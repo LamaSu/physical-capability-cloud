@@ -160,11 +160,16 @@ function admitReport(req: FastifyRequest, reply: FastifyReply): string | null {
       if (r.resolved) { dropReport(id); break; }
     }
   }
-  if (open >= ANOMALY_OPEN_PER_REPORTER || anomalyStore.size >= storeLimit) {
+  if (open >= ANOMALY_OPEN_PER_REPORTER) {
     void reply.status(429).send({
       error: "anomaly_limit",
       message: "The anomaly store holds no more reports from this caller until some are resolved.",
     });
+    return null;
+  }
+  // Full by count, as by bytes (keepReport): the same name, since this caller holds less than its own share.
+  if (anomalyStore.size >= storeLimit) {
+    void reply.status(429).send(ANOMALY_STORE_FULL);
     return null;
   }
   return reporter;

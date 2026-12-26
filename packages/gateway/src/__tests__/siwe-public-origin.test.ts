@@ -103,6 +103,7 @@ describe("sign-in belongs to the configured public origin", () => {
       const ahead = await verify(message({ nonce: fresh[0]!, issuedAt: new Date(now + MAX_AS_OF_SKEW_MS + 1).toISOString() }));
       expect(ahead.statusCode).toBe(401);
       expect(ahead.json().error).toBe("SIWE message issued in the future");
+      expect(ahead.json().message).toBe("This device's clock seems to be about 5 minutes ahead of the server's. Set the device to take its time automatically, then sign in again.");
       expect(sessionCount()).toBe(0);
       const edge = await verify(message({ nonce: fresh[1]!, issuedAt: new Date(now + MAX_AS_OF_SKEW_MS).toISOString() }));
       expect(edge.statusCode).toBe(200);
@@ -129,6 +130,7 @@ describe("sign-in belongs to the configured public origin", () => {
       const stale = await verify(message({ nonce: fresh[0]!, issuedAt: new Date(now - 300_001).toISOString() }));
       expect(stale.statusCode).toBe(401);
       expect(stale.json().error).toBe("SIWE message too old (>5 minutes)");
+      expect(stale.json().message).toBe("This device's clock seems to be about 5 minutes behind the server's. Set the device to take its time automatically, then sign in again.");
       const edge = await verify(message({ nonce: fresh[1]!, issuedAt: new Date(now - 300_000).toISOString() }));
       expect(edge.statusCode).toBe(200);
     } finally {

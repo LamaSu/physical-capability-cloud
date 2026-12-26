@@ -42,6 +42,7 @@ import {
 import { resolveMcpApiBase, mcpApiBaseUnavailableMessage } from "./mcp-api-base.js";
 import { endAfterLifetime } from "../sse/stream-slots.js";
 import { addressKeyOf } from "../services/paid-call-budget.js";
+import { leastRecentlyUsedOf, placeForNewcomer } from "../services/fair-place.js";
 
 // Branding only (server-card icon) — NOT the proxy data plane. The upstream API
 // origin the proxy forwards to is resolved per-request via resolveMcpApiBase()
@@ -82,6 +83,8 @@ interface McpSession {
   transport: StreamableHTTPServerTransport;
   lastAccessAt: number;
   ip: string;
+  /** Calls of this session in flight; a busy session ends for a newcomer only when its network has no other. */
+  inFlight?: number;
 }
 
 type McpIncomingMessage = IncomingMessage & { auth?: AuthInfo };
@@ -801,13 +804,37 @@ async function registerStreamableMcpSurface(
     for (const count of pending.values()) n += count;
     return n;
   };
-  /** A full surface refuses the new session; no open session is ended for it. */
+  /** Ends one open session for a newcomer: it leaves the map now, so the count drops before any await. */
+  const endForNewcomer = (sessionId: string): void => {
+    const ended = sessions.get(sessionId);
+    if (!ended) return;
+    sessions.delete(sessionId);
+    void closeSessions([ended]);
+  };
+  const holders = () => [...sessions].map(([key, s]) => ({ key, network: s.ip, lastUsed: s.lastAccessAt, busy: (s.inFlight ?? 0) > 0 }));
+  /**
+   * Makes room for a new session from `ip`, or says why there is none. Neither ceiling refuses a newcomer while an
+   * open session can end for it (services/fair-place.ts): at its network's ceiling, the network's own least recently
+   * used session ends (the programs of many people reach the server from one address of their provider); on a full
+   * surface, the least recently used session of the network that holds the most, or its own when it holds as many as
+   * any other. A session with a call in flight ends only when its network has no other. An ended session answers 404
+   * on its next call, and the client starts a new one. Places held for initializations in flight can't end: only
+   * when nothing else is left, the refusal stays.
+   */
   const sessionRefusal = (ip: string): { status: number; message: string } | null => {
-    if (sessions.size + pendingTotal() >= MCP_MAX_SESSIONS) {
-      return { status: 503, message: "All MCP sessions are in use; try again in a few minutes." };
-    }
     if (openFor(ip) >= MCP_MAX_SESSIONS_PER_IP) {
-      return { status: 429, message: `This address already holds ${MCP_MAX_SESSIONS_PER_IP} MCP sessions; end one with DELETE or let one expire.` };
+      const own = leastRecentlyUsedOf(holders(), ip);
+      if (!own) {
+        return { status: 429, message: `This address already holds ${MCP_MAX_SESSIONS_PER_IP} MCP sessions that are still starting; try again in a few seconds.` };
+      }
+      endForNewcomer(own.key);
+    }
+    if (sessions.size + pendingTotal() >= MCP_MAX_SESSIONS) {
+      const place = placeForNewcomer(holders(), ip, pending);
+      if (!place) {
+        return { status: 503, message: "All MCP session places are held by sessions that are still starting; try again in a few seconds." };
+      }
+      endForNewcomer(place.key);
     }
     return null;
   };
@@ -843,7 +870,7 @@ async function registerStreamableMcpSurface(
       const ip = addressKeyOf(request.ip);
       const refusal = sessionRefusal(ip);
       if (refusal) {
-        if (refusal.status === 503) reply.header("Retry-After", "60");
+        reply.header("Retry-After", "5");
         return reply.status(refusal.status).send({
           jsonrpc: "2.0",
           error: { code: -32000, message: refusal.message },
@@ -887,6 +914,8 @@ async function registerStreamableMcpSurface(
     }
 
     reply.hijack();
+    const live = sessionId ? session : undefined;
+    if (live) live.inFlight = (live.inFlight ?? 0) + 1;
     try {
       await session.transport.handleRequest(
         request.raw as McpIncomingMessage,
@@ -897,6 +926,7 @@ async function registerStreamableMcpSurface(
       request.log.error({ err: error }, "Streamable HTTP MCP request failed");
       sendJsonRpcError(reply.raw, 500, "Internal MCP server error");
     } finally {
+      if (live) live.inFlight = Math.max(0, (live.inFlight ?? 1) - 1);
       releasePlace?.();
     }
   });
@@ -919,7 +949,12 @@ async function registerStreamableMcpSurface(
     reply.hijack();
     // The event stream ends after the stream lifetime; the client asks again.
     const lifetime = endAfterLifetime(reply.raw);
-    reply.raw.once("close", () => clearTimeout(lifetime));
+    // An open stream is work in flight, like a POST: its session is ended only when no other can be.
+    session.inFlight = (session.inFlight ?? 0) + 1;
+    reply.raw.once("close", () => {
+      clearTimeout(lifetime);
+      session.inFlight = Math.max(0, (session.inFlight ?? 1) - 1);
+    });
     try {
       await session.transport.handleRequest(
         request.raw as McpIncomingMessage,

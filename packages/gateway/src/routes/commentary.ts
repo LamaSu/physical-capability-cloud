@@ -28,6 +28,7 @@ import {
 } from "../services/commentary-narrator.js";
 import { jobRecordFilterOf, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { paidCallCallerOf } from "../services/paid-call-budget.js";
+import { endAfterLifetime } from "../sse/stream-slots.js";
 
 interface CommentaryBody {
   topic?: string;
@@ -136,6 +137,10 @@ async function handleStream(req: FastifyRequest, reply: FastifyReply) {
     Connection: "keep-alive",
     "X-Accel-Buffering": "no",
   });
+
+  // The stream ends after the lifetime every other stream has; the client asks again.
+  const lifetime = endAfterLifetime(reply.raw);
+  reply.raw.once("close", () => clearTimeout(lifetime));
 
   // First handshake chunk so the client knows the route is wired
   reply.raw.write(

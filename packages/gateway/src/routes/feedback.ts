@@ -19,6 +19,7 @@
  * It shares the guards above; see the "Attempt reports" section at the end.
  */
 
+import { MEMORY_BOUND_SETTINGS, memoryBound } from "../config/memory-bounds.js";
 import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
@@ -49,7 +50,8 @@ const ATTEMPT_RATE_MAX = Number.parseInt(process.env.PCC_ATTEMPT_RATE_MAX ?? Str
 const ATTEMPT_GLOBAL_MAX = Number.parseInt(process.env.PCC_ATTEMPT_GLOBAL_RATE_MAX ?? "600", 10);
 // Classic reports have a global cap per window of their own, the same default as
 // the attempt path, so the two kinds cannot starve each other.
-const FEEDBACK_GLOBAL_MAX = Number.parseInt(process.env.PCC_FEEDBACK_GLOBAL_RATE_MAX ?? "600", 10);
+// PCC_FEEDBACK_GLOBAL_RATE_MAX, read when the routes register (config/memory-bounds.ts).
+let FEEDBACK_GLOBAL_MAX: number = MEMORY_BOUND_SETTINGS.feedbackGlobalRateMax.fallback;
 let feedbackWindowStart = 0;
 let feedbackWindowCount = 0;
 // The sink file's ceiling is the most the admin attempt views read from it
@@ -404,6 +406,7 @@ async function notifyDiscord(rec: Record<string, unknown>): Promise<void> {
 }
 
 export async function feedbackRoutes(app: FastifyInstance) {
+  FEEDBACK_GLOBAL_MAX = memoryBound("feedbackGlobalRateMax");
   // Submit feedback (PUBLIC — agents are unauthenticated/cold). Mirrors
   // routes/waitlist.ts: honeypot, per-IP rate limit, JSONL append on DATA_DIR,
   // optional fields tolerated with no migration.

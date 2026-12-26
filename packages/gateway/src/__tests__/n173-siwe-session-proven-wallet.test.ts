@@ -193,7 +193,7 @@ describe("N173 SIWE session proof at apiGate", () => {
     expect(emergencyStopState(KERNEL)).toBe(path === "cookie" ? "stopped" : "clear");
   });
 
-  it.each([undefined, "provisioned", "SIWE-SESSION", "siwe-session-other"])("a key merely claiming the owner with source %s can neither ENGAGE nor RESUME", async source => {
+  it.each([undefined, "provisioned", "SIWE-SESSION", "siwe-session-other"])("a key merely claiming the owner with source %s may ENGAGE (it may run the kernel) but not RESUME", async source => {
     const app = await buildApp();
     const owner = await registerOwner(app);
     const claimed = provisionApiKey({ operatorId: OWNER.address, metadata: source === undefined ? undefined : { source } });
@@ -205,10 +205,8 @@ describe("N173 SIWE session proof at apiGate", () => {
       method: "POST", url: "/api/operator/emergency-stop", headers,
       payload: { kernelId: KERNEL, reason: "a stop from a key that only names the owner" },
     });
-    expect(stop.statusCode, stop.body).toBe(403);
-    expect(stop.json()).toMatchObject({ reason: "operator_proof_required" });
-    expect(emergencyStopState(KERNEL)).toBe("clear");
-    await engage(app, owner.headers);
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
     const response = await resume(app, headers);
     expect(response.statusCode, response.body).toBe(403);
     expect(response.json()).toMatchObject({ reason: "operator_proof_required" });

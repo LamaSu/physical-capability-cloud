@@ -77,6 +77,16 @@ describe("the paid-call budget", () => {
     expect(reservePaidCall("onboard_chat", "TEST_b").ok).toBe(true);
   });
 
+  it("a clock set back before the window's start begins a new window, for the server and for the caller", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    fill("onboard_chat");
+    expect(reservePaidCall("onboard_chat", "TEST_new").ok).toBe(false);
+    vi.setSystemTime(T0 - 60 * 60 * 1000);
+    expect(reservePaidCall("onboard_chat", "TEST_new").ok).toBe(true);
+    expect(reservePaidCall("onboard_chat", "TEST_filler_0").ok).toBe(true);
+  });
+
   it("past the server's limit every caller is refused, and the refusal counts nothing", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(T0);

@@ -37,6 +37,7 @@ import { DEFAULT_OPERATOR_POLICY, SESSION_TTL_MS, computeCompositionSignature, b
 import { createJobFromSession, isMockSettlement, openServerPaidOrder } from "./paid-job-flow.js";
 import { authorityOf } from "../auth/kernel-authority.js";
 import { bindBuyer } from "../auth/buyer-identity.js";
+import { gateJobRead } from "../readmodels/job-read-gate.js";
 import { getEventBus } from "../services/event-bus.js";
 import {
   captureUnmetThenEmit,
@@ -390,7 +391,20 @@ export async function negotiationRoutes(app: FastifyInstance) {
           .get();
 
         if (!row) return reply.status(404).send({ error: "Session not found" });
-        if (!isSessionBuyer(req, row)) return reply.status(404).send({ error: "Session not found" });
+        if (!isSessionBuyer(req, row)) {
+          // Whoever may read the job made from this session reads what the work needs: the machine
+          // program that claimed the job takes its parameters from here. The same decision as every
+          // other read of a job (gateJobRead, on the session's own jobId); a session no job was made
+          // from stays its buyer's. Nothing of the buyer's (quotes, notes, contact) and no write:
+          // this read never sets a session to expired.
+          const gate = row.jobId ? gateJobRead(req, row.jobId) : null;
+          if (gate && !gate.ok && gate.kind === "unavailable") {
+            return reply.status(503).send({ error: "read_model_unavailable", message: "The job record could not be read. Try again shortly." });
+          }
+          if (!gate?.ok) return reply.status(404).send({ error: "Session not found" });
+          const { id, capabilityType, status, jobId, kernelId, selections, committedAt } = row;
+          return { session: { id, capabilityType, status, jobId, kernelId, selections: selections ?? {}, committedAt } };
+        }
 
         // Check expiry
         if (new Date(row.expiresAt) < new Date() && row.status !== "committed") {

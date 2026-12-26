@@ -1,8 +1,9 @@
 /**
  * The shared review token of the waitlist and feedback review routes (X-Admin-Token equal to WAITLIST_ADMIN_TOKEN).
  * Compared in constant time (both sides SHA-256'd to fixed-length digests). An unset or blank token, or a missing,
- * empty or repeated header, grants nothing. Wrong tokens are counted per address and in all, and
- * past their bound the review routes refuse for an hour (reviewTokenOk).
+ * empty or repeated header, grants nothing. Wrong tokens are counted per address and in all; past its bound an
+ * address is refused for an hour (reviewTokenOk). The count of all is a line in the log, never a lock: wrong
+ * tries from everybody together must not lock the right token out.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -17,9 +18,10 @@ export function hasReviewToken(provided: unknown, expected: string | undefined =
 }
 
 /**
- * Wrong review tokens allowed in one hour: per connecting address (an IPv4 address, or an IPv6
- * address by its /64), and from everybody together. At either bound the review routes refuse
- * that address, or everybody, for an hour from the try that reached it, also with the right token.
+ * Wrong review tokens allowed in one hour per connecting address (an IPv4 address, or an IPv6 address by its
+ * /64): at the bound the review routes refuse that address for an hour from the try that reached it, also with
+ * the right token. Wrong tries from everybody together are counted too; their bound writes a warning to the log
+ * and refuses nobody, so the right token from an address that isn't locked itself always passes.
  */
 export const REVIEW_TOKEN_WRONG_PER_ADDRESS = 10;
 export const REVIEW_TOKEN_WRONG_TOTAL = 50;
@@ -63,7 +65,7 @@ function dropStale(at: number): void {
 
 const LOCKED = {
   error: "review_token_locked",
-  message: "Too many wrong review tokens; the review routes refuse for an hour.",
+  message: "Too many wrong review tokens from this address; the review routes refuse it for an hour.",
 } as const;
 
 /**
@@ -75,9 +77,8 @@ export function reviewTokenOk(req: FastifyRequest, reply: FastifyReply): boolean
   const at = now();
   const address = addressKeyOf(req.ip);
   const mine = triesByAddress.get(address);
-  if (locked(allTries, at) || locked(mine, at)) {
-    const until = Math.max(allTries.lockedUntil, mine?.lockedUntil ?? 0);
-    reply.code(429).header("Retry-After", String(Math.ceil((until - at) / 1000))).send(LOCKED);
+  if (locked(mine, at)) {
+    reply.code(429).header("Retry-After", String(Math.ceil((mine!.lockedUntil - at) / 1000))).send(LOCKED);
     return false;
   }
   const provided = req.headers["x-admin-token"];
@@ -90,7 +91,7 @@ export function reviewTokenOk(req: FastifyRequest, reply: FastifyReply): boolean
       req.log.warn({ route: req.routeOptions?.url }, "review token: one address reached the wrong-try bound; it is refused for an hour");
     }
     if (countWrong(allTries, REVIEW_TOKEN_WRONG_TOTAL, at)) {
-      req.log.warn({ route: req.routeOptions?.url }, "review token: wrong tries from everybody reached the bound; the review routes refuse for an hour");
+      req.log.warn({ route: req.routeOptions?.url, wrongTries: REVIEW_TOKEN_WRONG_TOTAL }, "review token: wrong tries from everybody reached their bound within an hour; nobody is refused for it");
     }
   }
   reply.code(403).send({ error: "forbidden", message: "Admin token required (X-Admin-Token)." });

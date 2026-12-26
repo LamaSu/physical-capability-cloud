@@ -20,6 +20,7 @@ export const COMPUTED_READS: { names: string[]; prefixes: string[] } = {
     "PCC_STORAGE_QUOTA_PER_CALLER_MB", "PCC_STORAGE_QUOTA_TOTAL_MB",
     // config/memory-bounds.ts: env[name], the MEMORY_BOUND_SETTINGS names
     "PCC_ANOMALY_STORE_MB", "PCC_RELAY_MAX_CONVERSATIONS", "PCC_RELAY_MAX_QUEUED_AGENTS", "PCC_RELAY_MAX_HELD_MB",
+    "PCC_FEEDBACK_GLOBAL_RATE_MAX", "PCC_REGISTRY_SNAPSHOT_KEEP", "PCC_WRITE_AUDIT_MAX_AGE_DAYS",
     // middleware/scope-checker.ts: process.env[SETTLEMENT_OPERATORS_SETTING]
     "PCC_SETTLEMENT_OPERATORS",
     // services/server-spend.ts: process.env[name], LIMIT_NAMES

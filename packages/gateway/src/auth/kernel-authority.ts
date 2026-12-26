@@ -23,9 +23,11 @@
  *   - "stop or submit": an approval submitted as PENDING. The same proof as "decide" (the admin
  *     secret, the proven operator wallet, or the key holding the sign-up handle the kernel is
  *     registered under), carried by any credential, the sign-in cookie included.
- *   - "stop": emergency-stop. The proof of "stop or submit", so an operator who has signed in never
- *     loses their own e-stop, or the API key that made the kernel's signed registration, named by
- *     its id in the consumed registration challenge (registeringKeyOf). Only the stop accepts it.
+ *   - "stop": emergency-stop. Whoever may "operate" the kernel (the rule of its heartbeats) may also
+ *     stop it, always; beside that the proof of "stop or submit", and the API key that made the
+ *     kernel's signed registration, named by its id in the consumed registration challenge
+ *     (registeringKeyOf). The stop is the one exception to the proof: a stop too many costs time,
+ *     a stop that can't be pressed costs more. Resume, decisions and reads still need the proof.
  */
 import crypto from "node:crypto";
 import type { FastifyRequest } from "fastify";
@@ -174,7 +176,7 @@ const REFUSALS: Record<KernelAction, Record<string, string>> = {
     error: "forbidden",
     reason: "operator_proof_required",
     message:
-      "Stopping a kernel needs the gateway admin secret, proof that you control the kernel's operator wallet (wallet sign-in), the key of the sign-up the kernel is registered under, or the API key that made the kernel's signed registration. An operator id that only names the operator is not proof.",
+      "Stopping a kernel needs the gateway admin secret, proof that you control the kernel's operator wallet (wallet sign-in), the key of the sign-up the kernel is registered under, the API key that made the kernel's signed registration, or a key whose operator id is the kernel's recorded operator (a key that may run the kernel).",
   },
   operate: {
     error: "forbidden",
@@ -249,11 +251,13 @@ export function refuseKernelAction(req: FastifyRequest, a: KernelAuthority, kern
     return { status: 503, body: { error: "read_failed", message: "The kernel could not be read to check who operates it. Try again shortly." } };
   }
   if (!kernel) return { status: 404, body: { error: "kernel_not_found", message: "No kernel with this id is registered." } };
-  let allowed = action === "operate" ? mayOperate(a, kernel.operatorAddress) : mayDecide(a, kernel.operatorAddress);
-  // Only "operate" (the kernel's own running: heartbeat, capability announce, the device relay)
-  // accepts the key's identity; every other action needs the proven wallet or the admin. The stop,
-  // the safe direction, also accepts the very key that made the kernel's signed registration, by its
-  // id (registeringKeyOf); a key that only names the same operator gets nothing by it.
+  // "operate" (the kernel's own running: heartbeat, capability announce, the device relay) and the
+  // stop accept the key's identity; every other action needs the proven wallet or the admin. Whoever
+  // may run a machine may always stop it: a stop too many costs time, a stop that can't be pressed
+  // costs more. Machines whose software never makes a signed registration (print-host, the liquid
+  // handler's agent) keep the stop with their own key that way. The stop also accepts the very key
+  // that made the kernel's signed registration, by its id (registeringKeyOf).
+  let allowed = action === "operate" || action === "stop" ? mayOperate(a, kernel.operatorAddress) : mayDecide(a, kernel.operatorAddress);
   if (!allowed && action === "stop" && a.apiKeyId != null) {
     try {
       allowed = registeringKeyOf(kernelId) === a.apiKeyId;
@@ -263,4 +267,25 @@ export function refuseKernelAction(req: FastifyRequest, a: KernelAuthority, kern
     }
   }
   return allowed ? null : { status: 403, body: REFUSALS[action] };
+}
+
+const KERNEL_NOT_FOUND = { error: "kernel_not_found", message: "No kernel with this id is registered." };
+/** The refusal of a read to a caller who may run the kernel but hasn't proven it is its operator. */
+export const READ_NEEDS_OPERATOR_PROOF = {
+  error: "forbidden",
+  reason: "operator_proof_required",
+  message:
+    "Your key may run this kernel, but reading this needs more: proof that you control the kernel's operator wallet (wallet sign-in), or the gateway admin secret. A key's operator id that only names the operator is not that proof.",
+};
+
+/**
+ * A read of a kernel's records ("read"): null when allowed. A caller who may run the kernel ("operate") but has not
+ * proven it is its operator gets 403 with READ_NEEDS_OPERATOR_PROOF, so its program can say what is missing; every
+ * other caller who may not read gets the answer of a kernel that is not registered (404).
+ */
+export function refuseKernelRead(req: FastifyRequest, a: KernelAuthority, kernelId: string): Refusal | null {
+  const refused = refuseKernelAction(req, a, kernelId, "read");
+  if (refused?.status !== 403) return refused;
+  const mayRun = refuseKernelAction(req, a, kernelId, "operate") === null;
+  return mayRun ? { status: 403, body: READ_NEEDS_OPERATOR_PROOF } : { status: 404, body: KERNEL_NOT_FOUND };
 }

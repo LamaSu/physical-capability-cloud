@@ -268,7 +268,7 @@ export const ROUTE_TABLE: Record<string, RouteRow> = {
   "GET /api/milestones/:id/tmp-task": { nobody: 401, stranger: 404 },
   "GET /api/near/intent/:intentId": { nobody: 401, stranger: 404 },
   "GET /api/near/status": { nobody: 401, stranger: 200, reason: "public status of a feature: which modes and settings are on, never a secret" },
-  "GET /api/negotiate/session/:id": { nobody: 401, stranger: 404 },
+  "GET /api/negotiate/session/:id": { nobody: 401, stranger: 404 }, // its buyer and the admin; whoever may read the job made from it (the job read rule) gets only id, capabilityType, status, jobId, kernelId, selections, committedAt
   "GET /api/onboard/:id/live-data": { nobody: 401, stranger: 404 },
   "GET /api/onboard/:id/status": { nobody: 401, stranger: 404 },
   "GET /api/onboard/chat/:id": { nobody: 401, stranger: 404 },

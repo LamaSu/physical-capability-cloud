@@ -203,17 +203,15 @@ describe("W5 wallet-only owner emergency stop (steward #8754 and #8783)", () => 
     });
   });
 
-  it("a key only claiming the owner's wallet can neither ENGAGE nor RESUME without proof", async () => {
+  it("a key only claiming the owner's wallet may ENGAGE, as it may run the kernel, but not RESUME without proof", async () => {
     const ownerHeaders = await selfLinkedOwner();
     await registerKernel(ownerHeaders);
     const headers = bearer(await claimedOwnerKey());
     const stop = await app.inject({
       method: "POST", url: "/api/operator/emergency-stop", headers, payload: { kernelId: KERNEL, reason: "a stop from a key that only names the owner" },
     });
-    expect(stop.statusCode, stop.body).toBe(403);
-    expect(stop.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
-    await expectRelayState(ownerHeaders, false);
-    await engage(ownerHeaders);
+    expect(stop.statusCode, stop.body).toBe(200);
+    await expectRelayState(ownerHeaders, true);
     const response = await app.inject({
       method: "POST", url: "/api/operator/emergency-resume", headers, payload: { kernelId: KERNEL },
     });
@@ -275,17 +273,26 @@ describe("the key that made a kernel's signed registration keeps the emergency s
     expect(emergencyStopState(KERNEL)).toBe("stopped");
   });
 
-  it("a different key that names the same operator gets nothing", async () => {
-    await registerSignedByNode(bearer(emailOperatorKey()));
-    const stop = await stopWith(bearer(emailOperatorKey()));
-    expect(stop.statusCode, stop.body).toBe(403);
-    expect(stop.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
-    expect(stop.json().message).toContain("the API key that made the kernel's signed registration");
-    expect(stop.body).not.toContain(EMAIL_OPERATOR);
+  it("an older key of the same operator stops it too, and gets nothing more; another operator's key gets 403", async () => {
+    const registering = bearer(emailOperatorKey());
+    await registerSignedByNode(registering);
+    const stranger = bearer(provisionApiKey({ operatorId: "TEST_another_operator", scopes: [...SELF_SERVICE_KEY_SCOPES] }).rawKey);
+    const refused = await stopWith(stranger);
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(refused.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+    expect(refused.json().message).toContain("a key whose operator id is the kernel's recorded operator");
+    expect(refused.body).not.toContain(EMAIL_OPERATOR);
     expect(emergencyStopState(KERNEL)).toBe("clear");
+    const older = bearer(emailOperatorKey());
+    const stop = await stopWith(older);
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+    const resumed = await app.inject({ method: "POST", url: "/api/operator/emergency-resume", headers: older, payload: { kernelId: KERNEL } });
+    expect(resumed.statusCode, resumed.body).toBe(403);
+    expect((await stopWith(registering)).statusCode).toBe(200);
   });
 
-  it("a different key that asks for a challenge and signs with a new key neither rebinds the kernel nor gains the stop", async () => {
+  it("a different key that asks for a challenge and signs with a new key doesn't rebind the kernel; it stops it only as a key that may run it", async () => {
     const first = bearer(emailOperatorKey());
     await registerSignedByNode(first);
     const second = bearer(emailOperatorKey());
@@ -303,8 +310,8 @@ describe("the key that made a kernel's signed registration keeps the emergency s
       },
     });
     expect(again.statusCode, again.body).toBe(403);
-    expect((await stopWith(second)).statusCode).toBe(403);
-    expect(emergencyStopState(KERNEL)).toBe("clear");
+    expect(getRepos().kernels.findById(KERNEL)).toMatchObject({ signingAddress: NODE.address });
+    expect((await stopWith(second)).statusCode).toBe(200);
     expect((await stopWith(first)).statusCode).toBe(200);
   });
 });
@@ -355,11 +362,35 @@ describe("the registration record that proves the stop outlives the challenge's 
     try {
       vi.setSystemTime(Date.now() + 11 * 60 * 1000);
       await laterChallengeForAnotherKernel();
-      expect((await stopWith(second)).statusCode).toBe(403);
+      const stranger = bearer(provisionApiKey({ operatorId: "TEST_another_operator", scopes: [...SELF_SERVICE_KEY_SCOPES] }).rawKey);
+      expect((await stopWith(stranger)).statusCode).toBe(403);
+      expect((await stopWith(second)).statusCode).toBe(200);
       const stop = await stopWith(first);
       expect(stop.statusCode, stop.body).toBe(200);
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("whoever may run a kernel may always stop it", () => {
+  it("a kernel recorded under an e-mail operator that never registered with a challenge: its owner's key stops it, not resumes it; another person's key gets 403", async () => {
+    const { getKernelFacade } = await import("../facades/index.js");
+    expect((await getKernelFacade().register({
+      id: KERNEL, name: "TEST print kernel", operatorAddress: EMAIL_OPERATOR, location: { lat: 1, lng: 1 },
+      physicalAddress: "TEST address", maxAssuranceTier: 1,
+    } as never, EMAIL_OPERATOR)).success).toBe(true);
+    const owner = bearer(emailOperatorKey());
+    const stranger = bearer(provisionApiKey({ operatorId: "TEST_another_operator", scopes: [...SELF_SERVICE_KEY_SCOPES] }).rawKey);
+    expect((await stopWith(stranger)).statusCode).toBe(403);
+    expect(emergencyStopState(KERNEL)).toBe("clear");
+    expect((await stopWith({})).statusCode).toBe(401);
+    const stop = await stopWith(owner);
+    expect(stop.statusCode, stop.body).toBe(200);
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
+    const resumed = await app.inject({ method: "POST", url: "/api/operator/emergency-resume", headers: owner, payload: { kernelId: KERNEL } });
+    expect(resumed.statusCode, resumed.body).toBe(403);
+    expect(resumed.json()).toMatchObject({ reason: "operator_proof_required" });
+    expect(emergencyStopState(KERNEL)).toBe("stopped");
   });
 });

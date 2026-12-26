@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { ADMIN, CLAIMED, NOBODY, OWNER, PROVEN, STRANGER, closeWalkApp, seedKernel, walkApp } from "./helpers/caller-walk.js";
 import { _clearSupportThreadsForTests, supportMessageRoutes } from "../routes/support-messages.js";
+import { operatorRoutes } from "../routes/operator.js";
+import { READ_NEEDS_OPERATOR_PROOF } from "../auth/kernel-authority.js";
 
 const K = "TEST-k-owner";
 const CODE = "TEST_retrieval_code_words";
@@ -79,10 +81,15 @@ describe("support threads belong to their kernel's operator", () => {
     expect(after.json().thread).toHaveProperty("operatorIp");
   });
 
-  it("a key that only names the operator's wallet creates a thread, but reads and answers none", async () => {
+  it("a key that only names the operator's wallet creates a thread, but reads and answers none; on its own list it learns what is missing", async () => {
     // Anyone can get a key that names a wallet; the operator's wallet is public.
+    const mine = await app.inject({ method: "GET", url: `/api/operator/support/mine?kernelId=${K}`, headers: CLAIMED(OWNER) });
+    expect(mine.statusCode, mine.body).toBe(403);
+    expect(mine.json()).toEqual({ error: "forbidden", reason: "operator_proof_required", message: READ_NEEDS_OPERATOR_PROOF.message });
+    expect(mine.json().message).toContain("proof that you control the kernel's operator wallet");
+    expect(mine.body).not.toContain(CODE);
+    expect(mine.body).not.toContain(OWNER);
     const asClaimed = [
-      { method: "GET" as const, url: `/api/operator/support/mine?kernelId=${K}` },
       { method: "GET" as const, url: `/api/operator/support/${threadId}` },
       { method: "POST" as const, url: `/api/operator/support/${threadId}/reply`, payload: { message: "TEST_ claimed reply" } },
     ];
@@ -104,5 +111,23 @@ describe("support threads belong to their kernel's operator", () => {
     expect(adminList.json().threads.map((t: { id: string }) => t.id)).toEqual([threadId]);
     const adminPatch = await app.inject({ method: "PATCH", url: `/api/operator/support/${threadId}`, payload: { status: "closed" }, headers: ADMIN });
     expect(adminPatch.json().status).toBe("closed");
+  });
+
+  it("the approvals of a kernel: a caller who may run it but hasn't proven it gets 403 naming what is missing; others keep the 404", async () => {
+    await closeWalkApp(app);
+    app = await walkApp(operatorRoutes);
+    seedKernel(K, OWNER);
+    const url = `/api/operator/approvals?kernelId=${K}`;
+    const claimed = await app.inject({ method: "GET", url, headers: CLAIMED(OWNER) });
+    expect(claimed.statusCode, claimed.body).toBe(403);
+    expect(claimed.json()).toMatchObject({ reason: "operator_proof_required", message: READ_NEEDS_OPERATOR_PROOF.message });
+    expect(claimed.json().message).toContain("proof that you control the kernel's operator wallet");
+    const stranger = await app.inject({ method: "GET", url, headers: PROVEN(STRANGER) });
+    expect(stranger.statusCode).toBe(404);
+    expect(stranger.json().error).toBe("kernel_not_found");
+    const strangerKey = await app.inject({ method: "GET", url, headers: CLAIMED(STRANGER) });
+    expect(strangerKey.statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url, headers: PROVEN(OWNER) })).statusCode).toBe(200);
   });
 });

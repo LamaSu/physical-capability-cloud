@@ -1,6 +1,6 @@
 /**
  * The two public forms (waitlist, feedback): small bodies, short texts of the
- * right type, every append counted per IP and for all callers together, and a
+ * right type, every first step counted per IP and for all callers together, and a
  * file-size ceiling with a named refusal. The counters live in memory: the
  * whole file is read once, when the routes are registered.
  */
@@ -71,23 +71,36 @@ describe("public waitlist form", () => {
     await app.close();
   });
 
-  it("counts every append of a known lead toward the per-IP limit", async () => {
+  it("thirty leads with five steps each from one address within a minute are all stored; the 81st first step is refused", async () => {
     const app = await build();
-    for (let i = 0; i < 80; i++) {
-      expect((await signup(app, { email: "TEST_a@example.com", leadId: "TEST_lead", name: `step ${i}` })).statusCode).toBe(200);
+    for (let lead = 0; lead < 30; lead++) {
+      for (const step of ["email", "name", "company", "role", "finish"]) {
+        const res = await signup(app, { email: `TEST_${lead}@example.com`, leadId: `TEST_lead_${lead}`, name: step });
+        expect(res.statusCode, res.body).toBe(200);
+      }
     }
-    expect((await signup(app, { email: "TEST_a@example.com", leadId: "TEST_lead" })).statusCode).toBe(429);
-    expect(lines(waitlistFile)).toHaveLength(80);
+    expect(lines(waitlistFile)).toHaveLength(150);
+    for (let lead = 30; lead < 80; lead++) {
+      expect((await signup(app, { email: `TEST_${lead}@example.com`, leadId: `TEST_lead_${lead}` })).statusCode).toBe(200);
+    }
+    const refused = await signup(app, { email: "TEST_80@example.com", leadId: "TEST_lead_80" });
+    expect(refused.statusCode).toBe(429);
+    expect(refused.json().error).toBe("rate_limited");
+    // A lead id the server hasn't stored counts as a first step.
+    expect((await signup(app, { email: "TEST_0@example.com", leadId: "TEST_never_stored" })).statusCode).toBe(429);
+    expect((await signup(app, { email: "TEST_0@example.com", leadId: "TEST_lead_0", name: "later" })).statusCode).toBe(200);
     await app.close();
   });
 
-  it("holds a limit for all callers together", async () => {
+  it("holds a limit for all callers together on first steps; a later step of a stored lead still gets in", async () => {
     const app = await build();
-    for (let i = 0; i < 600; i++) {
+    expect((await signup(app, { email: "TEST_early@example.com", leadId: "TEST_early" }, "203.0.113.199")).statusCode).toBe(200);
+    for (let i = 1; i < 600; i++) {
       const ip = `198.51.100.${Math.floor(i / 10)}`;
       expect((await signup(app, { email: `TEST_${i}@example.com` }, ip)).statusCode).toBe(200);
     }
     expect((await signup(app, { email: "TEST_last@example.com" }, "203.0.113.200")).statusCode).toBe(429);
+    expect((await signup(app, { email: "TEST_early@example.com", leadId: "TEST_early", completed: true }, "203.0.113.199")).statusCode).toBe(200);
     await app.close();
   });
 

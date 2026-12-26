@@ -147,7 +147,7 @@ describe("named identities open nothing", () => {
     expect(refused.json().error).toBe("too_many_keys");
   });
 
-  it("kernel-authority.ts: a key made before keeps running its machine; stopping it needs the proven wallet", async () => {
+  it("kernel-authority.ts: a key made before keeps running its machine and its stop; queueing an approval and resuming need the proven wallet", async () => {
     const legacy = namedKey(OWNER);
     const signup = await inject("POST", "/api/auth/provision", {}, { walletAddress: OWNER });
     const signupKey = bearer(signup.json().api_key);
@@ -164,10 +164,14 @@ describe("named identities open nothing", () => {
     }
     expect((await inject("GET", `/api/operator/jobs?kernelId=${KERNEL}`)).statusCode).toBe(401);
 
-    // Stopping and queueing an approval: refused to every key that only names the owner.
+    // Stopping: open to the key that may run the machine, refused to the others. Queueing an approval and
+    // resuming: refused to every key that only names the owner.
     for (const headers of [legacy.headers, signupKey, stranger.headers]) {
       const stop = await inject("POST", "/api/operator/emergency-stop", headers, { kernelId: KERNEL, reason: "TEST" });
-      expect(stop.statusCode, stop.body).toBe(403);
+      expect(stop.statusCode, stop.body).toBe(headers === legacy.headers ? 200 : 403);
+      if (headers === legacy.headers) {
+        expect((await inject("POST", "/api/operator/emergency-resume", headers, { kernelId: KERNEL })).statusCode).toBe(403);
+      }
       const approval = await inject("POST", "/api/operator/approvals", headers, { kernelId: KERNEL, agentId: "TEST_agent", action: "TEST", jobSummary: {} });
       expect(approval.statusCode, approval.body).toBe(403);
     }

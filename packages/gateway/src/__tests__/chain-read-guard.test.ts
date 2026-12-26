@@ -67,6 +67,20 @@ describe("the same read within a few seconds gets the last answer", () => {
 });
 
 describe("all callers together have a limit per minute", () => {
+  it("a clock set back before the window's start begins a new window", async () => {
+    clock = 10_000_000;
+    __setChainReadGuardForTest({ latestBlock: STAND_IN_latestBlock, now: STAND_IN_now });
+    const STAND_IN_read = async () => ({ success: true });
+    for (let i = 0; i < CHAIN_READS_PER_MINUTE; i++) expect((await guardedChainRead(`TEST_back_${i}`, STAND_IN_read)).ok).toBe(true);
+    expect((await guardedChainRead("TEST_back_over", STAND_IN_read)).ok).toBe(false);
+    clock -= 60 * 60 * 1000;
+    try {
+      expect((await guardedChainRead("TEST_back_after", STAND_IN_read)).ok).toBe(true);
+    } finally {
+      clock = 1_000_000;
+    }
+  });
+
   it("the last read of the minute is made, the next is refused with Retry-After, and the next minute has reads again", async () => {
     __setChainReadGuardForTest({ latestBlock: STAND_IN_latestBlock, now: STAND_IN_now });
     const STAND_IN_read = async () => ({ success: true });

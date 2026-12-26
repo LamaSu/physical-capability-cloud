@@ -54,6 +54,11 @@ export const DIAGNOSTIC_ENV = {
   decryptAttempts: "PCC_DIAGNOSTIC_DECRYPT_ATTEMPTS",
 } as const;
 
+/** The names of the diagnostic settings that are missing, whose routes answer 503 (diagnostic_setting_missing). */
+export function missingDiagnosticSettings(): string[] {
+  return Object.values(DIAGNOSTIC_ENV).filter((name) => positiveSetting(name) === null);
+}
+
 function positiveSetting(name: string): number | null {
   const raw = process.env[name];
   if (typeof raw !== "string" || raw.trim() === "") return null;

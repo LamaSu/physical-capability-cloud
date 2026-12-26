@@ -46,7 +46,8 @@ let answers = new BoundedStore<string, unknown>("chain read answers", {
 
 function reserve(): ChainReadRefusal | null {
   const t = now();
-  if (t - windowStart >= WINDOW_MS) {
+  // A time before the window's start (the clock was set back) begins a new window.
+  if (t < windowStart || t - windowStart >= WINDOW_MS) {
     windowStart = t;
     windowCount = 0;
   }
@@ -169,6 +170,8 @@ export interface EventLogPiece {
   complete: boolean;
   /** The upper end to ask for the next earlier piece, or null when the history is complete. */
   nextToBlock: bigint | null;
+  /** Where the next later piece begins, or null when this piece ends at the newest block. */
+  nextFromBlock: bigint | null;
 }
 
 const BLOCK_TEXT = /^\d{1,20}$/;
@@ -176,7 +179,10 @@ const BLOCK_TEXT = /^\d{1,20}$/;
 /**
  * The piece of `address`'s event history a read covers. `toBlock` defaults to the node's latest
  * block; `fromBlock` defaults to MAX_CHAIN_LOG_BLOCKS below it, but never before the block the
- * escrow was made in when the server knows it.
+ * escrow was made in when the server knows it. A start block alone that lies further back than one
+ * piece (the way installed tools page through history) gets the piece that begins there, with
+ * `complete` false and `nextFromBlock` naming where the next one begins; a start and an end too
+ * far apart are refused.
  */
 export async function eventLogPiece(
   address: string,
@@ -198,13 +204,19 @@ export async function eventLogPiece(
   if (typeof askedTo === "object") return { ok: false, refusal: askedTo };
   const read = await latestBlock();
   if (!read.ok) return read;
-  const toBlock = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
+  let toBlock = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
   const creationBlock = creationBlockOf(address.toLowerCase()) ?? null;
   const floor = creationBlock ?? 0n;
   const smallest = smallestStart(toBlock);
   let fromBlock: bigint;
+  let forward = false;
   if (askedFrom === undefined) {
     fromBlock = smallest > floor ? smallest : floor;
+  } else if (askedFrom < smallest && askedTo === undefined) {
+    // A start alone, further back than one piece: the piece that begins there.
+    fromBlock = askedFrom;
+    toBlock = askedFrom + MAX_CHAIN_LOG_BLOCKS - 1n;
+    forward = true;
   } else if (askedFrom < smallest) {
     return { ok: false, refusal: rangeTooLarge(smallest, toBlock) };
   } else {
@@ -213,8 +225,16 @@ export async function eventLogPiece(
   if (fromBlock > toBlock) {
     return { ok: false, refusal: { status: 400, body: { error: "invalid_block_range", message: "fromBlock must not be after toBlock." } } };
   }
-  const complete = fromBlock <= floor;
-  return { ok: true, piece: { fromBlock, toBlock, creationBlock, complete, nextToBlock: complete ? null : fromBlock - 1n } };
+  const reachesFloor = fromBlock <= floor;
+  const complete = reachesFloor && !forward;
+  return {
+    ok: true,
+    piece: {
+      fromBlock, toBlock, creationBlock, complete,
+      nextToBlock: reachesFloor ? null : fromBlock - 1n,
+      nextFromBlock: toBlock < read.latest ? toBlock + 1n : null,
+    },
+  };
 }
 
 /** Sends a refusal, with Retry-After when it has one. */

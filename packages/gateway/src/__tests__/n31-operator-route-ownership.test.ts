@@ -157,14 +157,14 @@ describe("POST /api/operator/emergency-stop: the kernel's proven operator or the
     expect(approvalRow(pending)?.status).toBe("pending");
   });
 
-  it("a key whose operator id only names the kernel's operator is refused, and nothing is written", async () => {
-    await setStop(false);
+  it("a key whose operator id names the kernel's operator may run it, so it stops it; it can't resume it", async () => {
     for (const headers of [asOperator(), bearer(keys.operatorLower)]) {
+      await setStop(false);
       const res = await stop(headers);
-      expect(res.statusCode).toBe(403);
-      expect(res.json()).toMatchObject({ error: "forbidden", reason: "operator_proof_required" });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toMatchObject({ stopped: true, kernelId: KERNEL });
+      expect((policyRow(KERNEL)?.policy as { emergencyStop?: boolean }).emergencyStop).toBe(true);
     }
-    expect((policyRow(KERNEL)?.policy as { emergencyStop?: boolean } | undefined)?.emergencyStop ?? false).toBe(false);
   });
 
   it("the operator's proven wallet stops it (an operator who has signed in never loses their e-stop)", async () => {

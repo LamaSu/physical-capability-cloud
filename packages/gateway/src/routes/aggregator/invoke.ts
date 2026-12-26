@@ -111,11 +111,19 @@ interface InvokeResponse {
 export const TOOL_CALL_TIMEOUT_MS = 300_000;
 
 /**
- * Keys of calls to a tool that changes something whose outcome is not known: sent, and then no
- * answer, a late one, or a redirect. A repeat with the same key does not call the tool again while
- * its key is here. A key is the caller's Idempotency-Key, or the payer and nonce of its payment.
+ * Keys of calls to a tool that changes something whose outcome the caller has not received: sent, and
+ * then no answer, a late one, or a redirect; or answered, and then its payment was not settled. A
+ * repeat with the same key does not call the tool again while its key is here. A key is the caller's
+ * Idempotency-Key, or the payer and nonce of its payment. Keys are given back only when the payment is
+ * settled (or the call needs none and its answer is passed on), or when surely nothing was taken and
+ * nothing was done (the call was never sent).
  */
-const unknownOutcomes = new Map<string, number>();
+type OutcomeHeld = "running_or_unknown" | "answered_unsettled";
+const unknownOutcomes = new Map<string, { expiresAt: number; why: OutcomeHeld }>();
+const OUTCOME_HELD_MESSAGE: Record<OutcomeHeld, string> = {
+  running_or_unknown: "an earlier call with this key has no known outcome; the tool was not called again",
+  answered_unsettled: "the tool answered an earlier call with this key, but its payment was not settled, so the answer was not passed on and the work may have been done; the tool was not called again",
+};
 
 function outcomeKeys(req: FastifyRequest, toolId: string, verdict: GateVerdict): string[] {
   const keys: string[] = [];
@@ -130,10 +138,19 @@ function outcomeKeys(req: FastifyRequest, toolId: string, verdict: GateVerdict):
   return keys;
 }
 
-function hasUnknownOutcome(keys: string[]): boolean {
+/** Why an earlier call with one of these keys holds them, or null when none does. */
+function heldOutcome(keys: string[]): OutcomeHeld | null {
   const now = Date.now();
-  for (const [key, expiresAt] of unknownOutcomes) if (expiresAt <= now) unknownOutcomes.delete(key);
-  return keys.some((key) => unknownOutcomes.has(key));
+  for (const [key, held] of unknownOutcomes) if (held.expiresAt <= now) unknownOutcomes.delete(key);
+  for (const key of keys) {
+    const held = unknownOutcomes.get(key);
+    if (held) return held.why;
+  }
+  return null;
+}
+
+function holdKeys(keys: string[], why: OutcomeHeld): void {
+  for (const key of keys) unknownOutcomes.set(key, { expiresAt: Date.now() + IDEMPOTENCY_TTL_MS, why });
 }
 
 /** Test helper: forget every recorded unknown outcome. */
@@ -280,14 +297,15 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
     let status = 0;
     const changesSomething = tool.actionClass !== "read";
     const keys = changesSomething ? outcomeKeys(req, tool.id, gateVerdict) : [];
-    if (hasUnknownOutcome(keys)) {
+    const held = heldOutcome(keys);
+    if (held) {
       return reply.status(409).send({
         error: "tool_outcome_unknown",
-        message: `tool ${tool.id}: an earlier call with this key has no known outcome; the tool was not called again`,
+        message: `tool ${tool.id}: ${OUTCOME_HELD_MESSAGE[held]}`,
       });
     }
     // Held while the call runs, so a concurrent repeat with the same key is not sent either.
-    for (const key of keys) unknownOutcomes.set(key, Date.now() + IDEMPOTENCY_TTL_MS);
+    holdKeys(keys, "running_or_unknown");
     // The tool's address was named by whoever listed it. The call goes through the outbound guard:
     // the address and every name answer must be public, a redirect is never followed, and an
     // error text of the upstream never goes back to the caller. The guard's byte cap applies.
@@ -317,7 +335,9 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
       }
       return reply.status(502).send({ error: "upstream_unreachable", message: `tool ${tool.id} did not answer` });
     }
-    for (const key of keys) unknownOutcomes.delete(key);
+    // The tool has answered. Without a payment its answer is passed on below, so the keys go back now;
+    // with one they go back only once it is settled.
+    if (gateVerdict.kind !== "verified") for (const key of keys) unknownOutcomes.delete(key);
     status = upstream.status;
     // An answer longer than the guard's byte cap still carries its status, so its outcome is known.
     // Its body is withheld rather than passed on cut short, and the reply says so.
@@ -335,6 +355,7 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
     // EIP-3009 authorization for a failed upstream call). Bubble the
     // failure to the caller; their signed payload is unused.
     if (status >= 500 && gateVerdict.kind === "verified") {
+      holdKeys(keys, "answered_unsettled");
       return reply.status(502).send({
         error: "upstream_error",
         message: `upstream returned ${status}; payment NOT settled`,
@@ -349,6 +370,8 @@ export async function invokeRoutes(app: FastifyInstance): Promise<void> {
     if (gateVerdict.kind === "verified") {
       paymentPayloadForCache = gateVerdict.paymentPayload;
       const settleResult = await gateVerdict.settle();
+      if (settleResult.ok) for (const key of keys) unknownOutcomes.delete(key);
+      else holdKeys(keys, "answered_unsettled");
       if (!settleResult.ok) {
         // Discard the upstream response and surface the settle failure.
         return reply.status(settleResult.status).send({

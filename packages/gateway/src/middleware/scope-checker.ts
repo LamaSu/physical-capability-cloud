@@ -197,9 +197,16 @@ const SELF_ROUTES: ReadonlyArray<{ method: string; pattern: string }> = [
 /**
  * True when the key holds scopes and all of them are narrow, and the route is not one of SELF_ROUTES.
  * A key with no scopes at all keeps the open default: keys stored with an empty list predate scopes.
+ * Nobody is worse off with a key than without one: what the gate lets through without a credential
+ * (isPublicRoute with this method) is open to a narrow key too.
  */
-function refusesNarrowKey(callerScopes: string[], method: string, url: string): boolean {
+async function refusesNarrowKey(callerScopes: string[], method: string, url: string): Promise<boolean> {
   if (callerScopes.length === 0 || callerScopes.some((s) => BROAD_SCOPES.has(s))) return false;
+  // Loaded when first needed: api-gate.ts reaches this module back through auth/siwe-auth.ts.
+  // An offer's detail read is the gate's one public read that it authenticates as a private read once a
+  // key is presented; it keeps the refusal.
+  const { isPublicRoute, isOfferDetailRead } = await import("./api-gate.js");
+  if (isPublicRoute(url, method) && !isOfferDetailRead(url, method)) return false;
   return !SELF_ROUTES.some((r) => matchRoute(method, url, r.method, r.pattern));
 }
 
@@ -484,7 +491,7 @@ async function scopeCheckerImpl(app: FastifyInstance) {
     if (!matchedDefault && !matchedRow) {
       const path = req.url.split("?")[0];
       if (!isMoneyPath(path) || !MUTATING_METHODS.has(req.method.toUpperCase())) {
-        if (!hasApiKey || !refusesNarrowKey(callerScopes, req.method, req.url)) return;
+        if (!hasApiKey || !(await refusesNarrowKey(callerScopes, req.method, req.url))) return;
         return reply.status(403).send({
           error: "insufficient_scope",
           reason: "no_scope_rule",

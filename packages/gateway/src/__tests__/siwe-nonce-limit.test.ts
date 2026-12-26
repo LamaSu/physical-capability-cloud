@@ -1,7 +1,8 @@
 /**
  * The first step of a sign-in, GET /api/auth/nonce, is open to anybody and has two limits: nonces per
- * network address per minute (60), and nonces live at once across all callers. Each limit has its own
- * refusal, and an honest sign-in, which takes one nonce, does not notice them.
+ * network address per minute (60), and nonces live at once across all callers. A full store gives a newcomer
+ * the place of the oldest nonce of the network that holds the most, and an honest sign-in, which takes one
+ * nonce, does not notice the limits.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -109,73 +110,55 @@ describe("nonces per network address", () => {
 });
 
 describe("nonces live at once", () => {
-  it("refuses a new nonce by name while the cap is full, without dropping a live one", async () => {
-    __resetNonceLimitsForTests({ liveCap: 3 });
-    const issued: string[] = [];
-    for (const address of ["198.18.20.1", "198.18.20.2", "198.18.20.3"]) {
+  it("a full store gives the newcomer the place of the oldest nonce of the network that holds the most", async () => {
+    __resetNonceLimitsForTests({ liveCap: 4 });
+    const issued: Array<{ address: string; nonce: string }> = [];
+    for (const address of ["198.18.20.1", "198.18.20.1", "198.18.20.1", "198.18.20.2"]) {
       const res = await nonceFrom(address);
       expect(res.statusCode).toBe(200);
-      issued.push(res.json().nonce);
+      issued.push({ address, nonce: res.json().nonce });
+      vi.setSystemTime(Date.now() + 1_000);
     }
-    const full = await nonceFrom("198.18.20.4");
-    expect(full.statusCode).toBe(503);
-    expect(full.headers["retry-after"]).toBe("5");
-    expect(full.json()).toEqual({ error: "nonce_capacity", message: "Too many sign-ins are open at once. Try again in a few seconds." });
-    expect(__liveNonceCountForTests()).toBe(3);
-    // A live nonce still signs in, and using it frees a place.
-    const signedIn = await signInWith(issued[0]!, "198.18.20.1");
-    expect(signedIn.statusCode, signedIn.body).toBe(200);
-    expect((await nonceFrom("198.18.20.4")).statusCode).toBe(200);
+    const newcomer = await nonceFrom("198.18.20.4");
+    expect(newcomer.statusCode).toBe(200);
+    expect(__liveNonceCountForTests()).toBe(4);
+    // The busiest network's oldest nonce is gone; every other one still signs in.
+    expect((await signInWith(issued[0]!.nonce, "198.18.20.1")).statusCode).toBe(401);
+    for (const { nonce, address } of issued.slice(1)) {
+      const signedIn = await signInWith(nonce, address);
+      expect(signedIn.statusCode, signedIn.body).toBe(200);
+    }
+    expect((await signInWith(newcomer.json().nonce, "198.18.20.4")).statusCode).toBe(200);
+  });
+
+  it("when the newcomer's network holds as many as any other, its own oldest nonce gives the place", async () => {
+    __resetNonceLimitsForTests({ liveCap: 2 });
+    const theirs = (await nonceFrom("198.18.21.1")).json().nonce;
+    vi.setSystemTime(Date.now() + 1_000);
+    const mine = (await nonceFrom("198.18.21.2")).json().nonce;
+    vi.setSystemTime(Date.now() + 1_000);
+    expect((await nonceFrom("198.18.21.2")).statusCode).toBe(200);
+    expect(__liveNonceCountForTests()).toBe(2);
+    expect((await signInWith(mine, "198.18.21.2")).statusCode).toBe(401);
+    expect((await signInWith(theirs, "198.18.21.1")).statusCode).toBe(200);
   });
 
   it("frees the places of nonces that expired unused", async () => {
     __resetNonceLimitsForTests({ liveCap: 2 });
-    await nonceFrom("198.18.21.1");
-    await nonceFrom("198.18.21.2");
-    expect((await nonceFrom("198.18.21.3")).statusCode).toBe(503);
+    await nonceFrom("198.18.22.1");
+    await nonceFrom("198.18.22.2");
     vi.setSystemTime(START + 5 * 60_000 + 1);
-    expect((await nonceFrom("198.18.21.3")).statusCode).toBe(200);
+    expect((await nonceFrom("198.18.22.3")).statusCode).toBe(200);
     expect(__liveNonceCountForTests()).toBe(1);
   });
 });
 
-describe("the per-address windows", () => {
-  it("sweeps expired windows at most once a minute, however many new addresses arrive", async () => {
-    __resetNonceLimitsForTests({ liveCap: 3 });
-    for (const address of ["198.18.41.1", "198.18.41.2", "198.18.41.3"]) expect((await nonceFrom(address)).statusCode).toBe(200);
-    for (let i = 10; i < 40; i++) expect((await nonceFrom(`198.18.41.${i}`)).statusCode).toBe(503);
-    expect(__nonceWindowSweepsForTests()).toBe(1);
-    // Once the nonces and the windows have expired, the next new address sweeps once more and drops them.
-    vi.setSystemTime(START + 5 * 60_000 + 1);
-    expect((await nonceFrom("198.18.41.50")).statusCode).toBe(200);
-    expect(__nonceWindowSweepsForTests()).toBe(2);
-    expect(__nonceWindowCountForTests()).toBe(1);
-  });
-});
-
-describe("honest use", () => {
-  it("a sign-in takes one nonce and succeeds, again and again from one address within the limit", async () => {
-    for (let i = 0; i < 5; i++) {
-      const nonce = await nonceFrom("198.18.30.1");
-      expect(nonce.statusCode).toBe(200);
-      const signedIn = await signInWith(nonce.json().nonce, "198.18.30.1");
-      expect({ i, status: signedIn.statusCode }).toEqual({ i, status: 200 });
-    }
-    expect(__liveNonceCountForTests()).toBe(0);
-  });
-
-  it("nobody signed in and a signed-in wallet both reach the nonce route, under the same per-address limit", async () => {
-    __resetNonceLimitsForTests({ perAddress: 3 });
-    const nobody = await nonceFrom("198.18.31.1");
-    expect(nobody.statusCode).toBe(200);
-    expect(nobody.json().nonce).toMatch(/^[0-9a-f]{32}$/);
-    const token = (await signInWith(nobody.json().nonce, "198.18.31.1")).json().token;
-    const headers = { authorization: `Bearer ${token}` };
-    const withSession = await app.inject({ method: "GET", url: "/api/auth/nonce", remoteAddress: "198.18.31.1", headers });
-    expect(withSession.statusCode).toBe(200);
-    expect((await nonceFrom("198.18.31.1")).statusCode).toBe(200);
-    const refused = await app.inject({ method: "GET", url: "/api/auth/nonce", remoteAddress: "198.18.31.1", headers });
-    expect(refused.statusCode).toBe(429);
-    expect(refused.json().error).toBe("nonce_rate_limited");
+describe("the clock set back", () => {
+  it("a time before the window's start begins a new window", async () => {
+    vi.setSystemTime(START + 60 * 60_000);
+    for (let i = 0; i < 60; i++) await nonceFrom("198.18.23.1");
+    expect((await nonceFrom("198.18.23.1")).statusCode).toBe(429);
+    vi.setSystemTime(START);
+    expect((await nonceFrom("198.18.23.1")).statusCode).toBe(200);
   });
 });

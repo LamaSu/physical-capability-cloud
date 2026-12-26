@@ -18,6 +18,7 @@
 
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { isTelemetrySinkRequest, isWalletRequest } from "./telemetry-privacy.js";
+import { memoryBound } from "../config/memory-bounds.js";
 
 declare module "fastify" {
   interface FastifyContextConfig {
@@ -35,12 +36,7 @@ interface RawSqlite { prepare(sql: string): { run(...args: unknown[]): { changes
 
 /** The configured age in days, or null when none is set. A malformed value is refused by name. */
 export function writeAuditMaxAgeDays(env: NodeJS.ProcessEnv = process.env): number | null {
-  const raw = env.PCC_WRITE_AUDIT_MAX_AGE_DAYS?.trim();
-  if (!raw) return null;
-  if (!/^\d+$/.test(raw) || Number(raw) < 1) {
-    throw new Error("PCC_WRITE_AUDIT_MAX_AGE_DAYS must be a whole number of days, at least 1.");
-  }
-  return Number(raw);
+  return memoryBound("writeAuditMaxAgeDays", env);
 }
 
 /** Deletes this hook's rows older than `maxAgeDays`, in batches. Returns how many went. */

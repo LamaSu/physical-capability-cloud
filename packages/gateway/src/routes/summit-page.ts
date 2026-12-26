@@ -104,6 +104,7 @@ a{color:var(--grn);text-decoration:none}
 <section data-screen="done" hidden>
   <h1 id="doneTitle">You're in.</h1>
   <p class="sub" id="doneSub">We'll be in touch.</p>
+  <button type="button" class="go" id="retrySave" hidden>Try again</button>
   <p class="share">Pull a builder in &mdash; <a href="/summit">capability.network</a></p>
 </section>
 
@@ -121,11 +122,39 @@ a{color:var(--grn);text-decoration:none}
     var idx=(s==="done")?3:parseInt(s,10);
     Array.prototype.forEach.call(document.querySelectorAll(".dot"),function(d){var di=parseInt(d.getAttribute("data-d"),10);d.classList.toggle("on",!isNaN(idx)&&di<=idx);});
   }
-  // Fire-and-forget progressive save — always sends the full accumulated record.
+  // Progressive save: each one sends the whole record, so a later save covers an earlier one. A save counts
+  // when the server answered 2xx; otherwise it tries again by itself, three times, after the server's
+  // Retry-After or 2, 5 and 15 seconds. The last screen says "You're in." only after a confirmed save.
+  var WAITS=[2,5,15];
+  var seq=0,state="idle",finished=false;
+  function paint(){
+    if(!finished)return;
+    $("doneTitle").textContent=(state==="saved")?"You're in.":((state==="failed")?"This isn't saved yet.":"Saving...");
+    $("retrySave").hidden=(state!=="failed");
+  }
+  function attempt(mine,tries){
+    if(mine!==seq)return;
+    var body=JSON.stringify(data);
+    function retry(after){
+      if(mine!==seq)return;
+      if(tries>=WAITS.length){state="failed";paint();return;}
+      var wait=(after>0&&after<=3600)?after:WAITS[tries];
+      setTimeout(function(){attempt(mine,tries+1);},wait*1000);
+    }
+    try{
+      fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:body,keepalive:true}).then(function(r){
+        if(r&&r.ok){if(mine===seq){state="saved";paint();}return;}
+        var h=(r&&r.headers&&r.headers.get)?parseInt(r.headers.get("Retry-After"),10):NaN;
+        retry(isNaN(h)?0:h);
+      },function(){retry(0);});
+    }catch(e){retry(0);}
+  }
   function save(){
     if(!data.email)return;
-    try{fetch("/api/waitlist",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data),keepalive:true}).catch(function(){});}catch(e){}
+    seq++;state="saving";paint();
+    attempt(seq,0);
   }
+  $("retrySave").addEventListener("click",save);
 
   $("fEmail").addEventListener("submit",function(e){e.preventDefault();var v=$("email").value.trim();if(!v)return;if($("hp").value)data.website=$("hp").value;data.email=v;data.notifyConsent=$("notifyConsent").checked;data.contactConsent=$("contactConsent").checked;save();show("1");});
   $("fName").addEventListener("submit",function(e){e.preventDefault();var v=$("name").value.trim().slice(0,200);if(v)data.name=v;save();show("2");});
@@ -134,7 +163,7 @@ a{color:var(--grn);text-decoration:none}
   $("fRest").addEventListener("submit",function(e){e.preventDefault();var p=$("pitch").value.trim().slice(0,1000);if(p)data.useCase=p;var inv=$("invite").value.trim().slice(0,200);if(inv)data.inviteCode=inv;data.completed=true;var b=e.target.querySelector(".go");b.disabled=true;b.textContent="...";save();done();});
   Array.prototype.forEach.call(document.querySelectorAll(".back"),function(btn){btn.addEventListener("click",function(){var cur=parseInt(btn.getAttribute("data-back"),10);if(!isNaN(cur)&&cur>0)show(String(cur-1));});});
 
-  function done(){show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}
+  function done(){finished=true;paint();show("done");$("doneSub").textContent=(role==="operator")?"Next: publish a capability.":((role==="user")?"Next: browse capabilities to run.":"We'll be in touch.");}
   show("0");
 })();
 </script>

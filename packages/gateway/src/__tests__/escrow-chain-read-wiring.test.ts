@@ -133,6 +133,39 @@ describe("a cut history says so", () => {
     });
   });
 
+  it("a forward piece that begins before the escrow was made says no earlier events exist", async () => {
+    __setChainReadGuardForTest({
+      latestBlock: async () => LATEST, now: () => clock,
+      creationBlock: (address) => (address === ESCROW.toLowerCase() ? 500n : undefined),
+    });
+    const before = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?fromBlock=100` });
+    expect(before.json()).toMatchObject({ complete: false, earlierMayExist: false, nextToBlock: null });
+    const after = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?fromBlock=600` });
+    expect(after.json()).toMatchObject({ complete: false, earlierMayExist: true, nextToBlock: "599" });
+  });
+
+  it("a start block alone further back than one piece gets the piece that begins there, and names where the next one begins", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?fromBlock=100` });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({
+      fromBlock: "100", toBlock: (100n + MAX_CHAIN_LOG_BLOCKS - 1n).toString(), complete: false,
+      nextFromBlock: (100n + MAX_CHAIN_LOG_BLOCKS).toString(),
+    });
+    expect(STAND_IN_facade.calls[0]).toEqual({ name: "getChainEvents", args: [ESCROW, 100n, 100n + MAX_CHAIN_LOG_BLOCKS - 1n] });
+    // Paging on: the last piece ends at the newest block, and has no next one.
+    const last = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?fromBlock=${LATEST - 5n}` });
+    expect(last.json()).toMatchObject({ fromBlock: (LATEST - 5n).toString(), toBlock: LATEST.toString(), nextFromBlock: null });
+    const newest = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events` });
+    expect(newest.json().nextFromBlock).toBeNull();
+  });
+
+  it("a start and an end too far apart are refused as before, and the node is not asked", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?fromBlock=100&toBlock=40000` });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "block_range_too_large", smallest_from_block: "30001" });
+    expect(STAND_IN_facade.calls).toEqual([]);
+  });
+
   it("refuses a malformed end block and an end before the start, by name", async () => {
     const bad = await app.inject({ method: "GET", url: `/api/escrow/chain/${ESCROW}/events?toBlock=TEST_block` });
     expect(bad.statusCode).toBe(400);

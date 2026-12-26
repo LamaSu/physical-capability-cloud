@@ -32,6 +32,7 @@
  * as db.ts), so snapshots survive redeploys on Railway.
  */
 
+import { memoryBound } from "../config/memory-bounds.js";
 import { promises as fs } from "node:fs";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -113,16 +114,15 @@ function resolveRoot(): string {
  * artifact is byte-identical to what was hashed.
  */
 /**
- * How many snapshot files the store keeps: PCC_REGISTRY_SNAPSHOT_KEEP when it is a positive
- * integer, else 500. A put that creates a file beyond the bound removes the oldest files (by
+ * How many snapshot files the store keeps: PCC_REGISTRY_SNAPSHOT_KEEP, read through
+ * config/memory-bounds.ts (a malformed value stops the start by name), else 500. A put that creates a file beyond the bound removes the oldest files (by
  * modification time); the file just written is always kept. A put of a digest already stored
  * writes nothing, so serving an unchanged registry never adds a file.
  */
 export const DEFAULT_REGISTRY_SNAPSHOT_KEEP = 500;
 
 function resolveKeep(): number {
-  const n = Number(process.env.PCC_REGISTRY_SNAPSHOT_KEEP);
-  return Number.isInteger(n) && n > 0 ? n : DEFAULT_REGISTRY_SNAPSHOT_KEEP;
+  return memoryBound("registrySnapshotKeep");
 }
 
 export class FsRegistrySnapshotStore implements IRegistrySnapshotStore {

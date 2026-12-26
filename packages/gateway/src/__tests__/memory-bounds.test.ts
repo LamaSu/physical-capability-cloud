@@ -66,3 +66,31 @@ describe("memory bounds", () => {
     await expect(createGateway(0)).rejects.toThrow(/PCC_RELAY_MAX_HELD_MB/);
   }, 120_000);
 });
+
+describe("the settings read through the memory bounds at the start", () => {
+  const NAMES = ["PCC_FEEDBACK_GLOBAL_RATE_MAX", "PCC_REGISTRY_SNAPSHOT_KEEP", "PCC_WRITE_AUDIT_MAX_AGE_DAYS"];
+
+  it("a value that is not a whole number above zero stops the start and names the setting, without its value", async () => {
+    const { createGateway } = await import("../server.js");
+    for (const name of NAMES) {
+      for (const raw of ["TEST_abc", "0", "7d"]) {
+        vi.stubEnv(name, raw);
+        let thrown: unknown;
+        try { await createGateway(0); } catch (e) { thrown = e; }
+        expect(thrown, `${name}=${raw}`).toBeInstanceOf(MemoryBoundSettingInvalid);
+        expect((thrown as Error).message).toContain(name);
+        expect((thrown as Error).message).not.toContain(raw);
+        vi.unstubAllEnvs();
+      }
+    }
+  });
+
+  it("each is checked by the reader of the start, and has its default when unset", async () => {
+    const { checkMemoryBoundSettings } = await import("../config/memory-bounds.js");
+    expect(() => checkMemoryBoundSettings({})).not.toThrow();
+    expect(memoryBound("feedbackGlobalRateMax", {})).toBe(600);
+    expect(memoryBound("registrySnapshotKeep", {})).toBe(500);
+    expect(memoryBound("writeAuditMaxAgeDays", {})).toBeNull();
+    for (const name of NAMES) expect(() => checkMemoryBoundSettings({ [name]: "TEST_abc" })).toThrow(name);
+  });
+});

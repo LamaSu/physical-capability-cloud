@@ -62,6 +62,7 @@ describe("anomalies: filed under the caller, resolved by those they concern", ()
     }
     const over = await app.inject({ method: "POST", url: "/api/anomaly/report", payload: report, headers: bearer(TEST_STRANGER_KEY) });
     expect(over.statusCode).toBe(429);
+    expect(over.json().error).toBe("anomaly_limit");
     expect((await app.inject({ method: "POST", url: "/api/anomaly/report", payload: report, headers: bearer(TEST_WALLET_KEY) })).statusCode).toBe(200);
   });
 
@@ -78,8 +79,11 @@ describe("anomalies: filed under the caller, resolved by those they concern", ()
         expect(r.statusCode).toBe(200);
         ids.push(r.json().anomalyId);
       }
-      // Every report is open: the store refuses until one is resolved.
-      expect((await post(TEST_WALLET_KEY)).statusCode).toBe(429);
+      // Every report is open: the store refuses until one is resolved, by the name of a full store, since this
+      // reporter holds none of them.
+      const full = await post(TEST_WALLET_KEY);
+      expect(full.statusCode).toBe(429);
+      expect(full.json().error).toBe("anomaly_store_full");
       const resolved = await app.inject({ method: "POST", url: `/api/anomaly/${ids[0]}/resolve`, payload: { resolution: "TEST" }, headers: bearer(TEST_STRANGER_KEY) });
       expect(resolved.statusCode).toBe(200);
       // The resolved report gives way; the open ones stay.

@@ -25,13 +25,15 @@ import { classifyProvisionError, provisionApiKey } from "./api-key-auth.js";
 import { SELF_SERVICE_KEY_SCOPES } from "../middleware/scope-checker.js";
 import { canSiweVerify } from "../middleware/security-hardening.js";
 import { addressKeyOf } from "../middleware/address-key.js";
+import { placeForNewcomer } from "../services/fair-place.js";
 import { auditService } from "../services/audit-service.js";
 
 // ---------------------------------------------------------------------------
 // In-memory nonce store (ephemeral, no DB persistence needed)
 // ---------------------------------------------------------------------------
 
-const nonces = new Map<string, number>(); // nonce -> expiry timestamp
+/** nonce -> its expiry and the network address that asked for it (for the place of a newcomer, services/fair-place.ts). */
+const nonces = new Map<string, { expiry: number; network: string }>();
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const NONCE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -55,16 +57,17 @@ let windowSweeps = 0;
 /** Counts one nonce for `address`; false when its window is already full. */
 function takeNonceWindow(address: string, now: number): boolean {
   const entry = nonceWindows.get(address);
-  if (entry && now - entry.windowStart <= NONCE_LIMIT_WINDOW_MS) {
+  // A time before the window's start (the clock was set back) begins a new window.
+  if (entry && now >= entry.windowStart && now - entry.windowStart <= NONCE_LIMIT_WINDOW_MS) {
     if (entry.count >= nonceLimitPerAddress) return false;
     entry.count++;
     return true;
   }
-  if (!entry && nonceWindows.size >= nonceLiveCap && now - lastWindowSweep > NONCE_LIMIT_WINDOW_MS) {
+  if (!entry && nonceWindows.size >= nonceLiveCap && (now < lastWindowSweep || now - lastWindowSweep > NONCE_LIMIT_WINDOW_MS)) {
     lastWindowSweep = now;
     windowSweeps++;
     for (const [key, window] of nonceWindows) {
-      if (now - window.windowStart > NONCE_LIMIT_WINDOW_MS) nonceWindows.delete(key);
+      if (now < window.windowStart || now - window.windowStart > NONCE_LIMIT_WINDOW_MS) nonceWindows.delete(key);
     }
   }
   nonceWindows.set(address, { count: 1, windowStart: now });
@@ -100,7 +103,7 @@ export function __liveNonceCountForTests(): number {
 function cleanExpired() {
   // Clean expired nonces from memory
   const now = Date.now();
-  for (const [nonce, expiry] of nonces) {
+  for (const [nonce, { expiry }] of nonces) {
     if (expiry < now) nonces.delete(nonce);
   }
   // Clean expired sessions from DB
@@ -358,17 +361,32 @@ export function listSessions(): Array<{
 // Fastify Plugin
 // ---------------------------------------------------------------------------
 
+/** The sign-in's issue time is far from the server's clock: by how many minutes, and what to do about it. */
+function clockOffMessage(offMs: number, direction: "ahead of" | "behind"): string {
+  const minutes = Math.max(1, Math.round(offMs / 60_000));
+  return `This device's clock seems to be about ${minutes} minute${minutes === 1 ? "" : "s"} ${direction} the server's. `
+    + "Set the device to take its time automatically, then sign in again.";
+}
+
 export async function siweAuthPlugin(app: FastifyInstance) {
   // ----- GET /api/auth/nonce -----
   app.get("/api/auth/nonce", async (req, reply) => {
     // The per-address limit comes before any cleanup or write, so a refused call costs no database work.
-    if (!takeNonceWindow(addressKeyOf(req.ip), Date.now())) {
+    const network = addressKeyOf(req.ip);
+    if (!takeNonceWindow(network, Date.now())) {
       return reply.header("Retry-After", "60").status(429).send({
         error: "nonce_rate_limited",
         message: "Too many sign-in nonces were requested from this network address in the last minute. Try again in a minute.",
       });
     }
     cleanExpired();
+    // A full store gives the newcomer the place of the oldest nonce of the network that holds the most (its own,
+    // when it holds as many as any other), the same rule as the sessions of /mcp; only a store with nothing to
+    // give refuses.
+    if (nonces.size >= nonceLiveCap) {
+      const place = placeForNewcomer([...nonces].map(([key, n]) => ({ key, network: n.network, lastUsed: n.expiry })), network);
+      if (place) nonces.delete(place.key);
+    }
     if (nonces.size >= nonceLiveCap) {
       return reply.header("Retry-After", "5").status(503).send({
         error: "nonce_capacity",
@@ -376,7 +394,7 @@ export async function siweAuthPlugin(app: FastifyInstance) {
       });
     }
     const nonce = randomBytes(16).toString("hex");
-    nonces.set(nonce, Date.now() + NONCE_TTL_MS);
+    nonces.set(nonce, { expiry: Date.now() + NONCE_TTL_MS, network });
     return reply.send({ nonce });
   });
 
@@ -436,17 +454,17 @@ export async function siweAuthPlugin(app: FastifyInstance) {
     const checkedAt = Date.now();
     const issuedMs = new Date(parsed.issuedAt).getTime();
     if (issuedMs > checkedAt + MAX_AS_OF_SKEW_MS) {
-      return reply.status(401).send({ error: "SIWE message issued in the future" });
+      return reply.status(401).send({ error: "SIWE message issued in the future", message: clockOffMessage(issuedMs - checkedAt, "ahead of") });
     }
     if (checkedAt - issuedMs > 5 * 60 * 1000) {
-      return reply.status(401).send({ error: "SIWE message too old (>5 minutes)" });
+      return reply.status(401).send({ error: "SIWE message too old (>5 minutes)", message: clockOffMessage(checkedAt - issuedMs, "behind") });
     }
     if (parsed.notBefore && new Date(parsed.notBefore).getTime() > checkedAt) {
       return reply.status(401).send({ error: "SIWE message not yet valid" });
     }
 
     // Validate nonce
-    const nonceExpiry = nonces.get(parsed.nonce);
+    const nonceExpiry = nonces.get(parsed.nonce)?.expiry;
     if (!nonceExpiry || nonceExpiry < Date.now()) {
       return reply.status(401).send({ error: "Nonce expired or invalid" });
     }

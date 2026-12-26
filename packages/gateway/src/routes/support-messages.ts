@@ -22,7 +22,7 @@
 import { addressKeyOf } from "../middleware/address-key.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { v4 as uuidv4 } from "uuid";
-import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction } from "../auth/kernel-authority.js";
+import { AUTHENTICATION_REQUIRED, authorityOf, isAnonymous, refuseKernelAction, refuseKernelRead } from "../auth/kernel-authority.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { isBrokerOperator } from "../middleware/security-hardening.js";
 
@@ -336,7 +336,10 @@ export async function supportMessageRoutes(app: FastifyInstance) {
     if (!kernelId) {
       return reply.code(400).send({ error: "kernelId query param required" });
     }
-    const refused = refuseKernelOperator(req, String(kernelId), "read");
+    // A caller who may run the kernel learns what is missing (403); anybody else gets 404.
+    const authority = authorityOf(req);
+    if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
+    const refused = refuseKernelRead(req, authority, String(kernelId));
     if (refused) return reply.code(refused.status).send(refused.body);
 
     const myThreads = threads

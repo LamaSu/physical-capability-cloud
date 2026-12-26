@@ -190,7 +190,8 @@ import { OrchestratorSessionStore } from "./services/orchestrator-session-store.
 import { startEventBusOtelBridge } from "./services/event-bus-otel-bridge.js";
 import { initAgentBridge, getAgentStatus, getConversations, getRecentMessages, getAgentCards, isAgentBridgeReady } from "./agent-bridge.js";
 import { a2aRelayRoutes } from "@pcc/a2a";
-import { relayBoundsFromSettings } from "./config/memory-bounds.js";
+import { checkMemoryBoundSettings, relayBoundsFromSettings } from "./config/memory-bounds.js";
+import { logMissingSettings } from "./services/missing-settings.js";
 import { relayNameOwner, relayPrincipal } from "./auth/ws-principal.js";
 import { notificationSSE } from "./sse/notifications.js";
 import { topicSSE } from "./sse/topic-sse.js";
@@ -201,6 +202,8 @@ import { jobSubmitQueueOnly, localJobDispatchDecision } from "./services/local-j
 export async function createGateway(port = 3200) {
   const host = resolveListenHost(process.env.PCC_LISTEN_HOST);
   warnInvalidSeedDataOverride(process.env.PCC_SEED_DATA, process.env.NODE_ENV);
+  // A bound or retention setting that isn't a whole number above zero stops the start by its name.
+  checkMemoryBoundSettings();
   // Seed outside production by default; exact true/false overrides always win.
   initStore({ seed: shouldSeedDemoData(process.env.PCC_SEED_DATA, process.env.NODE_ENV) });
 
@@ -228,6 +231,7 @@ export async function createGateway(port = 3200) {
   app.log.info({ queueOnly: jobSubmitQueueOnly(), localDispatch: dispatch.ok, reason: dispatch.ok ? undefined : dispatch.reason },
     "[jobs] Effective local dispatch policy");
   logBootPosture(app.log);
+  logMissingSettings(app.log);
 
   // Sentry error handler — captures Fastify errors and attaches request context
   // Must be registered before other error handlers

@@ -255,6 +255,17 @@ async function buildCarrierEvidenceEvent(
   return { id: randomUUID(), ...withoutHash, hash };
 }
 
+/** What a request of these routes needs and lacks at this moment (the start's line of missing settings reads it too). */
+export function missingCarrierSettings(): string[] {
+  if (!isCarrierProductionEnv()) return [];
+  const missing: string[] = [];
+  if (!process.env.EASYPOST_API_KEY) missing.push("EASYPOST_API_KEY (mock labels are fabricated evidence)");
+  if (!process.env.EASYPOST_WEBHOOK_SECRET) missing.push("EASYPOST_WEBHOOK_SECRET (spending with no functioning proof webhook)");
+  if (!getActiveSigningKey()) missing.push("PCC_AGENT_CARD_SIGNING_KEY (an unsigned commitment is a hash anyone can recompute, not an attestation)");
+  if (!getCarrierShipmentStore().isDurable) missing.push("durable carrier store (in-memory commitments vanish on restart; re-purchase + unmatched webhooks)");
+  return missing;
+}
+
 export async function carrierRoutes(app: FastifyInstance) {
   // Production configuration requirements. The four checks and their reasons are UNCHANGED:
   // buying a label or admitting a carrier scan without them means spending money on, or
@@ -283,15 +294,7 @@ export async function carrierRoutes(app: FastifyInstance) {
    * spend money or admit evidence unconfigured. The client's mock refusal derives from
    * the SAME function, so the gate and the mock policy cannot diverge.
    */
-  const computeMissingConfig = (): string[] => {
-    if (!isCarrierProductionEnv()) return [];
-    const missing: string[] = [];
-    if (!process.env.EASYPOST_API_KEY) missing.push("EASYPOST_API_KEY (mock labels are fabricated evidence)");
-    if (!process.env.EASYPOST_WEBHOOK_SECRET) missing.push("EASYPOST_WEBHOOK_SECRET (spending with no functioning proof webhook)");
-    if (!getActiveSigningKey()) missing.push("PCC_AGENT_CARD_SIGNING_KEY (an unsigned commitment is a hash anyone can recompute, not an attestation)");
-    if (!getCarrierShipmentStore().isDurable) missing.push("durable carrier store (in-memory commitments vanish on restart; re-purchase + unmatched webhooks)");
-    return missing;
-  };
+  const computeMissingConfig = missingCarrierSettings;
 
   // One-shot ops visibility at registration. The GUARD does not use this value —
   // it recomputes per request.

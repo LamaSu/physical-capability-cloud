@@ -4,7 +4,7 @@ import { DEFAULT_OPERATOR_POLICY } from "@pcc/spec";
 import { getStore } from "../db.js";
 import { schema, eq, and, or } from "@pcc/store";
 import {
-  AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, provenByCookieOnly, refuseKernelAction,
+  AUTHENTICATION_REQUIRED, EXPLICIT_CREDENTIAL_REQUIRED, authorityOf, isAnonymous, provenByCookieOnly, refuseKernelAction, refuseKernelRead,
 } from "../auth/kernel-authority.js";
 import { SCOPE_AWAITING_ACCEPTANCE, SCOPE_AWAITING_FUNDING, scopeFundingVerdict } from "../services/scope-acceptance.js";
 import { reconcileAnswer, reconcileFundingRefusal, reconcilePaidScope, type ReconcileResult } from "../services/reconcile-paid-scope.js";
@@ -227,8 +227,9 @@ export async function operatorRoutes(app: FastifyInstance) {
     if (isAnonymous(authority)) return reply.code(401).send(AUTHENTICATION_REQUIRED);
     const { kernelId, reason } = (req.body ?? {}) as { kernelId?: unknown; reason?: string };
     if (typeof kernelId !== "string" || !kernelId) return reply.status(400).send({ error: "kernelId required" });
-    // The kernel's proven operator (any credential, the sign-in cookie included) or the admin may stop it,
-    // and so may the API key that made the kernel's signed registration (registeringKeyOf): stopping is safe.
+    // Whoever may run the kernel (the rule of its heartbeats) may stop it, and so may its proven operator (any
+    // credential, the sign-in cookie included), the admin, and the API key that made the kernel's signed
+    // registration (registeringKeyOf): stopping is the safe direction.
     const refusal = refuseKernelAction(req, authority, kernelId, "stop");
     if (refusal) return reply.code(refusal.status).send(refusal.body);
 
@@ -421,10 +422,8 @@ export async function operatorRoutes(app: FastifyInstance) {
       });
     }
     if (kernelId) {
-      const refused = refuseKernelAction(req, authority, kernelId, "read");
-      if (refused?.status === 403) {
-        return reply.code(404).send({ error: "kernel_not_found", message: "No kernel with this id is registered." });
-      }
+      // A caller who may run the kernel learns what is missing (403); anybody else gets 404.
+      const refused = refuseKernelRead(req, authority, kernelId);
       if (refused) return reply.code(refused.status).send(refused.body);
     }
 

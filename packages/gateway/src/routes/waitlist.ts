@@ -71,9 +71,12 @@ export function __resetBetaSignupLimits(): void {
   betaWindowStart = betaWindowCount = 0;
 }
 
-// Public-form limits. Every append counts, a progressive step of a known lead
-// included: per IP (generous, a packed room shares NAT'd IPs; the summit form
-// sends one POST per step) and for all callers together. The tracked-IP map is
+// Public-form limits: per IP (generous, a packed room shares NAT'd IPs) and for
+// all callers together. The first step of a lead counts in both; a later step of
+// a lead this server has stored (waitlistTally.leads) counts in neither, because
+// the summit form sends one POST per step and a sign-up refused halfway is lost.
+// Such steps stay bounded by the calls of their network (middleware/rate-limiter.ts),
+// their address's share of the file and the file's size. The tracked-IP map is
 // bounded: past MAX_TRACKED_IPS it drops idle entries and then refuses a new IP
 // rather than forgetting a live one.
 const WAITLIST_IP_MAX = 80;
@@ -223,7 +226,8 @@ export async function waitlistRoutes(app: FastifyInstance): Promise<void> {
     const b = (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as Record<string, any>;
     if (b.website || b.hp) return { status: "ok" }; // honeypot — accept silently, drop
     // The caller's address is read for the limit only; the stored signup does not record it.
-    if (rateLimited(addressKeyOf(req.ip))) {
+    const knownLead = typeof b.leadId === "string" && waitlistTally.leads.has(b.leadId.trim());
+    if (!knownLead && rateLimited(addressKeyOf(req.ip))) {
       return reply.code(429).send({ error: "rate_limited", message: "Too many submissions — try again shortly." });
     }
     const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";

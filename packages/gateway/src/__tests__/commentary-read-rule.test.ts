@@ -33,6 +33,7 @@ interface OpenStream {
   status: number;
   text: () => string;
   close: () => Promise<void>;
+  ended?: () => boolean;
 }
 
 async function open(headers: Record<string, string>, body: Record<string, unknown> = {}): Promise<OpenStream> {
@@ -48,6 +49,7 @@ async function open(headers: Record<string, string>, body: Record<string, unknow
     return { status: res.status, text: () => text, close: async () => {} };
   }
   let text = "";
+  let ended = false;
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   const pump = (async () => {
@@ -58,10 +60,12 @@ async function open(headers: Record<string, string>, body: Record<string, unknow
         text += decoder.decode(value);
       }
     } catch { /* aborted */ }
+    ended = true;
   })();
   return {
     status: res.status,
     text: () => text,
+    ended: () => ended,
     close: async () => {
       controller.abort();
       await pump;
@@ -188,6 +192,25 @@ describe("live commentary hears only what its caller may read", () => {
     const again = await open(as(OPERATOR));
     expect(again.status).toBe(200);
     await Promise.all([second.close(), other.close(), again.close()]);
+  });
+
+  it("a stream ends after the lifetime every other stream has, and gives its place back", async () => {
+    const streamSlots = await import("../sse/stream-slots.js");
+    streamSlots.__setStreamLifetimeForTest(300);
+    try {
+      const first = await open(as(OPERATOR));
+      const second = await open(as(OPERATOR));
+      expect([first.status, second.status]).toEqual([200, 200]);
+      await until(() => first.ended!() && second.ended!());
+      expect(first.ended!()).toBe(true);
+      expect(first.text()).toContain("event: connected");
+      await new Promise((r) => setTimeout(r, 50));
+      const again = await open(as(OPERATOR));
+      expect(again.status).toBe(200);
+      await again.close();
+    } finally {
+      streamSlots.__setStreamLifetimeForTest(streamSlots.STREAM_MAX_LIFETIME_MS);
+    }
   });
 
   it("past the caller's commentary budget a window is shown but not narrated, and says when narration resumes", async () => {

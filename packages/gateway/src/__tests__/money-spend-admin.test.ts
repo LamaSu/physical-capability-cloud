@@ -262,4 +262,19 @@ describe("the server-spend limits", () => {
       now.mockRestore();
     }
   });
+
+  it("a clock set back before a window's start keeps the window shut: it bounds money", () => {
+    vi.stubEnv("PCC_SERVER_SPEND_PER_CALLER", "1");
+    vi.stubEnv("PCC_SERVER_SPEND_ALL", "5");
+    vi.stubEnv("PCC_SERVER_SPEND_WINDOW_MS", "1000");
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(50_000);
+      expect(takeServerSpend("TEST_spend_back", "TEST_caller_a")).toBeNull();
+      now.mockReturnValue(20_000);
+      expect(takeServerSpend("TEST_spend_back", "TEST_caller_a")?.body.error).toBe("server_spend_caller_limit");
+    } finally {
+      now.mockRestore();
+    }
+  });
 });

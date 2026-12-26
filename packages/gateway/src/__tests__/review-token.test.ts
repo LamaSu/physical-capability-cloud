@@ -66,15 +66,16 @@ describe("wrong review tokens", () => {
     await app.close();
   });
 
-  it("refuses everybody for an hour after fifty wrong tokens in all", async () => {
+  it("fifty wrong tokens in all write a line in the log and lock nobody out: the right token from an address that isn't locked passes", async () => {
     const { app, call, warnings } = await reviewApp();
     for (let i = 0; i < REVIEW_TOKEN_WRONG_TOTAL; i++) {
       expect((await call(`198.51.100.${Math.floor(i / 5)}`, "TEST_wrong")).statusCode).toBe(403);
     }
-    const anyone = await call("203.0.113.7", TOKEN);
-    expect(anyone.statusCode).toBe(429);
-    expect(warnings.some((w) => w.includes("wrong tries from everybody reached the bound"))).toBe(true);
-    clock += REVIEW_TOKEN_WINDOW_MS;
+    expect(warnings.some((w) => w.includes("wrong tries from everybody reached their bound"))).toBe(true);
+    expect((await call("203.0.113.7", TOKEN)).statusCode).toBe(200);
+    expect((await call("198.51.100.0", TOKEN)).statusCode).toBe(200);
+    // Many more wrong tries from many addresses still don't lock the right token out.
+    for (let i = 0; i < 3 * REVIEW_TOKEN_WRONG_TOTAL; i++) await call(`198.51.101.${Math.floor(i / 9)}`, "TEST_wrong");
     expect((await call("203.0.113.7", TOKEN)).statusCode).toBe(200);
     await app.close();
   });
