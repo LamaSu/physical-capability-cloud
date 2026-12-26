@@ -3,7 +3,7 @@ import { streamHub, type StreamEvent } from "./stream-hub.js";
 import { isDevelopmentOrigin } from "../middleware/security-hardening.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
 import { resolveSSEAuth } from "./sse-auth.js";
-import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, takeStreamSlot } from "./stream-slots.js";
+import { endAfterLifetime, sendStreamRefusal, STREAM_RETRY_MS, streamPersonOf, takeStreamSlot } from "./stream-slots.js";
 
 // A broadcast carries no job, so it has no per-record read rule: it reaches only
 // the administrator's connections. Every other connection gets the connected
@@ -44,8 +44,12 @@ export async function notificationSSE(app: FastifyInstance) {
       return reply.status(401).send({ error: "SSE_AUTH_REQUIRED", message: auth.reason });
     }
 
-    // Stream places: per address, per signed-in person and for all callers together.
-    const refusal = takeStreamSlot(req, reply);
+    // Stream places: per address, per signed-in person and for all callers together. The person
+    // is read on a view of the request, so a key minted by a wallet sign-in counts for its
+    // wallet, as on the topic streams, and the key's use is counted only once.
+    const view = Object.create(req) as typeof req;
+    await resolveSSEAuth(view, { forCounting: true });
+    const refusal = takeStreamSlot(req, reply, streamPersonOf(view));
     if (refusal) return sendStreamRefusal(reply, refusal);
     const admin = isAdminCaller(req);
 

@@ -29,7 +29,7 @@ import { authorityOf } from "../auth/kernel-authority.js";
 import { jobReadScopeOf, refuseJobRead } from "../readmodels/job-read-gate.js";
 import { jobReadCallerOf } from "../readmodels/job-execution.js";
 import { isAdminCaller } from "../auth/admin-caller.js";
-import { eventLogStart, guardedChainRead, sendChainReadRefusal } from "../services/chain-read-guard.js";
+import { eventLogPiece, guardedChainRead, sendChainReadRefusal } from "../services/chain-read-guard.js";
 
 /**
  * Look up an escrow row by its on-chain contract address. The single DB query
@@ -234,23 +234,35 @@ export async function escrowRoutes(app: FastifyInstance) {
   // ── On-chain reads ────────────────────────────────────────────────────
 
   /**
-   * Get on-chain event log for an escrow contract.
-   * Returns { events }.
+   * Get one piece of an escrow contract's event log: at most MAX_CHAIN_LOG_BLOCKS blocks ending
+   * at `toBlock` (default: the latest block). The answer names the blocks it covers, whether
+   * earlier events may exist, and `nextToBlock`, the upper end of the next earlier piece.
    */
-  app.get<{ Params: { address: string }; Querystring: { fromBlock?: string } }>(
+  app.get<{ Params: { address: string }; Querystring: { fromBlock?: string; toBlock?: string } }>(
     "/api/escrow/chain/:address/events",
     async (req, reply) => {
       const { address } = req.params;
       if (!isAddress(address)) {
         return reply.status(400).send({ error: "Invalid address" });
       }
-      const start = await eventLogStart(req.query.fromBlock);
-      if (!start.ok) return sendChainReadRefusal(reply, start.refusal);
-      const read = await guardedChainRead(`events:${address.toLowerCase()}:${start.fromBlock}`,
-        () => facade.getChainEvents(address as Address, start.fromBlock), (r) => r.success);
+      const range = await eventLogPiece(address, req.query.fromBlock, req.query.toBlock);
+      if (!range.ok) return sendChainReadRefusal(reply, range.refusal);
+      const piece = range.piece;
+      const read = await guardedChainRead(`events:${address.toLowerCase()}:${piece.fromBlock}:${piece.toBlock}`,
+        () => facade.getChainEvents(address as Address, piece.fromBlock, piece.toBlock), (r) => r.success);
       if (!read.ok) return sendChainReadRefusal(reply, read.refusal);
       const result = read.answer;
-      if (result.success) return { events: result.data, fromBlock: start.fromBlock.toString() };
+      if (result.success) {
+        return {
+          events: result.data,
+          fromBlock: piece.fromBlock.toString(),
+          toBlock: piece.toBlock.toString(),
+          creationBlock: piece.creationBlock === null ? null : piece.creationBlock.toString(),
+          complete: piece.complete,
+          earlierMayExist: !piece.complete,
+          nextToBlock: piece.nextToBlock === null ? null : piece.nextToBlock.toString(),
+        };
+      }
       return sendResult(reply, result);
     },
   );

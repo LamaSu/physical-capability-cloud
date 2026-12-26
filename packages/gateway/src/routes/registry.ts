@@ -8,6 +8,7 @@ import {
 } from "@pcc/identity-8004";
 import { getRepos } from "../db.js";
 import { gateDemoRoutes, notAvailable } from "../config/demo-routes.js";
+import { guardedChainRead, sendChainReadRefusal } from "../services/chain-read-guard.js";
 
 /**
  * ERC-8004 Identity/Reputation/Validation Registry routes.
@@ -156,6 +157,38 @@ async function readEntity(client: IdentityRegistryClient, agentId: bigint) {
   }
 }
 
+/**
+ * One entity read from the chain node, counted against the shared chain-read limit and repeated
+ * from the last answer like every other caller-driven read. A missing entity is not kept.
+ */
+function guardedEntityRead(client: IdentityRegistryClient, agentId: bigint) {
+  return guardedChainRead(`registry-entity:${resolveChainId()}:${agentId}`,
+    () => readEntity(client, agentId), (e) => e !== null);
+}
+
+interface ReputationRead {
+  clients: string[];
+  summary: { count: number; summaryValue: string; summaryValueDecimals: number } | null;
+}
+
+/** One agent's reputation (its clients, then their summary), read and counted as one guarded read. */
+function guardedReputationRead(agentId: bigint) {
+  return guardedChainRead<ReputationRead>(`registry-reputation:${resolveChainId()}:${agentId}`, async () => {
+    const rep = getReputationClient();
+    const clients = await rep.getClients(agentId);
+    if (clients.length === 0) return { clients: [], summary: null };
+    const summary = await rep.getSummary(agentId, clients);
+    return {
+      clients: [...clients],
+      summary: {
+        count: Number(summary.count),
+        summaryValue: summary.summaryValue.toString(),
+        summaryValueDecimals: summary.summaryValueDecimals,
+      },
+    };
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Attestations — still mocked (validation-registry needs per-requestHash key)
 // ---------------------------------------------------------------------------
@@ -206,11 +239,12 @@ export async function registryRoutes(app: FastifyInstance) {
       } catch {
         return reply.code(503).send(REGISTRY_NOT_CONFIGURED);
       }
-      const entities = (
-        await Promise.all(
-          known.map((k) => readEntity(client, k.agentId)),
-        )
-      ).filter((e): e is NonNullable<typeof e> => e !== null);
+      const reads = await Promise.all(known.map((k) => guardedEntityRead(client, k.agentId)));
+      const refused = reads.find((r) => !r.ok);
+      if (refused && !refused.ok) return sendChainReadRefusal(reply, refused.refusal);
+      const entities = reads
+        .map((r) => (r.ok ? r.answer : null))
+        .filter((e): e is NonNullable<typeof e> => e !== null);
 
       let results = entities;
       // entityType filter: only "Agent" is supported on-chain, so non-0 → empty.
@@ -242,7 +276,9 @@ export async function registryRoutes(app: FastifyInstance) {
       } catch {
         return reply.code(503).send(REGISTRY_NOT_CONFIGURED);
       }
-      const entity = await readEntity(client, agentId);
+      const entityRead = await guardedEntityRead(client, agentId);
+      if (!entityRead.ok) return sendChainReadRefusal(reply, entityRead.refusal);
+      const entity = entityRead.answer;
       if (!entity) {
         return reply.status(404).send({ error: "Entity not found on-chain" });
       }
@@ -257,17 +293,11 @@ export async function registryRoutes(app: FastifyInstance) {
         source: "onchain";
       } | null = null;
       try {
-        const rep = getReputationClient();
-        const clients = await rep.getClients(agentId);
-        if (clients.length > 0) {
-          const summary = await rep.getSummary(agentId, clients);
-          reputation = {
-            entityId: Number(agentId),
-            count: Number(summary.count),
-            summaryValue: summary.summaryValue.toString(),
-            summaryValueDecimals: summary.summaryValueDecimals,
-            source: "onchain",
-          };
+        const repRead = await guardedReputationRead(agentId);
+        if (!repRead.ok) return sendChainReadRefusal(reply, repRead.refusal);
+        const summary = repRead.answer.summary;
+        if (summary) {
+          reputation = { entityId: Number(agentId), ...summary, source: "onchain" };
         }
       } catch {
         // Reputation read failure is non-fatal — entity may have no feedback yet.
@@ -292,20 +322,18 @@ export async function registryRoutes(app: FastifyInstance) {
       }
       const agentId = BigInt(raw);
       try {
-        const rep = getReputationClient();
-        const clients = await rep.getClients(agentId);
-        if (clients.length === 0) {
+        const repRead = await guardedReputationRead(agentId);
+        if (!repRead.ok) return sendChainReadRefusal(reply, repRead.refusal);
+        const { clients, summary } = repRead.answer;
+        if (!summary) {
           return reply
             .status(404)
             .send({ error: "No feedback on-chain for this agent" });
         }
-        const summary = await rep.getSummary(agentId, clients);
         return {
           reputation: {
             entityId: Number(agentId),
-            count: Number(summary.count),
-            summaryValue: summary.summaryValue.toString(),
-            summaryValueDecimals: summary.summaryValueDecimals,
+            ...summary,
             clients,
             source: "onchain" as const,
           },
@@ -319,26 +347,23 @@ export async function registryRoutes(app: FastifyInstance) {
     },
   );
 
-  app.get("/api/registry/reputation/leaderboard", async () => {
+  app.get("/api/registry/reputation/leaderboard", async (_req, reply) => {
     const known = dbKnownAgents();
-    const rows = await Promise.all(
+    const reads = await Promise.all(
       known.map(async (k) => {
         try {
-          const rep = getReputationClient();
-          const clients = await rep.getClients(k.agentId);
-          if (clients.length === 0) return null;
-          const summary = await rep.getSummary(k.agentId, clients);
-          return {
-            entityId: Number(k.agentId),
-            count: Number(summary.count),
-            summaryValue: summary.summaryValue.toString(),
-            summaryValueDecimals: summary.summaryValueDecimals,
-          };
+          return { agentId: k.agentId, read: await guardedReputationRead(k.agentId) };
         } catch {
           return null;
         }
       }),
     );
+    const refused = reads.find((r) => r !== null && !r.read.ok);
+    if (refused && !refused.read.ok) return sendChainReadRefusal(reply, refused.read.refusal);
+    const rows = reads.map((r) => {
+      if (r === null || !r.read.ok || r.read.answer.summary === null) return null;
+      return { entityId: Number(r.agentId), ...r.read.answer.summary };
+    });
     const sorted = rows
       .filter((r): r is NonNullable<typeof r> => r !== null)
       .sort((a, b) => {

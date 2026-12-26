@@ -13,7 +13,7 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { isWalletRequest } from "../services/telemetry-privacy.js";
-import { addressKeyOf, setCounted } from "./address-key.js";
+import { addressKeyOf, MAX_COUNTED_ADDRESSES, setCounted } from "./address-key.js";
 
 const WINDOW_MS = 60_000; // 1 minute
 const MAX_REQUESTS = 200; // per IP per window
@@ -48,6 +48,8 @@ export function trustedProxySetting(env: NodeJS.ProcessEnv = process.env): numbe
 const HEALTH_PATHS = new Set(["/api/health", "/health"]);
 
 const ipCounts = new Map<string, { count: number; windowStart: number }>();
+/** Networks counted at once; the oldest goes first when full. Lowered only by tests. */
+let countedCap = MAX_COUNTED_ADDRESSES;
 
 // Cleanup stale entries every 2 minutes
 setInterval(() => {
@@ -75,7 +77,7 @@ async function rateLimiterImpl(app: FastifyInstance) {
 
     if (!entry || now - entry.windowStart > WINDOW_MS) {
       entry = { count: 0, windowStart: now };
-      setCounted(ipCounts, ip, entry);
+      setCounted(ipCounts, ip, entry, countedCap);
     }
 
     entry.count++;
@@ -113,4 +115,10 @@ export const rateLimiter = rateLimiterImpl;
 /** Test-only state reset. */
 export function __resetRateLimitState(): void {
   ipCounts.clear();
+  countedCap = MAX_COUNTED_ADDRESSES;
+}
+
+/** Test-only: a small cap of counted networks, so its eviction can be seen through the limiter. */
+export function __setRateLimitCountedCapForTest(cap: number): void {
+  countedCap = cap;
 }

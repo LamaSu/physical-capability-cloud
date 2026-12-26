@@ -313,7 +313,7 @@ Platform-wide facts for a home page or status bar, each from a named gateway sou
 |--------|----------|-------------|
 | GET | `/api/escrow` | List escrows. Optional `?status=`. Returns `{escrows: EscrowSummaryDTO[]}`. |
 | GET | `/api/escrow/:escrowId` | Get escrow by ID or on-chain address. |
-| GET | `/api/escrow/chain/:address/events` | On-chain event log. Optional `?fromBlock=`. |
+| GET | `/api/escrow/chain/:address/events` | One piece of the on-chain event log (at most 10,000 blocks). Optional `?fromBlock=` and `?toBlock=`; the answer names `fromBlock`/`toBlock`, `complete` and `nextToBlock`. |
 | GET | `/api/escrow/chain/token/:tokenAddress/balance/:account` | ERC-20 balance check. |
 | POST | `/api/escrow/fund` | Fund an escrow with USDC. |
 | POST | `/api/escrow/:id/release` | Release a milestone. |

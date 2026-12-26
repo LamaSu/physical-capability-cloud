@@ -43,13 +43,15 @@ function refusal(status: 429 | 503, error: string, message: string): StreamRefus
 }
 
 /**
- * The signed-in person a stream counts for: the proven wallet, else the API key record; null for
- * a caller who is not signed in. Read after the stream's authentication has run.
+ * The signed-in person a stream counts for: the proven wallet, else the API key record, else the
+ * administrator when the caller holds only the administrator's key; null for a caller who is not
+ * signed in. Read after the stream's authentication has run.
  */
 export function streamPersonOf(req: FastifyRequest): string | null {
   const authority = authorityOf(req);
   if (authority.provenWallet) return `wallet:${authority.provenWallet.toLowerCase()}`;
   if (authority.apiKeyId) return `key:${authority.apiKeyId}`;
+  if (authority.admin) return "admin";
   return null;
 }
 

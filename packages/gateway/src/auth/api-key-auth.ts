@@ -51,7 +51,7 @@ export function generateApiKey(): { rawKey: string; keyHash: string; keyPrefix: 
  * returns null (the caller then treats the operation as unauthenticated). The
  * token is used only as a hash input — it is NEVER logged, echoed, or forwarded.
  */
-export function resolveApiKeyFromToken(token: string | undefined | null) {
+export function resolveApiKeyFromToken(token: string | undefined | null, opts: { countUse?: boolean } = {}) {
   // Same prefix guard as resolveApiKey's "Bearer pcc_" check, applied to the
   // bare token. Accepts both pcc_live_ and pcc_test_ (the guard is just "pcc_").
   if (!token || !token.startsWith("pcc_")) return null;
@@ -67,8 +67,11 @@ export function resolveApiKeyFromToken(token: string | undefined | null) {
     return null;
   }
 
-  // Increment usage (fire-and-forget)
-  try { repo.incrementUsage(keyRecord.id); } catch { /* non-fatal */ }
+  // Increment usage (fire-and-forget). A look-up that only decides whom a request counts for
+  // (countUse: false) leaves it to the request's own authentication, so one use counts once.
+  if (opts.countUse !== false) {
+    try { repo.incrementUsage(keyRecord.id); } catch { /* non-fatal */ }
+  }
 
   return keyRecord;
 }
@@ -81,10 +84,10 @@ export function resolveApiKeyFromToken(token: string | undefined | null) {
  * and the 7-char "Bearer " slice are preserved exactly, so existing callers see
  * identical behavior; the DB validation now lives in the token-based helper.
  */
-export function resolveApiKey(req: FastifyRequest) {
+export function resolveApiKey(req: FastifyRequest, opts: { countUse?: boolean } = {}) {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith("Bearer pcc_")) return null;
-  return resolveApiKeyFromToken(authHeader.slice(7)); // "Bearer " is 7 chars
+  return resolveApiKeyFromToken(authHeader.slice(7), opts); // "Bearer " is 7 chars
 }
 
 /**

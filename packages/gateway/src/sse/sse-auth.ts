@@ -20,7 +20,7 @@
 import type { FastifyRequest } from "fastify";
 import { PCC_API_KEY_PREFIXES } from "@pcc/spec";
 import { resolveSession } from "../auth/siwe-auth.js";
-import { resolveApiKey } from "../auth/api-key-auth.js";
+import { resolveApiKey, siweSessionKeyAddress } from "../auth/api-key-auth.js";
 
 // ---------------------------------------------------------------------------
 // Feature flag
@@ -62,7 +62,7 @@ function setProvenWallet(req: FastifyRequest, address: string): void {
  * Returns { authenticated: false, reason } when auth is required but absent/invalid.
  * Returns { authenticated: true } (no userId) when SSE_AUTH_REQUIRED is not set.
  */
-export async function resolveSSEAuth(req: FastifyRequest): Promise<SSEAuthResult> {
+export async function resolveSSEAuth(req: FastifyRequest, opts: { forCounting?: boolean } = {}): Promise<SSEAuthResult> {
   // --- 1. ?token= query param (primary path for browser EventSource) ---
   // SECURITY: Query strings are logged by proxies/CDNs/access logs.
   // This path is intentionally LIMITED to short-lived SIWE session tokens.
@@ -106,8 +106,15 @@ export async function resolveSSEAuth(req: FastifyRequest): Promise<SSEAuthResult
 
   // --- 3. Authorization: Bearer header as API key ---
   // (resolveSession above already consumed a SIWE Bearer token; this catches API keys)
-  const apiKey = resolveApiKey(req);
+  // forCounting: only decides whom a stream counts for, on a view of the request. The key's use
+  // is counted by the route's own authentication, and a key minted by a wallet sign-in counts
+  // for its wallet, as the API gate does for every /api route.
+  const apiKey = resolveApiKey(req, { countUse: !opts.forCounting });
   if (apiKey) {
+    if (opts.forCounting) {
+      const wallet = siweSessionKeyAddress(apiKey);
+      if (wallet) setProvenWallet(req, wallet);
+    }
     req.apiKeyId = apiKey.id;
     req.operatorId = apiKey.operatorId ?? null;
     req.userId = (apiKey.operatorId as `0x${string}`) ?? null;

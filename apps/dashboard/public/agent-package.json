@@ -578,7 +578,7 @@
     },
     {
       "name": "get_escrow_events",
-      "description": "Get on-chain event history for an escrow contract. Returns funding, release, dispute, and bond events.",
+      "description": "Get one piece of the on-chain event history for an escrow contract (funding, release, dispute, and bond events). Each answer covers a bounded block range and names it (fromBlock, toBlock); complete=true means nothing earlier exists. When complete is false, call again with toBlock=nextToBlock to read the next earlier piece; stop after 20 pieces for one question and say that earlier events may exist.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -589,6 +589,10 @@
           "fromBlock": {
             "type": "string",
             "description": "Starting block number (optional)"
+          },
+          "toBlock": {
+            "type": "string",
+            "description": "Newest block of the piece (optional; default the newest block). Use the previous answer's nextToBlock to page back."
           }
         },
         "required": [

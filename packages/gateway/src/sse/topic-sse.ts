@@ -25,7 +25,7 @@ export async function topicSSE(app: FastifyInstance) {
     // Who is signed in decides the person the place counts for. It is read on a view of the
     // request, so the route's own authentication starts from the request as it came.
     const view = Object.create(req) as typeof req;
-    await resolveSSEAuth(view);
+    await resolveSSEAuth(view, { forCounting: true });
     // The place is given back once, when the request or response closes: a refusal, a
     // stream the client left, a stream that ended or failed.
     const refusal = takeStreamSlot(req, reply, streamPersonOf(view));

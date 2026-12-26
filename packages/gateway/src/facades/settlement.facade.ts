@@ -208,13 +208,14 @@ export class SettlementFacade extends BaseFacade {
   async getChainEvents(
     address: Address,
     fromBlock?: bigint,
+    toBlock?: bigint,
   ): Promise<Result<unknown[]>> {
     return this.execute("getChainEvents", async () => {
       this.validateAddress(address);
       // V2 emits events (e.g. MilestoneAdded w/ token) the V1 ABI mis-decodes.
       return useEasV2()
-        ? getEventsV2(address, fromBlock)
-        : getEscrowEvents(address, fromBlock);
+        ? getEventsV2(address, fromBlock, toBlock)
+        : getEscrowEvents(address, fromBlock, toBlock);
     });
   }
 

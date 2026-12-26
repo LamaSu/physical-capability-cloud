@@ -7,6 +7,7 @@
  * - The same read asked again within CHAIN_READ_REPEAT_MS gets the last answer, not a new call.
  * - All callers together make at most CHAIN_READS_PER_MINUTE new reads a minute, so the payment
  *   checks the server makes itself (which do not pass through here) keep their part.
+ * - The same read asked while it is still running joins it: one call, one count, one answer.
  */
 import { getPublicClient } from "../contracts/escrow-client.js";
 import { BoundedStore } from "./bounded-store.js";
@@ -25,6 +26,7 @@ export type ChainReadRefusal =
   | { status: 503; retryAfterSeconds: number; body: { error: "chain_reads_busy"; message: string; retry_after_seconds: number } }
   | { status: 400; body: { error: "block_range_too_large"; message: string; smallest_from_block: string; latest_block: string } }
   | { status: 400; body: { error: "invalid_from_block"; message: string } }
+  | { status: 400; body: { error: "invalid_block_range"; message: string } }
   | { status: 503; retryAfterSeconds: number; body: { error: "chain_node_unavailable"; message: string; retry_after_seconds: number } };
 
 /** Seconds a caller waits before asking again when the chain node did not answer: a short outage, not a limit. */
@@ -34,6 +36,10 @@ let latestBlockReader: () => Promise<bigint> = () => getPublicClient().getBlockN
 let now: () => number = () => Date.now();
 let windowStart = 0;
 let windowCount = 0;
+/** Reads still running, by key: a second caller of the same read joins the first. */
+const running = new Map<string, Promise<unknown>>();
+/** The block an escrow was made in, when the server knows it; the history ends there. */
+let creationBlockOf: (address: string) => bigint | undefined = () => undefined;
 let answers = new BoundedStore<string, unknown>("chain read answers", {
   maxEntries: CHAIN_READ_ANSWERS_KEPT, maxBytes: 8 * 1024 * 1024, ttlMs: CHAIN_READ_REPEAT_MS,
 }, () => now());
@@ -70,13 +76,25 @@ export async function guardedChainRead<T>(
   keep: (answer: T) => boolean = () => true,
 ): Promise<{ ok: true; answer: T } | { ok: false; refusal: ChainReadRefusal }> {
   if (answers.has(key)) return { ok: true, answer: answers.get(key) as T };
+  const joined = running.get(key);
+  if (joined) return { ok: true, answer: (await joined) as T };
   const refused = reserve();
   if (refused) return { ok: false, refusal: refused };
-  const answer = await read();
-  if (keep(answer)) {
-    try { answers.set(key, answer); } catch { /* a full store only means no repeat answer */ }
-  }
-  return { ok: true, answer };
+  // Started on the next tick, so `running` holds the call before a read that throws at once can end it.
+  const call = (async () => {
+    await Promise.resolve();
+    try {
+      const answer = await read();
+      if (keep(answer)) {
+        try { answers.set(key, answer); } catch { /* a full store only means no repeat answer */ }
+      }
+      return answer;
+    } finally {
+      running.delete(key);
+    }
+  })();
+  running.set(key, call);
+  return { ok: true, answer: await call };
 }
 
 /** The start block of an event-log read, or the refusal naming the smallest allowed start. */
@@ -90,6 +108,34 @@ export async function eventLogStart(
     }
     asked = BigInt(fromBlockText);
   }
+  const read = await latestBlock();
+  if (!read.ok) return read;
+  const latest = { answer: read.latest };
+  const smallest = smallestStart(latest.answer);
+  if (asked === undefined) return { ok: true, fromBlock: smallest };
+  if (asked < smallest) return { ok: false, refusal: rangeTooLarge(smallest, latest.answer) };
+  return { ok: true, fromBlock: asked };
+}
+
+/** The smallest start whose read, both ends included, holds at most MAX_CHAIN_LOG_BLOCKS blocks up to `upper`. */
+function smallestStart(upper: bigint): bigint {
+  return upper >= MAX_CHAIN_LOG_BLOCKS ? upper - MAX_CHAIN_LOG_BLOCKS + 1n : 0n;
+}
+
+function rangeTooLarge(smallest: bigint, upper: bigint): ChainReadRefusal {
+  return {
+    status: 400,
+    body: {
+      error: "block_range_too_large",
+      message: `One event read covers at most ${MAX_CHAIN_LOG_BLOCKS} blocks; start at block ${smallest} or later.`,
+      smallest_from_block: smallest.toString(),
+      latest_block: upper.toString(),
+    },
+  };
+}
+
+/** The node's latest block, counted and repeated like every guarded read, or the refusal naming the node. */
+async function latestBlock(): Promise<{ ok: true; latest: bigint } | { ok: false; refusal: ChainReadRefusal }> {
   // Kept as text: the answer store measures answers as JSON.
   let read: Awaited<ReturnType<typeof guardedChainRead<string>>>;
   try {
@@ -109,24 +155,66 @@ export async function eventLogStart(
     };
   }
   if (!read.ok) return read;
-  const latest = { answer: BigInt(read.answer) };
-  const smallest = latest.answer > MAX_CHAIN_LOG_BLOCKS ? latest.answer - MAX_CHAIN_LOG_BLOCKS : 0n;
-  if (asked === undefined) return { ok: true, fromBlock: smallest };
-  if (asked < smallest) {
-    return {
-      ok: false,
-      refusal: {
-        status: 400,
-        body: {
-          error: "block_range_too_large",
-          message: `One event read covers at most ${MAX_CHAIN_LOG_BLOCKS} blocks; start at block ${smallest} or later.`,
-          smallest_from_block: smallest.toString(),
-          latest_block: latest.answer.toString(),
-        },
-      },
-    };
+  return { ok: true, latest: BigInt(read.answer) };
+}
+
+/** One piece of an escrow's event history: the blocks it covers and where the next earlier piece ends. */
+export interface EventLogPiece {
+  fromBlock: bigint;
+  /** Fixed: the read asks the node for exactly this upper end, so a cached latest block cannot widen it. */
+  toBlock: bigint;
+  /** The block the escrow was made in, when the server knows it. */
+  creationBlock: bigint | null;
+  /** True when this piece reaches the escrow's creation block (or block 0): nothing earlier exists. */
+  complete: boolean;
+  /** The upper end to ask for the next earlier piece, or null when the history is complete. */
+  nextToBlock: bigint | null;
+}
+
+const BLOCK_TEXT = /^\d{1,20}$/;
+
+/**
+ * The piece of `address`'s event history a read covers. `toBlock` defaults to the node's latest
+ * block; `fromBlock` defaults to MAX_CHAIN_LOG_BLOCKS below it, but never before the block the
+ * escrow was made in when the server knows it.
+ */
+export async function eventLogPiece(
+  address: string,
+  fromBlockText: string | undefined,
+  toBlockText: string | undefined,
+): Promise<{ ok: true; piece: EventLogPiece } | { ok: false; refusal: ChainReadRefusal }> {
+  const parse = (text: string | undefined, name: "fromBlock" | "toBlock"): bigint | undefined | ChainReadRefusal => {
+    if (text === undefined || text === "") return undefined;
+    if (!BLOCK_TEXT.test(text)) {
+      return name === "fromBlock"
+        ? { status: 400, body: { error: "invalid_from_block", message: "fromBlock must be a whole block number." } }
+        : { status: 400, body: { error: "invalid_block_range", message: "toBlock must be a whole block number." } };
+    }
+    return BigInt(text);
+  };
+  const askedFrom = parse(fromBlockText, "fromBlock");
+  if (typeof askedFrom === "object") return { ok: false, refusal: askedFrom };
+  const askedTo = parse(toBlockText, "toBlock");
+  if (typeof askedTo === "object") return { ok: false, refusal: askedTo };
+  const read = await latestBlock();
+  if (!read.ok) return read;
+  const toBlock = askedTo === undefined || askedTo > read.latest ? read.latest : askedTo;
+  const creationBlock = creationBlockOf(address.toLowerCase()) ?? null;
+  const floor = creationBlock ?? 0n;
+  const smallest = smallestStart(toBlock);
+  let fromBlock: bigint;
+  if (askedFrom === undefined) {
+    fromBlock = smallest > floor ? smallest : floor;
+  } else if (askedFrom < smallest) {
+    return { ok: false, refusal: rangeTooLarge(smallest, toBlock) };
+  } else {
+    fromBlock = askedFrom;
   }
-  return { ok: true, fromBlock: asked };
+  if (fromBlock > toBlock) {
+    return { ok: false, refusal: { status: 400, body: { error: "invalid_block_range", message: "fromBlock must not be after toBlock." } } };
+  }
+  const complete = fromBlock <= floor;
+  return { ok: true, piece: { fromBlock, toBlock, creationBlock, complete, nextToBlock: complete ? null : fromBlock - 1n } };
 }
 
 /** Sends a refusal, with Retry-After when it has one. */
@@ -139,7 +227,7 @@ export function sendChainReadRefusal(
 }
 
 /** Test-only: a stand-in for the node's latest block and the clock; resets every count. */
-export function __setChainReadGuardForTest(opts: { latestBlock?: () => Promise<bigint>; now?: () => number } = {}): void {
+export function __setChainReadGuardForTest(opts: { latestBlock?: () => Promise<bigint>; now?: () => number; creationBlock?: (address: string) => bigint | undefined } = {}): void {
   latestBlockReader = opts.latestBlock ?? (() => getPublicClient().getBlockNumber());
   now = opts.now ?? (() => Date.now());
   windowStart = 0;
@@ -147,4 +235,6 @@ export function __setChainReadGuardForTest(opts: { latestBlock?: () => Promise<b
   answers = new BoundedStore<string, unknown>("chain read answers", {
     maxEntries: CHAIN_READ_ANSWERS_KEPT, maxBytes: 8 * 1024 * 1024, ttlMs: CHAIN_READ_REPEAT_MS,
   }, () => now());
+  running.clear();
+  creationBlockOf = opts.creationBlock ?? (() => undefined);
 }

@@ -19,12 +19,12 @@ describe("event-log reads cover at most one query's blocks", () => {
     const refused = await eventLogStart(undefined);
     expect(refused).toMatchObject({ ok: false, refusal: { status: 503, retryAfterSeconds: 5, body: { error: "chain_node_unavailable" } } });
     up = true;
-    expect(await eventLogStart(undefined)).toEqual({ ok: true, fromBlock: 50_000n - MAX_CHAIN_LOG_BLOCKS });
+    expect(await eventLogStart(undefined)).toEqual({ ok: true, fromBlock: 50_000n - MAX_CHAIN_LOG_BLOCKS + 1n });
   });
 
   it("a start at the smallest allowed block is read; one block earlier is refused and names that block", async () => {
     __setChainReadGuardForTest({ latestBlock: STAND_IN_latestBlock, now: STAND_IN_now });
-    const smallest = 50_000n - MAX_CHAIN_LOG_BLOCKS;
+    const smallest = 50_000n - MAX_CHAIN_LOG_BLOCKS + 1n;
     expect(await eventLogStart(smallest.toString())).toEqual({ ok: true, fromBlock: smallest });
     const refused = await eventLogStart((smallest - 1n).toString());
     expect(refused).toMatchObject({ ok: false, refusal: { status: 400, body: { error: "block_range_too_large", smallest_from_block: smallest.toString() } } });
@@ -33,10 +33,19 @@ describe("event-log reads cover at most one query's blocks", () => {
 
   it("no start means the smallest allowed start; a short chain starts at 0; a malformed start is refused by name", async () => {
     __setChainReadGuardForTest({ latestBlock: STAND_IN_latestBlock, now: STAND_IN_now });
-    expect(await eventLogStart(undefined)).toEqual({ ok: true, fromBlock: 50_000n - MAX_CHAIN_LOG_BLOCKS });
+    expect(await eventLogStart(undefined)).toEqual({ ok: true, fromBlock: 50_000n - MAX_CHAIN_LOG_BLOCKS + 1n });
     expect(await eventLogStart("TEST_block")).toMatchObject({ ok: false, refusal: { body: { error: "invalid_from_block" } } });
     __setChainReadGuardForTest({ latestBlock: async () => 12n, now: STAND_IN_now });
     expect(await eventLogStart("0")).toEqual({ ok: true, fromBlock: 0n });
+  });
+});
+
+describe("a read that fails before it starts", () => {
+  it("is not left running: the next caller of the same read makes a new read", async () => {
+    __setChainReadGuardForTest({ latestBlock: STAND_IN_latestBlock, now: STAND_IN_now });
+    const STAND_IN_throwsAtOnce = (): Promise<number> => { throw new Error("TEST_thrown_at_once"); };
+    await expect(guardedChainRead("TEST_sync_throw", STAND_IN_throwsAtOnce)).rejects.toThrow("TEST_thrown_at_once");
+    expect(await guardedChainRead("TEST_sync_throw", async () => 7)).toEqual({ ok: true, answer: 7 });
   });
 });
 

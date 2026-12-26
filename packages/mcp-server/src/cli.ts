@@ -19,6 +19,7 @@
  */
 
 import { pccFetch, pccFetchEach, PCC_URL } from "./api.js";
+import { readEscrowHistory } from "./tools/escrow-events.js";
 
 // ---------------------------------------------------------------------------
 // Output helpers
@@ -219,7 +220,7 @@ pcc escrow list [--status=<status>]
 pcc escrow get <escrowId>
   Get settlement status for one escrow by ID or 0x on-chain address.
 
-pcc escrow events <address> [--fromBlock=<n>]
+pcc escrow events <address> [--fromBlock=<n>] [--toBlock=<n>]  (reads back at most 20 pieces; says when it stopped early)
   Get the on-chain event log for an escrow contract address.
 `.trim(),
 
@@ -572,9 +573,10 @@ const commands: Record<string, Record<string, Handler>> = {
     events: async (pos, flags, pretty) => {
       const address = requireArg(pos, 0, "address");
       const fromBlock = flagStr(flags, "fromBlock");
-      const data = await pccFetch(
-        `/api/escrow/chain/${encodeURIComponent(address)}/events`,
-        { query: { fromBlock } },
+      const toBlock = flagStr(flags, "toBlock");
+      const data = await readEscrowHistory(
+        (query) => pccFetch(`/api/escrow/chain/${encodeURIComponent(address)}/events`, { query }),
+        { fromBlock, toBlock },
       );
       out(data, pretty);
     },
